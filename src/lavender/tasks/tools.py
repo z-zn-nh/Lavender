@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-from lavender.constants import DEFAULT_WORKER_ARGV
 from lavender.models import Brief, Budget, Run, Schedule, Task
 from lavender.models.common import utcnow
 from lavender.models.script import ScriptBrief
@@ -33,9 +32,8 @@ WORKER_PARAMETERS = {
     "type": "object",
     "properties": {
         "goal": {"type": "string"},
-        "verify": {"type": "array", "items": {"type": "string"}},
+        "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
         "budget": {"type": ["object", "null"]},
-        "worker_argv": {"type": "array", "items": {"type": "string"}},
         "handoff_note": {"type": "string"},
         "heartbeat_s": {"type": "number"},
         "verify_timeout_s": {"type": "number"},
@@ -100,9 +98,39 @@ def _script_path(workspace: Path, value: str) -> Path:
     return (path if path.is_absolute() else workspace / path).resolve()
 
 
+def _scheduler(context):
+    scheduler = context.router.scheduler
+    if scheduler is None:
+        raise ValueError("Scheduler is not attached to this Router")
+    return scheduler
+
+
+def _verify_commands(workspace: Path, value) -> list[list[str]]:
+    """Only workspace .py files and the literal `pytest` may be executed."""
+    if not isinstance(value, list):
+        raise ValueError("verify must be a list of argv lists")
+    commands: list[list[str]] = []
+    for item in value:
+        if (not isinstance(item, list) or not item
+                or any(not isinstance(part, str) or not part for part in item)):
+            raise ValueError("each verify entry must be a non-empty list of strings")
+        head = item[0]
+        if head == "pytest":
+            commands.append([head, *item[1:]])
+            continue
+        path = _script_path(workspace, head)
+        if (not path.is_relative_to(workspace) or path.suffix.lower() != ".py"
+                or not path.is_file()):
+            raise ValueError(
+                "verify argv[0] must be an existing .py file inside the workspace or 'pytest'")
+        commands.append([path.relative_to(workspace).as_posix(), *item[1:]])
+    return commands
+
+
 async def create_script_task(context, arguments):
     repo = context.router.repo
     workspace = context.router.workspace
+    _scheduler(context)
     goal = arguments.get("goal")
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("goal is required")
@@ -136,29 +164,17 @@ async def create_script_task(context, arguments):
 
 async def create_worker_task(context, arguments):
     repo = context.router.repo
+    _scheduler(context)
     goal = arguments.get("goal")
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("goal is required")
 
-    verify = arguments.get("verify", [])
-    if not isinstance(verify, list) or any(not isinstance(item, str) for item in verify):
-        raise ValueError("verify must be a list of command strings")
+    verify = _verify_commands(context.router.workspace, arguments.get("verify", []))
 
     budget_value = arguments.get("budget")
     budget = Budget.model_validate(budget_value or {})
 
-    worker_argv = arguments.get("worker_argv")
-    if worker_argv is None:
-        worker_argv = list(DEFAULT_WORKER_ARGV)
-    if (not isinstance(worker_argv, list) or not worker_argv
-            or any(not isinstance(item, str) or not item for item in worker_argv)):
-        raise ValueError("worker_argv must be a non-empty list of strings")
-    worker_argv = list(worker_argv)
-
-    context_fields = {
-        "worker_argv": worker_argv,
-        "source_message_ids": list(context.message_ids),
-    }
+    context_fields = {"source_message_ids": list(context.message_ids)}
     for name in ("handoff_note", "heartbeat_s", "verify_timeout_s"):
         if name in arguments:
             context_fields[name] = arguments[name]
@@ -205,10 +221,15 @@ async def answer_task(context, arguments):
             break
 
     run = repo.add(Run(task_id=task.id, brief_id=briefs[-1].id, status="pending"))
+    # The answer is a model-supplied tool argument and the handoff note is Worker
+    # output. Nothing in this chain is typed by the user, so both stay untrusted.
     repo.append_event(task.conversation_id, "task.answer", {
-        "task_id": task.id, "run_id": run.id,
-        "answer": answer.strip(), "handoff_note": question,
-    }, "user_typed")
+        "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
+    }, "untrusted")
+    if isinstance(question, str) and question:
+        repo.append_event(task.conversation_id, "task.handoff", {
+            "task_id": task.id, "run_id": run.id, "handoff_note": question,
+        }, "untrusted")
     repo.update_task(task.id, status="open")
     return {"task_id": task.id, "run_id": run.id}
 
@@ -243,8 +264,9 @@ async def cancel_task(context, arguments):
     task_id = arguments.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id is required")
+    scheduler = _scheduler(context)
     try:
-        task = await context.router.scheduler.cancel_task(task_id)
+        task = await scheduler.cancel_task(task_id)
     except KeyError as exc:
         raise ValueError(f"Unknown task {task_id}") from exc
     return {"task_id": task.id, "status": task.status}

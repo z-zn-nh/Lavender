@@ -19,7 +19,9 @@ class Router:
         if len(self.tools) != len(tools):
             raise ValueError("Duplicate tool name")
         self.workspace = Path(workspace).resolve()
-        self.scheduler = scheduler or Scheduler(repo, self.workspace)
+        # Task tools refuse to run without an attached Scheduler; never invent an
+        # unstarted one here, it would silently diverge from the running processes.
+        self.scheduler = scheduler
         self.handles = HandleManager(self)
         self._classification_lock = asyncio.Lock()
         self._model_lock = asyncio.Lock()

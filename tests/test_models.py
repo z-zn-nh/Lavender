@@ -32,7 +32,7 @@ def test_invalid_worker_events_are_rejected(payload):
 
 
 def test_ticket_roundtrip():
-    ticket = Ticket(goal="Write a draft", verify=["test -f draft.md"],
+    ticket = Ticket(goal="Write a draft", verify=[["verify.py"], ["pytest", "-q"]],
                     permissions=Permissions(write_paths=["draft.md"]),
                     budget=Budget(max_tokens=1000), context={"feedback": "Be concise"})
     assert Ticket.model_validate_json(ticket.model_dump_json()) == ticket

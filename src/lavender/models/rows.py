@@ -35,7 +35,7 @@ class Brief(Row):
     task_id: str
     version: int = Field(ge=1)
     goal: str
-    verify: list[str] = Field(default_factory=list)
+    verify: list[list[str]] = Field(default_factory=list)
     permissions: Permissions = Field(default_factory=Permissions)
     budget: Budget = Field(default_factory=Budget)
     context: dict[str, JsonValue] = Field(default_factory=dict)

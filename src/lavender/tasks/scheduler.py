@@ -37,7 +37,7 @@ class Scheduler:
     def start(self) -> None:
         if self._loop is not None:
             raise RuntimeError("Scheduler already started")
-        self._recover()
+        self._expire_leases(self._now())
         self._catch_up()
         self._loop = asyncio.create_task(self._serve(), name="scheduler")
 
@@ -53,6 +53,7 @@ class Scheduler:
 
     def tick(self, now: datetime | None = None) -> None:
         current = now or self._now()
+        self._expire_leases(current)
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
             if task.status == "cancelled":
@@ -76,6 +77,27 @@ class Scheduler:
                 self._spawn(self._queue(task))
             self._advance(schedule, config, current)
 
+    def _expire_leases(self, current: datetime) -> None:
+        """Fail running Runs whose lease expired; never touch the Task on shutdown."""
+        for run in self.repo.list(Run, status="running"):
+            if run.task_id in self._running:
+                continue
+            if run.lease_until is not None and run.lease_until > current:
+                continue
+            task = self.repo.get(Task, run.task_id)
+            if task.kind == "single_step":
+                self.worker_runner.expire(run, task, "lease expired")
+                continue
+            try:
+                self.repo.finish_run(run.id, "failed")
+            except ValueError:
+                continue
+            self.repo.append_event(task.conversation_id, "run.failed", {
+                "task_id": task.id, "run_id": run.id, "reason": "lease expired",
+            }, "untrusted")
+            if task.status not in {"cancelled", "completed"}:
+                self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+
     async def drain(self) -> None:
         while self._running:
             await asyncio.gather(*list(self._running.values()), return_exceptions=True)
@@ -90,6 +112,7 @@ class Scheduler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
+        # Shutdown only cancels Runs. Tasks and their schedules stay as they are.
         for run in self.repo.list(Run):
             if run.status in {"pending", "running"}:
                 try:
@@ -107,7 +130,10 @@ class Scheduler:
             await asyncio.gather(running, return_exceptions=True)
         for run in self.repo.list(Run, task_id=task_id):
             if run.status in {"pending", "running"}:
-                self.repo.finish_run(run.id, "cancelled")
+                try:
+                    self.repo.finish_run(run.id, "cancelled")
+                except ValueError:
+                    pass
         task = self.repo.update_task(task_id, status="cancelled")
         self.repo.append_event(task.conversation_id, "task.cancelled", {"task_id": task.id})
         return task
@@ -133,29 +159,17 @@ class Scheduler:
                 task = self.repo.get(Task, run.task_id)
                 if self.repo.get(Run, run.id).status in {"pending", "running"}:
                     if task.kind == "single_step":
-                        self.worker_runner.rollback(run)
-                    self.repo.finish_run(run.id, "failed")
-                    self.repo.append_event(task.conversation_id, "run.failed",
-                                           {"task_id": task.id, "run_id": run.id, "reason": str(exc)})
-                    self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+                        self.worker_runner.expire(run, task, str(exc))
+                    else:
+                        self.repo.finish_run(run.id, "failed")
+                        self.repo.append_event(task.conversation_id, "run.failed", {
+                            "task_id": task.id, "run_id": run.id, "reason": str(exc),
+                        }, "untrusted")
+                        self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
             except Exception:
                 pass
         finally:
             self._running.pop(run.task_id, None)
-
-    def _recover(self) -> None:
-        now = self._now()
-        for run in self.repo.list(Run, status="running"):
-            if run.lease_until is not None and run.lease_until > now:
-                continue
-            task = self.repo.get(Task, run.task_id)
-            if task.kind == "single_step":
-                self.worker_runner.rollback(run)
-            self.repo.finish_run(run.id, "failed")
-            self.repo.append_event(task.conversation_id, "run.failed", {
-                "task_id": task.id, "run_id": run.id, "reason": "lease expired"})
-            if task.status not in {"cancelled", "completed"}:
-                self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
 
     def _catch_up(self) -> None:
         now = self._now()

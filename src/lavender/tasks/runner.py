@@ -46,9 +46,10 @@ class ScriptRunner:
                 or not script.is_file()):
             return self._reject(task, run, "script must be an existing .py file inside the workspace")
 
-        lease_until = utcnow() + timedelta(seconds=config.script.timeout_s + LEASE_GRACE_S)
-        run = self.repo.start_run(run.id, lease_until)
+        lease_s = config.script.timeout_s + LEASE_GRACE_S
+        run = self.repo.start_run(run.id, utcnow() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
+        renewal = asyncio.create_task(self._renew_lease(run.id, lease_s), name=f"lease:{run.id}")
 
         run_dir = self.workspace / ".lavender" / "runs" / run.id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -83,12 +84,18 @@ class ScriptRunner:
                 with suppress(Exception):
                     await communicate
             self._processes.pop(run.id, None)
-            self.repo.finish_run(run.id, "cancelled")
-            self.repo.update_task(task.id, status="cancelled")
-            self.repo.append_event(task.conversation_id, "run.cancelled",
-                                   {"task_id": task.id, "run_id": run.id})
+            # Shutdown only cancels the Run; the Task status and its schedule stay
+            # untouched so a restart can keep using the Task.
+            try:
+                self.repo.finish_run(run.id, "cancelled")
+                self.repo.append_event(task.conversation_id, "run.cancelled",
+                                       {"task_id": task.id, "run_id": run.id})
+            except ValueError:
+                pass
             raise
         finally:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
             self._processes.pop(run.id, None)
 
         out = (stdout or b"").decode("utf-8", "replace").replace("\r\n", "\n")
@@ -99,7 +106,7 @@ class ScriptRunner:
         exit_code = process.returncode if process is not None else None
         summary = out[-SUMMARY_LIMIT:]
         artifacts = [stdout_path.relative_to(self.workspace).as_posix(),
-                     stderr_path.relative_to(self.workspace).as_posix(), str(exit_code), output_digest]
+                     stderr_path.relative_to(self.workspace).as_posix(), str(exit_code)]
 
         if timed_out or exit_code != 0:
             failed = self.repo.finish_run(run.id, "failed")
@@ -110,25 +117,53 @@ class ScriptRunner:
             self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
             return failed
 
-        previous = self.repo.list(Result, task_id=task.id)
-        same = bool(previous) and previous[-1].artifacts[-1:] == [output_digest]
+        previous_digest = self._previous_digest(task)
+        same = previous_digest is not None and previous_digest == output_digest
         result = Result(task_id=task.id, run_id=run.id, summary=summary, artifacts=artifacts)
         silent = config.notify == "never" or (config.notify == "on_change" and same)
         kind = "result.silent" if silent else "result.created"
         folded = config.notify == "on_change"
         self.repo.record_result(result, kind, {
             "result": result.model_dump(mode="json"), "task_id": task.id,
-            "run_id": run.id, "folded": folded,
+            "run_id": run.id, "folded": folded, "output_digest": output_digest,
         }, "untrusted")
         delivered = self.repo.finish_run(run.id, "delivered")
         self.repo.update_task(task.id, status="completed" if task.one_shot else "open")
         return delivered
 
+    def _previous_digest(self, task: Task) -> str | None:
+        for event in reversed(self.repo.events(conversation_id=task.conversation_id)):
+            if event.kind not in {"result.created", "result.silent"}:
+                continue
+            if event.payload.get("task_id") != task.id:
+                continue
+            digest = event.payload.get("output_digest")
+            return digest if isinstance(digest, str) else None
+        return None
+
+    def _renew(self, run_id: str, lease_s: float) -> None:
+        try:
+            current = self.repo.get(Run, run_id)
+        except KeyError:
+            return
+        if current.status != "running":
+            return
+        self.repo.update_run(run_id, lease_until=utcnow() + timedelta(seconds=lease_s))
+
+    async def _renew_lease(self, run_id: str, lease_s: float) -> None:
+        interval = max(lease_s / 2, 0.05)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                self._renew(run_id, lease_s)
+            except Exception:
+                return
+
     def _reject(self, task: Task, run: Run, reason: str) -> Run:
         failed = self.repo.finish_run(run.id, "failed")
         self.repo.append_event(task.conversation_id, "run.failed", {
             "task_id": task.id, "run_id": run.id, "reason": reason,
-        })
+        }, "untrusted")
         self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
         return failed
 
@@ -146,4 +181,3 @@ class ScriptRunner:
                     pass
         with suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
-

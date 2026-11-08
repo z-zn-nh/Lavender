@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 import os
 from pathlib import Path
+import sys
 import time
 
 from pydantic import ValidationError
@@ -26,6 +27,9 @@ from lavender.models.common import utcnow
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .snapshots import rollback_directory, snapshot_directory
+
+# How long a Worker may keep running after it closed stdout before we kill it.
+EOF_GRACE_S = 1.0
 
 
 @dataclass
@@ -91,9 +95,8 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
-        lease_until = self._now() + timedelta(
-            seconds=(max_seconds if max_seconds is not None else HEARTBEAT_S * 2) + LEASE_GRACE_S)
-        started = self.repo.start_run(run.id, lease_until)
+        lease_s = (max_seconds if max_seconds is not None else HEARTBEAT_S * 2) + LEASE_GRACE_S
+        started = self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
 
         run_dir = self.workspace / ".lavender" / "runs" / run.id
@@ -103,7 +106,7 @@ class WorkerRunner(ScriptRunner):
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
-            argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
+            argv = [*self._worker_argv(), str(run_dir / "ticket.json")]
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
                 permissions=brief.permissions, budget=brief.budget,
@@ -118,7 +121,7 @@ class WorkerRunner(ScriptRunner):
             )
             self._processes[run.id] = process
             outcome = await self._read_process(
-                process, run, task, brief, self._heartbeat_s(brief), deadline)
+                process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s)
         except asyncio.CancelledError:
             await self._cancel_run(started, task, process)
             raise
@@ -158,7 +161,7 @@ class WorkerRunner(ScriptRunner):
 
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
                             task: Task, brief: Brief, heartbeat_s: float,
-                            deadline: float | None) -> _Outcome:
+                            deadline: float | None, lease_s: float) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -181,7 +184,6 @@ class WorkerRunner(ScriptRunner):
                 except TimeoutError:
                     if deadline is not None and time.monotonic() >= deadline:
                         outcome.error = "wall-clock budget exceeded"
-                        outcome.timed_out = True
                     else:
                         outcome.error = f"heartbeat timeout after {heartbeat_s:g}s"
                     outcome.timed_out = True
@@ -189,8 +191,18 @@ class WorkerRunner(ScriptRunner):
                     await self._kill_tree(process)
                     break
                 if not line:
+                    # stdout closed. If the process is still alive it stopped talking
+                    # to us; give it a grace period and then kill the whole tree.
+                    if process.returncode is None:
+                        try:
+                            await asyncio.wait_for(process.wait(), EOF_GRACE_S)
+                        except TimeoutError:
+                            outcome.error = "worker closed stdout but stayed alive"
+                            outcome.retryable = True
+                            await self._kill_tree(process)
                     break
                 outcome.stdout += line
+                self._renew(run.id, lease_s)
                 text = line.decode("utf-8", "replace").rstrip("\r\n")
                 if report is not None:
                     outcome.error = "output after report"
@@ -244,15 +256,31 @@ class WorkerRunner(ScriptRunner):
                     self.repo.append_event(task.conversation_id, "worker.report",
                                            event.model_dump(mode="json"), "untrusted")
         except asyncio.CancelledError:
+            if stderr_task is not None:
+                stderr_task.cancel()
             await self._kill_tree(process)
             raise
 
-        if stderr_task is not None:
-            with suppress(Exception):
-                outcome.stderr = await stderr_task
+        # Both of these are bounded: a live process left over from stdout EOF, or a
+        # grandchild that inherited stderr, must never hang the Run slot.
         if process.returncode is None:
-            with suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
+            except TimeoutError:
+                await self._kill_tree(process)
+                if outcome.error is None:
+                    outcome.error = "worker did not exit after stdout closed"
+                    outcome.retryable = True
+        if stderr_task is not None:
+            try:
+                outcome.stderr = await asyncio.wait_for(
+                    asyncio.shield(stderr_task), KILL_TIMEOUT_S)
+            except TimeoutError:
+                stderr_task.cancel()
+                with suppress(BaseException):
+                    await stderr_task
+            except asyncio.CancelledError:
+                raise
         outcome.exit_code = process.returncode
         outcome.report = report
         if report is None and outcome.error is None:
@@ -265,12 +293,16 @@ class WorkerRunner(ScriptRunner):
         options = {} if os.name == "nt" else {"start_new_session": True}
         for command in brief.verify:
             try:
-                process = await asyncio.create_subprocess_shell(
-                    command, cwd=workdir, stdout=asyncio.subprocess.PIPE,
+                argv = self._verify_argv(command)
+            except ValueError as exc:
+                return False, str(exc)
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, **options,
                 )
             except Exception as exc:
-                return False, f"verify could not start: {command}: {exc}"
+                return False, f"verify could not start: {argv[0]}: {exc}"
             communicate = asyncio.ensure_future(process.communicate())
             try:
                 stdout, stderr = await asyncio.wait_for(
@@ -279,7 +311,7 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
                 with suppress(Exception):
                     await communicate
-                return False, f"verify timed out: {command}"
+                return False, f"verify timed out: {argv[0]}"
             except asyncio.CancelledError:
                 await self._kill_tree(process)
                 with suppress(Exception):
@@ -287,8 +319,19 @@ class WorkerRunner(ScriptRunner):
                 raise
             if process.returncode != 0:
                 tail = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")[-1000:]
-                return False, f"verify failed ({process.returncode}): {command}\n{tail}".strip()
+                return False, f"verify failed ({process.returncode}): {argv[0]}\n{tail}".strip()
         return True, None
+
+    def _verify_argv(self, command) -> list[str]:
+        if (not isinstance(command, list) or not command
+                or any(not isinstance(part, str) or not part for part in command)):
+            raise ValueError("verify must be a list of argv lists")
+        if command[0] == "pytest":
+            return [sys.executable, "-m", "pytest", *command[1:]]
+        script = self._path(command[0])
+        if not script.is_relative_to(self.workspace):
+            raise ValueError("verify script must stay inside the workspace")
+        return [sys.executable, str(script), *command[1:]]
 
     def _deliver(self, run: Run, task: Task, report: DeliveredReport) -> Run:
         summary = report.summary[:RESULT_SUMMARY_LIMIT]
@@ -304,12 +347,18 @@ class WorkerRunner(ScriptRunner):
                 "artifacts": list(report.artifacts), "waiting_user": waiting,
             },
         }, "untrusted")
-        finished = self.repo.finish_run(run.id, "delivered")
+        try:
+            finished = self.repo.finish_run(run.id, "delivered")
+        except ValueError:
+            finished = self.repo.get(Run, run.id)
         self.repo.update_task(task.id, status="completed")
         return finished
 
     def _stuck(self, run: Run, task: Task, report: StuckReport) -> Run:
-        finished = self.repo.finish_run(run.id, "stuck")
+        try:
+            finished = self.repo.finish_run(run.id, "stuck")
+        except ValueError:
+            finished = self.repo.get(Run, run.id)
         self.repo.update_task(task.id, status="waiting_user")
         self.repo.append_event(task.conversation_id, "card.inserted", {
             "kind": "task_stuck", "task_id": task.id, "run_id": run.id,
@@ -339,17 +388,46 @@ class WorkerRunner(ScriptRunner):
         }, "untrusted")
         if will_retry:
             self.repo.update_task(task.id, status="open")
-        elif retryable:
-            self.repo.update_task(task.id, status="waiting_user")
+            return failed
+        self.repo.update_task(task.id, status="waiting_user")
+        if retryable:
             self._paused_card(task, failed, reason)
         else:
-            self.repo.update_task(task.id, status="failed")
+            self._failed_card(task, failed, reason)
+        return failed
+
+    def expire(self, run: Run, task: Task, reason: str) -> Run:
+        """Fail a Run whose lease expired; the Task still gets a user-facing card."""
+        self.rollback(run)
+        try:
+            failed = self.repo.finish_run(run.id, "failed")
+        except ValueError:
+            failed = self.repo.get(Run, run.id)
+            if failed.status != "failed":
+                return failed
+        self.repo.append_event(task.conversation_id, "run.failed", {
+            "task_id": task.id, "run_id": run.id, "reason": reason,
+            "retryable": False, "will_retry": False,
+        }, "untrusted")
+        self.repo.update_task(task.id, status="waiting_user")
+        self._failed_card(task, failed, reason)
         return failed
 
     def _paused_card(self, task: Task, run: Run, reason: str) -> None:
         self.repo.append_event(task.conversation_id, "card.inserted", {
             "kind": "task_paused", "task_id": task.id, "run_id": run.id,
             "reason": reason[:2000], "waiting_user": True,
+            "buttons": [
+                {"label": "retry", "action": "retry_task", "task_id": task.id},
+                {"label": "cancel", "action": "cancel_task", "task_id": task.id},
+            ],
+            "button_actions": ["retry", "cancel"],
+        }, "untrusted")
+
+    def _failed_card(self, task: Task, run: Run, reason: str) -> None:
+        self.repo.append_event(task.conversation_id, "card.inserted", {
+            "kind": "task_failed", "task_id": task.id, "run_id": run.id,
+            "reason": reason[:2000], "retryable": False, "waiting_user": True,
             "buttons": [
                 {"label": "retry", "action": "retry_task", "task_id": task.id},
                 {"label": "cancel", "action": "cancel_task", "task_id": task.id},
@@ -372,8 +450,8 @@ class WorkerRunner(ScriptRunner):
         try:
             self.repo.finish_run(run.id, "cancelled")
         except ValueError:
-            pass
-        self.repo.update_task(task.id, status="cancelled")
+            return
+        # Shutdown only cancels the Run; keep the Task and its schedule intact.
         self.repo.append_event(task.conversation_id, "run.cancelled",
                                {"task_id": task.id, "run_id": run.id})
 
@@ -395,22 +473,10 @@ class WorkerRunner(ScriptRunner):
         (run_dir / "stderr.txt").write_bytes(outcome.stderr)
 
     def _waiting(self, task: Task) -> bool:
-        source_ids: list[str] = []
-        for brief in self.repo.list(Brief, task_id=task.id):
-            value = brief.context.get("source_message_ids")
-            if isinstance(value, list):
-                source_ids.extend(str(item) for item in value)
-        if source_ids:
-            for message_id in dict.fromkeys(source_ids):
-                try:
-                    message = self.repo.get(Message, message_id)
-                except KeyError:
-                    continue
-                if message.conversation_id == task.conversation_id and message.state == "open":
-                    return True
-            return False
-        return any(message.state == "open"
-                   for message in self.repo.list(Message, conversation_id=task.conversation_id))
+        """No new user message in the conversation since the Task was created."""
+        return not any(message.created_at > task.created_at
+                       for message in self.repo.list(
+                           Message, conversation_id=task.conversation_id))
 
     def _context(self, task: Task, run: Run, brief: Brief) -> dict:
         previous = [item for item in self.repo.list(Run, task_id=task.id) if item.id != run.id]
@@ -419,10 +485,12 @@ class WorkerRunner(ScriptRunner):
         events = self.repo.events(conversation_id=task.conversation_id)
         answers = [event for event in events
                    if event.kind == "task.answer" and event.payload.get("task_id") == task.id]
+        handoffs = [event for event in events
+                    if event.kind == "task.handoff" and event.payload.get("task_id") == task.id]
         answer = answers[-1].payload.get("answer") if answers else None
         handoff_note = brief.context.get("handoff_note")
-        if answers:
-            handoff_note = answers[-1].payload.get("handoff_note") or handoff_note
+        if handoffs:
+            handoff_note = handoffs[-1].payload.get("handoff_note") or handoff_note
         previous_ids = {item.id for item in previous}
         dead_ends = [
             event.payload.get("reason", "") for event in events
@@ -455,10 +523,8 @@ class WorkerRunner(ScriptRunner):
             context["side_effects"] = side_effects
         return context
 
-    def _worker_argv(self, brief: Brief) -> list[str]:
+    def _worker_argv(self) -> list[str]:
         value = self._worker_argv_override
-        if value is None:
-            value = brief.context.get("worker_argv")
         if value is None:
             value = list(DEFAULT_WORKER_ARGV)
         if (not isinstance(value, list) or not value

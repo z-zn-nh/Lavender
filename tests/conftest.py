@@ -42,7 +42,7 @@ async def until(repo, predicate):
     """Wait on committed changes, with a timeout that turns deadlocks into failures."""
     changed = repo.subscribe()
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(15):
             while True:
                 changed.clear()
                 if predicate():

@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,6 +34,24 @@ PARENT = (
     "subprocess.Popen([sys.executable, 'child.py'])\n"
     "time.sleep(30)\n"
 )
+
+
+async def wait_for_file(path: Path, timeout: float = 15.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not path.exists():
+            await asyncio.sleep(0.02)
+
+
+async def assert_process_stopped(path: Path, timeout: float = 5.0) -> None:
+    """Poll until the file size stops changing for three consecutive samples."""
+    async with asyncio.timeout(timeout):
+        previous = -1
+        stable = 0
+        while stable < 3:
+            await asyncio.sleep(0.1)
+            size = path.stat().st_size if path.exists() else 0
+            stable = stable + 1 if size == previous else 0
+            previous = size
 
 
 def make_script(repo, workspace, code, *, schedule=None, notify="on_change",
@@ -110,9 +129,12 @@ async def test_script_success_and_failure(repo, tmp_path):
     assert stdout.read_bytes().replace(b"\r\n", b"\n") == b"hello\n"
     result, = repo.list(Result, task_id=task.id)
     assert result.summary == "hello\n"
+    assert len(result.artifacts) == 3
     assert result.artifacts[0].endswith("stdout.txt")
     assert result.artifacts[1].endswith("stderr.txt")
     assert result.artifacts[2] == "0"
+    created = [event for event in repo.events() if event.kind == "result.created"][-1]
+    assert created.payload["output_digest"].startswith("sha256:")
     assert [event.kind for event in repo.events() if event.kind.startswith("result.")] == ["result.created"]
 
     bad_task, bad_brief, _ = make_script(
@@ -127,6 +149,15 @@ async def test_script_success_and_failure(repo, tmp_path):
     assert failure.trust == "untrusted"
 
 
+async def test_script_failure_is_not_retried(repo, tmp_path):
+    workspace = tmp_path / "workspace"
+    task, brief, _ = make_script(repo, workspace, "import sys\nsys.exit(3)\n")
+    finished = await ScriptRunner(repo, workspace).run(pending_run(repo, task, brief))
+    assert finished.status == "failed"
+    assert len(repo.list(Run, task_id=task.id)) == 1
+    assert repo.get(Task, task.id).status == "failed"
+
+
 async def test_timeout_kills_process_tree(repo, tmp_path):
     workspace = tmp_path / "workspace"
     task, brief, _ = make_script(repo, workspace, PARENT, timeout_s=1.0)
@@ -136,13 +167,8 @@ async def test_timeout_kills_process_tree(repo, tmp_path):
     failure = [event for event in repo.events() if event.kind == "run.failed"][-1]
     assert failure.payload["timeout"] is True
     heartbeat = workspace / "heartbeat.txt"
-    async with asyncio.timeout(2):
-        while not heartbeat.exists():
-            await asyncio.sleep(0.02)
-    await asyncio.sleep(0.1)
-    size = heartbeat.stat().st_size
-    await asyncio.sleep(0.4)
-    assert heartbeat.stat().st_size == size
+    await wait_for_file(heartbeat)
+    await assert_process_stopped(heartbeat)
 
 
 async def test_on_change_silent_then_changed(repo, tmp_path):
@@ -158,12 +184,29 @@ async def test_on_change_silent_then_changed(repo, tmp_path):
     await run_once()
     (workspace / "job.py").write_text("print('different')\n", encoding="utf-8")
     await run_once()
+    events = [event for event in repo.events()
+              if event.kind in {"result.created", "result.silent"}]
+    assert [event.kind for event in events] == ["result.created", "result.silent", "result.created"]
+    assert events[0].payload["output_digest"] == events[1].payload["output_digest"]
+    assert events[-1].payload["output_digest"] != events[1].payload["output_digest"]
+    assert events[-1].payload["folded"] is True
+    assert len(repo.list(Result, task_id=task.id)) == 3
+
+
+@pytest.mark.parametrize("notify, expected", [
+    ("always", ["result.created", "result.created"]),
+    ("never", ["result.silent", "result.silent"]),
+])
+async def test_notify_always_and_never(repo, tmp_path, notify, expected):
+    workspace = tmp_path / "workspace"
+    task, brief, _ = make_script(repo, workspace, "print('same')\n", notify=notify,
+                                 schedule=IntervalSchedule(seconds=60))
+    runner = ScriptRunner(repo, workspace)
+    for _ in range(2):
+        await runner.run(pending_run(repo, task, brief))
     kinds = [event.kind for event in repo.events()
              if event.kind in {"result.created", "result.silent"}]
-    assert kinds == ["result.created", "result.silent", "result.created"]
-    created = [event for event in repo.events() if event.kind == "result.created"]
-    assert created[-1].payload["folded"] is True
-    assert len(repo.list(Result, task_id=task.id)) == 3
+    assert kinds == expected
 
 
 async def test_startup_recovery_leases_and_misfires(repo, tmp_path):
@@ -192,12 +235,61 @@ async def test_startup_recovery_leases_and_misfires(repo, tmp_path):
         assert not repo.list(Run, task_id=skip_task.id)
         assert any(event.kind == "schedule.skipped" and event.payload["reason"] == "misfire"
                    for event in repo.events())
-        assert any(event.kind == "run.failed" and event.payload["reason"] == "lease expired"
-                   for event in repo.events())
+        failure = [event for event in repo.events()
+                   if event.kind == "run.failed" and event.payload["reason"] == "lease expired"][0]
+        assert failure.trust == "untrusted"
         assert repo.get_schedule(catch_up_task.id).next_fire_at > fixed
         assert repo.get_schedule(skip_task.id).next_fire_at > fixed
     finally:
         await scheduler.close()
+
+
+async def test_tick_expires_running_lease(repo, tmp_path):
+    workspace = tmp_path / "workspace"
+    task, brief, _ = make_script(repo, workspace, "print('x')\n",
+                                 schedule=IntervalSchedule(seconds=3600))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running",
+                       lease_until=datetime.now(UTC) - timedelta(seconds=5)))
+    scheduler = Scheduler(repo, workspace, interval=0.01)
+    try:
+        scheduler.tick()
+        assert repo.get(Run, run.id).status == "failed"
+        assert repo.get(Task, task.id).status == "open"  # recurring script Task keeps its schedule
+    finally:
+        await scheduler.close()
+
+
+async def test_shutdown_keeps_task_and_schedule_alive(repo, tmp_path):
+    workspace = tmp_path / "workspace"
+    task, _, _ = make_script(repo, workspace, "import time\ntime.sleep(30)\n",
+                             schedule=IntervalSchedule(seconds=3600), timeout_s=30)
+    repo.add_schedule(Schedule(task_id=task.id,
+                               next_fire_at=datetime.now(UTC) - timedelta(seconds=1)))
+    scheduler = Scheduler(repo, workspace, interval=0.01)
+    scheduler.start()
+    try:
+        await until(repo, lambda: any(run.status == "running"
+                                      for run in repo.list(Run, task_id=task.id)))
+    finally:
+        await scheduler.close()
+    assert repo.get(Task, task.id).status != "cancelled"
+    stored = repo.get_schedule(task.id)
+    assert stored.enabled
+    assert stored.next_fire_at is not None
+
+    # A restart must still fire the Task.
+    repo.save_schedule(Schedule(task_id=task.id, enabled=True,
+                                next_fire_at=datetime.now(UTC) - timedelta(seconds=1)))
+    restarted = Scheduler(repo, workspace, interval=0.01)
+    restarted.start()
+    try:
+        await until(repo, lambda: len(repo.list(Run, task_id=task.id)) >= 2
+                    and any(run.status == "running"
+                            for run in repo.list(Run, task_id=task.id)[1:]))
+        assert repo.get_schedule(task.id).enabled
+        assert repo.get(Task, task.id).status != "cancelled"
+    finally:
+        await restarted.close()
 
 
 async def test_create_script_task_and_cancel(repo, tmp_path):

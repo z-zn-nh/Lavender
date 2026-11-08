@@ -9,7 +9,7 @@ from .common import Budget, Model, Permissions, Usage
 
 class Ticket(Model):
     goal: str
-    verify: list[str]
+    verify: list[list[str]]
     permissions: Permissions
     budget: Budget
     context: dict[str, JsonValue]

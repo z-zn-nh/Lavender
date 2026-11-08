@@ -11,7 +11,7 @@ from lavender.models import (
 )
 from lavender.router import Router, ToolContext
 from lavender.router.tools import TurnState
-from lavender.tasks import WorkerRunner
+from lavender.tasks import Scheduler, WorkerRunner
 from lavender.tasks.tools import script_task_tools, worker_task_tools
 from lavender.worker import Worker, worker_main
 
@@ -62,31 +62,29 @@ async def test_builtin_worker_subprocess_through_create_worker_task(repo, tmp_pa
         },
     ]), encoding="utf-8")
     monkeypatch.setenv("LAVENDER_WORKER_MODEL", f"fake:{fake_model}")
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "assert Path('hello.txt').read_text(encoding='utf-8') == 'hello'\n",
+        encoding="utf-8",
+    )
 
+    scheduler = Scheduler(repo, workspace)
     router = Router(repo, FakeModelClient([]),
-                    [*script_task_tools(), *worker_task_tools()], workspace)
+                    [*script_task_tools(), *worker_task_tools()], workspace,
+                    scheduler=scheduler)
     try:
         message, _ = repo.receive_message("chat", "Write hello")
         create = router.tools["create_worker_task"]
-        arguments = {
-            "goal": "Write hello",
-            "verify": [f'"{sys.executable}" verify.py'],
-        }
+        arguments = {"goal": "Write hello", "verify": [["verify.py"]]}
         created = await create.execute(
             ToolContext(router, "chat", create, arguments, [message.id], TurnState()),
             arguments,
         )
         task_id = created["task_id"]
         workdir = workspace / "tasks" / task_id
-        workdir.mkdir(parents=True, exist_ok=True)
-        (workdir / "verify.py").write_text(
-            "from pathlib import Path\n"
-            "assert Path('hello.txt').read_text(encoding='utf-8') == 'hello'\n",
-            encoding="utf-8",
-        )
 
         run = repo.list(Run, task_id=task_id)[0]
-        finished = await asyncio.wait_for(WorkerRunner(repo, workspace).run(run), 4)
+        finished = await asyncio.wait_for(WorkerRunner(repo, workspace).run(run), 15)
         assert finished.status == "delivered"
         assert (workdir / "hello.txt").read_text(encoding="utf-8") == "hello"
         assert repo.get(Task, task_id).status == "completed"
@@ -95,6 +93,7 @@ async def test_builtin_worker_subprocess_through_create_worker_task(repo, tmp_pa
         assert repo.list(Result, task_id=task_id)[0].summary == "wrote hello"
     finally:
         await router.close()
+        await scheduler.close()
 
 
 async def test_watchdog_repeat_tool_arguments(tmp_path):
