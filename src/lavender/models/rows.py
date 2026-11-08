@@ -39,6 +39,20 @@ class Brief(Row):
     permissions: Permissions = Field(default_factory=Permissions)
     budget: Budget = Field(default_factory=Budget)
     context: dict[str, JsonValue] = Field(default_factory=dict)
+    created_by: Trust = "core"
+    reason: str | None = None
+    parent_version: int | None = None
+
+
+class Feedback(Row):
+    task_id: str
+    text: str
+    trust: Trust = "core"
+    mode: Literal["next_run", "immediate"] = "next_run"
+    consumed_by_run_id: str | None = None
+    goal: str | None = None
+    verify: list[list[str]] | None = None
+    budget: Budget | None = None
 
 
 class Run(Row):

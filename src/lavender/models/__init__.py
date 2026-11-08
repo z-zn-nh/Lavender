@@ -1,12 +1,13 @@
 """Stable database, Worker, and client wire models."""
 
 from .api import (
-    EventsResponse, PostMessageRequest, PostMessageResponse, TasksResponse, TaskView,
+    EventsResponse, InboxActionRequest, InboxActionResponse, InboxDetail, InboxItem,
+    InboxResponse, PostMessageRequest, PostMessageResponse, TasksResponse, TaskView,
     WebSocketEvent,
 )
 from .common import ActionTier, Budget, Model, Permissions, Trust, Usage
 from .rows import (
-    Approval, Brief, Event, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
 )
 from .script import (
     DailySchedule, IntervalSchedule, OnceSchedule, ScheduleSpec, ScriptBrief, ScriptSpec,
@@ -27,10 +28,11 @@ from .worker import (
 
 __all__ = [
     "ActionTier", "Approval", "Brief", "Budget", "DailySchedule", "DeliveredReport",
-    "Event", "EventsResponse", "FailedReport", "Handle", "IntervalSchedule", "Message",
-    "Model", "OnceSchedule", "Permissions", "PostMessageRequest", "PostMessageResponse",
-    "ProgressEvent", "ReportEvent", "Result", "Run", "Schedule", "ScheduleSpec",
-    "ScriptBrief", "ScriptSpec", "SideEffect", "SideEffectEvent", "StuckReport", "Task",
-    "TasksResponse", "TaskView", "Ticket", "Trust", "Usage", "UsageEvent",
-    "WebSocketEvent", "WeeklySchedule", "WorkerEvent", "worker_event_adapter",
+    "Event", "EventsResponse", "FailedReport", "Feedback", "Handle", "InboxActionRequest",
+    "InboxActionResponse", "InboxDetail", "InboxItem", "InboxResponse", "IntervalSchedule",
+    "Message", "Model", "OnceSchedule", "Permissions", "PostMessageRequest",
+    "PostMessageResponse", "ProgressEvent", "ReportEvent", "Result", "Run", "Schedule",
+    "ScheduleSpec", "ScriptBrief", "ScriptSpec", "SideEffect", "SideEffectEvent",
+    "StuckReport", "Task", "TasksResponse", "TaskView", "Ticket", "Trust", "Usage",
+    "UsageEvent", "WebSocketEvent", "WeeklySchedule", "WorkerEvent", "worker_event_adapter",
 ]

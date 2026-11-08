@@ -36,6 +36,9 @@ class ScriptRunner:
 
     async def run(self, run: Run) -> Run:
         task = self.repo.get(Task, run.task_id)
+        current = self.repo.current_brief(task.id)
+        if current is not None and current.id != run.brief_id:
+            run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
         try:
             config = ScriptBrief.model_validate(brief.context)

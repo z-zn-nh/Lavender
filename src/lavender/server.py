@@ -10,12 +10,19 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from lavender.db import Repository
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.models import (
-    Brief, EventsResponse, PostMessageRequest, PostMessageResponse, Result, Run, Task,
-    TasksResponse, TaskView, WebSocketEvent,
+    Approval, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
+    InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
+    Run, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
 from lavender.router import Router, Tool
+from lavender.router.tools import ToolContext, TurnState
 from lavender.tasks import Scheduler
-from lavender.tasks.tools import script_task_tools, worker_task_tools
+from lavender.tasks.tools import (
+    _answer_task, _cancel_task, _give_feedback, _retry_task, script_task_tools,
+    worker_task_tools,
+)
+
+HANDLED_CARD_EVENTS = {"task.retried", "task.answer", "task.cancelled", "runs.created"}
 
 
 class _OfflineModel:
@@ -29,7 +36,7 @@ class _OfflineModel:
 
 
 def _task_view(repo: Repository, task: Task) -> TaskView:
-    briefs = repo.list(Brief, task_id=task.id)
+    brief = repo.current_brief(task.id)
     runs = repo.list(Run, task_id=task.id)[-10:]
     run_ids = {run.id for run in runs}
     results = [result for result in repo.list(Result, task_id=task.id) if result.run_id in run_ids]
@@ -37,8 +44,42 @@ def _task_view(repo: Repository, task: Task) -> TaskView:
         schedule = repo.get_schedule(task.id)
     except KeyError:
         schedule = None
-    return TaskView(task=task, brief=briefs[-1] if briefs else None,
-                    schedule=schedule, runs=runs, results=results)
+    return TaskView(task=task, brief=brief, schedule=schedule, runs=runs, results=results)
+
+
+def _belongs(event, task_id: str, run_ids: set[str]) -> bool:
+    payload = event.payload
+    if payload.get("task_id") == task_id:
+        return True
+    if event.kind == "tasks.created" and payload.get("id") == task_id:
+        return True
+    if payload.get("run_id") in run_ids:
+        return True
+    return False
+
+
+def _task_events(repo: Repository, task: Task) -> list:
+    run_ids = {run.id for run in repo.list(Run, task_id=task.id)}
+    return [event for event in repo.events(conversation_id=task.conversation_id)
+            if _belongs(event, task.id, run_ids)]
+
+
+def _pending_approvals(repo: Repository, task: Task) -> list[Approval]:
+    approvals = repo.list(Approval, conversation_id=task.conversation_id, status="pending")
+    return [approval for approval in approvals
+            if approval.arguments.get("task_id") in (None, task.id)]
+
+
+def _needs_user(repo: Repository, task: Task) -> bool:
+    return task.status == "waiting_user" or bool(_pending_approvals(repo, task))
+
+
+def _unhandled_cards(repo: Repository, task: Task) -> list:
+    events = _task_events(repo, task)
+    cards = [event for event in events if event.kind == "card.inserted"]
+    return [card for card in cards
+            if not any(event.id > card.id and event.kind in HANDLED_CARD_EVENTS
+                       for event in events)]
 
 
 def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None,
@@ -88,6 +129,115 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task not found") from exc
         return _task_view(app.state.repo, task)
+
+    @app.get("/inbox", response_model=InboxResponse)
+    async def get_inbox(all: Annotated[bool, Query(alias="all")] = False) -> InboxResponse:
+        repo = app.state.repo
+        items = []
+        for task in repo.list(Task):
+            if not all and task.one_shot and task.status in {"completed", "failed", "cancelled"}:
+                continue
+            events = _task_events(repo, task)
+            items.append(InboxItem(
+                task_id=task.id, name=task.goal[:60], kind=task.kind, status=task.status,
+                conversation_id=task.conversation_id,
+                last_step=events[-1] if events else None,
+                needs_user=_needs_user(repo, task),
+            ))
+        items.sort(key=lambda item: (
+            0 if item.needs_user else 1,
+            -(item.last_step.created_at.timestamp() if item.last_step else 0),
+        ))
+        return InboxResponse(tasks=items)
+
+    @app.get("/inbox/{task_id}", response_model=InboxDetail)
+    async def get_inbox_detail(task_id: str,
+                               before: Annotated[int | None, Query(ge=0)] = None) -> InboxDetail:
+        repo = app.state.repo
+        try:
+            task = repo.get(Task, task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Task not found") from exc
+        events = _task_events(repo, task)
+        if before is not None:
+            events = [event for event in events if event.id < before]
+        events = sorted(events, key=lambda event: event.id, reverse=True)[:50]
+        runs = repo.list(Run, task_id=task.id)
+        run_ids = {run.id for run in runs}
+        try:
+            schedule = repo.get_schedule(task.id)
+        except KeyError:
+            schedule = None
+        return InboxDetail(
+            task=task,
+            briefs=repo.list(Brief, task_id=task.id),
+            schedule=schedule,
+            events=events,
+            runs=runs,
+            results=repo.list(Result, task_id=task.id),
+            feedback=repo.list(Feedback, task_id=task.id),
+            cards=_unhandled_cards(repo, task),
+            side_effects=[effect for effect in repo.list(SideEffect)
+                          if effect.run_id in run_ids],
+            approvals=_pending_approvals(repo, task),
+        )
+
+    @app.post("/inbox/{task_id}/actions", response_model=InboxActionResponse)
+    async def post_inbox_action(task_id: str,
+                                request: InboxActionRequest) -> InboxActionResponse:
+        repo = app.state.repo
+        router = app.state.router
+        try:
+            task = repo.get(Task, task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Task not found") from exc
+        try:
+            if request.action == "retry":
+                tool = router.tools["retry_task"]
+                context = ToolContext(router, task.conversation_id, tool, {}, [], TurnState())
+                result = await _retry_task(context, {"task_id": task.id}, "user_typed")
+            elif request.action == "answer":
+                tool = router.tools["answer_task"]
+                context = ToolContext(router, task.conversation_id, tool, {}, [], TurnState())
+                result = await _answer_task(
+                    context, {"task_id": task.id, "answer": request.answer}, "user_typed")
+            elif request.action == "cancel":
+                tool = router.tools["cancel_task"]
+                context = ToolContext(router, task.conversation_id, tool, {}, [], TurnState())
+                result = await _cancel_task(context, {"task_id": task.id}, "user_typed")
+            elif request.action == "feedback":
+                tool = router.tools["give_feedback"]
+                arguments = {
+                    "task_id": task.id, "text": request.text, "mode": request.mode,
+                }
+                if request.goal is not None:
+                    arguments["goal"] = request.goal
+                if request.verify is not None:
+                    arguments["verify"] = request.verify
+                if request.budget is not None:
+                    arguments["budget"] = request.budget.model_dump(mode="json")
+                context = ToolContext(router, task.conversation_id, tool, arguments, [], TurnState())
+                result = await _give_feedback(context, arguments, "user_typed")
+            else:
+                approval_id = request.approval_id
+                if approval_id is None:
+                    pending = _pending_approvals(repo, task)
+                    if not pending:
+                        raise ValueError("Task has no pending approval")
+                    approval_id = pending[-1].id
+                approval = repo.get(Approval, approval_id)
+                if approval.conversation_id != task.conversation_id:
+                    raise ValueError("Approval belongs to another conversation")
+                approval = repo.decide_approval(
+                    approval_id, "approved" if request.action == "approve" else "denied",
+                    trust="user_typed",
+                )
+                result = approval.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Task or approval not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return InboxActionResponse(task_id=task.id, action=request.action, result=result)
 
     @app.websocket("/ws")
     async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0) -> None:

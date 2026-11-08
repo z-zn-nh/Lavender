@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from lavender.db import Repository
 from lavender.models import Brief, Run, Schedule, Task
-from lavender.models.common import utcnow
+from lavender.models.common import Trust, utcnow
 from lavender.models.script import ScriptBrief
 
 from .runner import ScriptRunner
@@ -120,7 +120,7 @@ class Scheduler:
                 except Exception:
                     pass
 
-    async def cancel_task(self, task_id: str) -> Task:
+    async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
         task = self.repo.get(Task, task_id)
         for schedule in [item for item in self.repo.schedules() if item.task_id == task_id]:
             self._save(schedule, next_at=None)
@@ -135,8 +135,29 @@ class Scheduler:
                 except ValueError:
                     pass
         task = self.repo.update_task(task_id, status="cancelled")
-        self.repo.append_event(task.conversation_id, "task.cancelled", {"task_id": task.id})
+        self.repo.append_event(task.conversation_id, "task.cancelled",
+                               {"task_id": task.id}, trust)
         return task
+
+    async def cancel_run(self, task_id: str) -> bool:
+        """Cancel active Runs without changing Task status or its schedule."""
+        running = self._running.pop(task_id, None)
+        if running is not None:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        cancelled = False
+        for run in self.repo.list(Run, task_id=task_id):
+            if run.status not in {"pending", "running"}:
+                continue
+            try:
+                self.repo.finish_run(run.id, "cancelled")
+            except ValueError:
+                continue
+            task = self.repo.get(Task, task_id)
+            self.repo.append_event(task.conversation_id, "run.cancelled",
+                                   {"task_id": task_id, "run_id": run.id})
+            cancelled = True
+        return cancelled
 
     def _spawn(self, run: Run) -> None:
         if run.task_id in self._running:
@@ -193,15 +214,17 @@ class Scheduler:
                 self._save(schedule, next_at=next_fire(config.schedule, now))
 
     def _queue(self, task: Task) -> Run:
-        briefs = self.repo.list(Brief, task_id=task.id)
-        return self.repo.add(Run(task_id=task.id, brief_id=briefs[-1].id, status="pending"))
+        brief = self.repo.current_brief(task.id)
+        if brief is None:
+            raise ValueError(f"Task {task.id} has no Brief")
+        return self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
 
     def _config(self, task_id: str) -> ScriptBrief | None:
-        briefs = self.repo.list(Brief, task_id=task_id)
-        if not briefs:
+        brief = self.repo.current_brief(task_id)
+        if brief is None:
             return None
         try:
-            return ScriptBrief.model_validate(briefs[-1].context)
+            return ScriptBrief.model_validate(brief.context)
         except ValidationError:
             return None
 

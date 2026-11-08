@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from lavender.models import Brief, Budget, Run, Schedule, Task
-from lavender.models.common import utcnow
+from lavender.models import Brief, Budget, Feedback, Run, Schedule, Task
+from lavender.models.common import Trust, utcnow
 from lavender.models.script import ScriptBrief
 from lavender.router.tools import Tool
 
@@ -62,6 +62,19 @@ CANCEL_PARAMETERS = {
     "required": ["task_id"],
 }
 
+FEEDBACK_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "task_id": {"type": "string"},
+        "text": {"type": "string"},
+        "mode": {"type": "string", "enum": ["next_run", "immediate"]},
+        "goal": {"type": "string"},
+        "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "budget": {"type": ["object", "null"]},
+    },
+    "required": ["task_id", "text"],
+}
+
 
 def script_task_tools() -> list[Tool]:
     return [
@@ -85,6 +98,9 @@ def worker_task_tools() -> list[Tool]:
         Tool("retry_task", retry_task,
              description="Retry a paused Worker Task.",
              parameters=RETRY_PARAMETERS),
+        Tool("give_feedback", give_feedback,
+             description="Record feedback for a Task, optionally revising its goal, verify, or budget.",
+             parameters=FEEDBACK_PARAMETERS),
     ]
 
 
@@ -103,6 +119,13 @@ def _scheduler(context):
     if scheduler is None:
         raise ValueError("Scheduler is not attached to this Router")
     return scheduler
+
+
+def _current_brief(repo, task_id: str) -> Brief:
+    brief = repo.current_brief(task_id)
+    if brief is None:
+        raise ValueError("Task has no Brief")
+    return brief
 
 
 def _verify_commands(workspace: Path, value) -> list[list[str]]:
@@ -191,7 +214,7 @@ async def create_worker_task(context, arguments):
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
 
 
-async def answer_task(context, arguments):
+async def _answer_task(context, arguments, trust: Trust = "untrusted"):
     repo = context.router.repo
     task_id = arguments.get("task_id")
     answer = arguments.get("answer")
@@ -208,9 +231,7 @@ async def answer_task(context, arguments):
     runs = repo.list(Run, task_id=task.id)
     if not runs or runs[-1].status != "stuck":
         raise ValueError("Task is not stuck")
-    briefs = repo.list(Brief, task_id=task.id)
-    if not briefs:
-        raise ValueError("Task has no Brief")
+    brief = _current_brief(repo, task.id)
 
     question = None
     for event in reversed(repo.events(conversation_id=task.conversation_id)):
@@ -220,12 +241,12 @@ async def answer_task(context, arguments):
             question = event.payload.get("question")
             break
 
-    run = repo.add(Run(task_id=task.id, brief_id=briefs[-1].id, status="pending"))
-    # The answer is a model-supplied tool argument and the handoff note is Worker
-    # output. Nothing in this chain is typed by the user, so both stay untrusted.
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    # The answer is model-supplied for Router calls and user-typed for Inbox
+    # actions. The handoff question always comes from Worker output.
     repo.append_event(task.conversation_id, "task.answer", {
         "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
-    }, "untrusted")
+    }, trust)
     if isinstance(question, str) and question:
         repo.append_event(task.conversation_id, "task.handoff", {
             "task_id": task.id, "run_id": run.id, "handoff_note": question,
@@ -234,7 +255,11 @@ async def answer_task(context, arguments):
     return {"task_id": task.id, "run_id": run.id}
 
 
-async def retry_task(context, arguments):
+async def answer_task(context, arguments):
+    return await _answer_task(context, arguments, "untrusted")
+
+
+async def _retry_task(context, arguments, trust: Trust = "core"):
     repo = context.router.repo
     task_id = arguments.get("task_id")
     if not isinstance(task_id, str) or not task_id:
@@ -248,25 +273,97 @@ async def retry_task(context, arguments):
     runs = repo.list(Run, task_id=task.id)
     if not runs or runs[-1].status != "failed":
         raise ValueError("Task is not paused after a failed Run")
-    briefs = repo.list(Brief, task_id=task.id)
-    if not briefs:
-        raise ValueError("Task has no Brief")
+    brief = _current_brief(repo, task.id)
 
-    run = repo.add(Run(task_id=task.id, brief_id=briefs[-1].id,
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id,
                        status="pending", retry_count=0))
     repo.append_event(task.conversation_id, "task.retried",
-                      {"task_id": task.id, "run_id": run.id})
+                      {"task_id": task.id, "run_id": run.id}, trust)
     repo.update_task(task.id, status="open")
     return {"task_id": task.id, "run_id": run.id}
 
 
-async def cancel_task(context, arguments):
+async def retry_task(context, arguments):
+    return await _retry_task(context, arguments, "core")
+
+
+async def _cancel_task(context, arguments, trust: Trust = "core"):
     task_id = arguments.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id is required")
     scheduler = _scheduler(context)
     try:
-        task = await scheduler.cancel_task(task_id)
+        task = await scheduler.cancel_task(task_id, trust=trust)
     except KeyError as exc:
         raise ValueError(f"Unknown task {task_id}") from exc
     return {"task_id": task.id, "status": task.status}
+
+
+async def cancel_task(context, arguments):
+    return await _cancel_task(context, arguments, "core")
+
+
+async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
+    repo = context.router.repo
+    task_id = arguments.get("task_id")
+    text = arguments.get("text")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id is required")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text is required")
+    mode = arguments.get("mode", "next_run")
+    if mode not in {"next_run", "immediate"}:
+        raise ValueError("mode must be next_run or immediate")
+    try:
+        task = repo.get(Task, task_id)
+    except KeyError as exc:
+        raise ValueError(f"Unknown task {task_id}") from exc
+    if task.status == "cancelled":
+        raise ValueError("Task is cancelled")
+
+    brief = _current_brief(repo, task.id)
+    fields: dict = {}
+    if arguments.get("goal") is not None:
+        goal = arguments.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("goal must be a non-empty string")
+        fields["goal"] = goal.strip()
+    if arguments.get("verify") is not None:
+        fields["verify"] = _verify_commands(context.router.workspace, arguments.get("verify"))
+    if arguments.get("budget") is not None:
+        fields["budget"] = Budget.model_validate(arguments.get("budget") or {})
+    if fields:
+        brief = repo.version_brief(
+            brief, goal=fields.get("goal"), verify=fields.get("verify"),
+            budget=fields.get("budget"), created_by=trust,
+            reason="feedback", source_trust=trust,
+        )
+        if "goal" in fields:
+            task = repo.update_task(task.id, goal=fields["goal"])
+
+    if task.kind == "script" and mode == "immediate":
+        mode = "next_run"
+
+    feedback = repo.add(Feedback(
+        task_id=task.id, text=text.strip(), trust=trust, mode=mode,
+        goal=fields.get("goal"), verify=fields.get("verify"), budget=fields.get("budget"),
+    ))
+    run = None
+    if mode == "immediate":
+        scheduler = _scheduler(context)
+        await scheduler.cancel_run(task.id)
+        brief = _current_brief(repo, task.id)
+        run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+        repo.update_task(task.id, status="open")
+        repo.append_event(task.conversation_id, "feedback.applied", {
+            "task_id": task.id, "feedback_id": feedback.id, "run_id": run.id,
+        }, trust)
+    return {
+        "task_id": task.id, "feedback_id": feedback.id, "mode": mode,
+        "brief_id": brief.id, "version": brief.version,
+        "run_id": run.id if run is not None else None,
+    }
+
+
+async def give_feedback(context, arguments):
+    return await _give_feedback(context, arguments, "untrusted")

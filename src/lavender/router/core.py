@@ -9,6 +9,8 @@ from lavender.tasks import Scheduler
 from .handles import HandleManager
 from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
 
+INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
+
 
 class Router:
     def __init__(self, repo: Repository, model: ModelClient, tools: list[Tool] = (),
@@ -33,7 +35,8 @@ class Router:
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
             handles=self.repo.list(Handle, conversation_id=conversation_id),
-            events=self.repo.events(conversation_id=conversation_id),
+            events=[event for event in self.repo.events(conversation_id=conversation_id)
+                    if event.kind not in INBOX_ONLY_EVENTS],
             tools=[tool.describe() for tool in self.tools.values()],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
         )

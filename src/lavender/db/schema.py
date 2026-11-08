@@ -126,6 +126,26 @@ CREATE TABLE schedules (
     enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
 );
 """,
+    """
+ALTER TABLE briefs ADD COLUMN created_by TEXT NOT NULL DEFAULT 'core'
+    CHECK (created_by IN ('user_typed', 'core', 'untrusted'));
+ALTER TABLE briefs ADD COLUMN reason TEXT;
+ALTER TABLE briefs ADD COLUMN parent_version INTEGER;
+
+CREATE TABLE feedback (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    text TEXT NOT NULL,
+    trust TEXT NOT NULL CHECK (trust IN ('user_typed', 'core', 'untrusted')),
+    mode TEXT NOT NULL CHECK (mode IN ('next_run', 'immediate')),
+    consumed_by_run_id TEXT REFERENCES runs(id),
+    goal TEXT,
+    verify TEXT CHECK (verify IS NULL OR json_valid(verify)),
+    budget TEXT CHECK (budget IS NULL OR json_valid(budget))
+);
+CREATE INDEX feedback_pending ON feedback(task_id, consumed_by_run_id, created_at);
+""",
 ]
 
 

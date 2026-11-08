@@ -90,16 +90,20 @@ def test_migration_2_upgrades_v1_and_schema_document(tmp_path):
     try:
         versions = [row[0] for row in repo.connection.execute(
             "SELECT version FROM schema_version ORDER BY version")]
-        assert versions == [1, 2]
+        assert versions == [1, 2, 3]
         assert repo.events()[0].kind == "old"
         assert repo.connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='schedules'").fetchone()
+        assert repo.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='feedback'").fetchone()
     finally:
         repo.close()
     document = schema_markdown()
     assert "## Migration 1" in document
     assert "## Migration 2" in document
+    assert "## Migration 3" in document
     assert "CREATE TABLE schedules" in document
+    assert "CREATE TABLE feedback" in document
 
 
 def test_next_fire_for_each_schedule_kind_across_days_and_timezones():

@@ -68,6 +68,9 @@ class WorkerRunner(ScriptRunner):
 
     async def run(self, run: Run) -> Run:
         task = self.repo.get(Task, run.task_id)
+        current = self.repo.current_brief(task.id)
+        if current is not None and current.id != run.brief_id:
+            run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
         current = run
         while True:
@@ -86,6 +89,7 @@ class WorkerRunner(ScriptRunner):
             if not will_retry:
                 return failed
             current = self._next_run(current, task)
+            brief = self.repo.get(Brief, current.brief_id)
 
     async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
         workdir = self.workspace / "tasks" / task.id
@@ -120,6 +124,7 @@ class WorkerRunner(ScriptRunner):
                 stderr=asyncio.subprocess.PIPE, **options,
             )
             self._processes[run.id] = process
+            self.repo.consume_feedback(task.id, run.id)
             outcome = await self._read_process(
                 process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s)
         except asyncio.CancelledError:
@@ -436,8 +441,9 @@ class WorkerRunner(ScriptRunner):
         }, "untrusted")
 
     def _next_run(self, run: Run, task: Task) -> Run:
+        current = self.repo.current_brief(task.id)
         return self.repo.add(Run(
-            task_id=task.id, brief_id=run.brief_id,
+            task_id=task.id, brief_id=current.id if current is not None else run.brief_id,
             status="pending", retry_count=run.retry_count + 1,
         ))
 
@@ -487,6 +493,7 @@ class WorkerRunner(ScriptRunner):
                    if event.kind == "task.answer" and event.payload.get("task_id") == task.id]
         handoffs = [event for event in events
                     if event.kind == "task.handoff" and event.payload.get("task_id") == task.id]
+        feedback = self.repo.unconsumed_feedback(task.id)
         answer = answers[-1].payload.get("answer") if answers else None
         handoff_note = brief.context.get("handoff_note")
         if handoffs:
@@ -516,6 +523,8 @@ class WorkerRunner(ScriptRunner):
             "handoff_note": handoff_note,
             "answer": answer,
             "user_answer": answer,
+            "feedback": [item.text for item in feedback],
+            "feedback_records": [item.model_dump(mode="json") for item in feedback],
         }
         if dead_ends or side_effects:
             context["epitaph"] = {"dead_ends": dead_ends, "side_effects": side_effects}

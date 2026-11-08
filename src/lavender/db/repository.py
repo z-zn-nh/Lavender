@@ -9,15 +9,16 @@ from pathlib import Path
 from typing import TypeVar
 
 from lavender.models import (
-    Approval, Brief, Event, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
 )
-from lavender.models.common import Trust, lowest_trust, utcnow
+from lavender.models.common import Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import Row
 
 R = TypeVar("R", bound=Row)
 TABLES = {
     Task: "tasks", Brief: "briefs", Run: "runs", Approval: "approvals",
     SideEffect: "side_effects", Result: "results", Message: "messages", Handle: "handles",
+    Feedback: "feedback",
 }
 JSON_FIELDS = {
     "verify", "permissions", "budget", "context", "usage", "arguments", "action_tiers",
@@ -133,13 +134,78 @@ class Repository:
             raise ValueError("Use receive_message/start_handle for ledger rows")
         conversation_id = (row.conversation_id if hasattr(row, "conversation_id")
                            else self.get(Task, row.task_id).conversation_id)
-        trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
+        if isinstance(row, Feedback):
+            trust = row.trust
+        else:
+            trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
         with self.connection:
             self._insert(row)
             self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"),
                         trust)
         self._notify()
         return row
+
+    def current_brief(self, task_id: str) -> Brief | None:
+        row = self.connection.execute(
+            "SELECT * FROM briefs WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return None if row is None else self._decode(Brief, row)
+
+    def version_brief(self, current: Brief, *, goal: str | None = None,
+                      verify: list[list[str]] | None = None, budget=None,
+                      created_by: Trust = "core", reason: str | None = None,
+                      source_trust: Trust = "core") -> Brief:
+        updated = Brief.model_validate({
+            **current.model_dump(),
+            "id": current.id,
+            "version": current.version + 1,
+            "goal": current.goal if goal is None else goal,
+            "verify": current.verify if verify is None else verify,
+            "budget": current.budget if budget is None else budget,
+            "created_by": created_by,
+            "reason": reason,
+            "parent_version": current.version,
+        })
+        # A fresh row id and timestamp identify the new immutable version.
+        updated = Brief.model_validate({
+            **updated.model_dump(),
+            "id": new_id(),
+            "created_at": utcnow(),
+        })
+        conversation_id = self.get(Task, current.task_id).conversation_id
+        with self.connection:
+            self._insert(updated)
+            self._event(conversation_id, "brief.versioned", updated.model_dump(mode="json"),
+                        lowest_trust(created_by, source_trust))
+        self._notify()
+        return updated
+
+    def unconsumed_feedback(self, task_id: str) -> list[Feedback]:
+        return self.list(Feedback, task_id=task_id, consumed_by_run_id=None)
+
+    def consume_feedback(self, task_id: str, run_id: str) -> None:
+        with self.connection:
+            for feedback in self.unconsumed_feedback(task_id):
+                self._update(Feedback.model_validate({
+                    **feedback.model_dump(), "consumed_by_run_id": run_id,
+                }))
+        self._notify()
+
+    def decide_approval(self, approval_id: str, status: str,
+                        trust: Trust = "user_typed") -> Approval:
+        if status not in {"approved", "denied"}:
+            raise ValueError(f"Invalid approval status {status}")
+        approval = self.get(Approval, approval_id)
+        if approval.status != "pending":
+            raise ValueError("Approval is not pending")
+        updated = Approval.model_validate({**approval.model_dump(), "status": status})
+        with self.connection:
+            self._update(updated)
+            self._event(updated.conversation_id, "approval.decided",
+                        updated.model_dump(mode="json"), trust)
+        self._notify()
+        return updated
 
     def update_task(self, task_id: str, **changes) -> Task:
         task = self.get(Task, task_id)
