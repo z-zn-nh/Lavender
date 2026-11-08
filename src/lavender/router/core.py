@@ -37,7 +37,8 @@ class Router:
     async def _chat(self, request: ChatRequest) -> ChatResponse:
         async with self._model_lock:
             response = await self.model.chat(request)
-        self.repo.append_event(request.conversation_id, "model.usage", response.usage.model_dump(mode="json"))
+        self.repo.append_event(request.conversation_id, "model.usage",
+                               response.usage.model_dump(mode="json"), "untrusted")
         return response
 
     async def classify_unread(self, conversation_id: str) -> None:
@@ -68,18 +69,27 @@ class Router:
                 # Apply revokes before correction acknowledgments or any tool action.
                 for message, item, kind, target in decisions:
                     if kind == "revoke":
-                        self.repo.classify(message.id, kind, revoke_scope=item.revoke_scope or "*")
+                        self.repo.classify(message.id, kind, revoke_scope=self._revoke_scope(item.revoke_scope))
                 for message, item, kind, target in decisions:
                     if kind != "revoke":
-                        self.repo.classify(message.id, kind, target_handle_id=target)
-                    if kind == "correction":
+                        self.repo.classify(message.id, kind,
+                                           target_handle_id=None if item.forward_message_id else target)
+                    if kind == "correction" and item.forward_message_id and target is not None:
+                        original = self.repo.get(Message, item.forward_message_id)
+                        self.repo.append_event(conversation_id, "handle.correction",
+                                               {"handle_id": target, "message_id": original.id,
+                                                "content": original.content}, "user_typed")
+                        self.repo.reply(conversation_id, f"Forwarded your correction to {target}.",
+                                        [message.id, original.id], trust="core")
+                    elif kind == "correction":
                         if target is not None:
                             self.repo.reply(conversation_id, f"Forwarded your correction to {target}.", [message.id], trust="core")
                         else:
                             self.repo.reply(conversation_id, "Which running action should receive this correction?",
                                             [message.id], waiting_user=True, trust="core")
                     elif kind == "revoke":
-                        self.repo.reply(conversation_id, f"Stopped permission for {item.revoke_scope or 'all tools'}.",
+                        scope = self._revoke_scope(item.revoke_scope) if item.revoke_scope else "all tools"
+                        self.repo.reply(conversation_id, f"Stopped permission for {scope}.",
                                         [message.id], trust="core")
                 # Messages arriving during classification are read before proceeding.
 
@@ -89,6 +99,10 @@ class Router:
 
     def _outside(self, value: str) -> bool:
         return not self._path(value).is_relative_to(self.workspace)
+
+    def _revoke_scope(self, value: str | None) -> str:
+        scope = value or "*"
+        return resource_key(scope, self.workspace) if scope.startswith("file:") else scope
 
     def resource_keys(self, tool: Tool, arguments: dict) -> list[str]:
         keys = list(tool.resources(arguments))

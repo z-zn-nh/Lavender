@@ -14,6 +14,7 @@ class Classification(Model):
     kind: MessageKind
     target_handle_id: str | None = None
     revoke_scope: str | None = None  # '*', action tier, tool name, or resource key
+    forward_message_id: str | None = None  # original correction after an ambiguous ask
 
 
 class ToolCall(Model):

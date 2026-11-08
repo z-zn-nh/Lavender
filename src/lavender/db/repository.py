@@ -133,7 +133,8 @@ class Repository:
                            else self.get(Task, row.task_id).conversation_id)
         with self.connection:
             self._insert(row)
-            self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"))
+            self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"),
+                        "untrusted" if isinstance(row, Approval) else "core")
         self._notify()
         return row
 
@@ -162,7 +163,7 @@ class Repository:
                                            target_handle_id=target_handle_id, revoke_scope=revoke_scope)
             if kind == "revoke":
                 self._event(message.conversation_id, "permission.revoked",
-                            {"message_id": message.id, "scope": revoke_scope or "*"})
+                            {"message_id": message.id, "scope": revoke_scope or "*"}, "untrusted")
             if kind == "correction" and target_handle_id is not None:
                 self._event(message.conversation_id, "handle.correction",
                             {"handle_id": target_handle_id, "message_id": message.id, "content": message.content},
@@ -198,7 +199,7 @@ class Repository:
             raise ValueError("Handle messages must be available in its conversation")
         with self.connection:
             self._insert(handle)
-            self._event(handle.conversation_id, "handle.queued", handle.model_dump(mode="json"))
+            self._event(handle.conversation_id, "handle.queued", handle.model_dump(mode="json"), "untrusted")
             for message in messages:
                 self._message_update(message, state="waiting_handle", waiting_handle_id=handle.id)
         self._notify()
