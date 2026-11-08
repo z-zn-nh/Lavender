@@ -526,6 +526,8 @@ class WorkerRunner(ScriptRunner):
             "feedback": [item.text for item in feedback],
             "feedback_records": [item.model_dump(mode="json") for item in feedback],
         }
+        if "step" in brief.context:
+            context["step"] = brief.context["step"]
         if dead_ends or side_effects:
             context["epitaph"] = {"dead_ends": dead_ends, "side_effects": side_effects}
             context["dead_ends"] = dead_ends

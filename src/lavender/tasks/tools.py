@@ -2,8 +2,11 @@
 
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from lavender.models import Brief, Budget, Feedback, Run, Schedule, Task
 from lavender.models.common import Trust, utcnow
+from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
 from lavender.router.tools import Tool
 
@@ -39,6 +42,21 @@ WORKER_PARAMETERS = {
         "verify_timeout_s": {"type": "number"},
     },
     "required": ["goal"],
+}
+
+MULTI_STEP_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "goal": {"type": "string"},
+        "steps": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"}, "goal": {"type": "string"}, "role": {"type": "string"},
+            "depends_on": {"type": "array", "items": {"type": "string"}},
+            "write_globs": {"type": "array", "items": {"type": "string"}},
+            "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        }, "required": ["id", "goal", "write_globs"]}},
+        "budget": {"type": ["object", "null"]},
+    },
+    "required": ["goal", "steps"],
 }
 
 ANSWER_PARAMETERS = {
@@ -92,6 +110,10 @@ def worker_task_tools() -> list[Tool]:
         Tool("create_worker_task", create_worker_task,
              description="Create a single-step Worker Task and queue its first Run.",
              parameters=WORKER_PARAMETERS),
+        Tool("create_multi_step_task", create_multi_step_task,
+             description="Create a multi-step Task from a step table. Independent steps run in parallel; "
+                         "each step may only write files matching its write_globs, which must not overlap.",
+             parameters=MULTI_STEP_PARAMETERS),
         Tool("answer_task", answer_task,
              description="Answer a stuck Worker Task and start a fresh Run.",
              parameters=ANSWER_PARAMETERS),
@@ -212,6 +234,32 @@ async def create_worker_task(context, arguments):
     ))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
+
+
+async def create_multi_step_task(context, arguments):
+    repo = context.router.repo
+    _scheduler(context)
+    goal = arguments.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("goal is required")
+    steps = arguments.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError("steps is required")
+    for step in steps:
+        if isinstance(step, dict) and "verify" in step:
+            step["verify"] = _verify_commands(context.router.workspace, step["verify"])
+    try:
+        table = MultiStepBrief.model_validate({"steps": steps,
+                                               "source_message_ids": list(context.message_ids)})
+    except ValidationError as exc:
+        raise ValueError(f"invalid step table: {exc.errors()[0]['msg']}") from None
+    budget = Budget.model_validate(arguments.get("budget") or {})
+    task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(),
+                         kind="multi_step", one_shot=True))
+    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, budget=budget,
+                           context=table.model_dump(mode="json")))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": table.order()}
 
 
 async def _answer_task(context, arguments, trust: Trust = "untrusted"):

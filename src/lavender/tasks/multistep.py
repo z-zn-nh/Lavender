@@ -1,0 +1,206 @@
+"""Multi-step Tasks (TASK-07a): run a step table as child Worker Tasks.
+
+Each step is a one-shot single-step child Task with its own working directory,
+seeded from the parent's directory when the step starts. When a child delivers,
+the core merges only the files it changed that match the step's write_globs back
+into the parent directory; write_globs never overlap, so merges never conflict.
+Workers cooperate only through these merged artifacts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+import hashlib
+import json
+from pathlib import Path
+import shutil
+
+from pydantic import ValidationError
+
+from lavender.constants import HEARTBEAT_S, RESULT_SUMMARY_LIMIT
+from lavender.db import Repository
+from lavender.models import Brief, DeliveredReport, Result, Run, Task
+from lavender.models.common import utcnow
+from lavender.models.multistep import MultiStepBrief, Step, matches
+
+from .runner import LEASE_GRACE_S
+from .snapshots import IGNORE
+
+POLL_S = 0.2
+
+
+def _hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _files(root: Path) -> dict[str, Path]:
+    return {path.relative_to(root).as_posix(): path for path in root.rglob("*")
+            if path.is_file() and ".failed_runs" not in path.relative_to(root).parts}
+
+
+class MultiStepRunner:
+    def __init__(self, repo: Repository, workspace: str | Path, worker_runner, *, poll_s: float = POLL_S,
+                 now=utcnow) -> None:
+        self.repo = repo
+        self.workspace = Path(workspace)
+        self.worker_runner = worker_runner
+        self.poll_s = poll_s
+        self._now = now
+
+    def task_dir(self, task_id: str) -> Path:
+        return self.workspace / "tasks" / task_id
+
+    def _manifest_path(self, child_id: str) -> Path:
+        return self.workspace / ".lavender" / "steps" / child_id / "manifest.json"
+
+    # Entry ------------------------------------------------------------------
+
+    async def run(self, run: Run) -> Run:
+        task = self.repo.get(Task, run.task_id)
+        current = self.repo.current_brief(task.id)
+        if current is not None and current.id != run.brief_id:
+            run = self.repo.update_run(run.id, brief_id=current.id)
+        brief = self.repo.get(Brief, run.brief_id)
+        lease_s = HEARTBEAT_S * 2 + LEASE_GRACE_S
+        self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
+        self.repo.update_task(task.id, status="running")
+        try:
+            table = MultiStepBrief.model_validate(brief.context)
+        except ValidationError as exc:
+            return self._fail(run, task, f"invalid step table: {exc.errors()[0]['msg']}", retryable=False)
+        self.task_dir(task.id).mkdir(parents=True, exist_ok=True)
+        merged = {event.payload.get("step_id") for event in self.repo.events(conversation_id=task.conversation_id)
+                  if event.kind == "step.merged" and event.payload.get("parent_task_id") == task.id}
+        self._resume_failed_children(task)
+        last_renew = asyncio.get_running_loop().time()
+        while True:
+            children = {child.step_id: child for child in self.repo.list(Task, parent_task_id=task.id)}
+            for step_id in table.order():
+                step = table.step(step_id)
+                child = children.get(step_id)
+                if child is None:
+                    if set(step.depends_on) <= merged:
+                        children[step_id] = self._start_step(task, brief, table, step)
+                    continue
+                if child.status == "cancelled":
+                    return self._fail(run, task, f"step {step_id} was cancelled", retryable=True)
+                if child.status == "completed" and step_id not in merged:
+                    self._merge(task, child, step)
+                    merged.add(step_id)
+            if merged >= {step.id for step in table.steps}:
+                return self._deliver(run, task, table)
+            now = asyncio.get_running_loop().time()
+            if now - last_renew > lease_s / 2:
+                self.worker_runner._renew(run.id, lease_s)
+                last_renew = now
+            await asyncio.sleep(self.poll_s)
+
+    # Steps --------------------------------------------------------------------
+
+    def _resume_failed_children(self, parent: Task) -> None:
+        """On a new parent Run, give paused children (failed after retries) a fresh Run."""
+        for child in self.repo.list(Task, parent_task_id=parent.id):
+            runs = self.repo.list(Run, task_id=child.id)
+            if child.status == "waiting_user" and runs and runs[-1].status == "failed":
+                brief = self.repo.current_brief(child.id)
+                self.repo.add(Run(task_id=child.id, brief_id=brief.id, status="pending"))
+                self.repo.update_task(child.id, status="open")
+
+    def _inputs(self, parent: Task, table: MultiStepBrief, step: Step) -> dict:
+        inputs = {}
+        for dep in step.depends_on:
+            child = next(iter(self.repo.list(Task, parent_task_id=parent.id, step_id=dep)), None)
+            results = self.repo.list(Result, task_id=child.id) if child else []
+            if results:
+                inputs[dep] = {"summary": results[-1].summary, "artifacts": results[-1].artifacts}
+        return inputs
+
+    def _start_step(self, parent: Task, brief: Brief, table: MultiStepBrief, step: Step) -> Task:
+        inputs = self._inputs(parent, table, step)
+        goal = (f"{step.goal}\n\nThis is step '{step.id}' ({step.role}) of a larger Task: {parent.goal}\n"
+                f"Only files matching {step.write_globs} are kept; other changes are discarded.")
+        if inputs:
+            goal += "\nEarlier steps delivered:\n" + "\n".join(
+                f"- {dep}: {item['summary'][:1500]} (artifacts: {', '.join(item['artifacts']) or 'none'})"
+                for dep, item in inputs.items())
+        child = self.repo.add(Task(conversation_id=parent.conversation_id, goal=step.goal, kind="single_step",
+                                   one_shot=True, parent_task_id=parent.id, step_id=step.id))
+        child_dir = self.task_dir(child.id)
+        if child_dir.exists():
+            shutil.rmtree(child_dir)
+        shutil.copytree(self.task_dir(parent.id), child_dir, ignore=IGNORE)
+        manifest = {rel: _hash(path) for rel, path in _files(child_dir).items()}
+        path = self._manifest_path(child.id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        child_brief = self.repo.add(Brief(
+            task_id=child.id, version=1, goal=goal, verify=step.verify,
+            permissions=brief.permissions, budget=step.budget or brief.budget,
+            context={"step": {"id": step.id, "role": step.role, "parent_task_id": parent.id,
+                              "write_globs": step.write_globs, "inputs": inputs}},
+        ))
+        self.repo.add(Run(task_id=child.id, brief_id=child_brief.id, status="pending"))
+        self.repo.append_event(parent.conversation_id, "step.started",
+                               {"parent_task_id": parent.id, "step_id": step.id, "task_id": child.id})
+        return child
+
+    def _merge(self, parent: Task, child: Task, step: Step) -> None:
+        child_dir, parent_dir = self.task_dir(child.id), self.task_dir(parent.id)
+        manifest = json.loads(self._manifest_path(child.id).read_text(encoding="utf-8"))
+        current = _files(child_dir)
+        merged, ignored, deleted = [], [], []
+        for rel, path in sorted(current.items()):
+            if manifest.get(rel) == _hash(path):
+                continue
+            if matches(rel, step.write_globs):
+                target = parent_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+                merged.append(rel)
+            else:
+                ignored.append(rel)
+        for rel in sorted(set(manifest) - set(current)):
+            if matches(rel, step.write_globs):
+                (parent_dir / rel).unlink(missing_ok=True)
+                deleted.append(rel)
+            else:
+                ignored.append(rel)
+        self.repo.append_event(parent.conversation_id, "step.merged", {
+            "parent_task_id": parent.id, "step_id": step.id, "task_id": child.id,
+            "merged": merged, "deleted": deleted, "out_of_scope": ignored,
+        }, "untrusted")
+
+    # Outcomes ------------------------------------------------------------------
+
+    def _deliver(self, run: Run, task: Task, table: MultiStepBrief) -> Run:
+        parts, artifacts = [], []
+        for step_id in table.order():
+            child = next(iter(self.repo.list(Task, parent_task_id=task.id, step_id=step_id)))
+            results = self.repo.list(Result, task_id=child.id)
+            if results:
+                parts.append(f"[{step_id}] {results[-1].summary}")
+                artifacts.extend(item for item in results[-1].artifacts if item not in artifacts)
+        budget = max(200, RESULT_SUMMARY_LIMIT // max(1, len(parts)))
+        summary = "\n".join(part[:budget] for part in parts)[:RESULT_SUMMARY_LIMIT]
+        return self.worker_runner._deliver(run, task, DeliveredReport(summary=summary, artifacts=artifacts))
+
+    def _fail(self, run: Run, task: Task, reason: str, *, retryable: bool) -> Run:
+        try:
+            failed = self.repo.finish_run(run.id, "failed")
+        except ValueError:
+            failed = self.repo.get(Run, run.id)
+        self.repo.append_event(task.conversation_id, "run.failed", {
+            "task_id": task.id, "run_id": run.id, "reason": reason,
+            "retryable": retryable, "will_retry": False,
+        }, "untrusted")
+        self.repo.update_task(task.id, status="waiting_user")
+        if retryable:
+            self.worker_runner._paused_card(task, failed, reason)
+        else:
+            self.worker_runner._failed_card(task, failed, reason)
+        return failed

@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 4.
+then regenerate this document. Schema version: 5.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -35,6 +35,9 @@ endpoint exists in this step.
 replies, filled by triggers on `events`. `epoch_summaries` holds one immutable
 summary per rolled Epoch of a conversation; only `digested_at` may change, for
 Dreaming.
+
+Migration 5 links multi-step child Tasks to their parent: one child Task per
+(`parent_task_id`, `step_id`), created when the step's dependencies are delivered.
 
 ## Migration 1
 
@@ -240,4 +243,13 @@ WHEN NEW.id IS NOT OLD.id OR NEW.conversation_id IS NOT OLD.conversation_id
 BEGIN SELECT RAISE(ABORT, 'epoch summaries are immutable except digested_at'); END;
 CREATE TRIGGER epoch_summaries_no_delete BEFORE DELETE ON epoch_summaries
 BEGIN SELECT RAISE(ABORT, 'epoch summaries are immutable'); END;
+```
+
+## Migration 5
+
+```sql
+ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id);
+ALTER TABLE tasks ADD COLUMN step_id TEXT;
+CREATE UNIQUE INDEX tasks_parent_step ON tasks(parent_task_id, step_id)
+    WHERE parent_task_id IS NOT NULL;
 ```

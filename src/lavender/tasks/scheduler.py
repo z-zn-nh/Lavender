@@ -13,6 +13,7 @@ from lavender.models import Brief, Run, Schedule, Task
 from lavender.models.common import Trust, utcnow
 from lavender.models.script import ScriptBrief
 
+from .multistep import MultiStepRunner
 from .runner import ScriptRunner
 from .schedule import next_fire
 from .worker_runner import WorkerRunner
@@ -27,6 +28,7 @@ class Scheduler:
         self.workspace = Path(workspace)
         self.runner = runner or ScriptRunner(repo, workspace)
         self.worker_runner = worker_runner or WorkerRunner(repo, workspace)
+        self.multistep = MultiStepRunner(repo, workspace, self.worker_runner)
         self._now = now
         self._sleep = sleep
         self.interval = interval
@@ -88,6 +90,9 @@ class Scheduler:
             if task.kind == "single_step":
                 self.worker_runner.expire(run, task, "lease expired")
                 continue
+            if task.kind == "multi_step":
+                self.multistep._fail(run, task, "lease expired", retryable=True)
+                continue
             try:
                 self.repo.finish_run(run.id, "failed")
             except ValueError:
@@ -122,6 +127,9 @@ class Scheduler:
 
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
         task = self.repo.get(Task, task_id)
+        for child in self.repo.list(Task, parent_task_id=task_id):
+            if child.status not in {"completed", "cancelled"}:
+                await self.cancel_task(child.id, trust=trust)
         for schedule in [item for item in self.repo.schedules() if item.task_id == task_id]:
             self._save(schedule, next_at=None)
         running = self._running.pop(task_id, None)
@@ -170,6 +178,8 @@ class Scheduler:
         try:
             if task.kind == "single_step":
                 await self.worker_runner.run(run)
+            elif task.kind == "multi_step":
+                await self.multistep.run(run)
             else:
                 await self.runner.run(run)
         except asyncio.CancelledError:
@@ -181,6 +191,8 @@ class Scheduler:
                 if self.repo.get(Run, run.id).status in {"pending", "running"}:
                     if task.kind == "single_step":
                         self.worker_runner.expire(run, task, str(exc))
+                    elif task.kind == "multi_step":
+                        self.multistep._fail(run, task, str(exc), retryable=True)
                     else:
                         self.repo.finish_run(run.id, "failed")
                         self.repo.append_event(task.conversation_id, "run.failed", {
