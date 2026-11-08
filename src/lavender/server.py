@@ -15,7 +15,7 @@ from lavender.models import (
 )
 from lavender.router import Router, Tool
 from lavender.tasks import Scheduler
-from lavender.tasks.tools import script_task_tools
+from lavender.tasks.tools import script_task_tools, worker_task_tools
 
 
 class _OfflineModel:
@@ -49,7 +49,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = Repository(db_path)
         task_scheduler = scheduler or Scheduler(repo, workspace)
         router = Router(repo, model if model is not None else _OfflineModel(),
-                        [*tools, *script_task_tools()], workspace, scheduler=task_scheduler)
+                        [*tools, *script_task_tools(), *worker_task_tools()], workspace,
+                        scheduler=task_scheduler)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler

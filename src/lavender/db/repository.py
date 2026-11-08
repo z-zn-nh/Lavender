@@ -133,10 +133,11 @@ class Repository:
             raise ValueError("Use receive_message/start_handle for ledger rows")
         conversation_id = (row.conversation_id if hasattr(row, "conversation_id")
                            else self.get(Task, row.task_id).conversation_id)
+        trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
         with self.connection:
             self._insert(row)
             self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"),
-                        "untrusted" if isinstance(row, Approval) else "core")
+                        trust)
         self._notify()
         return row
 
@@ -194,8 +195,17 @@ class Repository:
         self._notify()
         return started
 
+    def update_run(self, run_id: str, **changes) -> Run:
+        """Update mutable run state such as usage or snapshot_ref."""
+        run = self.get(Run, run_id)
+        updated = Run.model_validate({**run.model_dump(), **changes})
+        with self.connection:
+            self._update(updated)
+        self._notify()
+        return updated
+
     def finish_run(self, run_id: str, status: str) -> Run:
-        if status not in {"delivered", "failed", "cancelled"}:
+        if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
         if run.status not in {"pending", "running"}:

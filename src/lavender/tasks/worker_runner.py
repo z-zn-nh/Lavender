@@ -1,0 +1,485 @@
+"""Run one external Worker per Run, with acceptance, rollback and retries."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import timedelta
+import os
+from pathlib import Path
+import time
+
+from pydantic import ValidationError
+
+from lavender.constants import (
+    DEFAULT_WORKER_ARGV, HEARTBEAT_S, MAX_RETRIES, RESULT_SUMMARY_LIMIT,
+    VERIFY_TIMEOUT_S,
+)
+from lavender.db import Repository
+from lavender.models import (
+    Brief, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
+    SideEffect, SideEffectEvent, StuckReport, Task, Ticket, Usage, UsageEvent,
+    worker_event_adapter,
+)
+from lavender.models.common import utcnow
+
+from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
+from .snapshots import rollback_directory, snapshot_directory
+
+
+@dataclass
+class _Outcome:
+    report: DeliveredReport | StuckReport | FailedReport | None = None
+    error: str | None = None
+    retryable: bool = True
+    timed_out: bool = False
+    usage: Usage = field(default_factory=Usage)
+    stdout: bytes = b""
+    stderr: bytes = b""
+    exit_code: int | None = None
+
+
+def _add_usage(current: Usage, delta: Usage) -> Usage:
+    return Usage(
+        input_tokens=current.input_tokens + delta.input_tokens,
+        output_tokens=current.output_tokens + delta.output_tokens,
+        cached_tokens=current.cached_tokens + delta.cached_tokens,
+        cost_usd=current.cost_usd + delta.cost_usd,
+    )
+
+
+class WorkerRunner(ScriptRunner):
+    """Reuses TASK-02's process-tree kill and run-lease mechanics."""
+
+    def __init__(self, repo: Repository, workspace: str | Path = ".",
+                 *, heartbeat_s: float | None = None,
+                 verify_timeout_s: float | None = None,
+                 worker_argv: list[str] | None = None, now=utcnow) -> None:
+        super().__init__(repo, workspace)
+        self._heartbeat_override = heartbeat_s
+        self._verify_timeout_override = verify_timeout_s
+        self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
+        self._now = now
+
+    async def run(self, run: Run) -> Run:
+        task = self.repo.get(Task, run.task_id)
+        brief = self.repo.get(Brief, run.brief_id)
+        current = run
+        while True:
+            outcome = await self._attempt(current, task, brief)
+            report = outcome.report
+            if outcome.error is None and isinstance(report, DeliveredReport):
+                return self._deliver(current, task, report)
+            if outcome.error is None and isinstance(report, StuckReport):
+                return self._stuck(current, task, report)
+            reason = outcome.error
+            if reason is None:
+                reason = report.reason if isinstance(report, FailedReport) else "worker failed"
+            retryable = outcome.retryable
+            will_retry = retryable and current.retry_count < MAX_RETRIES
+            failed = self._fail(current, task, reason, outcome, retryable, will_retry)
+            if not will_retry:
+                return failed
+            current = self._next_run(current, task)
+
+    async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
+        workdir = self.workspace / "tasks" / task.id
+        workdir.mkdir(parents=True, exist_ok=True)
+        snapshot = self.workspace / ".lavender" / "snapshots" / run.id
+        snapshot_directory(workdir, snapshot)
+        self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
+
+        max_seconds = brief.budget.max_seconds
+        lease_until = self._now() + timedelta(
+            seconds=(max_seconds if max_seconds is not None else HEARTBEAT_S * 2) + LEASE_GRACE_S)
+        started = self.repo.start_run(run.id, lease_until)
+        self.repo.update_task(task.id, status="running")
+
+        run_dir = self.workspace / ".lavender" / "runs" / run.id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        outcome = _Outcome()
+        process = None
+        began = time.monotonic()
+        deadline = began + max_seconds if max_seconds is not None else None
+        try:
+            argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
+            ticket = Ticket(
+                goal=brief.goal, verify=list(brief.verify),
+                permissions=brief.permissions, budget=brief.budget,
+                context=self._context(task, run, brief),
+            )
+            (run_dir / "ticket.json").write_text(
+                ticket.model_dump_json(indent=2), encoding="utf-8")
+            options = {} if os.name == "nt" else {"start_new_session": True}
+            process = await asyncio.create_subprocess_exec(
+                *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, **options,
+            )
+            self._processes[run.id] = process
+            outcome = await self._read_process(
+                process, run, task, brief, self._heartbeat_s(brief), deadline)
+        except asyncio.CancelledError:
+            await self._cancel_run(started, task, process)
+            raise
+        except Exception as exc:
+            outcome.error = str(exc)
+            outcome.retryable = False
+            if process is not None:
+                await self._kill_tree(process)
+        finally:
+            self._processes.pop(run.id, None)
+
+        self._write_outputs(run_dir, outcome)
+        if outcome.error is None:
+            if outcome.report is None:
+                outcome.error = "worker exited without report"
+                outcome.retryable = True
+            elif isinstance(outcome.report, DeliveredReport):
+                timeout = self._verify_timeout(brief)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        outcome.error = "wall-clock budget exceeded"
+                        outcome.retryable = False
+                        outcome.timed_out = True
+                    else:
+                        timeout = min(timeout, remaining)
+                if outcome.error is None:
+                    try:
+                        passed, error = await self._verify(brief, workdir, timeout)
+                    except asyncio.CancelledError:
+                        await self._cancel_run(started, task)
+                        raise
+                    if not passed:
+                        outcome.error = error
+                        outcome.retryable = True
+        return outcome
+
+    async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
+                            task: Task, brief: Brief, heartbeat_s: float,
+                            deadline: float | None) -> _Outcome:
+        outcome = _Outcome()
+        stderr_task = (asyncio.create_task(process.stderr.read())
+                       if process.stderr is not None else None)
+        usage = Usage()
+        report: DeliveredReport | StuckReport | FailedReport | None = None
+        try:
+            while True:
+                timeout = heartbeat_s
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        outcome.error = "wall-clock budget exceeded"
+                        outcome.retryable = False
+                        outcome.timed_out = True
+                        await self._kill_tree(process)
+                        break
+                    timeout = min(timeout, remaining)
+                try:
+                    line = await asyncio.wait_for(process.stdout.readline(), timeout)
+                except TimeoutError:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        outcome.error = "wall-clock budget exceeded"
+                        outcome.timed_out = True
+                    else:
+                        outcome.error = f"heartbeat timeout after {heartbeat_s:g}s"
+                    outcome.timed_out = True
+                    outcome.retryable = False
+                    await self._kill_tree(process)
+                    break
+                if not line:
+                    break
+                outcome.stdout += line
+                text = line.decode("utf-8", "replace").rstrip("\r\n")
+                if report is not None:
+                    outcome.error = "output after report"
+                    outcome.retryable = True
+                    await self._kill_tree(process)
+                    break
+                try:
+                    event = worker_event_adapter.validate_json(text)
+                except ValidationError as exc:
+                    detail = exc.errors()[0].get("msg", "invalid JSON") if exc.errors() else "invalid JSON"
+                    outcome.error = f"invalid worker event: {detail}"
+                    outcome.retryable = True
+                    await self._kill_tree(process)
+                    break
+
+                if isinstance(event, ProgressEvent):
+                    self.repo.append_event(task.conversation_id, "worker.progress",
+                                           event.model_dump(mode="json"), "untrusted")
+                elif isinstance(event, UsageEvent):
+                    usage = _add_usage(usage, event.usage)
+                    outcome.usage = usage
+                    self.repo.update_run(run.id, usage=usage)
+                    self.repo.append_event(task.conversation_id, "worker.usage", {
+                        "usage": event.usage.model_dump(mode="json"),
+                        "total": usage.model_dump(mode="json"),
+                    }, "untrusted")
+                    tokens = usage.input_tokens + usage.output_tokens
+                    if brief.budget.max_tokens is not None and tokens > brief.budget.max_tokens:
+                        outcome.error = f"token budget exceeded: {tokens} > {brief.budget.max_tokens}"
+                        outcome.retryable = False
+                        await self._kill_tree(process)
+                        break
+                    if (brief.budget.max_cost_usd is not None
+                            and usage.cost_usd > brief.budget.max_cost_usd):
+                        outcome.error = (
+                            f"cost budget exceeded: {usage.cost_usd} > {brief.budget.max_cost_usd}")
+                        outcome.retryable = False
+                        await self._kill_tree(process)
+                        break
+                elif isinstance(event, SideEffectEvent):
+                    effect = self.repo.add(SideEffect(
+                        conversation_id=task.conversation_id, run_id=run.id,
+                        action=event.action, resource_key=event.resource_key,
+                        details=event.details,
+                    ))
+                    self.repo.append_event(task.conversation_id, "worker.side_effect", {
+                        **event.model_dump(mode="json"), "side_effect_id": effect.id,
+                    }, "untrusted")
+                else:
+                    report = event
+                    self.repo.append_event(task.conversation_id, "worker.report",
+                                           event.model_dump(mode="json"), "untrusted")
+        except asyncio.CancelledError:
+            await self._kill_tree(process)
+            raise
+
+        if stderr_task is not None:
+            with suppress(Exception):
+                outcome.stderr = await stderr_task
+        if process.returncode is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
+        outcome.exit_code = process.returncode
+        outcome.report = report
+        if report is None and outcome.error is None:
+            outcome.error = "worker exited without report"
+            outcome.retryable = True
+        return outcome
+
+    async def _verify(self, brief: Brief, workdir: Path,
+                      timeout_s: float) -> tuple[bool, str | None]:
+        options = {} if os.name == "nt" else {"start_new_session": True}
+        for command in brief.verify:
+            try:
+                process = await asyncio.create_subprocess_shell(
+                    command, cwd=workdir, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, **options,
+                )
+            except Exception as exc:
+                return False, f"verify could not start: {command}: {exc}"
+            communicate = asyncio.ensure_future(process.communicate())
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    asyncio.shield(communicate), timeout_s)
+            except TimeoutError:
+                await self._kill_tree(process)
+                with suppress(Exception):
+                    await communicate
+                return False, f"verify timed out: {command}"
+            except asyncio.CancelledError:
+                await self._kill_tree(process)
+                with suppress(Exception):
+                    await communicate
+                raise
+            if process.returncode != 0:
+                tail = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")[-1000:]
+                return False, f"verify failed ({process.returncode}): {command}\n{tail}".strip()
+        return True, None
+
+    def _deliver(self, run: Run, task: Task, report: DeliveredReport) -> Run:
+        summary = report.summary[:RESULT_SUMMARY_LIMIT]
+        result = Result(task_id=task.id, run_id=run.id, summary=summary,
+                        artifacts=list(report.artifacts))
+        waiting = self._waiting(task)
+        self.repo.record_result(result, "result.created", {
+            "result": result.model_dump(mode="json"),
+            "task_id": task.id, "run_id": run.id,
+            "waiting_user": waiting, "waiting": waiting,
+            "card": {
+                "kind": "task_result", "summary": summary,
+                "artifacts": list(report.artifacts), "waiting_user": waiting,
+            },
+        }, "untrusted")
+        finished = self.repo.finish_run(run.id, "delivered")
+        self.repo.update_task(task.id, status="completed")
+        return finished
+
+    def _stuck(self, run: Run, task: Task, report: StuckReport) -> Run:
+        finished = self.repo.finish_run(run.id, "stuck")
+        self.repo.update_task(task.id, status="waiting_user")
+        self.repo.append_event(task.conversation_id, "card.inserted", {
+            "kind": "task_stuck", "task_id": task.id, "run_id": run.id,
+            "question": report.question, "handoff_ref": report.handoff_ref,
+            "waiting_user": True,
+            "buttons": [
+                {"label": "answer", "action": "answer_task", "task_id": task.id},
+                {"label": "cancel", "action": "cancel_task", "task_id": task.id},
+            ],
+            "button_actions": ["answer", "cancel"],
+        }, "untrusted")
+        return finished
+
+    def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
+              retryable: bool, will_retry: bool) -> Run:
+        self.rollback(run)
+        try:
+            failed = self.repo.finish_run(run.id, "failed")
+        except ValueError:
+            failed = self.repo.get(Run, run.id)
+        stderr = outcome.stderr.decode("utf-8", "replace").replace("\r\n", "\n")[-3000:]
+        self.repo.append_event(task.conversation_id, "run.failed", {
+            "task_id": task.id, "run_id": run.id, "reason": reason,
+            "retryable": retryable, "will_retry": will_retry,
+            "timeout": outcome.timed_out, "exit_code": outcome.exit_code,
+            "stderr": stderr,
+        }, "untrusted")
+        if will_retry:
+            self.repo.update_task(task.id, status="open")
+        elif retryable:
+            self.repo.update_task(task.id, status="waiting_user")
+            self._paused_card(task, failed, reason)
+        else:
+            self.repo.update_task(task.id, status="failed")
+        return failed
+
+    def _paused_card(self, task: Task, run: Run, reason: str) -> None:
+        self.repo.append_event(task.conversation_id, "card.inserted", {
+            "kind": "task_paused", "task_id": task.id, "run_id": run.id,
+            "reason": reason[:2000], "waiting_user": True,
+            "buttons": [
+                {"label": "retry", "action": "retry_task", "task_id": task.id},
+                {"label": "cancel", "action": "cancel_task", "task_id": task.id},
+            ],
+            "button_actions": ["retry", "cancel"],
+        }, "untrusted")
+
+    def _next_run(self, run: Run, task: Task) -> Run:
+        return self.repo.add(Run(
+            task_id=task.id, brief_id=run.brief_id,
+            status="pending", retry_count=run.retry_count + 1,
+        ))
+
+    async def _cancel_run(self, run: Run, task: Task,
+                          process: asyncio.subprocess.Process | None = None) -> None:
+        if process is not None:
+            await self._kill_tree(process)
+        self._processes.pop(run.id, None)
+        self.rollback(run)
+        try:
+            self.repo.finish_run(run.id, "cancelled")
+        except ValueError:
+            pass
+        self.repo.update_task(task.id, status="cancelled")
+        self.repo.append_event(task.conversation_id, "run.cancelled",
+                               {"task_id": task.id, "run_id": run.id})
+
+    def rollback(self, run: Run) -> bool:
+        stored = self.repo.get(Run, run.id)
+        reference = stored.snapshot_ref or run.snapshot_ref
+        if not reference:
+            return False
+        snapshot = Path(reference)
+        if not snapshot.is_absolute():
+            snapshot = self.workspace / snapshot
+        workdir = self.workspace / "tasks" / run.task_id
+        failed = workdir / ".failed_runs" / run.id
+        return rollback_directory(workdir, snapshot, failed)
+
+    def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "stdout.txt").write_bytes(outcome.stdout)
+        (run_dir / "stderr.txt").write_bytes(outcome.stderr)
+
+    def _waiting(self, task: Task) -> bool:
+        source_ids: list[str] = []
+        for brief in self.repo.list(Brief, task_id=task.id):
+            value = brief.context.get("source_message_ids")
+            if isinstance(value, list):
+                source_ids.extend(str(item) for item in value)
+        if source_ids:
+            for message_id in dict.fromkeys(source_ids):
+                try:
+                    message = self.repo.get(Message, message_id)
+                except KeyError:
+                    continue
+                if message.conversation_id == task.conversation_id and message.state == "open":
+                    return True
+            return False
+        return any(message.state == "open"
+                   for message in self.repo.list(Message, conversation_id=task.conversation_id))
+
+    def _context(self, task: Task, run: Run, brief: Brief) -> dict:
+        previous = [item for item in self.repo.list(Run, task_id=task.id) if item.id != run.id]
+        results = self.repo.list(Result, task_id=task.id)
+        last_result = results[-1].model_dump(mode="json") if results else None
+        events = self.repo.events(conversation_id=task.conversation_id)
+        answers = [event for event in events
+                   if event.kind == "task.answer" and event.payload.get("task_id") == task.id]
+        answer = answers[-1].payload.get("answer") if answers else None
+        handoff_note = brief.context.get("handoff_note")
+        if answers:
+            handoff_note = answers[-1].payload.get("handoff_note") or handoff_note
+        previous_ids = {item.id for item in previous}
+        dead_ends = [
+            event.payload.get("reason", "") for event in events
+            if event.kind == "run.failed"
+            and event.payload.get("task_id") == task.id
+            and event.payload.get("run_id") in previous_ids
+        ]
+        side_effects = [
+            {
+                "id": effect.id, "run_id": effect.run_id, "action": effect.action,
+                "resource_key": effect.resource_key, "details": effect.details,
+            }
+            for effect in self.repo.list(SideEffect)
+            if effect.run_id in previous_ids
+        ]
+        context = {
+            "runs_so_far": len(previous),
+            "run_count": len(previous),
+            "run_number": len(previous) + 1,
+            "retry_count": run.retry_count,
+            "last_result": last_result,
+            "last_result_summary": last_result["summary"] if last_result else None,
+            "handoff_note": handoff_note,
+            "answer": answer,
+            "user_answer": answer,
+        }
+        if dead_ends or side_effects:
+            context["epitaph"] = {"dead_ends": dead_ends, "side_effects": side_effects}
+            context["dead_ends"] = dead_ends
+            context["side_effects"] = side_effects
+        return context
+
+    def _worker_argv(self, brief: Brief) -> list[str]:
+        value = self._worker_argv_override
+        if value is None:
+            value = brief.context.get("worker_argv")
+        if value is None:
+            value = list(DEFAULT_WORKER_ARGV)
+        if (not isinstance(value, list) or not value
+                or any(not isinstance(item, str) or not item for item in value)):
+            raise ValueError("worker_argv must be a non-empty list of strings")
+        return list(value)
+
+    def _heartbeat_s(self, brief: Brief) -> float:
+        value = (self._heartbeat_override if self._heartbeat_override is not None
+                 else brief.context.get("heartbeat_s"))
+        return _positive_number(value, HEARTBEAT_S)
+
+    def _verify_timeout(self, brief: Brief) -> float:
+        value = (self._verify_timeout_override if self._verify_timeout_override is not None
+                 else brief.context.get("verify_timeout_s"))
+        return _positive_number(value, VERIFY_TIMEOUT_S)
+
+
+def _positive_number(value, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default

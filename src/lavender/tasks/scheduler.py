@@ -15,15 +15,18 @@ from lavender.models.script import ScriptBrief
 
 from .runner import ScriptRunner
 from .schedule import next_fire
+from .worker_runner import WorkerRunner
 
 
 class Scheduler:
     def __init__(self, repo: Repository, workspace: str | Path = ".",
-                 *, runner: ScriptRunner | None = None, now=utcnow,
+                 *, runner: ScriptRunner | None = None,
+                 worker_runner: WorkerRunner | None = None, now=utcnow,
                  sleep=asyncio.sleep, interval: float = 1.0) -> None:
         self.repo = repo
         self.workspace = Path(workspace)
         self.runner = runner or ScriptRunner(repo, workspace)
+        self.worker_runner = worker_runner or WorkerRunner(repo, workspace)
         self._now = now
         self._sleep = sleep
         self.interval = interval
@@ -116,8 +119,12 @@ class Scheduler:
             self._execute(run), name=f"run:{run.id}")
 
     async def _execute(self, run: Run) -> None:
+        task = self.repo.get(Task, run.task_id)
         try:
-            await self.runner.run(run)
+            if task.kind == "single_step":
+                await self.worker_runner.run(run)
+            else:
+                await self.runner.run(run)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -125,6 +132,8 @@ class Scheduler:
             try:
                 task = self.repo.get(Task, run.task_id)
                 if self.repo.get(Run, run.id).status in {"pending", "running"}:
+                    if task.kind == "single_step":
+                        self.worker_runner.rollback(run)
                     self.repo.finish_run(run.id, "failed")
                     self.repo.append_event(task.conversation_id, "run.failed",
                                            {"task_id": task.id, "run_id": run.id, "reason": str(exc)})
@@ -140,6 +149,8 @@ class Scheduler:
             if run.lease_until is not None and run.lease_until > now:
                 continue
             task = self.repo.get(Task, run.task_id)
+            if task.kind == "single_step":
+                self.worker_runner.rollback(run)
             self.repo.finish_run(run.id, "failed")
             self.repo.append_event(task.conversation_id, "run.failed", {
                 "task_id": task.id, "run_id": run.id, "reason": "lease expired"})

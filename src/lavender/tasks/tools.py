@@ -1,8 +1,9 @@
-"""Trusted, fast Router tools for script Tasks. No approval tiers."""
+"""Trusted, fast Router tools for script and Worker Tasks. No approval tiers."""
 
 from pathlib import Path
 
-from lavender.models import Brief, Run, Schedule, Task
+from lavender.constants import DEFAULT_WORKER_ARGV
+from lavender.models import Brief, Budget, Run, Schedule, Task
 from lavender.models.common import utcnow
 from lavender.models.script import ScriptBrief
 from lavender.router.tools import Tool
@@ -28,6 +29,35 @@ CREATE_PARAMETERS = {
     "required": ["goal", "script"],
 }
 
+WORKER_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "goal": {"type": "string"},
+        "verify": {"type": "array", "items": {"type": "string"}},
+        "budget": {"type": ["object", "null"]},
+        "worker_argv": {"type": "array", "items": {"type": "string"}},
+        "handoff_note": {"type": "string"},
+        "heartbeat_s": {"type": "number"},
+        "verify_timeout_s": {"type": "number"},
+    },
+    "required": ["goal"],
+}
+
+ANSWER_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "task_id": {"type": "string"},
+        "answer": {"type": "string"},
+    },
+    "required": ["task_id", "answer"],
+}
+
+RETRY_PARAMETERS = {
+    "type": "object",
+    "properties": {"task_id": {"type": "string"}},
+    "required": ["task_id"],
+}
+
 CANCEL_PARAMETERS = {
     "type": "object",
     "properties": {"task_id": {"type": "string"}},
@@ -41,8 +71,22 @@ def script_task_tools() -> list[Tool]:
              description="Create a script Task inside the workspace and schedule it (or run it once).",
              parameters=CREATE_PARAMETERS),
         Tool("cancel_task", cancel_task,
-             description="Cancel a Task, disable its schedule, and kill its running script.",
+             description="Cancel a Task, disable its schedule, and kill its running process.",
              parameters=CANCEL_PARAMETERS, resources=_cancel_resources),
+    ]
+
+
+def worker_task_tools() -> list[Tool]:
+    return [
+        Tool("create_worker_task", create_worker_task,
+             description="Create a single-step Worker Task and queue its first Run.",
+             parameters=WORKER_PARAMETERS),
+        Tool("answer_task", answer_task,
+             description="Answer a stuck Worker Task and start a fresh Run.",
+             parameters=ANSWER_PARAMETERS),
+        Tool("retry_task", retry_task,
+             description="Retry a paused Worker Task.",
+             parameters=RETRY_PARAMETERS),
     ]
 
 
@@ -88,6 +132,111 @@ async def create_script_task(context, arguments):
     return {"task_id": task.id, "brief_id": brief.id,
             "run_id": run.id if run is not None else None,
             "next_fire_at": next_at.isoformat() if next_at is not None else None}
+
+
+async def create_worker_task(context, arguments):
+    repo = context.router.repo
+    goal = arguments.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("goal is required")
+
+    verify = arguments.get("verify", [])
+    if not isinstance(verify, list) or any(not isinstance(item, str) for item in verify):
+        raise ValueError("verify must be a list of command strings")
+
+    budget_value = arguments.get("budget")
+    budget = Budget.model_validate(budget_value or {})
+
+    worker_argv = arguments.get("worker_argv")
+    if worker_argv is None:
+        worker_argv = list(DEFAULT_WORKER_ARGV)
+    if (not isinstance(worker_argv, list) or not worker_argv
+            or any(not isinstance(item, str) or not item for item in worker_argv)):
+        raise ValueError("worker_argv must be a non-empty list of strings")
+    worker_argv = list(worker_argv)
+
+    context_fields = {
+        "worker_argv": worker_argv,
+        "source_message_ids": list(context.message_ids),
+    }
+    for name in ("handoff_note", "heartbeat_s", "verify_timeout_s"):
+        if name in arguments:
+            context_fields[name] = arguments[name]
+
+    task = repo.add(Task(
+        conversation_id=context.conversation_id, goal=goal.strip(),
+        kind="single_step", one_shot=True,
+    ))
+    brief = repo.add(Brief(
+        task_id=task.id, version=1, goal=task.goal, verify=verify,
+        budget=budget, context=context_fields,
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
+
+
+async def answer_task(context, arguments):
+    repo = context.router.repo
+    task_id = arguments.get("task_id")
+    answer = arguments.get("answer")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id is required")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("answer is required")
+    try:
+        task = repo.get(Task, task_id)
+    except KeyError as exc:
+        raise ValueError(f"Unknown task {task_id}") from exc
+    if task.status != "waiting_user":
+        raise ValueError("Task is not waiting for an answer")
+    runs = repo.list(Run, task_id=task.id)
+    if not runs or runs[-1].status != "stuck":
+        raise ValueError("Task is not stuck")
+    briefs = repo.list(Brief, task_id=task.id)
+    if not briefs:
+        raise ValueError("Task has no Brief")
+
+    question = None
+    for event in reversed(repo.events(conversation_id=task.conversation_id)):
+        if (event.kind == "card.inserted"
+                and event.payload.get("kind") == "task_stuck"
+                and event.payload.get("task_id") == task.id):
+            question = event.payload.get("question")
+            break
+
+    run = repo.add(Run(task_id=task.id, brief_id=briefs[-1].id, status="pending"))
+    repo.append_event(task.conversation_id, "task.answer", {
+        "task_id": task.id, "run_id": run.id,
+        "answer": answer.strip(), "handoff_note": question,
+    }, "user_typed")
+    repo.update_task(task.id, status="open")
+    return {"task_id": task.id, "run_id": run.id}
+
+
+async def retry_task(context, arguments):
+    repo = context.router.repo
+    task_id = arguments.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id is required")
+    try:
+        task = repo.get(Task, task_id)
+    except KeyError as exc:
+        raise ValueError(f"Unknown task {task_id}") from exc
+    if task.status != "waiting_user":
+        raise ValueError("Task is not paused")
+    runs = repo.list(Run, task_id=task.id)
+    if not runs or runs[-1].status != "failed":
+        raise ValueError("Task is not paused after a failed Run")
+    briefs = repo.list(Brief, task_id=task.id)
+    if not briefs:
+        raise ValueError("Task has no Brief")
+
+    run = repo.add(Run(task_id=task.id, brief_id=briefs[-1].id,
+                       status="pending", retry_count=0))
+    repo.append_event(task.conversation_id, "task.retried",
+                      {"task_id": task.id, "run_id": run.id})
+    repo.update_task(task.id, status="open")
+    return {"task_id": task.id, "run_id": run.id}
 
 
 async def cancel_task(context, arguments):

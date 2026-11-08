@@ -1,0 +1,33 @@
+"""Shared Worker/Watchdog thresholds. Values marked pending come from TASK-03."""
+
+from __future__ import annotations
+
+import sys
+
+# Tool output limits for the built-in LLM Worker (used in step 3b).
+TOOL_OUTPUT_LIMIT = 3000
+TURN_OUTPUT_LIMIT = 10000
+
+# Infinite-loop and fingerprint limits (used in step 3b).
+FINGERPRINT_STUCK_TURNS = 8
+REPEAT_LIMIT = 3
+
+# Run policy.
+MAX_RETRIES = 2
+HEARTBEAT_S = 60.0
+RESULT_SUMMARY_LIMIT = 4000
+VERIFY_TIMEOUT_S = 60.0
+
+# The built-in Worker is the default command for the next step. This step's
+# tests and Router calls pass an external command explicitly.
+DEFAULT_WORKER_ARGV = [sys.executable, "-m", "lavender.worker"]
+
+# Descriptive aliases kept together so the 3b experiment can change one place.
+N = FINGERPRINT_STUCK_TURNS
+K = REPEAT_LIMIT
+TOOL_OUTPUT_CHARS = TOOL_OUTPUT_LIMIT
+TURN_OUTPUT_CHARS = TURN_OUTPUT_LIMIT
+FINGERPRINT_TURNS = FINGERPRINT_STUCK_TURNS
+REPEAT_COUNT = REPEAT_LIMIT
+MAX_WORKER_RETRIES = MAX_RETRIES
+HEARTBEAT_SECONDS = HEARTBEAT_S
