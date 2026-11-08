@@ -262,3 +262,12 @@ export function postInboxAction(taskId: string,
 export function websocketUrl(after: number): string {
   return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}`;
 }
+
+export function postConversationApproval(conversationId: string, approvalId: string,
+                                         action: "approve" | "reject"): Promise<Approval> {
+  return request<Approval>(`/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}/actions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+}

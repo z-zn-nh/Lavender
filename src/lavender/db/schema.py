@@ -210,6 +210,23 @@ UPDATE approvals SET task_id = json_extract(arguments, '$.task_id')
     WHERE json_extract(arguments, '$.task_id') IN (SELECT id FROM tasks);
 CREATE INDEX approvals_task ON approvals(task_id, status);
 """,
+    """
+UPDATE approvals SET task_id = NULL
+WHERE task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE tasks.id = approvals.task_id
+    AND tasks.conversation_id = approvals.conversation_id
+);
+CREATE TRIGGER approvals_owner_insert BEFORE INSERT ON approvals
+WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE id = NEW.task_id AND conversation_id = NEW.conversation_id
+)
+BEGIN SELECT RAISE(ABORT, 'approval conversation mismatch'); END;
+CREATE TRIGGER approvals_owner_update BEFORE UPDATE ON approvals
+WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE id = NEW.task_id AND conversation_id = NEW.conversation_id
+)
+BEGIN SELECT RAISE(ABORT, 'approval conversation mismatch'); END;
+""",
 ]
 
 

@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import type { LavenderEvent } from "./api";
-import { postMessage } from "./api";
+import { postMessage, postConversationApproval } from "./api";
 
 const CONVERSATION_ID = "default";
 
 type Entry =
+  | { kind: "approval"; id: number; approvalId: string; tool: string; body: string; status: string }
   | { kind: "user"; id: number; text: string }
   | { kind: "reply"; id: number; text: string }
   | { kind: "result"; id: number; taskId: string; summary: string }
@@ -19,6 +20,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function toEntry(event: LavenderEvent): Entry | null {
   if (event.conversation_id !== CONVERSATION_ID) return null;
   const payload = event.payload;
+  if (event.kind === "approvals.created" && payload.task_id == null && typeof payload.id === "string") {
+    return { kind: "approval", id: event.id, approvalId: payload.id,
+      tool: String(payload.tool_name), body: JSON.stringify(payload.arguments ?? {}, null, 2),
+      status: String(payload.status ?? "pending") };
+  }
   if (event.kind === "message.received") {
     const message = asRecord(payload.message);
     const content = message?.content;
@@ -63,10 +69,17 @@ export default function Chat({ events, onOpenTask }: {
   events: LavenderEvent[];
   onOpenTask: (taskId: string) => void;
 }) {
-  const entries = useMemo(
-    () => events.map(toEntry).filter((entry): entry is Entry => entry !== null),
+  const entries = useMemo<Entry[]>(
+    () => events.map(toEntry).filter((entry: Entry | null): entry is Entry => entry !== null).map(entry => {
+      if (entry.kind !== "approval") return entry;
+      const decision = [...events].reverse().find(event => event.conversation_id === CONVERSATION_ID
+        && event.kind === "approval.decided" && event.payload.id === entry.approvalId);
+      return decision ? { ...entry, status: String(decision.payload.status) } : entry;
+    }),
     [events],
   );
+  const [approving, setApproving] = useState<string | null>(null);
+  const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,6 +105,19 @@ export default function Chat({ events, onOpenTask }: {
     }
   }
 
+  async function decide(approvalId: string, action: "approve" | "reject"): Promise<void> {
+    setApproving(approvalId);
+    setError(null);
+    try {
+      const approval = await postConversationApproval(CONVERSATION_ID, approvalId, action);
+      setDecisions(current => ({ ...current, [approvalId]: approval.status }));
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setApproving(null);
+    }
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -104,6 +130,19 @@ export default function Chat({ events, onOpenTask }: {
       <div className="chat-log" ref={logRef}>
         {entries.length === 0 && <p className="hint">No messages yet. Say hello.</p>}
         {entries.map((entry) => {
+          if (entry.kind === "approval") {
+            const status = decisions[entry.approvalId] ?? entry.status;
+            return <div key={entry.id} className="bubble card">
+              <span className="card-title">Approval required: {entry.tool}</span>
+              <pre className="card-summary">{entry.body}</pre>
+              {status === "pending" ? <div>
+                <button type="button" disabled={approving !== null}
+                  onClick={() => void decide(entry.approvalId, "approve")}>Approve</button>
+                <button type="button" disabled={approving !== null}
+                  onClick={() => void decide(entry.approvalId, "reject")}>Reject</button>
+              </div> : <span className="meta">{status}</span>}
+            </div>;
+          }
           if (entry.kind === "user" || entry.kind === "reply") {
             return (
               <div key={entry.id} className={`bubble ${entry.kind}`}>{entry.text}</div>

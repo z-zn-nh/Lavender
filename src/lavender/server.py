@@ -86,7 +86,7 @@ def _task_events(repo: Repository, task: Task) -> list:
 
 
 def _pending_approvals(repo: Repository, task: Task) -> list[Approval]:
-    return repo.list(Approval, task_id=task.id, status="pending")
+    return repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id, status="pending")
 
 
 def _needs_user(repo: Repository, task: Task) -> bool:
@@ -142,6 +142,24 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
         message, event = app.state.repo.receive_message(request.conversation_id, request.content)
         return PostMessageResponse(message=message, event_id=event.id)
+
+    @app.post("/conversations/{conversation_id}/approvals/{approval_id}/actions")
+    async def conversation_approval(conversation_id: str, approval_id: str,
+                                    request: InboxActionRequest) -> dict:
+        repo = app.state.repo
+        try:
+            approval = repo.get(Approval, approval_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Approval not found") from None
+        if approval.conversation_id != conversation_id or approval.task_id is not None:
+            raise HTTPException(status_code=409, detail="Approval does not belong to this conversation")
+        if request.action not in {"approve", "reject"}:
+            raise HTTPException(status_code=422, detail="Expected approve or reject")
+        try:
+            return repo.decide_approval(approval_id,
+                "approved" if request.action == "approve" else "denied").model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     @app.post("/memory/dream")
     async def post_dream() -> dict:
@@ -262,7 +280,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 if approval_id is None:
                     raise ValueError("approval_id is required")
                 approval = repo.get(Approval, approval_id)
-                if approval.task_id != task.id:
+                if approval.task_id != task.id or approval.conversation_id != task.conversation_id:
                     raise ValueError("Approval belongs to another Task")
                 approval = repo.decide_approval(
                     approval_id, "approved" if request.action == "approve" else "denied",

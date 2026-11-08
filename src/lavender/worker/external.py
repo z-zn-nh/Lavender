@@ -27,6 +27,7 @@ from lavender.models import (
 )
 
 from .loop import emit_event
+from lavender.tasks.runner import ScriptRunner
 
 REPORT_PREFIX = "LAVENDER_REPORT "
 # Defaults are guesses about each CLI's non-interactive mode (unverified); override with
@@ -57,7 +58,10 @@ def resolve(argv: list[str]) -> list[str]:
     if path is None:
         raise FileNotFoundError(f"CLI not found on PATH: {argv[0]}")
     if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", path, *argv[1:]]
+        # cmd expands variables even inside quotes. Accept only literal batch arguments;
+        # arbitrary argv must use the underlying executable (e.g. node + CLI .js).
+        if any(any(ch in arg for ch in '&|<>^%!"\r\n') for arg in [path, *argv[1:]]):
+            raise ValueError("Unsafe batch argument; configure the actual executable instead")
     return [path, *argv[1:]]
 
 
@@ -101,12 +105,17 @@ def parse_report(line: str):
 
 
 async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> object:
-    process = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, cwd=Path.cwd())
-    process.stdin.write(prompt.encode("utf-8"))
-    await process.stdin.drain()
-    process.stdin.close()
+    options = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                   stderr=asyncio.subprocess.STDOUT, cwd=Path.cwd())
+    if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
+        # Use Python's shell command-line handling, avoiding list2cmdline's C argv
+        # quoting rules. resolve() has rejected expansion and shell syntax.
+        argv = resolve(argv)
+        command = ' '.join('"' + arg + '"' for arg in argv)
+        process = await asyncio.create_subprocess_shell(command, **options)
+    else:
+        process = await asyncio.create_subprocess_exec(
+            *argv, **options, **({} if os.name == "nt" else {"start_new_session": True}))
     tail: list[str] = []
     report = None
     last = 0.0
@@ -118,11 +127,15 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
 
     beater = asyncio.create_task(beat())
     try:
+        process.stdin.write(prompt.encode("utf-8"))
+        await process.stdin.drain()
+        process.stdin.close()
         while True:
             raw = await process.stdout.readline()
             if not raw:
                 break
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            report = None  # Only the final output line may be a report.
             if line.startswith(REPORT_PREFIX):
                 try:
                     report = parse_report(line)
@@ -137,8 +150,17 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
                     write(ProgressEvent(message=line[:300]))
                     last = now
         code = await process.wait()
+    except BaseException:
+        # Reap the CLI tree before failure reaches the core and triggers rollback.
+        await ScriptRunner._kill_tree(None, process)
+        # If OS termination was denied, keep ownership until the CLI really exits.
+        await process.wait()
+        if process.stdout is not None:
+            await process.stdout.read()
+        raise
     finally:
         beater.cancel()
+        await asyncio.gather(beater, return_exceptions=True)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
     if report is not None:
         return report

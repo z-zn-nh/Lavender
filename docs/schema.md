@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 6.
+then regenerate this document. Schema version: 7.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -265,4 +265,24 @@ ALTER TABLE approvals ADD COLUMN task_id TEXT REFERENCES tasks(id);
 UPDATE approvals SET task_id = json_extract(arguments, '$.task_id')
     WHERE json_extract(arguments, '$.task_id') IN (SELECT id FROM tasks);
 CREATE INDEX approvals_task ON approvals(task_id, status);
+```
+
+## Migration 7
+
+```sql
+UPDATE approvals SET task_id = NULL
+WHERE task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE tasks.id = approvals.task_id
+    AND tasks.conversation_id = approvals.conversation_id
+);
+CREATE TRIGGER approvals_owner_insert BEFORE INSERT ON approvals
+WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE id = NEW.task_id AND conversation_id = NEW.conversation_id
+)
+BEGIN SELECT RAISE(ABORT, 'approval conversation mismatch'); END;
+CREATE TRIGGER approvals_owner_update BEFORE UPDATE ON approvals
+WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM tasks WHERE id = NEW.task_id AND conversation_id = NEW.conversation_id
+)
+BEGIN SELECT RAISE(ABORT, 'approval conversation mismatch'); END;
 ```

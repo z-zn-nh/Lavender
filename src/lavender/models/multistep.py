@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import re
+import os
 from typing import Self
 
 from pydantic import Field, JsonValue, model_validator
@@ -27,7 +28,7 @@ def glob_prefix(pattern: str) -> str:
 
 def globs_overlap(a: str, b: str) -> bool:
     """Conservative: two globs overlap when one literal prefix contains the other."""
-    pa, pb = glob_prefix(a), glob_prefix(b)
+    pa, pb = glob_prefix(os.path.normcase(a).replace("\\", "/")), glob_prefix(os.path.normcase(b).replace("\\", "/"))
     return pa.startswith(pb) or pb.startswith(pa)
 
 
@@ -54,7 +55,7 @@ def glob_regex(pattern: str) -> re.Pattern:
 
 
 def matches(path: str, globs: list[str]) -> bool:
-    return any(glob_regex(pattern).match(path) for pattern in globs)
+    return any(glob_regex(os.path.normcase(pattern).replace("\\", "/")).match(os.path.normcase(path).replace("\\", "/")) for pattern in globs)
 
 
 class Step(Model):
@@ -69,6 +70,11 @@ class Step(Model):
     @model_validator(mode="after")
     def check_globs(self) -> Self:
         for pattern in self.write_globs:
+            if os.name == "nt" and any(
+                part.endswith((".", " ")) or ":" in part or part == "."
+                for part in pattern.split("/")
+            ):
+                raise ValueError(f"Windows path alias in write_globs: {pattern!r}")
             if (not pattern or pattern.startswith("/") or "\\" in pattern
                     or ".." in pattern.split("/") or re.match(r"^[A-Za-z]:", pattern)):
                 raise ValueError(f"write_globs must be relative POSIX paths: {pattern!r}")

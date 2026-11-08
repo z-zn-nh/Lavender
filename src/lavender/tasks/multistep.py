@@ -13,6 +13,8 @@ import asyncio
 from datetime import timedelta
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import shutil
 
@@ -38,9 +40,33 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _safe_path(root: Path, path: Path) -> Path:
+    """Reject links in every existing component and enforce the real boundary."""
+    root = root.absolute()
+    path = path.absolute()
+    if not path.is_relative_to(root):
+        raise ValueError("path outside task boundary")
+    suffix = path.relative_to(root).parts
+    for part in [root, *(root.joinpath(*suffix[:i]) for i in range(1, len(suffix) + 1))]:
+        if part.exists() or part.is_symlink():
+            info = part.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f"link/reparse point in task: {part}")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("path outside real task boundary")
+    return path
+
+
 def _files(root: Path) -> dict[str, Path]:
-    return {path.relative_to(root).as_posix(): path for path in root.rglob("*")
-            if path.is_file() and ".failed_runs" not in path.relative_to(root).parts}
+    _safe_path(root, root)
+    files = {}
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = [name for name in dirs if name != ".failed_runs"]
+        for name in dirs + names:
+            path = _safe_path(root, Path(directory) / name)
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = path
+    return files
 
 
 class MultiStepRunner:
@@ -83,7 +109,7 @@ class MultiStepRunner:
             for step_id in table.order():
                 step = table.step(step_id)
                 child = children.get(step_id)
-                if child is None:
+                if child is None or self.repo.current_brief(child.id) is None or not self.repo.list(Run, task_id=child.id):
                     if set(step.depends_on) <= merged:
                         children[step_id] = self._start_step(task, brief, table, step)
                     continue
@@ -106,8 +132,10 @@ class MultiStepRunner:
         """On a new parent Run, give paused children (failed after retries) a fresh Run."""
         for child in self.repo.list(Task, parent_task_id=parent.id):
             runs = self.repo.list(Run, task_id=child.id)
-            if child.status == "waiting_user" and runs and runs[-1].status == "failed":
+            if child.status in {"waiting_user", "cancelled"} and runs and runs[-1].status in {"failed", "cancelled"}:
                 brief = self.repo.current_brief(child.id)
+                if brief is None:
+                    continue
                 self.repo.add(Run(task_id=child.id, brief_id=brief.id, status="pending"))
                 self.repo.update_task(child.id, status="open")
 
@@ -128,23 +156,39 @@ class MultiStepRunner:
             goal += "\nEarlier steps delivered:\n" + "\n".join(
                 f"- {dep}: {item['summary'][:1500]} (artifacts: {', '.join(item['artifacts']) or 'none'})"
                 for dep, item in inputs.items())
-        child = self.repo.add(Task(conversation_id=parent.conversation_id, goal=step.goal, kind="single_step",
-                                   one_shot=True, parent_task_id=parent.id, step_id=step.id))
+        child = next(iter(self.repo.list(Task, parent_task_id=parent.id, step_id=step.id)), None)
+        child = child or Task(conversation_id=parent.conversation_id, goal=step.goal, kind="single_step",
+                              one_shot=True, parent_task_id=parent.id, step_id=step.id)
         child_dir = self.task_dir(child.id)
+        _safe_path(child_dir, child_dir)
+        _files(self.task_dir(parent.id))
         if child_dir.exists():
             shutil.rmtree(child_dir)
-        shutil.copytree(self.task_dir(parent.id), child_dir, ignore=IGNORE)
+        shutil.copytree(self.task_dir(parent.id), child_dir, ignore=IGNORE, symlinks=True)
         manifest = {rel: _hash(path) for rel, path in _files(child_dir).items()}
         path = self._manifest_path(child.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(manifest), encoding="utf-8")
-        child_brief = self.repo.add(Brief(
+        child_brief = Brief(
             task_id=child.id, version=1, goal=goal, verify=step.verify,
             permissions=brief.permissions, budget=step.budget or brief.budget,
             context={"step": {"id": step.id, "role": step.role, "parent_task_id": parent.id,
                               "write_globs": step.write_globs, "inputs": inputs}},
-        ))
-        self.repo.add(Run(task_id=child.id, brief_id=child_brief.id, status="pending"))
+        )
+        # Publish the child and its executable state atomically, after disk preparation.
+        existing_brief = self.repo.current_brief(child.id)
+        child_brief = existing_brief or child_brief
+        with self.repo.connection:
+            if not self.repo.list(Task, id=child.id):
+                self.repo._insert(child)
+                self.repo._event(parent.conversation_id, "tasks.created", child.model_dump(mode="json"))
+            if existing_brief is None:
+                self.repo._insert(child_brief)
+                self.repo._event(parent.conversation_id, "briefs.created", child_brief.model_dump(mode="json"))
+            child_run = Run(task_id=child.id, brief_id=child_brief.id, status="pending")
+            self.repo._insert(child_run)
+            self.repo._event(parent.conversation_id, "runs.created", child_run.model_dump(mode="json"))
+        self.repo._notify()
         self.repo.append_event(parent.conversation_id, "step.started",
                                {"parent_task_id": parent.id, "step_id": step.id, "task_id": child.id})
         return child
@@ -153,20 +197,24 @@ class MultiStepRunner:
         child_dir, parent_dir = self.task_dir(child.id), self.task_dir(parent.id)
         manifest = json.loads(self._manifest_path(child.id).read_text(encoding="utf-8"))
         current = _files(child_dir)
+        _files(parent_dir)
         merged, ignored, deleted = [], [], []
         for rel, path in sorted(current.items()):
             if manifest.get(rel) == _hash(path):
                 continue
             if matches(rel, step.write_globs):
-                target = parent_dir / rel
+                _safe_path(child_dir, path)
+                target = _safe_path(parent_dir, parent_dir / rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+                _safe_path(parent_dir, target)
+                shutil.copy2(path, target, follow_symlinks=False)
                 merged.append(rel)
             else:
                 ignored.append(rel)
         for rel in sorted(set(manifest) - set(current)):
             if matches(rel, step.write_globs):
-                (parent_dir / rel).unlink(missing_ok=True)
+                _safe_path(child_dir, child_dir / rel)
+                _safe_path(parent_dir, parent_dir / rel).unlink(missing_ok=True)
                 deleted.append(rel)
             else:
                 ignored.append(rel)

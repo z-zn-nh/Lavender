@@ -39,6 +39,15 @@ class Scheduler:
     def start(self) -> None:
         if self._loop is not None:
             raise RuntimeError("Scheduler already started")
+        # Recover databases closed by older versions that cancelled Runs but left
+        # their Tasks running. Explicit user cancellation also cancels the Task.
+        for task in self.repo.list(Task, status="running"):
+            runs = self.repo.list(Run, task_id=task.id)
+            if (task.kind in {"multi_step", "single_step"} and runs
+                    and runs[-1].status == "cancelled"
+                    and (not task.parent_task_id or self.repo.get(Task, task.parent_task_id).status != "cancelled")):
+                self._queue(task)
+                self.repo.update_task(task.id, status="open")
         self._expire_leases(self._now())
         self._catch_up()
         self._loop = asyncio.create_task(self._serve(), name="scheduler")
@@ -58,7 +67,9 @@ class Scheduler:
         self._expire_leases(current)
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
-            if task.status == "cancelled":
+            if task.status == "cancelled" or (task.parent_task_id and
+                    self.repo.get(Task, task.parent_task_id).status == "cancelled"):
+                self.repo.update_task(task.id, status="cancelled")
                 self.repo.finish_run(run.id, "cancelled")
                 continue
             self._spawn(run)
@@ -117,25 +128,30 @@ class Scheduler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
-        # Shutdown only cancels Runs. Tasks and their schedules stay as they are.
+        # Shutdown is resumable, unlike explicit user cancellation.
         for run in self.repo.list(Run):
             if run.status in {"pending", "running"}:
                 try:
                     self.repo.finish_run(run.id, "cancelled")
+                    task = self.repo.get(Task, run.task_id)
+                    if task.status not in {"cancelled", "completed"} and task.kind in {"multi_step", "single_step"}:
+                        self.repo.update_task(task.id, status="open")
+                        self.repo.add(Run(task_id=task.id, brief_id=run.brief_id, status="pending"))
                 except Exception:
                     pass
 
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
         task = self.repo.get(Task, task_id)
+        self.repo.update_task(task_id, status="cancelled")
+        running = self._running.pop(task_id, None)
+        if running is not None:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
         for child in self.repo.list(Task, parent_task_id=task_id):
             if child.status not in {"completed", "cancelled"}:
                 await self.cancel_task(child.id, trust=trust)
         for schedule in [item for item in self.repo.schedules() if item.task_id == task_id]:
             self._save(schedule, next_at=None)
-        running = self._running.pop(task_id, None)
-        if running is not None:
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
         for run in self.repo.list(Run, task_id=task_id):
             if run.status in {"pending", "running"}:
                 try:
@@ -176,6 +192,12 @@ class Scheduler:
     async def _execute(self, run: Run) -> None:
         task = self.repo.get(Task, run.task_id)
         try:
+            if task.status == "cancelled" or (task.parent_task_id and
+                    self.repo.get(Task, task.parent_task_id).status == "cancelled"):
+                if self.repo.get(Run, run.id).status in {"pending", "running"}:
+                    self.repo.finish_run(run.id, "cancelled")
+                self.repo.update_task(task.id, status="cancelled")
+                return
             if task.kind == "single_step":
                 await self.worker_runner.run(run)
             elif task.kind == "multi_step":
