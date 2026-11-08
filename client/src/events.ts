@@ -86,9 +86,21 @@ export class EventStream {
     for (;;) {
       const before = this.cursor;
       const page = await getEvents(before);
+      if (before > 0 && page.events.length === 0 && (await this.serverWasReset(before))) continue;
       for (const event of page.events) this.deliver(event);
       if (page.events.length === 0 || this.cursor <= before) return;
     }
+  }
+
+  // core.db was rebuilt: the server's newest id is below our cursor, so replay from 0.
+  private async serverWasReset(cursor: number): Promise<boolean> {
+    const probe = await getEvents(0);
+    const newest = probe.events.length > 0 ? probe.events[probe.events.length - 1].id : 0;
+    if (probe.events.length >= 1000 || newest >= cursor) return false;
+    this.cursor = 0;
+    this.seen.clear();
+    writeCursor(0);
+    return true;
   }
 
   private connect(): void {
@@ -129,7 +141,7 @@ export class EventStream {
     this.attempt += 1;
     this.timer = window.setTimeout(() => {
       this.timer = null;
-      if (!this.stopped) this.connect();
+      void this.start();
     }, delay);
   }
 

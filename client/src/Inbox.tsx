@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   Budget, InboxActionRequest, InboxDetail, InboxItem, LavenderEvent,
@@ -35,7 +35,12 @@ function TaskDetail({ detail, busy, act }: {
   act: ActionHandler;
 }) {
   const task = detail.task;
-  const brief = detail.briefs.length > 0 ? detail.briefs[detail.briefs.length - 1] : null;
+  const brief = detail.briefs.length > 0
+    ? detail.briefs.reduce((a, b) => (b.version > a.version ? b : a))
+    : null;
+  const lastRun = detail.runs.length > 0 ? detail.runs[detail.runs.length - 1] : null;
+  const canRetry = task.status === "waiting_user" && lastRun?.status === "failed";
+  const canAnswer = task.status === "waiting_user" && lastRun?.status === "stuck";
   const [answer, setAnswer] = useState("");
   const [feedback, setFeedback] = useState("");
   const [mode, setMode] = useState<"next_run" | "immediate">("next_run");
@@ -62,7 +67,7 @@ function TaskDetail({ detail, busy, act }: {
       <section className="section">
         <h3>Actions</h3>
         <div className="actions">
-          {task.status === "waiting_user" && (
+          {canRetry && (
             <button type="button" disabled={busy} onClick={() => void act({ action: "retry" })}>
               Retry
             </button>
@@ -74,7 +79,7 @@ function TaskDetail({ detail, busy, act }: {
             </button>
           )}
         </div>
-        {task.status === "waiting_user" && (
+        {canAnswer && (
           <div className="actions">
             <textarea
               value={answer}
@@ -247,11 +252,12 @@ export default function Inbox({ seq, activeTask, onSelect }: {
     };
   }, [showAll, seq]);
 
+  const activeRef = useRef(activeTask);
+  activeRef.current = activeTask;
+
   useEffect(() => {
-    if (activeTask === null) {
-      setDetail(null);
-      return;
-    }
+    setDetail((current) => (current !== null && current.task.id === activeTask ? current : null));
+    if (activeTask === null) return;
     let cancelled = false;
     getInboxDetail(activeTask).then(
       (response) => {
@@ -267,16 +273,17 @@ export default function Inbox({ seq, activeTask, onSelect }: {
   }, [activeTask, seq]);
 
   async function act(request: InboxActionRequest): Promise<boolean> {
-    if (activeTask === null) return false;
+    const taskId = activeTask;
+    if (taskId === null || detail === null || detail.task.id !== taskId) return false;
     setBusy(true);
     setError(null);
     try {
-      await postInboxAction(activeTask, request);
+      await postInboxAction(taskId, request);
       const [nextDetail, nextInbox] = await Promise.all([
-        getInboxDetail(activeTask),
+        getInboxDetail(taskId),
         getInbox(showAll),
       ]);
-      setDetail(nextDetail);
+      if (activeRef.current === taskId) setDetail(nextDetail);
       setItems(nextInbox.tasks);
       return true;
     } catch (exc) {

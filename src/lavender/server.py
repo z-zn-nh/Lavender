@@ -1,6 +1,7 @@
 """Single-process HTTP/WebSocket entry point. Run with one uvicorn worker."""
 
 import asyncio
+import sqlite3
 from contextlib import asynccontextmanager, suppress
 import os
 from pathlib import Path
@@ -67,7 +68,7 @@ def _belongs(event, task_id: str, run_ids: set[str]) -> bool:
     payload = event.payload
     if payload.get("task_id") == task_id:
         return True
-    if event.kind == "tasks.created" and payload.get("id") == task_id:
+    if event.kind in {"tasks.created", "task.updated"} and payload.get("id") == task_id:
         return True
     if payload.get("run_id") in run_ids:
         return True
@@ -92,7 +93,8 @@ def _needs_user(repo: Repository, task: Task) -> bool:
 
 def _unhandled_cards(repo: Repository, task: Task) -> list:
     events = _task_events(repo, task)
-    cards = [event for event in events if event.kind == "card.inserted"]
+    cards = [event for event in events if event.kind == "card.inserted"
+             and event.payload.get("kind") != "task_result"]
     return [card for card in cards
             if not any(event.id > card.id and event.kind in HANDLED_CARD_EVENTS
                        for event in events)]
@@ -243,10 +245,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             else:
                 approval_id = request.approval_id
                 if approval_id is None:
-                    pending = _pending_approvals(repo, task)
-                    if not pending:
-                        raise ValueError("Task has no pending approval")
-                    approval_id = pending[-1].id
+                    raise ValueError("approval_id is required")
                 approval = repo.get(Approval, approval_id)
                 if approval.conversation_id != task.conversation_id:
                     raise ValueError("Approval belongs to another conversation")
@@ -257,12 +256,17 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 result = approval.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task or approval not found") from exc
-        except ValueError as exc:
+        except (ValueError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return InboxActionResponse(task_id=task.id, action=request.action, result=result)
 
     @app.websocket("/ws")
     async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0) -> None:
+        # CORS does not cover WebSocket handshakes; browsers always send Origin, so check it here.
+        origin = websocket.headers.get("origin")
+        if origin is not None and origin not in _cors_origins():
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         repo = app.state.repo
         listener = repo.subscribe()
