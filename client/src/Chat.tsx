@@ -20,7 +20,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function toEntry(event: LavenderEvent): Entry | null {
   if (event.conversation_id !== CONVERSATION_ID) return null;
   const payload = event.payload;
-  if (event.kind === "approvals.created" && payload.task_id == null && typeof payload.id === "string") {
+  if ((event.kind === "approvals.created" || event.kind === "approval.reassigned")
+      && payload.task_id == null && typeof payload.id === "string") {
     return { kind: "approval", id: event.id, approvalId: payload.id,
       tool: String(payload.tool_name), body: JSON.stringify(payload.arguments ?? {}, null, 2),
       status: String(payload.status ?? "pending") };

@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sys
 import time
 
@@ -28,6 +29,7 @@ from lavender.models import (
 
 from .loop import emit_event
 from lavender.tasks.runner import ScriptRunner
+from lavender.tasks.processes import spawn_process
 
 REPORT_PREFIX = "LAVENDER_REPORT "
 # Defaults are guesses about each CLI's non-interactive mode (unverified); override with
@@ -112,9 +114,9 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
         # quoting rules. resolve() has rejected expansion and shell syntax.
         argv = resolve(argv)
         command = ' '.join('"' + arg + '"' for arg in argv)
-        process = await asyncio.create_subprocess_shell(command, **options)
+        process = await spawn_process(command, shell=True, **options)
     else:
-        process = await asyncio.create_subprocess_exec(
+        process = await spawn_process(
             *argv, **options, **({} if os.name == "nt" else {"start_new_session": True}))
     tail: list[str] = []
     report = None
@@ -152,8 +154,8 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
         code = await process.wait()
     except BaseException:
         # Reap the CLI tree before failure reaches the core and triggers rollback.
-        await ScriptRunner._kill_tree(None, process)
-        # If OS termination was denied, keep ownership until the CLI really exits.
+        await ScriptRunner._kill_tree(None, process, graceful=False)
+        # Drain inherited pipes after the entire CLI tree has stopped.
         await process.wait()
         if process.stdout is not None:
             await process.stdout.read()
@@ -161,6 +163,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
     finally:
         beater.cancel()
         await asyncio.gather(beater, return_exceptions=True)
+    await ScriptRunner._kill_tree(None, process, graceful=False)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
     if report is not None:
         return report
@@ -186,10 +189,18 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         write(report)
         return report
     write(ProgressEvent(message=f"starting {name}"))
+    loop = asyncio.get_running_loop()
+    if os.name != "nt":
+        # Core termination cancels run_cli, which hard-kills its separate session
+        # before the adapter exits and the core rolls back the working directory.
+        loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         report = await run_cli(argv, build_prompt(ticket), write, progress_s=max(1.0, HEARTBEAT_S / 3))
     except Exception as exc:
         report = FailedReport(reason=f"CLI could not run: {exc}")
+    finally:
+        if os.name != "nt":
+            loop.remove_signal_handler(signal.SIGTERM)
     write(report)
     return report
 

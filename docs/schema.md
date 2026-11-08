@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 7.
+then regenerate this document. Schema version: 8.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -42,6 +42,11 @@ Migration 5 links multi-step child Tasks to their parent: one child Task per
 Migration 6 gives approvals an owner Task (`task_id`, null for conversation-level
 approvals), backfilled from `arguments.task_id` when that Task exists. The Inbox
 shows and decides only the approvals a Task owns.
+
+Migration 7 clears approval owners from other conversations. Migration 8 appends
+`approval.reassigned` snapshots for affected creation events, so Chat can show
+conversation-level approval cards to both fresh and reconnecting clients without
+rewriting event history. Decisions use the conversation approval endpoint.
 
 ## Migration 1
 
@@ -285,4 +290,19 @@ WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM tasks WHERE id = NEW.task_id AND conversation_id = NEW.conversation_id
 )
 BEGIN SELECT RAISE(ABORT, 'approval conversation mismatch'); END;
+```
+
+## Migration 8
+
+```sql
+INSERT INTO events(conversation_id, kind, trust, payload, created_at)
+SELECT a.conversation_id, 'approval.reassigned', e.trust,
+       json_set(e.payload, '$.task_id', NULL, '$.status', a.status),
+       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM approvals AS a JOIN events AS e ON e.id = (
+    SELECT MAX(id) FROM events
+    WHERE kind = 'approvals.created' AND conversation_id = a.conversation_id
+          AND json_extract(payload, '$.id') = a.id
+)
+WHERE a.task_id IS NULL AND json_extract(e.payload, '$.task_id') IS NOT NULL;
 ```

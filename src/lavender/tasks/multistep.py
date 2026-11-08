@@ -59,6 +59,7 @@ def _safe_path(root: Path, path: Path) -> Path:
 
 def _files(root: Path) -> dict[str, Path]:
     _safe_path(root, root)
+    root = root.resolve()
     files = {}
     for directory, dirs, names in os.walk(root, followlinks=False):
         dirs[:] = [name for name in dirs if name != ".failed_runs"]
@@ -73,7 +74,7 @@ class MultiStepRunner:
     def __init__(self, repo: Repository, workspace: str | Path, worker_runner, *, poll_s: float = POLL_S,
                  now=utcnow) -> None:
         self.repo = repo
-        self.workspace = Path(workspace)
+        self.workspace = Path(workspace).resolve()
         self.worker_runner = worker_runner
         self.poll_s = poll_s
         self._now = now
@@ -132,7 +133,9 @@ class MultiStepRunner:
         """On a new parent Run, give paused children (failed after retries) a fresh Run."""
         for child in self.repo.list(Task, parent_task_id=parent.id):
             runs = self.repo.list(Run, task_id=child.id)
-            if child.status in {"waiting_user", "cancelled"} and runs and runs[-1].status in {"failed", "cancelled"}:
+            if (child.status in {"waiting_user", "cancelled"} and runs
+                    and (runs[-1].status in {"failed", "cancelled"}
+                         or (child.status == "cancelled" and runs[-1].status == "stuck"))):
                 brief = self.repo.current_brief(child.id)
                 if brief is None:
                     continue

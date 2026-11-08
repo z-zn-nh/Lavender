@@ -26,6 +26,7 @@ from lavender.models import (
 from lavender.models.common import utcnow
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
+from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
 
 # How long a Worker may keep running after it closed stdout before we kill it.
@@ -119,7 +120,7 @@ class WorkerRunner(ScriptRunner):
             (run_dir / "ticket.json").write_text(
                 ticket.model_dump_json(indent=2), encoding="utf-8")
             options = {} if os.name == "nt" else {"start_new_session": True}
-            process = await asyncio.create_subprocess_exec(
+            process = await spawn_process(
                 *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
             )
@@ -137,6 +138,8 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
+            if process is not None:
+                await self._kill_tree(process)
 
         self._write_outputs(run_dir, outcome)
         if outcome.error is None:
@@ -302,7 +305,7 @@ class WorkerRunner(ScriptRunner):
             except ValueError as exc:
                 return False, str(exc)
             try:
-                process = await asyncio.create_subprocess_exec(
+                process = await spawn_process(
                     *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, **options,
                 )
@@ -322,6 +325,8 @@ class WorkerRunner(ScriptRunner):
                 with suppress(Exception):
                     await communicate
                 raise
+            finally:
+                await self._kill_tree(process)
             if process.returncode != 0:
                 tail = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")[-1000:]
                 return False, f"verify failed ({process.returncode}): {argv[0]}\n{tail}".strip()

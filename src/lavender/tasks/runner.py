@@ -18,6 +18,8 @@ from lavender.models import Brief, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.models.script import ScriptBrief
 
+from .processes import spawn_process
+
 SUMMARY_LIMIT = 3000
 TAIL_LIMIT = 3000
 LEASE_GRACE_S = 60
@@ -66,7 +68,7 @@ class ScriptRunner:
         communicate = None
         timed_out = False
         try:
-            process = await asyncio.create_subprocess_exec(
+            process = await spawn_process(
                 sys.executable, str(script), *config.script.argv[1:],
                 cwd=self.workspace, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
@@ -100,6 +102,8 @@ class ScriptRunner:
             renewal.cancel()
             await asyncio.gather(renewal, return_exceptions=True)
             self._processes.pop(run.id, None)
+            if process is not None:
+                await self._kill_tree(process)
 
         out = (stdout or b"").decode("utf-8", "replace").replace("\r\n", "\n")
         err = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")
@@ -170,17 +174,29 @@ class ScriptRunner:
         self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
         return failed
 
-    async def _kill_tree(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is None:
-            if os.name == "nt":
+    async def _kill_tree(self, process: asyncio.subprocess.Process, *, graceful: bool = True) -> None:
+        if getattr(process, "_lavender_reaped", False) is True:
+            return
+        if os.name == "nt":
+            job = getattr(process, "_lavender_job", None)
+            if job is not None:
+                await job.kill(KILL_TIMEOUT_S)
+            else:
                 killer = await asyncio.create_subprocess_exec(
                     "taskkill", "/T", "/F", "/PID", str(process.pid),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 await killer.wait()
-            else:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+        else:
+            # Every owned POSIX process starts a session: pid is the recorded pgid,
+            # still usable after the group leader exits (getpgid(pid) is not).
+            if graceful and process.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                # Let adapters reap their separate CLI groups before killing them.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
         with suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
+        process._lavender_reaped = True
