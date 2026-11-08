@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 1.
+then regenerate this document. Schema version: 2.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -10,8 +10,9 @@ IDs. Datetimes are UTC ISO 8601 strings; structured columns contain JSON. The
 records each migration. Applied migrations are immutable.
 
 `events` is append-only, enforced by triggers. `briefs` retains immutable versions
-unique per task. Runs retain their lease, usage, snapshot, and retry count; this
-step does not execute Tasks or implement lease recovery.
+unique per task. Runs retain their lease, usage, snapshot, and retry count. A
+schedule rule lives in the latest Brief's `context`; `schedules` keeps only the
+mutable firing state (`next_fire_at`, `last_fire_at`, `enabled`) per task.
 
 Each user message has one `messages` row. `covered_by` references a `reply.created`
 event, including acknowledgments/questions while waiting. `waiting_handle_id` is
@@ -145,4 +146,15 @@ CREATE TABLE messages (
     CHECK (state NOT IN ('answered', 'waiting_user') OR covered_by IS NOT NULL)
 );
 CREATE INDEX messages_pending ON messages(conversation_id, state, created_at);
+```
+
+## Migration 2
+
+```sql
+CREATE TABLE schedules (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    next_fire_at TEXT,
+    last_fire_at TEXT,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+);
 ```

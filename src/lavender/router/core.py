@@ -4,6 +4,7 @@ from pathlib import Path
 from lavender.db import Repository
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
 from lavender.models import Approval, Handle, Message
+from lavender.tasks import Scheduler
 
 from .handles import HandleManager
 from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
@@ -11,13 +12,14 @@ from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnS
 
 class Router:
     def __init__(self, repo: Repository, model: ModelClient, tools: list[Tool] = (),
-                 workspace: str | Path = ".") -> None:
+                 workspace: str | Path = ".", scheduler: Scheduler | None = None) -> None:
         self.repo = repo
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
         if len(self.tools) != len(tools):
             raise ValueError("Duplicate tool name")
         self.workspace = Path(workspace).resolve()
+        self.scheduler = scheduler or Scheduler(repo, self.workspace)
         self.handles = HandleManager(self)
         self._classification_lock = asyncio.Lock()
         self._model_lock = asyncio.Lock()

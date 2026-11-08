@@ -1,0 +1,197 @@
+"""Background scheduler: fire due script Tasks and execute queued runs."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from lavender.db import Repository
+from lavender.models import Brief, Run, Schedule, Task
+from lavender.models.common import utcnow
+from lavender.models.script import ScriptBrief
+
+from .runner import ScriptRunner
+from .schedule import next_fire
+
+
+class Scheduler:
+    def __init__(self, repo: Repository, workspace: str | Path = ".",
+                 *, runner: ScriptRunner | None = None, now=utcnow,
+                 sleep=asyncio.sleep, interval: float = 1.0) -> None:
+        self.repo = repo
+        self.workspace = Path(workspace)
+        self.runner = runner or ScriptRunner(repo, workspace)
+        self._now = now
+        self._sleep = sleep
+        self.interval = interval
+        self._running: dict[str, asyncio.Task] = {}
+        self._loop: asyncio.Task | None = None
+        self.last_error: Exception | None = None
+
+    def start(self) -> None:
+        if self._loop is not None:
+            raise RuntimeError("Scheduler already started")
+        self._recover()
+        self._catch_up()
+        self._loop = asyncio.create_task(self._serve(), name="scheduler")
+
+    async def _serve(self) -> None:
+        while True:
+            try:
+                self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = exc
+            await self._sleep(self.interval)
+
+    def tick(self, now: datetime | None = None) -> None:
+        current = now or self._now()
+        for run in self.repo.list(Run, status="pending"):
+            task = self.repo.get(Task, run.task_id)
+            if task.status == "cancelled":
+                self.repo.finish_run(run.id, "cancelled")
+                continue
+            self._spawn(run)
+        for schedule in self.repo.schedules():
+            if not schedule.enabled or schedule.next_fire_at is None:
+                continue
+            if schedule.next_fire_at > current:
+                continue
+            task = self.repo.get(Task, schedule.task_id)
+            config = self._config(task.id)
+            if task.status in {"cancelled", "completed", "failed"} or config is None or config.schedule is None:
+                self._save(schedule, next_at=None)
+                continue
+            if self._busy(task.id):
+                self.repo.append_event(task.conversation_id, "schedule.skipped",
+                                       {"task_id": task.id, "reason": "still_running"})
+            else:
+                self._spawn(self._queue(task))
+            self._advance(schedule, config, current)
+
+    async def drain(self) -> None:
+        while self._running:
+            await asyncio.gather(*list(self._running.values()), return_exceptions=True)
+
+    async def close(self) -> None:
+        if self._loop is not None:
+            self._loop.cancel()
+            await asyncio.gather(self._loop, return_exceptions=True)
+            self._loop = None
+        tasks = list(self._running.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._running.clear()
+        for run in self.repo.list(Run):
+            if run.status in {"pending", "running"}:
+                try:
+                    self.repo.finish_run(run.id, "cancelled")
+                except Exception:
+                    pass
+
+    async def cancel_task(self, task_id: str) -> Task:
+        task = self.repo.get(Task, task_id)
+        for schedule in [item for item in self.repo.schedules() if item.task_id == task_id]:
+            self._save(schedule, next_at=None)
+        running = self._running.pop(task_id, None)
+        if running is not None:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        for run in self.repo.list(Run, task_id=task_id):
+            if run.status in {"pending", "running"}:
+                self.repo.finish_run(run.id, "cancelled")
+        task = self.repo.update_task(task_id, status="cancelled")
+        self.repo.append_event(task.conversation_id, "task.cancelled", {"task_id": task.id})
+        return task
+
+    def _spawn(self, run: Run) -> None:
+        if run.task_id in self._running:
+            return
+        self._running[run.task_id] = asyncio.create_task(
+            self._execute(run), name=f"run:{run.id}")
+
+    async def _execute(self, run: Run) -> None:
+        try:
+            await self.runner.run(run)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.last_error = exc
+            try:
+                task = self.repo.get(Task, run.task_id)
+                if self.repo.get(Run, run.id).status in {"pending", "running"}:
+                    self.repo.finish_run(run.id, "failed")
+                    self.repo.append_event(task.conversation_id, "run.failed",
+                                           {"task_id": task.id, "run_id": run.id, "reason": str(exc)})
+                    self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+            except Exception:
+                pass
+        finally:
+            self._running.pop(run.task_id, None)
+
+    def _recover(self) -> None:
+        now = self._now()
+        for run in self.repo.list(Run, status="running"):
+            if run.lease_until is not None and run.lease_until > now:
+                continue
+            task = self.repo.get(Task, run.task_id)
+            self.repo.finish_run(run.id, "failed")
+            self.repo.append_event(task.conversation_id, "run.failed", {
+                "task_id": task.id, "run_id": run.id, "reason": "lease expired"})
+            if task.status not in {"cancelled", "completed"}:
+                self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+
+    def _catch_up(self) -> None:
+        now = self._now()
+        for schedule in self.repo.schedules():
+            task = self.repo.get(Task, schedule.task_id)
+            config = self._config(task.id)
+            if (config is None or config.schedule is None
+                    or task.status in {"cancelled", "completed", "failed"}):
+                self._save(schedule, next_at=None)
+                continue
+            if not schedule.enabled:
+                continue
+            if schedule.next_fire_at is not None and schedule.next_fire_at <= now:
+                if config.misfire_policy == "run_once":
+                    self._queue(task)
+                else:
+                    self.repo.append_event(task.conversation_id, "schedule.skipped",
+                                           {"task_id": task.id, "reason": "misfire"})
+                self._advance(schedule, config, now)
+            else:
+                self._save(schedule, next_at=next_fire(config.schedule, now))
+
+    def _queue(self, task: Task) -> Run:
+        briefs = self.repo.list(Brief, task_id=task.id)
+        return self.repo.add(Run(task_id=task.id, brief_id=briefs[-1].id, status="pending"))
+
+    def _config(self, task_id: str) -> ScriptBrief | None:
+        briefs = self.repo.list(Brief, task_id=task_id)
+        if not briefs:
+            return None
+        try:
+            return ScriptBrief.model_validate(briefs[-1].context)
+        except ValidationError:
+            return None
+
+    def _busy(self, task_id: str) -> bool:
+        if task_id in self._running:
+            return True
+        return any(run.status in {"pending", "running"} for run in self.repo.list(Run, task_id=task_id))
+
+    def _save(self, schedule: Schedule, *, next_at, last_fire_at=None) -> None:
+        self.repo.save_schedule(Schedule(
+            task_id=schedule.task_id, next_fire_at=next_at,
+            last_fire_at=last_fire_at if last_fire_at is not None else schedule.last_fire_at,
+            enabled=next_at is not None,
+        ))
+
+    def _advance(self, schedule: Schedule, config: ScriptBrief, now: datetime) -> None:
+        next_at = next_fire(config.schedule, now) if config.schedule is not None else None
+        self._save(schedule, next_at=next_at, last_fire_at=now)

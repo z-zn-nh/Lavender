@@ -8,7 +8,9 @@ import sqlite3
 from pathlib import Path
 from typing import TypeVar
 
-from lavender.models import Approval, Brief, Event, Handle, Message, Result, Run, SideEffect, Task
+from lavender.models import (
+    Approval, Brief, Event, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+)
 from lavender.models.common import Trust, lowest_trust, utcnow
 from lavender.models.rows import Row
 
@@ -137,6 +139,81 @@ class Repository:
                         "untrusted" if isinstance(row, Approval) else "core")
         self._notify()
         return row
+
+    def update_task(self, task_id: str, **changes) -> Task:
+        task = self.get(Task, task_id)
+        updated = Task.model_validate({**task.model_dump(), **changes})
+        with self.connection:
+            self._update(updated)
+            self._event(updated.conversation_id, "task.updated", updated.model_dump(mode="json"))
+        self._notify()
+        return updated
+
+    def add_schedule(self, schedule: Schedule) -> Schedule:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO schedules(task_id, next_fire_at, last_fire_at, enabled) VALUES (?, ?, ?, ?)",
+                (schedule.task_id,
+                 schedule.next_fire_at.isoformat() if schedule.next_fire_at else None,
+                 schedule.last_fire_at.isoformat() if schedule.last_fire_at else None,
+                 int(schedule.enabled)),
+            )
+        self._notify()
+        return schedule
+
+    def save_schedule(self, schedule: Schedule) -> Schedule:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE schedules SET next_fire_at = ?, last_fire_at = ?, enabled = ? WHERE task_id = ?",
+                (schedule.next_fire_at.isoformat() if schedule.next_fire_at else None,
+                 schedule.last_fire_at.isoformat() if schedule.last_fire_at else None,
+                 int(schedule.enabled), schedule.task_id),
+            )
+        self._notify()
+        return schedule
+
+    def get_schedule(self, task_id: str) -> Schedule:
+        row = self.connection.execute("SELECT * FROM schedules WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise KeyError(task_id)
+        return Schedule.model_validate(dict(row))
+
+    def schedules(self) -> list[Schedule]:
+        return [Schedule.model_validate(dict(row)) for row in self.connection.execute(
+            "SELECT * FROM schedules ORDER BY rowid")]
+
+    def start_run(self, run_id: str, lease_until) -> Run:
+        run = self.get(Run, run_id)
+        if run.status != "pending":
+            raise ValueError(f"Run {run.id} is not pending")
+        started = Run.model_validate({**run.model_dump(), "status": "running", "lease_until": lease_until})
+        with self.connection:
+            self._update(started)
+            self._event(self.get(Task, run.task_id).conversation_id, "run.started",
+                        {"task_id": run.task_id, "run_id": run.id})
+        self._notify()
+        return started
+
+    def finish_run(self, run_id: str, status: str) -> Run:
+        if status not in {"delivered", "failed", "cancelled"}:
+            raise ValueError(f"Invalid terminal run status {status}")
+        run = self.get(Run, run_id)
+        if run.status not in {"pending", "running"}:
+            raise ValueError(f"Invalid run transition {run.status} -> {status}")
+        finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
+        with self.connection:
+            self._update(finished)
+        self._notify()
+        return finished
+
+    def record_result(self, result: Result, kind: str, payload: dict,
+                      trust: Trust = "core") -> Event:
+        conversation_id = self.get(Task, result.task_id).conversation_id
+        with self.connection:
+            self._insert(result)
+            event = self._event(conversation_id, kind, payload, trust)
+        self._notify()
+        return event
 
     def receive_message(self, conversation_id: str, content: str) -> tuple[Message, Event]:
         message = Message(conversation_id=conversation_id, content=content)

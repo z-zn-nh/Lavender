@@ -1,0 +1,149 @@
+"""Run one script Brief in a subprocess and persist runs, results, and notifications."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from datetime import timedelta
+import hashlib
+import os
+from pathlib import Path
+import signal
+import sys
+
+from pydantic import ValidationError
+
+from lavender.db import Repository
+from lavender.models import Brief, Result, Run, Task
+from lavender.models.common import utcnow
+from lavender.models.script import ScriptBrief
+
+SUMMARY_LIMIT = 3000
+TAIL_LIMIT = 3000
+LEASE_GRACE_S = 60
+KILL_TIMEOUT_S = 5
+
+
+class ScriptRunner:
+    def __init__(self, repo: Repository, workspace: str | Path) -> None:
+        self.repo = repo
+        self.workspace = Path(workspace).resolve()
+        self._processes: dict[str, asyncio.subprocess.Process] = {}
+
+    def _path(self, value: str) -> Path:
+        path = Path(value)
+        return (path if path.is_absolute() else self.workspace / path).resolve()
+
+    async def run(self, run: Run) -> Run:
+        task = self.repo.get(Task, run.task_id)
+        brief = self.repo.get(Brief, run.brief_id)
+        try:
+            config = ScriptBrief.model_validate(brief.context)
+        except ValidationError:
+            return self._reject(task, run, "invalid script brief")
+        script = self._path(config.script.argv[0])
+        if (not script.is_relative_to(self.workspace) or script.suffix.lower() != ".py"
+                or not script.is_file()):
+            return self._reject(task, run, "script must be an existing .py file inside the workspace")
+
+        lease_until = utcnow() + timedelta(seconds=config.script.timeout_s + LEASE_GRACE_S)
+        run = self.repo.start_run(run.id, lease_until)
+        self.repo.update_task(task.id, status="running")
+
+        run_dir = self.workspace / ".lavender" / "runs" / run.id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stdout_path = run_dir / "stdout.txt"
+        stderr_path = run_dir / "stderr.txt"
+
+        options = {}
+        if os.name != "nt":
+            options["start_new_session"] = True
+        process = None
+        communicate = None
+        timed_out = False
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, str(script), *config.script.argv[1:],
+                cwd=self.workspace, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, **options,
+            )
+            self._processes[run.id] = process
+            communicate = asyncio.ensure_future(process.communicate())
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    asyncio.shield(communicate), config.script.timeout_s)
+            except TimeoutError:
+                timed_out = True
+                await self._kill_tree(process)
+                stdout, stderr = await communicate
+        except asyncio.CancelledError:
+            if process is not None:
+                await self._kill_tree(process)
+            if communicate is not None:
+                with suppress(Exception):
+                    await communicate
+            self._processes.pop(run.id, None)
+            self.repo.finish_run(run.id, "cancelled")
+            self.repo.update_task(task.id, status="cancelled")
+            self.repo.append_event(task.conversation_id, "run.cancelled",
+                                   {"task_id": task.id, "run_id": run.id})
+            raise
+        finally:
+            self._processes.pop(run.id, None)
+
+        out = (stdout or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+        err = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+        stdout_path.write_bytes(stdout or b"")
+        stderr_path.write_bytes(stderr or b"")
+        output_digest = "sha256:" + hashlib.sha256(stdout or b"").hexdigest()
+        exit_code = process.returncode if process is not None else None
+        summary = out[-SUMMARY_LIMIT:]
+        artifacts = [stdout_path.relative_to(self.workspace).as_posix(),
+                     stderr_path.relative_to(self.workspace).as_posix(), str(exit_code), output_digest]
+
+        if timed_out or exit_code != 0:
+            failed = self.repo.finish_run(run.id, "failed")
+            self.repo.append_event(task.conversation_id, "run.failed", {
+                "task_id": task.id, "run_id": run.id, "exit_code": exit_code,
+                "timeout": timed_out, "stderr": err[-TAIL_LIMIT:],
+            }, "untrusted")
+            self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+            return failed
+
+        previous = self.repo.list(Result, task_id=task.id)
+        same = bool(previous) and previous[-1].artifacts[-1:] == [output_digest]
+        result = Result(task_id=task.id, run_id=run.id, summary=summary, artifacts=artifacts)
+        silent = config.notify == "never" or (config.notify == "on_change" and same)
+        kind = "result.silent" if silent else "result.created"
+        folded = config.notify == "on_change"
+        self.repo.record_result(result, kind, {
+            "result": result.model_dump(mode="json"), "task_id": task.id,
+            "run_id": run.id, "folded": folded,
+        }, "untrusted")
+        delivered = self.repo.finish_run(run.id, "delivered")
+        self.repo.update_task(task.id, status="completed" if task.one_shot else "open")
+        return delivered
+
+    def _reject(self, task: Task, run: Run, reason: str) -> Run:
+        failed = self.repo.finish_run(run.id, "failed")
+        self.repo.append_event(task.conversation_id, "run.failed", {
+            "task_id": task.id, "run_id": run.id, "reason": reason,
+        })
+        self.repo.update_task(task.id, status="failed" if task.one_shot else "open")
+        return failed
+
+    async def _kill_tree(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is None:
+            if os.name == "nt":
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/T", "/F", "/PID", str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await killer.wait()
+            else:
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        with suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), KILL_TIMEOUT_S)
+

@@ -2,7 +2,9 @@
 
 TASK-01 implements the first prototype step in [design-v3](docs/design-v3.md):
 SQLite state and events, typed interfaces, an asyncio Router with background tool
-handles, and a FastAPI client API. Python 3.12 and uv are required.
+handles, and a FastAPI client API. TASK-02 adds script Tasks with schedules, a
+script runner, notifications, and read-only task endpoints. Python 3.12 and uv are
+required.
 
 ## Run tests and the server
 
@@ -18,7 +20,8 @@ uv run lavender
 The server listens at `http://127.0.0.1:8000`; interactive HTTP documentation is at
 `/docs`. Alternatively run `uv run uvicorn lavender.server:app --host 127.0.0.1
 --port 8000 --workers 1` on one line. Use one process: the core owns the SQLite
-writer and tool resource locks. The database is `core.db` in the current directory.
+writer, tool resource locks, and the scheduler. The database is `core.db` in the
+current directory.
 
 The default server acknowledges messages in offline mode. It makes no LLM or
 external tool calls. Tests inject `FakeModelClient` scripts and registered tools
@@ -45,6 +48,39 @@ Invoke-RestMethod 'http://127.0.0.1:8000/events?after=0'
 
 The database schema and event projection contract are in [docs/schema.md](docs/schema.md).
 Regenerate it after changing migrations with `uv run python -m lavender.db.schema`.
+
+## Script Tasks
+
+The server registers two trusted, fast Router tools with no approval gate:
+`create_script_task` and `cancel_task`. A Script Brief lives in the latest
+`briefs.context` and contains:
+
+- `script.argv`: argv[0] must be an existing `.py` file inside the workspace; it is
+  run with `sys.executable` and the remaining entries as arguments. No shell.
+  `timeout_s` defaults to 60.
+- `schedule`: omitted for a one-off, or one of `{kind: "once", at}`,
+  `{kind: "interval", seconds}`, `{kind: "daily", time, timezone}`,
+  `{kind: "weekly", days, time, timezone}`. Weekdays are 0 (Monday) to 6 (Sunday);
+  times are `HH:MM`; time zones use `zoneinfo`.
+- `misfire_policy`: `run_once` (default, one make-up run at startup) or `skip`.
+- `notify`: `on_change` (default), `always`, or `never`.
+
+Scripts run with cwd = the workspace. Full stdout and stderr are written to
+`workspace/.lavender/runs/<run_id>/stdout.txt` and `stderr.txt`; the result's
+artifacts are those workspace-relative paths plus the exit code. The scheduler
+runs queued one-off runs and due schedules, one run per Task at a time. It skips a
+fire while the previous run is still going and records `schedule.skipped`.
+`on_change` compares the new 3000-character stdout summary with the last result:
+equal writes `result.silent`, changed writes `result.created`. Failures write
+`run.failed` with the exit code or timeout and the stderr tail. Events carrying
+script output are `untrusted`.
+
+Read-only `GET /tasks` and `GET /tasks/{id}` return `{task, brief, schedule,
+runs, results}`; only the 10 most recent runs are included. There are no write
+endpoints: only the Router creates or changes Tasks.
+
+**Scripts currently run with full user permissions.** There is no sandbox and no
+network restriction in this step.
 
 ## Implementation decisions
 
@@ -81,7 +117,14 @@ Regenerate it after changing migrations with `uv run python -m lavender.db.schem
 - Result cards are capped at 4,000 characters. UUID hex strings identify rows;
   events use monotonic integer IDs. All timestamps are UTC. Migrations and ledger
   mutations are transactional; events and Brief versions are immutable.
+- The schedule rule is part of the immutable Brief; `schedules` holds only mutable
+  firing state. A `once` schedule already in the past at creation runs immediately,
+  like a one-off without a schedule.
+- `on_change` compares the stored 3000-character summary rather than the full
+  stdout (there is no separate hash column). The scheduler's per-Task run slot
+  enforces `task:<id>` concurrency; `cancel_task` registers `task:<id>` as its
+  resource key.
 
 Task rows, Briefs, Runs, approvals, side effects, and results are storage contracts
-only. Worker execution, Watchdog, scheduling, UI, memory, compression, and real
-model integration belong to later steps.
+for later steps. Worker execution, Watchdog, real model integration, Brief editing,
+the Inbox UI, and sandboxing belong to later steps.

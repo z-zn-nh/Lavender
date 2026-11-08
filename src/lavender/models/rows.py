@@ -51,6 +51,13 @@ class Run(Row):
     retry_count: int = Field(default=0, ge=0)
 
 
+class Schedule(Model):
+    task_id: str
+    next_fire_at: AwareDatetime | None = None
+    last_fire_at: AwareDatetime | None = None
+    enabled: bool = True
+
+
 class Approval(Row):
     conversation_id: str
     tool_name: str

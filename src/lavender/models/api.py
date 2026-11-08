@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import Field
 
 from .common import Model
-from .rows import Event, Message
+from .rows import Brief, Event, Message, Result, Run, Schedule, Task
 
 
 class PostMessageRequest(Model):
@@ -24,3 +24,15 @@ class EventsResponse(Model):
 class WebSocketEvent(Model):
     type: Literal["event"] = "event"
     event: Event
+
+
+class TaskView(Model):
+    task: Task
+    brief: Brief | None = None
+    schedule: Schedule | None = None
+    runs: list[Run] = Field(default_factory=list)
+    results: list[Result] = Field(default_factory=list)
+
+
+class TasksResponse(Model):
+    tasks: list[TaskView] = Field(default_factory=list)

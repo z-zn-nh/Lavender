@@ -5,12 +5,17 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 
 from lavender.db import Repository
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
-from lavender.models import EventsResponse, PostMessageRequest, PostMessageResponse, WebSocketEvent
+from lavender.models import (
+    Brief, EventsResponse, PostMessageRequest, PostMessageResponse, Result, Run, Task,
+    TasksResponse, TaskView, WebSocketEvent,
+)
 from lavender.router import Router, Tool
+from lavender.tasks import Scheduler
+from lavender.tasks.tools import script_task_tools
 
 
 class _OfflineModel:
@@ -23,18 +28,37 @@ class _OfflineModel:
         return ChatResponse(text="Message received. This prototype is offline; no model or external tools are connected.")
 
 
+def _task_view(repo: Repository, task: Task) -> TaskView:
+    briefs = repo.list(Brief, task_id=task.id)
+    runs = repo.list(Run, task_id=task.id)[-10:]
+    run_ids = {run.id for run in runs}
+    results = [result for result in repo.list(Result, task_id=task.id) if result.run_id in run_ids]
+    try:
+        schedule = repo.get_schedule(task.id)
+    except KeyError:
+        schedule = None
+    return TaskView(task=task, brief=briefs[-1] if briefs else None,
+                    schedule=schedule, runs=runs, results=results)
+
+
 def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None,
-               tools: list[Tool] = (), workspace: str | Path = ".") -> FastAPI:
+               tools: list[Tool] = (), workspace: str | Path = ".",
+               scheduler: Scheduler | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         repo = Repository(db_path)
-        router = Router(repo, model if model is not None else _OfflineModel(), tools, workspace)
+        task_scheduler = scheduler or Scheduler(repo, workspace)
+        router = Router(repo, model if model is not None else _OfflineModel(),
+                        [*tools, *script_task_tools()], workspace, scheduler=task_scheduler)
         app.state.repo = repo
         app.state.router = router
+        app.state.scheduler = task_scheduler
+        task_scheduler.start()
         router.start()
         try:
             yield
         finally:
+            await task_scheduler.close()
             await router.close()
             repo.close()
 
@@ -50,6 +74,19 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                          limit: Annotated[int, Query(ge=1, le=1000)] = 1000) -> EventsResponse:
         events = app.state.repo.events(after, limit=limit)
         return EventsResponse(events=events, last_event_id=events[-1].id if events else after)
+
+    @app.get("/tasks", response_model=TasksResponse)
+    async def get_tasks() -> TasksResponse:
+        repo = app.state.repo
+        return TasksResponse(tasks=[_task_view(repo, task) for task in repo.list(Task)])
+
+    @app.get("/tasks/{task_id}", response_model=TaskView)
+    async def get_task(task_id: str) -> TaskView:
+        try:
+            task = app.state.repo.get(Task, task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Task not found") from exc
+        return _task_view(app.state.repo, task)
 
     @app.websocket("/ws")
     async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0) -> None:
