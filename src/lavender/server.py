@@ -2,10 +2,12 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import os
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 
 from lavender.db import Repository
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
@@ -23,6 +25,20 @@ from lavender.tasks.tools import (
 )
 
 HANDLED_CARD_EVENTS = {"task.retried", "task.answer", "task.cancelled", "runs.created"}
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:1420",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+)
+
+
+def _cors_origins() -> list[str]:
+    value = os.environ.get("LAVENDER_CORS_ORIGINS")
+    if value is None:
+        return list(DEFAULT_CORS_ORIGINS)
+    origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+    return origins or list(DEFAULT_CORS_ORIGINS)
 
 
 class _OfflineModel:
@@ -105,6 +121,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             repo.close()
 
     app = FastAPI(title="Lavender core", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins(),
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
@@ -290,4 +312,13 @@ app = create_app()
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("lavender.server:app", host="127.0.0.1", port=8000, workers=1)
+    uvicorn.run(
+        "lavender.server:app",
+        host=os.environ.get("LAVENDER_HOST", "127.0.0.1"),
+        port=int(os.environ.get("LAVENDER_PORT", "8000")),
+        workers=1,
+    )
+
+
+if __name__ == "__main__":
+    main()

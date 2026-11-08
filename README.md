@@ -5,8 +5,8 @@ SQLite state and events, typed interfaces, an asyncio Router with background too
 handles, and a FastAPI client API. TASK-02 adds script Tasks with schedules, a
 script runner, notifications, and read-only task endpoints. TASK-03 adds
 single-step Worker Runs with an external or built-in Worker command, acceptance,
-snapshots, retries, and result/stuck/paused/failed cards. Python 3.12 and uv are
-required.
+snapshots, retries, and result/stuck/paused/failed cards. TASK-05 adds the Tauri
+desktop client in `client/`. Python 3.12 and uv are required.
 
 ## Run tests and the server
 
@@ -221,3 +221,31 @@ overreach, or `max_seconds`. The Runner still enforces heartbeat, wall-clock, an
 `LAVENDER_WORKER_MODEL=fake:<path.json>` loads a scripted `FakeModelClient` for tests. No real
 model client is connected yet; any other value makes the Worker report failed. `Budget` has no
 turn limit field yet. All thresholds are pending experiment.
+
+## Desktop client (TASK-05)
+
+The core serves the Tauri client over HTTP/WebSocket. It still listens on
+`127.0.0.1` only and has no authentication; `LAVENDER_HOST` and `LAVENDER_PORT`
+override the address. `LAVENDER_CORS_ORIGINS` (comma-separated) overrides the
+allowed browser origins (`http://localhost:1420`, `http://tauri.localhost`,
+`https://tauri.localhost`, `tauri://localhost`).
+
+```powershell
+uv run lavender
+# or: uv run python -m lavender.server
+```
+
+In `client/`:
+
+```powershell
+pnpm install
+pnpm tauri dev
+```
+
+`pnpm build` runs `tsc` and Vite. The client reads the core address from
+`VITE_LAVENDER_URL` (default `http://127.0.0.1:8000`); the packaged CSP allows
+`connect-src` to `http://127.0.0.1:*` and `ws://127.0.0.1:*`. The window has a
+Chat pane for the `default` conversation and an Inbox backed by `GET /inbox`,
+`GET /inbox/{id}`, and `POST /inbox/{id}/actions`. Events stream over
+`WS /ws?after=<last_event_id>` after a `GET /events` catch-up; the cursor is kept
+in `localStorage`.

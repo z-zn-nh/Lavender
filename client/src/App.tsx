@@ -1,50 +1,62 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useState } from "react";
+
+import Chat from "./Chat";
+import Inbox from "./Inbox";
+import type { LavenderEvent } from "./api";
+import { EventStream } from "./events";
 import "./App.css";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+type View = "chat" | "inbox";
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+function App() {
+  const [view, setView] = useState<View>("chat");
+  const [events, setEvents] = useState<LavenderEvent[]>([]);
+  const [seq, setSeq] = useState(0);
+  const [activeTask, setActiveTask] = useState<string | null>(null);
+
+  useEffect(() => {
+    const stream = new EventStream();
+    const dispose = stream.on((event) => {
+      setEvents((current) => [...current, event]);
+      setSeq((value) => value + 1);
+    });
+    void stream.start();
+    return () => {
+      dispose();
+      stream.close();
+    };
+  }, []);
+
+  const openTask = useCallback((taskId: string) => {
+    setActiveTask(taskId);
+    setView("inbox");
+  }, []);
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+    <div className="app">
+      <aside className="sidebar">
+        <h1 className="brand">Lavender</h1>
+        <button
+          type="button"
+          className={view === "chat" ? "tab active" : "tab"}
+          onClick={() => setView("chat")}
+        >
+          Chat
+        </button>
+        <button
+          type="button"
+          className={view === "inbox" ? "tab active" : "tab"}
+          onClick={() => setView("inbox")}
+        >
+          Inbox
+        </button>
+      </aside>
+      <main className="content">
+        {view === "chat"
+          ? <Chat events={events} onOpenTask={openTask} />
+          : <Inbox seq={seq} activeTask={activeTask} onSelect={setActiveTask} />}
+      </main>
+    </div>
   );
 }
 
