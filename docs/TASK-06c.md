@@ -5,16 +5,17 @@
   - 北京时间 03:00 之后、当天还没跑过夜间任务，并且有新的输入。
 - **偏离 v3**：v3 写的是“内置 Task”，这里先做成核心服务，不建 Task 行，也不进 Inbox 列表。运行情况记在 `dreaming` 会话的事件里（`dream.started`、`dream.finished`、`dream.failed`、`memory.profile_changed`）。
 - **输入**：
-  - 水位线之后的 Epoch 摘要；
-  - 水位线之后 `user_typed` 的 `message.received` 原文（上限 3 万字；被截断时，水位线只推进到最后读到的那一条）；
+  - 摘要游标之后创建的 Epoch 摘要，按对应 `epoch.rolled` 事件 ID 排序，与摘要覆盖的事件区间无关；
+  - 消息水位线之后 `user_typed` 的 `message.received` 原文（每批最多 3 万字；超长消息分段，保存消息内偏移，完整读完后才推进越过该消息的水位线）；
   - 现有的 PROFILE 和主题文件（上限 3 万字）。
 - **模型**：`phase="dream"`，只给一个 `submit_memory` 工具，即 `{profile|null, topics[{name, content}], notes}`。没有网络和 shell。
 - **代码强制的规则**：
   - PROFILE 中每行引号（「」“”"）里的原文，都必须在用户亲手输入的消息里逐字出现；不满足的行删掉，并记入 `dropped_profile_lines`。没有引号的非标题行也删掉。
   - 上限：PROFILE 4000 字、单个主题 8000 字、INDEX 3000 字。超限或主题名非法时，带反馈重试 1 次，仍失败就记 `dream.failed`，不写文件，水位线不动。
-  - INDEX 由代码从 `topics/` 生成。
+  - INDEX 由代码从现有主题和候选主题的合并内容生成；最终文本也参加写入前的长度校验和反馈重试。
+  - 全部候选通过校验后暂存并备份文件，再应用整批修改。写入或已有仓库的 Git 提交失败时恢复文件、水位和 Git 暂存区，记录 `dream.failed`，不标记摘要已消化。没有 Git 仓库时允许无 Git 模式。
 - **提示词规则**：经验和推断标“（推断，run <id>）”；冲突时以新为准，旧内容移进“历史”；低可信度不覆盖高可信度。这些靠模型遵守，代码不校验。
-- **水位线**：`.dream_watermark.json` 记录 `last_event_id`、`last_nightly`、`last_run_id`，和记忆一起 Git 提交，所以回滚记忆会重新消化那一段。`epoch_summaries.digested_at` 只作记录，判断用的是水位线。
+- **水位线**：`.dream_watermark.json` 分别记录消息的 `last_event_id` 和摘要创建事件的 `last_summary_event_id`；消息未读完时还记录 `partial_message: {event_id, offset}`。它们与 `last_nightly`、`last_run_id` 一起随记忆 Git 提交，回滚记忆会重新消化对应输入。旧文件缺少摘要游标时从 0 扫描，以补回此前漏消化的摘要，可能重复整理一次旧摘要。`epoch_summaries.digested_at` 只作记录，判断用的是水位线。
 - **PROFILE 变化**：不弹卡，只记一条 `memory.profile_changed`（含 before、after 和 commit），撤销方式是 git revert。撤销接口还没做。
 - **接口**：`POST /memory/dream`，手动触发。
 - **不做**：撤销接口、Inbox 展示、别名表。

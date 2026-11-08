@@ -96,9 +96,10 @@ class Router:
         """Truncate a tool result before it enters context; keep the full text on disk."""
         text = json.dumps(value, ensure_ascii=False)
         size = len(text)
-        over_turn = turn.output_chars + size > constants.ROUTER_TURN_OUTPUT_LIMIT
+        turn.output_chars += size
+        over_turn = turn.output_exhausted or turn.output_chars > constants.ROUTER_TURN_OUTPUT_LIMIT
+        turn.output_exhausted = turn.output_chars >= constants.ROUTER_TURN_OUTPUT_LIMIT
         if size <= constants.ROUTER_TOOL_OUTPUT_LIMIT and not over_turn:
-            turn.output_chars += size
             return value
         folder = self.workspace / ".lavender" / "tool-outputs"
         folder.mkdir(parents=True, exist_ok=True)
@@ -108,8 +109,13 @@ class Router:
             return {"truncated": True, "full": str(path)}
         clipped = (text[:constants.TOOL_OUTPUT_HEAD] + f"…[truncated, full: {path}]…"
                    + text[-constants.TOOL_OUTPUT_TAIL:])
-        turn.output_chars += len(clipped)
         return clipped
+
+    def _tool_output(self, value, context: ToolContext):
+        # The read already happened, even if serialization or spill-to-disk fails.
+        if context.tool.read_path_arg and self._outside(context.arguments[context.tool.read_path_arg]):
+            context.turn.read_outside_workspace = True
+        return self._clip_output(value, context.turn)
 
     async def _chat(self, request: ChatRequest) -> ChatResponse:
         async with self._model_lock:
@@ -224,29 +230,27 @@ class Router:
                 conversation_id=context.conversation_id, tool_name=context.tool.name,
                 arguments=context.arguments, action_tiers=sorted(tiers),
                 message_ids=context.message_ids, handle_id=context.handle_id,
-                task_id=self._approval_task(context.arguments),
+                task_id=self._approval_task(context.arguments, context.conversation_id),
             ))
             self.repo.append_event(context.conversation_id, "tool.blocked",
                                    {"tool_name": context.tool.name, "reason": "approval_required",
                                     "approval_id": approval.id})
             raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
 
-    def _approval_task(self, arguments: dict) -> str | None:
-        """G4: an approval belongs to the Task its tool call names, if that Task exists."""
+    def _approval_task(self, arguments: dict, conversation_id: str) -> str | None:
+        """Only attach approvals to Tasks in the requesting conversation."""
         task_id = arguments.get("task_id")
         if not isinstance(task_id, str):
             return None
         try:
-            self.repo.get(Task, task_id)
+            task = self.repo.get(Task, task_id)
         except KeyError:
             return None
-        return task_id
+        return task_id if task.conversation_id == conversation_id else None
 
     async def execute_fast(self, context: ToolContext):
         await self.gate(context)
-        result = self._clip_output(await context.tool.execute(context, context.arguments), context.turn)
-        if context.tool.read_path_arg and self._outside(context.arguments[context.tool.read_path_arg]):
-            context.turn.read_outside_workspace = True
+        result = self._tool_output(await context.tool.execute(context, context.arguments), context)
         self.repo.append_event(context.conversation_id, "tool.completed",
                                {"tool_name": context.tool.name, "result": result}, "untrusted")
         return result

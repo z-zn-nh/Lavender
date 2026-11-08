@@ -48,6 +48,7 @@ class HandleManager:
             # Recheck when queued work actually starts, not only when submitted.
             await self.router.gate(context)
             result = await tool.execute(context, handle.arguments)
+            result = self.router._tool_output(result, context)
             self.repo.transition_handle(handle.id, "completed", result=result)
         except asyncio.CancelledError:
             self.repo.transition_handle(handle.id, "cancelled", error="Core is shutting down")

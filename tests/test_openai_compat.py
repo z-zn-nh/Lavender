@@ -14,7 +14,10 @@ from lavender.models import Event, Message
 
 def sse(*chunks):
     lines = [b"data: " + json.dumps(chunk).encode() + b"\n" for chunk in chunks]
-    return lines + [b"data: [DONE]\n"]
+    has_tools = any(choice.get("delta", {}).get("tool_calls")
+                    for chunk in chunks for choice in chunk.get("choices", []))
+    finish = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if has_tools else "stop"}]}
+    return lines + [b"data: " + json.dumps(finish).encode() + b"\n", b"data: [DONE]\n"]
 
 
 def delta(**kwargs):

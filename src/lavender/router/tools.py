@@ -56,7 +56,9 @@ class ApprovalRequired(Exception):
 @dataclass
 class TurnState:
     read_outside_workspace: bool = False
+    # Cumulative JSON characters produced, including results saved only to disk.
     output_chars: int = 0
+    output_exhausted: bool = False
 
 
 class ToolContext:
