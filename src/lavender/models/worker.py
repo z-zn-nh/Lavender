@@ -1,0 +1,62 @@
+"""The ticket.json and one-JSON-object-per-stdout-line contracts (no runner)."""
+
+from typing import Annotated, Literal
+
+from pydantic import Field, JsonValue, TypeAdapter
+
+from .common import Budget, Model, Permissions, Usage
+
+
+class Ticket(Model):
+    goal: str
+    verify: list[str]
+    permissions: Permissions
+    budget: Budget
+    context: dict[str, JsonValue]
+
+
+class ProgressEvent(Model):
+    type: Literal["progress"] = "progress"
+    message: str
+    fraction: float | None = Field(default=None, ge=0, le=1)
+
+
+class UsageEvent(Model):
+    type: Literal["usage"] = "usage"
+    usage: Usage
+
+
+class SideEffectEvent(Model):
+    type: Literal["side_effect"] = "side_effect"
+    action: str
+    resource_key: str
+    details: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class DeliveredReport(Model):
+    type: Literal["report"] = "report"
+    status: Literal["delivered"] = "delivered"
+    summary: str
+    artifacts: list[str] = Field(default_factory=list)
+    handoff_ref: str | None = None
+
+
+class StuckReport(Model):
+    type: Literal["report"] = "report"
+    status: Literal["stuck"] = "stuck"
+    question: str = Field(min_length=1)
+    handoff_ref: str | None = None
+
+
+class FailedReport(Model):
+    type: Literal["report"] = "report"
+    status: Literal["failed"] = "failed"
+    reason: str = Field(min_length=1)
+    handoff_ref: str | None = None
+
+
+ReportEvent = Annotated[DeliveredReport | StuckReport | FailedReport, Field(discriminator="status")]
+WorkerEvent = Annotated[
+    ProgressEvent | UsageEvent | SideEffectEvent | ReportEvent, Field(discriminator="type")
+]
+worker_event_adapter = TypeAdapter(WorkerEvent)

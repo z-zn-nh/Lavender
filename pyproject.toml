@@ -1,0 +1,36 @@
+[project]
+name = "lavender"
+version = "0.1.0"
+description = "Lavender's event-backed personal assistant core"
+readme = "README.md"
+authors = [
+    { name = "zining", email = "3013000566@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.162.1",
+    "pydantic>=2,<3",
+    "uvicorn>=0.54.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+lavender = "lavender:main"
+
+[build-system]
+requires = ["uv_build>=0.11.7,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.4.1.post1",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--basetemp=.pytest-tmp"
+cache_dir = ".pytest-tmp/cache"
+testpaths = ["tests"]

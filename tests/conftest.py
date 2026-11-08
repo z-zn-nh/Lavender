@@ -1,0 +1,52 @@
+import asyncio
+
+import pytest
+
+from lavender.db import Repository
+from lavender.model import ChatResponse, Classification, FakeModelClient
+from lavender.router import Router
+
+
+@pytest.fixture
+def repo(tmp_path):
+    repository = Repository(tmp_path / "core.db")
+    yield repository
+    repository.close()
+
+
+@pytest.fixture
+async def core(repo, tmp_path):
+    routers = []
+
+    def make(script, tools=()):
+        router = Router(repo, FakeModelClient(script), tools, tmp_path / "workspace")
+        routers.append(router)
+        return router
+
+    yield make
+    for router in routers:
+        await router.close()
+
+
+def classify(kind="new_work", **kwargs):
+    def step(request):
+        assert request.phase == "classify"
+        return ChatResponse(classifications=[
+            Classification(message_id=message.id, kind=kind, **kwargs)
+            for message in request.messages
+        ])
+    return step
+
+
+async def until(repo, predicate):
+    """Wait on committed changes, with a timeout that turns deadlocks into failures."""
+    changed = repo.subscribe()
+    try:
+        async with asyncio.timeout(3):
+            while True:
+                changed.clear()
+                if predicate():
+                    return
+                await changed.wait()
+    finally:
+        repo.unsubscribe(changed)

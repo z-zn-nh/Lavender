@@ -1,0 +1,71 @@
+from fastapi.testclient import TestClient
+
+from lavender.model import ChatResponse, FakeModelClient
+from lavender.models import EventsResponse, PostMessageResponse, WebSocketEvent
+from lavender.server import create_app
+
+from conftest import classify
+
+
+def test_http_and_websocket_live_events_and_reconnect(tmp_path):
+    app = create_app(tmp_path / "core.db", FakeModelClient([
+        classify("question"), ChatResponse(text="Hello!"),
+        classify("question"), ChatResponse(text="Again!"),
+    ]))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?after=0") as websocket:
+            response = client.post("/messages", json={"conversation_id": "chat", "content": "Hi"})
+            assert response.status_code == 202
+            accepted = PostMessageResponse.model_validate(response.json())
+            assert accepted.message.state == "open"
+            seen = []
+            while True:
+                pushed = WebSocketEvent.model_validate(websocket.receive_json())
+                seen.append(pushed.event)
+                if pushed.event.kind == "turn.finished":
+                    break
+            assert seen[0].id == accepted.event_id
+            assert any(e.kind == "reply.created" and e.payload["text"] == "Hello!" for e in seen)
+            assert [e.id for e in seen] == sorted({e.id for e in seen})
+        cursor = seen[-1].id
+        replay = EventsResponse.model_validate(client.get("/events?after=0").json())
+        assert replay.events == seen
+        assert replay.last_event_id == cursor
+        assert client.get(f"/events?after={cursor}").json() == {"events": [], "last_event_id": cursor}
+        second = client.post("/messages", json={"conversation_id": "chat", "content": "Again"}).json()
+        with client.websocket_connect(f"/ws?after={cursor}") as websocket:
+            resumed = []
+            while True:
+                event = websocket.receive_json()["event"]
+                resumed.append(event)
+                if event["kind"] == "turn.finished":
+                    break
+            assert resumed[0]["id"] == second["event_id"]
+            assert all(event["id"] > cursor for event in resumed)
+
+
+def test_http_validation_pagination_and_offline_default(tmp_path):
+    app = create_app(tmp_path / "core.db")
+    with TestClient(app) as client:
+        assert client.post("/messages", json={"content": ""}).status_code == 422
+        assert client.post("/messages", json={"content": "hello", "trust": "core"}).status_code == 422
+        assert client.get("/events?after=-1").status_code == 422
+        assert client.get("/events?limit=1001").status_code == 422
+        with client.websocket_connect("/ws") as websocket:
+            assert client.post("/messages", json={"content": "Hello"}).status_code == 202
+            while websocket.receive_json()["event"]["kind"] != "turn.finished":
+                pass
+        whole = client.get("/events").json()
+        cursor = 0
+        pages = []
+        while True:
+            page = client.get(f"/events?after={cursor}&limit=2").json()
+            if not page["events"]:
+                break
+            pages.extend(page["events"])
+            cursor = page["last_event_id"]
+        assert pages == whole["events"]
+        assert any(e["kind"] == "reply.created" and "offline" in e["payload"]["text"] for e in pages)
+    # Reopening the app keeps the event cursor and ledger.
+    with TestClient(create_app(tmp_path / "core.db")) as client:
+        assert client.get("/events").json() == whole

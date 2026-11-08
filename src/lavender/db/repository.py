@@ -1,0 +1,236 @@
+"""Single-event-loop repository. Mutations and their events commit together."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from typing import TypeVar
+
+from lavender.models import Approval, Brief, Event, Handle, Message, Result, Run, SideEffect, Task
+from lavender.models.common import Trust, lowest_trust, utcnow
+from lavender.models.rows import Row
+
+R = TypeVar("R", bound=Row)
+TABLES = {
+    Task: "tasks", Brief: "briefs", Run: "runs", Approval: "approvals",
+    SideEffect: "side_effects", Result: "results", Message: "messages", Handle: "handles",
+}
+JSON_FIELDS = {
+    "verify", "permissions", "budget", "context", "usage", "arguments", "action_tiers",
+    "message_ids", "resource_keys", "result", "details", "artifacts",
+}
+TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled"}
+
+
+def replay_messages(events: list[Event]) -> dict[str, Message]:
+    ledger = {}
+    for event in events:
+        if event.kind in {"message.received", "message.updated"}:
+            message = Message.model_validate(event.payload["message"])
+            ledger[message.id] = message
+    return ledger
+
+
+class Repository:
+    def __init__(self, path: str | Path = "core.db") -> None:
+        from .schema import migrate
+
+        self.connection = sqlite3.connect(str(path))
+        self.connection.row_factory = sqlite3.Row
+        migrate(self.connection)
+        self._listeners: set[asyncio.Event] = set()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def subscribe(self) -> asyncio.Event:
+        event = asyncio.Event()
+        self._listeners.add(event)
+        return event
+
+    def unsubscribe(self, event: asyncio.Event) -> None:
+        self._listeners.discard(event)
+
+    def _notify(self) -> None:
+        for listener in self._listeners:
+            listener.set()
+
+    def _event(self, conversation_id: str, kind: str, payload: dict,
+               trust: Trust = "core") -> Event:
+        now = utcnow()
+        cursor = self.connection.execute(
+            "INSERT INTO events(conversation_id, kind, trust, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+            (conversation_id, kind, trust, json.dumps(payload), now.isoformat()),
+        )
+        return Event(id=cursor.lastrowid, conversation_id=conversation_id, kind=kind,
+                     trust=trust, payload=payload, created_at=now)
+
+    def append_event(self, conversation_id: str, kind: str, payload: dict,
+                     trust: Trust = "core", sources: tuple[Trust, ...] = ()) -> Event:
+        with self.connection:
+            event = self._event(conversation_id, kind, payload, lowest_trust(trust, *sources))
+        self._notify()
+        return event
+
+    def events(self, after: int = 0, conversation_id: str | None = None,
+               limit: int | None = None) -> list[Event]:
+        sql = "SELECT * FROM events WHERE id > ?"
+        params: list = [after]
+        if conversation_id is not None:
+            sql += " AND conversation_id = ?"
+            params.append(conversation_id)
+        sql += " ORDER BY id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+                for row in self.connection.execute(sql, params)]
+
+    def _values(self, row: Row) -> dict:
+        return {key: json.dumps(value) if key in JSON_FIELDS else value
+                for key, value in row.model_dump(mode="json").items()}
+
+    def _insert(self, row: Row) -> None:
+        values = self._values(row)
+        self.connection.execute(
+            f"INSERT INTO {TABLES[type(row)]} ({', '.join(values)}) "
+            f"VALUES ({', '.join('?' for _ in values)})", list(values.values())
+        )
+
+    def _update(self, row: Row) -> None:
+        values = self._values(row)
+        values.pop("id")
+        self.connection.execute(
+            f"UPDATE {TABLES[type(row)]} SET {', '.join(key + ' = ?' for key in values)} WHERE id = ?",
+            [*values.values(), row.id],
+        )
+
+    def get(self, model: type[R], row_id: str) -> R:
+        row = self.connection.execute(f"SELECT * FROM {TABLES[model]} WHERE id = ?", (row_id,)).fetchone()
+        if row is None:
+            raise KeyError(row_id)
+        return self._decode(model, row)
+
+    def _decode(self, model: type[R], row: sqlite3.Row) -> R:
+        return model.model_validate({key: json.loads(value) if key in JSON_FIELDS else value
+                                     for key, value in dict(row).items()})
+
+    def list(self, model: type[R], **filters) -> list[R]:
+        if not filters.keys() <= model.model_fields.keys():
+            raise ValueError("Unknown filter column")
+        where = " AND ".join(key + " IS ?" for key in filters)
+        sql = f"SELECT * FROM {TABLES[model]}" + (" WHERE " + where if where else "")
+        return [self._decode(model, row) for row in self.connection.execute(
+            sql + " ORDER BY rowid", list(filters.values()))]
+
+    def add(self, row: R) -> R:
+        """Create a non-ledger row, retaining a creation event."""
+        if isinstance(row, (Message, Handle)):
+            raise ValueError("Use receive_message/start_handle for ledger rows")
+        conversation_id = (row.conversation_id if hasattr(row, "conversation_id")
+                           else self.get(Task, row.task_id).conversation_id)
+        with self.connection:
+            self._insert(row)
+            self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"))
+        self._notify()
+        return row
+
+    def receive_message(self, conversation_id: str, content: str) -> tuple[Message, Event]:
+        message = Message(conversation_id=conversation_id, content=content)
+        with self.connection:
+            self._insert(message)
+            event = self._event(conversation_id, "message.received",
+                                {"message": message.model_dump(mode="json")}, "user_typed")
+        self._notify()
+        return message, event
+
+    def _message_update(self, message: Message, **changes) -> Message:
+        updated = Message.model_validate({**message.model_dump(), **changes})
+        self._update(updated)
+        self._event(updated.conversation_id, "message.updated", {"message": updated.model_dump(mode="json")})
+        return updated
+
+    def classify(self, message_id: str, kind: str, target_handle_id: str | None = None,
+                 revoke_scope: str | None = None) -> Message:
+        message = self.get(Message, message_id)
+        if message.classification is not None:
+            raise ValueError("Message is already classified")
+        with self.connection:
+            updated = self._message_update(message, classification=kind,
+                                           target_handle_id=target_handle_id, revoke_scope=revoke_scope)
+            if kind == "revoke":
+                self._event(message.conversation_id, "permission.revoked",
+                            {"message_id": message.id, "scope": revoke_scope or "*"})
+            if kind == "correction" and target_handle_id is not None:
+                self._event(message.conversation_id, "handle.correction",
+                            {"handle_id": target_handle_id, "message_id": message.id, "content": message.content},
+                            "user_typed")
+        self._notify()
+        return updated
+
+    def revoked_scopes(self, conversation_id: str) -> set[str]:
+        return {event.payload["scope"] for event in self.events(conversation_id=conversation_id)
+                if event.kind == "permission.revoked"}
+
+    def reply(self, conversation_id: str, text: str, message_ids: list[str],
+              *, waiting_user: bool = False, preserve_wait: bool = False,
+              trust: Trust = "untrusted") -> Event:
+        messages = [self.get(Message, mid) for mid in dict.fromkeys(message_ids)]
+        if any(message.conversation_id != conversation_id for message in messages):
+            raise ValueError("Reply cannot cover another conversation")
+        with self.connection:
+            event = self._event(conversation_id, "reply.created",
+                                {"text": text, "message_ids": [m.id for m in messages],
+                                 "waiting_user": waiting_user}, trust)
+            for message in messages:
+                state = (message.state if preserve_wait and message.state == "waiting_handle"
+                         else "waiting_user" if waiting_user else "answered")
+                self._message_update(message, covered_by=event.id, state=state,
+                                     waiting_handle_id=message.waiting_handle_id if state == "waiting_handle" else None)
+        self._notify()
+        return event
+
+    def start_handle(self, handle: Handle) -> Handle:
+        messages = [self.get(Message, mid) for mid in handle.message_ids]
+        if any(m.conversation_id != handle.conversation_id or m.state == "waiting_handle" for m in messages):
+            raise ValueError("Handle messages must be available in its conversation")
+        with self.connection:
+            self._insert(handle)
+            self._event(handle.conversation_id, "handle.queued", handle.model_dump(mode="json"))
+            for message in messages:
+                self._message_update(message, state="waiting_handle", waiting_handle_id=handle.id)
+        self._notify()
+        return handle
+
+    def transition_handle(self, handle_id: str, status: str, *, result=None,
+                          error: str | None = None) -> Handle:
+        handle = self.get(Handle, handle_id)
+        allowed = {"queued": {"running", "failed", "cancelled"},
+                   "running": {"completed", "failed", "cancelled"}}
+        if status not in allowed.get(handle.status, set()):
+            raise ValueError(f"Invalid handle transition {handle.status} -> {status}")
+        terminal = status in {"completed", "failed", "cancelled"}
+        updated = Handle.model_validate({**handle.model_dump(), "status": status,
+                                         "result": result, "error": error,
+                                         "finished_at": utcnow() if terminal else None})
+        with self.connection:
+            self._update(updated)
+            self._event(handle.conversation_id, f"handle.{status}", updated.model_dump(mode="json"),
+                        "untrusted" if status in {"completed", "failed"} else "core")
+            if terminal:
+                for message in self.list(Message, waiting_handle_id=handle_id):
+                    self._message_update(message, state="open", waiting_handle_id=None)
+        self._notify()
+        return updated
+
+    def pending_completions(self, conversation_id: str) -> list[Event]:
+        events = self.events(conversation_id=conversation_id)
+        consumed = {event_id for event in events if event.kind == "turn.finished"
+                    for event_id in event.payload.get("completion_event_ids", [])}
+        return [event for event in events if event.kind in TERMINAL_EVENTS and event.id not in consumed]
+
+    def conversations(self) -> list[str]:
+        return [row[0] for row in self.connection.execute(
+            "SELECT DISTINCT conversation_id FROM events ORDER BY conversation_id")]

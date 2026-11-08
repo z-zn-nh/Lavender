@@ -1,0 +1,148 @@
+# core.db schema
+
+Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
+then regenerate this document. Schema version: 1.
+
+Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
+row/event transactions. IDs are UUID hex strings except globally increasing event
+IDs. Datetimes are UTC ISO 8601 strings; structured columns contain JSON. The
+`schema_version(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` table
+records each migration. Applied migrations are immutable.
+
+`events` is append-only, enforced by triggers. `briefs` retains immutable versions
+unique per task. Runs retain their lease, usage, snapshot, and retry count; this
+step does not execute Tasks or implement lease recovery.
+
+Each user message has one `messages` row. `covered_by` references a `reply.created`
+event, including acknowledgments/questions while waiting. `waiting_handle_id` is
+present exactly while waiting for a handle. Terminal handles reopen their waiting
+messages for the next Router turn. Replies can cover several messages.
+
+`message.received` and `message.updated` contain complete `message` snapshots;
+replaying them in event order reconstructs the ledger. `permission.revoked`
+events store conversation-wide restrictions permanently. `handle.correction`
+events are the durable correction inbox. `turn.finished` records the completion
+events consumed by that turn. Tool output/completions and model text are untrusted;
+derived events inherit the lowest source trust (`untrusted < core < user_typed`).
+
+Resource keys in active handles provide the persisted inventory; the single core
+serializes acquisition in memory, atomically acquiring all keys or queueing FIFO
+behind overlapping requests. Approvals are pending stubs: no approval execution
+endpoint exists in this step.
+
+## Migration 1
+
+```sql
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    trust TEXT NOT NULL CHECK (trust IN ('user_typed', 'core', 'untrusted')),
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX events_conversation ON events(conversation_id, id);
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('script', 'single_step', 'multi_step')),
+    status TEXT NOT NULL CHECK (status IN ('open', 'running', 'waiting_user', 'completed', 'failed', 'cancelled')),
+    one_shot INTEGER NOT NULL CHECK (one_shot IN (0, 1))
+);
+CREATE TABLE briefs (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    goal TEXT NOT NULL,
+    verify TEXT NOT NULL CHECK (json_valid(verify)),
+    permissions TEXT NOT NULL CHECK (json_valid(permissions)),
+    budget TEXT NOT NULL CHECK (json_valid(budget)),
+    context TEXT NOT NULL CHECK (json_valid(context)),
+    UNIQUE(task_id, version),
+    UNIQUE(id, task_id)
+);
+CREATE TRIGGER briefs_no_update BEFORE UPDATE ON briefs
+BEGIN SELECT RAISE(ABORT, 'brief versions are immutable'); END;
+CREATE TRIGGER briefs_no_delete BEFORE DELETE ON briefs
+BEGIN SELECT RAISE(ABORT, 'brief versions are immutable'); END;
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    brief_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'delivered', 'stuck', 'failed', 'cancelled')),
+    lease_until TEXT,
+    usage TEXT NOT NULL CHECK (json_valid(usage)),
+    snapshot_ref TEXT,
+    retry_count INTEGER NOT NULL CHECK (retry_count >= 0),
+    FOREIGN KEY(brief_id, task_id) REFERENCES briefs(id, task_id),
+    UNIQUE(id, task_id)
+);
+CREATE TABLE handles (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments TEXT NOT NULL CHECK (json_valid(arguments)),
+    message_ids TEXT NOT NULL CHECK (json_valid(message_ids)),
+    resource_keys TEXT NOT NULL CHECK (json_valid(resource_keys)),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    result TEXT NOT NULL CHECK (json_valid(result)),
+    error TEXT,
+    finished_at TEXT
+);
+CREATE INDEX handles_active ON handles(status, created_at);
+CREATE TABLE approvals (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments TEXT NOT NULL CHECK (json_valid(arguments)),
+    action_tiers TEXT NOT NULL CHECK (json_valid(action_tiers)),
+    message_ids TEXT NOT NULL CHECK (json_valid(message_ids)),
+    handle_id TEXT REFERENCES handles(id),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied'))
+);
+CREATE TABLE side_effects (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(id),
+    handle_id TEXT REFERENCES handles(id),
+    action TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    details TEXT NOT NULL CHECK (json_valid(details))
+);
+CREATE TABLE results (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    run_id TEXT,
+    summary TEXT NOT NULL CHECK (length(summary) <= 4000),
+    artifacts TEXT NOT NULL CHECK (json_valid(artifacts)),
+    FOREIGN KEY(run_id, task_id) REFERENCES runs(id, task_id)
+);
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'waiting_handle', 'waiting_user', 'answered')),
+    covered_by INTEGER REFERENCES events(id),
+    waiting_handle_id TEXT REFERENCES handles(id),
+    classification TEXT CHECK (classification IN ('new_work', 'question', 'correction', 'revoke', 'ambiguous')),
+    target_handle_id TEXT REFERENCES handles(id),
+    revoke_scope TEXT,
+    CHECK ((state = 'waiting_handle') = (waiting_handle_id IS NOT NULL)),
+    CHECK (state NOT IN ('answered', 'waiting_user') OR covered_by IS NOT NULL)
+);
+CREATE INDEX messages_pending ON messages(conversation_id, state, created_at);
+```

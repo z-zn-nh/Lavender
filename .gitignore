@@ -1,0 +1,9 @@
+.venv/
+.uv-cache/
+__pycache__/
+.pytest_cache/
+.pytest-tmp/
+*.py[cod]
+core.db
+core.db-wal
+core.db-shm
