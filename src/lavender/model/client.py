@@ -45,6 +45,7 @@ class ChatRequest(Model):
     tools: list[ToolDescription] = Field(default_factory=list)
     tool_results: list[ToolResult] = Field(default_factory=list)
     revoked_scopes: list[str] = Field(default_factory=list)
+    context: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class ChatResponse(Model):

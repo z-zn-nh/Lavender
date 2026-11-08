@@ -172,3 +172,17 @@ Task rows, Briefs, Runs, approvals, side effects, and results are storage contra
 for later steps. The built-in LLM Worker, infinite-loop detection, overreach
 braking, tool-output truncation, real model integration, Brief editing, the Inbox
 UI, and sandboxing belong to later steps.
+
+
+## Built-in LLM Worker (TASK-03b)
+
+`create_worker_task` defaults to `python -m lavender.worker <ticket.json>`. The loop exposes
+`read_file`, `write_file`, `list_dir`, and `finish`, all confined to the Task working directory,
+and truncates tool output to 3000 characters per call and 10000 per turn (`lavender.constants`).
+The Worker-side Watchdog stops on: the same tool with the same arguments 3 times, the same error
+3 times, A-B-A-B oscillation, an unchanged state fingerprint for 8 turns (stuck), a second path
+overreach, or `max_seconds`. The Runner still enforces heartbeat, wall-clock, and token budgets.
+
+`LAVENDER_WORKER_MODEL=fake:<path.json>` loads a scripted `FakeModelClient` for tests. No real
+model client is connected yet; any other value makes the Worker report failed. `Budget` has no
+turn limit field yet. All thresholds are pending experiment.

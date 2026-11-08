@@ -1,0 +1,264 @@
+"""Built-in LLM Worker: ModelClient act loop with four workspace tools."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Callable
+
+from pydantic import JsonValue, ValidationError
+
+from lavender.constants import TOOL_OUTPUT_LIMIT, TURN_OUTPUT_LIMIT
+from lavender.model import ChatRequest, ModelClient, ToolCall, ToolDescription, ToolResult
+from lavender.models import (
+    Budget, DeliveredReport, FailedReport, Message, ProgressEvent, SideEffectEvent,
+    StuckReport, Ticket, UsageEvent, WorkerEvent,
+)
+from lavender.worker.watchdog import Watchdog, WatchdogBreach
+
+TOOLS = [
+    ToolDescription(
+        name="read_file",
+        description="Read a UTF-8 text file inside the working directory.",
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    ),
+    ToolDescription(
+        name="write_file",
+        description="Write a UTF-8 text file inside the working directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+        },
+    ),
+    ToolDescription(
+        name="list_dir",
+        description="List files and directories inside the working directory.",
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+        },
+    ),
+    ToolDescription(
+        name="finish",
+        description="Finish the Run with delivered, stuck, or failed.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["delivered", "stuck", "failed"]},
+                "summary": {"type": "string"},
+                "artifacts": {"type": "array", "items": {"type": "string"}},
+                "question": {"type": "string"},
+                "reason": {"type": "string"},
+                "handoff_ref": {"type": "string"},
+            },
+            "required": ["status"],
+        },
+    ),
+]
+
+
+def emit_event(event: WorkerEvent) -> None:
+    print(event.model_dump_json(), flush=True)
+
+
+def _optional_string(arguments: dict[str, JsonValue], name: str) -> str | None:
+    value = arguments.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
+def _report_from_arguments(arguments: dict[str, JsonValue]) -> DeliveredReport | StuckReport | FailedReport:
+    status = arguments.get("status")
+    if status == "delivered":
+        summary = arguments.get("summary", "")
+        if not isinstance(summary, str):
+            raise ValueError("summary must be a string")
+        artifacts = arguments.get("artifacts", [])
+        if not isinstance(artifacts, list) or any(not isinstance(item, str) for item in artifacts):
+            raise ValueError("artifacts must be a list of strings")
+        return DeliveredReport(summary=summary, artifacts=artifacts,
+                               handoff_ref=_optional_string(arguments, "handoff_ref"))
+    if status == "stuck":
+        question = arguments.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("stuck requires a question")
+        return StuckReport(question=question,
+                           handoff_ref=_optional_string(arguments, "handoff_ref"))
+    if status == "failed":
+        reason = arguments.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("failed requires a reason")
+        return FailedReport(reason=reason,
+                            handoff_ref=_optional_string(arguments, "handoff_ref"))
+    raise ValueError(f"invalid finish status: {status!r}")
+
+
+def _as_text(value: JsonValue) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+class Worker:
+    def __init__(self, ticket: Ticket, workdir: str | Path, model: ModelClient,
+                 emit: Callable[[WorkerEvent], None] | None = None) -> None:
+        self.ticket = ticket
+        self.workdir = Path(workdir).resolve()
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.model = model
+        self.emit = emit if emit is not None else emit_event
+        self.watchdog = Watchdog(self.workdir)
+        self._turns = 0
+        self._last_results: list[ToolResult] = []
+        self._message = Message(
+            conversation_id="worker",
+            content=(
+                "You are the Lavender single-step Worker.\n"
+                f"Working directory: {self.workdir}\n"
+                "Use read_file, write_file, and list_dir. Every path must stay inside "
+                "the working directory. Call finish exactly once when done.\n"
+                f"Ticket:\n{json.dumps(ticket.model_dump(mode='json'), ensure_ascii=False, indent=2)}"
+            ),
+        )
+
+    def _emit(self, event: WorkerEvent) -> None:
+        self.emit(event)
+
+    def _request(self, results: list[ToolResult]) -> ChatRequest:
+        return ChatRequest(
+            phase="act",
+            conversation_id="worker",
+            messages=[self._message],
+            tools=TOOLS,
+            tool_results=results,
+            context={
+                "ticket": self.ticket.model_dump(mode="json"),
+                "working_directory": str(self.workdir),
+                "turn": self._turns,
+            },
+        )
+
+    def _resolve(self, value: str) -> Path | None:
+        try:
+            path = Path(value)
+            if not path.is_absolute():
+                path = self.workdir / path
+            path = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return path if path.is_relative_to(self.workdir) else None
+
+    async def _execute(self, call: ToolCall):
+        arguments = call.arguments
+        if call.name == "finish":
+            try:
+                report = _report_from_arguments(arguments)
+            except (ValidationError, ValueError, TypeError) as exc:
+                return ToolResult(name=call.name, error=str(exc)), None, None
+            return ToolResult(name=call.name, value={"status": report.status}), report, None
+
+        if call.name not in {"read_file", "write_file", "list_dir"}:
+            return ToolResult(name=call.name, error=f"Unknown tool: {call.name}"), None, None
+
+        value = arguments.get("path", "." if call.name == "list_dir" else None)
+        if not isinstance(value, str) or not value:
+            return ToolResult(name=call.name, error="path is required"), None, None
+        path = self._resolve(value)
+        if path is None:
+            self.watchdog.overreach(call.name, value)
+            return ToolResult(name=call.name,
+                              error=f"path outside working directory: {value}"), None, None
+
+        try:
+            if call.name == "read_file":
+                if not path.is_file():
+                    raise FileNotFoundError(f"not a file: {value}")
+                return ToolResult(name=call.name,
+                                  value=path.read_text(encoding="utf-8", errors="replace")), None, None
+            if call.name == "list_dir":
+                if not path.is_dir():
+                    raise NotADirectoryError(f"not a directory: {value}")
+                entries = sorted(entry.name + ("/" if entry.is_dir() else "")
+                                 for entry in path.iterdir())
+                return ToolResult(name=call.name, value="\n".join(entries)), None, None
+
+            content = arguments.get("content")
+            if not isinstance(content, str):
+                raise ValueError("content must be a string")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8", newline="")
+            relative = path.relative_to(self.workdir).as_posix()
+            effect = SideEffectEvent(
+                action="write",
+                resource_key=f"file:{relative}",
+                details={"path": relative, "characters": len(content)},
+            )
+            return ToolResult(name=call.name,
+                              value=f"wrote {len(content)} characters to {relative}"), None, effect
+        except Exception as exc:
+            return ToolResult(name=call.name, error=str(exc)), None, None
+
+    def _truncate_turn(self, results: list[ToolResult]) -> list[ToolResult]:
+        remaining = TURN_OUTPUT_LIMIT
+        truncated: list[ToolResult] = []
+        for result in results:
+            if result.error is not None:
+                text = result.error[:TOOL_OUTPUT_LIMIT][:remaining]
+                remaining -= len(text)
+                truncated.append(ToolResult(name=result.name, value=None, error=text))
+            else:
+                text = _as_text(result.value)[:TOOL_OUTPUT_LIMIT][:remaining]
+                remaining -= len(text)
+                truncated.append(ToolResult(name=result.name, value=text))
+        return truncated
+
+    async def run(self) -> DeliveredReport | StuckReport | FailedReport:
+        try:
+            while True:
+                self.watchdog.check_budget(self.ticket.budget)
+                self._turns += 1
+                self._emit(ProgressEvent(message=f"turn {self._turns}"))
+                response = await self.model.chat(self._request(self._last_results))
+                self._emit(UsageEvent(usage=response.usage))
+                self.watchdog.check_budget(self.ticket.budget)
+
+                if not response.tool_calls:
+                    report = FailedReport(reason="model returned no tool calls")
+                    self._emit(report)
+                    return report
+
+                results: list[ToolResult] = []
+                errors: list[str] = []
+                for call in response.tool_calls:
+                    self.watchdog.before_call(call.name, call.arguments)
+                    result, report, effect = await self._execute(call)
+                    if effect is not None:
+                        self._emit(effect)
+                    self.watchdog.after_result(result.error)
+                    if result.error:
+                        errors.append(result.error)
+                    if report is not None:
+                        self._emit(report)
+                        return report
+                    results.append(result)
+
+                self._last_results = self._truncate_turn(results)
+                self.watchdog.after_turn(errors)
+        except WatchdogBreach as breach:
+            self._emit(breach.report)
+            return breach.report
+        except Exception as exc:
+            report = FailedReport(reason=f"worker error: {exc}")
+            self._emit(report)
+            return report
