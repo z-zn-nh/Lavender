@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import locale
 import os
 from pathlib import Path
 import shutil
@@ -40,6 +41,16 @@ DEFAULT_CLIS: dict[str, list[str]] = {
     "pi": ["pi", "-p"],
 }
 SUMMARY_TAIL = 1500
+STDERR_TAIL = 4000
+SANDBOX_DIAGNOSTIC = b"\nLAVENDER_SANDBOX_DIAGNOSTIC: "
+
+
+def sandbox_enabled(env=None) -> bool:
+    values = os.environ if env is None else env
+    value = values.get("LAVENDER_EXTERNAL_SANDBOX", "1" if os.name == "nt" else "0")
+    if value.lower() not in {"1", "0", "true", "false", "on", "off"}:
+        raise ValueError("LAVENDER_EXTERNAL_SANDBOX must be 1/0, true/false, or on/off")
+    return value.lower() in {"1", "true", "on"}
 
 
 def registry(env=None) -> dict[str, list[str]]:
@@ -106,9 +117,55 @@ def parse_report(line: str):
     return FailedReport(reason=str(data.get("reason") or "the CLI reported failure"))
 
 
-async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> object:
+def failure_details(code: int, stderr: str, stdout: str = "") -> str:
+    exit_code = str(code)
+    if os.name == "nt":
+        exit_code += f" (0x{code & 0xFFFFFFFF:08X})"
+    reason = f"CLI exited with {exit_code}; stderr: {stderr.strip() or '(empty)'}"
+    if stdout.strip():
+        reason += f"; stdout: {stdout[-800:]}"
+    return reason
+
+
+def decode_stderr(data: bytes) -> str:
+    """Keep Windows startup errors readable, including mixed CLI/bootstrap output."""
+    if os.name != "nt":
+        return data.decode("utf-8", "replace")
+    child, marker, diagnostic = data.rpartition(SANDBOX_DIAGNOSTIC)
+    if not marker:
+        child = data
+    elif child.endswith(b"\r"):
+        # TextIOWrapper on Windows expands the bootstrap's leading LF to CRLF.
+        # That extra CR belongs to the separator, not the CLI's UTF-16 payload.
+        child = child[:-1]
+    if child.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = child.decode("utf-16", "replace")
+    else:
+        # PowerShell's pre-CLR errors use UTF-16LE without a BOM. Detect the NUL
+        # pattern before UTF-8 decoding; account for a bounded tail cut mid-unit.
+        aligned = child[len(child) % 2:]
+        even, odd = aligned[::2].count(0), aligned[1::2].count(0)
+        if odd >= 3 and odd > 2 * even:
+            decoded = aligned.decode("utf-16-le", "replace")
+        elif even >= 3 and even > 2 * odd:
+            decoded = aligned.decode("utf-16-be", "replace")
+        else:
+            try:
+                decoded = child.decode("utf-8")
+            except UnicodeDecodeError:
+                # Native Windows tools use the local code page (e.g. cp936).
+                decoded = child.decode(locale.getencoding(), "replace")
+    if marker:
+        decoded += "\nLAVENDER_SANDBOX_DIAGNOSTIC: " + diagnostic.decode("utf-8", "replace")
+    return decoded
+
+
+async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
+                  sandbox: bool | None = None) -> object:
     options = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                   stderr=asyncio.subprocess.STDOUT, cwd=Path.cwd())
+                   stderr=asyncio.subprocess.PIPE, cwd=Path.cwd())
+    if (sandbox_enabled() if sandbox is None else sandbox) and os.name == "nt":
+        options["sandbox_workspace"] = Path.cwd()
     if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
         # Use Python's shell command-line handling, avoiding list2cmdline's C argv
         # quoting rules. resolve() has rejected expansion and shell syntax.
@@ -121,6 +178,18 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
     tail: list[str] = []
     report = None
     last = 0.0
+    stderr_tail = bytearray()
+
+    async def read_stderr():
+        if process.stderr is not None:
+            while chunk := await process.stderr.read(8192):
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-STDERR_TAIL]
+
+    # A launcher can emit stderr and exit before stdin is accepted or before the
+    # bootstrap handshake. Drain concurrently to retain that cause without a pipe
+    # deadlock; stderr never participates in the stdout report protocol.
+    stderr_reader = asyncio.create_task(read_stderr())
 
     async def beat():
         while True:
@@ -129,6 +198,17 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
 
     beater = asyncio.create_task(beat())
     try:
+        if "sandbox_workspace" in options:
+            # The trusted bootstrap acknowledges only after creating the restricted
+            # child suspended inside the job. Setup errors cannot become reports.
+            ready = (await process.stdout.readline()).decode("utf-8", "replace").strip()
+            if ready != "LAVENDER_SANDBOX_READY":
+                # The bootstrap has failed before starting user code. Collect its
+                # own exit status and stderr before cleanup can replace the code.
+                code = await process.wait()
+                await stderr_reader
+                details = failure_details(code, decode_stderr(bytes(stderr_tail)), ready)
+                raise RuntimeError(f"External CLI sandbox setup failed before startup: {details}")
         process.stdin.write(prompt.encode("utf-8"))
         await process.stdin.drain()
         process.stdin.close()
@@ -151,25 +231,60 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float) -> 
                 if now - last >= 1.0:
                     write(ProgressEvent(message=line[:300]))
                     last = now
-        code = await process.wait()
-    except BaseException:
+        # Process.wait() can wait for inherited pipes even after the leader exits.
+        # Observe the OS exit first so cleanup can close a descendant's stderr.
+        while process.returncode is None:
+            await asyncio.sleep(0.01)
+        code = process.returncode
+    except BaseException as exc:
+        broken_stdin = isinstance(exc, (BrokenPipeError, ConnectionResetError))
+        failure_code = process.returncode
+        if broken_stdin and failure_code is None:
+            # The pipe-close notification can arrive before the OS exit callback.
+            # Give a failing launcher a bounded chance to publish its own status;
+            # otherwise cleanup would overwrite it with TerminateJobObject's 1.
+            try:
+                async with asyncio.timeout(0.5):
+                    while process.returncode is None:
+                        await asyncio.sleep(0.01)
+            except TimeoutError:
+                pass
+            failure_code = process.returncode
         # Reap the CLI tree before failure reaches the core and triggers rollback.
         await ScriptRunner._kill_tree(None, process, graceful=False)
         # Drain inherited pipes after the entire CLI tree has stopped.
-        await process.wait()
+        cleanup_code = await process.wait()
         if process.stdout is not None:
-            await process.stdout.read()
+            remaining = await process.stdout.read()
+        else:
+            remaining = b""
+        await stderr_reader
+        if broken_stdin:
+            details = failure_details(failure_code if failure_code is not None else cleanup_code,
+                                      decode_stderr(bytes(stderr_tail)),
+                                      remaining.decode("utf-8", "replace"))
+            if failure_code is None:
+                details += "; exit status obtained after forced cleanup"
+            raise RuntimeError(f"CLI input pipe closed: {details}") from exc
         raise
     finally:
         beater.cancel()
         await asyncio.gather(beater, return_exceptions=True)
+        if not stderr_reader.done():
+            # On success, kill descendants before waiting for inherited stderr to
+            # close. On failure the tree was already reaped above.
+            await ScriptRunner._kill_tree(None, process, graceful=False)
+        await stderr_reader
     await ScriptRunner._kill_tree(None, process, graceful=False)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
+    stderr = decode_stderr(bytes(stderr_tail))
+    if isinstance(report, FailedReport):
+        report.reason += "; " + failure_details(code, stderr)
     if report is not None:
         return report
     if code == 0:
-        return DeliveredReport(summary=output or "the CLI finished without output")
-    return FailedReport(reason=f"CLI exited with {code}: {output[-800:]}")
+        return DeliveredReport(summary=output or stderr[-SUMMARY_TAIL:] or "the CLI finished without output")
+    return FailedReport(reason=failure_details(code, stderr, output))
 
 
 async def external_main(args: list[str], *, write=emit_event, env=None):
@@ -184,6 +299,7 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         if name not in clis:
             raise ValueError(f"unknown external CLI {name!r}; known: {sorted(clis)}")
         argv = resolve(clis[name])
+        sandbox = sandbox_enabled(env)
     except Exception as exc:
         report = FailedReport(reason=str(exc))
         write(report)
@@ -195,7 +311,8 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         # before the adapter exits and the core rolls back the working directory.
         loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
-        report = await run_cli(argv, build_prompt(ticket), write, progress_s=max(1.0, HEARTBEAT_S / 3))
+        report = await run_cli(argv, build_prompt(ticket), write,
+                               progress_s=max(1.0, HEARTBEAT_S / 3), sandbox=sandbox)
     except Exception as exc:
         report = FailedReport(reason=f"CLI could not run: {exc}")
     finally:

@@ -98,16 +98,23 @@ class _WindowsJob:
                 self.close()
 
 
-async def spawn_process(*argv: str, shell: bool = False, **options) -> asyncio.subprocess.Process:
+async def spawn_process(*argv: str, shell: bool = False,
+                        sandbox_workspace: Path | None = None, **options) -> asyncio.subprocess.Process:
     if os.name != "nt":
         return await asyncio.create_subprocess_exec(*argv, **options)
-    job = _WindowsJob()
+    try:
+        job = _WindowsJob()
+    except OSError as exc:
+        if sandbox_workspace is not None:
+            raise OSError(f"External CLI sandbox setup failed (Job Object): {exc}") from exc
+        raise
     try:
         # The bootstrap joins before starting user code. Assigning a newly spawned
         # CLI in the parent races with that CLI spawning children and exiting.
         process = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).resolve()), job.name,
-            "shell" if shell else "exec", *argv,
+            ("sandbox-" if sandbox_workspace is not None else "") + ("shell" if shell else "exec"),
+            *([str(sandbox_workspace)] if sandbox_workspace is not None else []), *argv,
             creationflags=subprocess.CREATE_NO_WINDOW, **options,
         )
     except BaseException:
@@ -130,6 +137,14 @@ def _bootstrap():
     finally:
         # Only the owning runner retains a handle. Its exit kills the job too.
         api.CloseHandle(handle)
+    if sys.argv[2].startswith("sandbox-"):
+        # Import by file path: this bootstrap is also run as a standalone script.
+        from sandbox import run_windows_sandbox
+        code = run_windows_sandbox(sys.argv[4:], Path(sys.argv[3]),
+                                   shell=sys.argv[2] == "sandbox-shell")
+        # sys.exit parses a signed C int; a Win32 DWORD above INT_MAX otherwise
+        # becomes -1, hiding NTSTATUS failures such as STATUS_DLL_INIT_FAILED.
+        raise SystemExit(ctypes.c_int32(code).value)
     shell = sys.argv[2] == "shell"
     command = sys.argv[3] if shell else sys.argv[3:]
     raise SystemExit(subprocess.call(command, shell=shell,
@@ -137,4 +152,12 @@ def _bootstrap():
 
 
 if __name__ == "__main__":
-    _bootstrap()
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    try:
+        _bootstrap()
+    except Exception as exc:
+        if len(sys.argv) > 2 and sys.argv[2].startswith("sandbox-"):
+            print(f"External CLI sandbox setup failed: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(125)
+        raise

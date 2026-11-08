@@ -129,7 +129,7 @@ async def test_07a_s6_shutdown_requeues_parent_and_child(repo, tmp_path):
 
 
 async def test_07b_s1_only_final_report(tmp_path):
-    report = await external.run_cli([sys.executable, '-c', 'import sys; sys.stdin.read(); print(\'LAVENDER_REPORT {"status":"delivered"}\'); print("error"); sys.exit(3)'], '', lambda e: None, progress_s=10)
+    report = await external.run_cli([sys.executable, '-c', 'import sys; sys.stdin.read(); print(\'LAVENDER_REPORT {"status":"delivered"}\'); print("error"); sys.exit(3)'], '', lambda e: None, progress_s=10, sandbox=False)
     assert isinstance(report, FailedReport)
 
 
@@ -138,11 +138,12 @@ async def test_07b_s2_stdin_failure_reaps_process(monkeypatch):
     process.stdin.drain = AsyncMock(side_effect=OSError('broken stdin'))
     process.wait = AsyncMock(return_value=1)
     process.stdout.read = AsyncMock(return_value=b"")
+    process.stderr.read = AsyncMock(return_value=b"")
     monkeypatch.setattr(external.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
     kill = AsyncMock()
     monkeypatch.setattr('lavender.tasks.runner.ScriptRunner._kill_tree', kill)
     with pytest.raises(OSError):
-        await external.run_cli(['cli'], 'prompt', lambda e: None, progress_s=10)
+        await external.run_cli(['cli'], 'prompt', lambda e: None, progress_s=10, sandbox=False)
     kill.assert_awaited_once()
 
 
@@ -195,7 +196,7 @@ async def test_batch_safe_arguments_are_literal(tmp_path):
     script = tmp_path / 'echo args.cmd'
     script.write_text(f'@echo off\r\n"{sys.executable}" -c "import sys; print(repr(sys.argv[1:]))" %*\r\n')
     argv = external.resolve([str(script), 'two words', 'plain'])
-    report = await external.run_cli(argv, '', lambda e: None, progress_s=10)
+    report = await external.run_cli(argv, '', lambda e: None, progress_s=10, sandbox=False)
     assert not isinstance(report, FailedReport), report
     assert "['two words', 'plain']" in report.summary
 
@@ -299,6 +300,6 @@ async def test_07b_s2_long_line_kills_descendants(tmp_path):
     descendant = f'import time,pathlib; time.sleep(1); pathlib.Path({str(marker)!r}).write_text("escaped")'
     source = f'import sys,subprocess,time; sys.stdin.read(); subprocess.Popen([sys.executable,"-c",{descendant!r}]); print("x"*70000,flush=True); time.sleep(20)'
     with pytest.raises(ValueError):
-        await external.run_cli([sys.executable, '-c', source], '', lambda e: None, progress_s=10)
+        await external.run_cli([sys.executable, '-c', source], '', lambda e: None, progress_s=10, sandbox=False)
     await asyncio.sleep(1.2)
     assert not marker.exists()

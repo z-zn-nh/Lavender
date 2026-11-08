@@ -115,7 +115,7 @@ async def test_external_error_kills_descendants_after_parent_exit(tmp_path, monk
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
     running = asyncio.create_task(external.run_cli(
-        [sys.executable, "-c", source], "", lambda event: None, progress_s=10))
+        [sys.executable, "-c", source], "", lambda event: None, progress_s=10, sandbox=False))
     try:
         await wait_until(lambda: processes and processes[0].returncode == 0)
         assert heartbeat.exists(), "the descendant must start before its parent exits"
@@ -178,6 +178,9 @@ async def test_external_main_posix_term_cancels_cli(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["cancel", "timeout"])
 async def test_core_stops_external_cli_writes(repo, tmp_path, monkeypatch, mode):
+    # This legacy tree-kill fixture intentionally writes outside the task directory.
+    # test_sandbox.py covers the restricted child tree with workspace-local markers.
+    monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
     stop, heartbeat = tmp_path / "stop", tmp_path / "heartbeat"
     # Ignore TERM so the regression also requires the adapter's hard group kill.
     source = (

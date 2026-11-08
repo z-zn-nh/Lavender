@@ -38,7 +38,10 @@ def ticket(**context):
 def env_for(tmp_path, mode):
     script = tmp_path / "fake_cli.py"
     script.write_text(textwrap.dedent(FAKE_CLI), encoding="utf-8")
-    return {"LAVENDER_EXTERNAL_CLIS": json.dumps({"fake": [sys.executable, str(script), mode]})}
+    # Protocol tests also run inside restricted CI hosts; native isolation is
+    # exercised separately in test_sandbox.py with the default-on setting.
+    return {"LAVENDER_EXTERNAL_CLIS": json.dumps({"fake": [sys.executable, str(script), mode]}),
+            "LAVENDER_EXTERNAL_SANDBOX": "0"}
 
 
 async def run_main(tmp_path, monkeypatch, mode, **context):
@@ -103,3 +106,35 @@ async def test_worker_runner_runs_external_cli_from_brief(repo, tmp_path, monkey
     result, = repo.list(Result, task_id=task.id)
     assert result.summary == "made it"
     assert (tmp_path / "workspace" / "tasks" / task.id / "prompt.txt").exists()
+
+
+async def test_stderr_is_bounded_and_separate_from_report_protocol(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = ('import sys; sys.stdin.read(); sys.stderr.write("x"*100000); '
+              'sys.stderr.write("\\nloader failure\\n"); print("normal stdout"); sys.exit(17)')
+    report = await asyncio.wait_for(external.run_cli([sys.executable, "-c", source], "", lambda e: None,
+                                                    progress_s=10, sandbox=False), 10)
+    assert isinstance(report, FailedReport)
+    assert "exited with 17" in report.reason and "stderr:" in report.reason
+    assert "loader failure" in report.reason and "stdout: normal stdout" in report.reason
+    assert len(report.reason) < 5000
+
+
+async def test_stderr_only_descendant_is_reaped_after_leader_exits(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    child = ("from pathlib import Path; import sys,time\n"
+             "while True:\n"
+             " with Path('heartbeat').open('a') as f: f.write('x')\n"
+             " sys.stderr.write('working\\n'); sys.stderr.flush(); time.sleep(.02)\n")
+    source = ("import pathlib,subprocess,sys,time; sys.stdin.read(); "
+              f"subprocess.Popen([sys.executable,'-c',{child!r}], "
+              "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=sys.stderr)\n"
+              "while not pathlib.Path('heartbeat').exists(): time.sleep(.02)\n"
+              "print('done',flush=True)\n")
+    report = await asyncio.wait_for(external.run_cli([sys.executable, "-c", source], "", lambda e: None,
+                                                    progress_s=10, sandbox=False), 10)
+    assert isinstance(report, DeliveredReport), report
+    heartbeat = tmp_path / "heartbeat"
+    size = heartbeat.stat().st_size
+    await asyncio.sleep(.2)
+    assert heartbeat.stat().st_size == size

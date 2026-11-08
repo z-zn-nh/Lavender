@@ -146,9 +146,9 @@ Worker-supplied question; both events are `untrusted`. No part of that chain is
 Shutdown cancels the active Run and leaves `task.status` and the schedule
 untouched; only an explicit `cancel_task` moves a Task to `cancelled`.
 
-Worker output events are `untrusted`. There is no infinite loop detector,
-overreach brake, or sandbox in the Router/task layer; those live in the built-in
-Worker and its Watchdog (next section).
+Worker output events are `untrusted`. The built-in Worker and its Watchdog enforce
+tool paths and loop limits. External CLI processes have the Windows write sandbox
+described in [TASK-08](docs/TASK-08.md).
 
 ## Implementation decisions
 
@@ -205,8 +205,22 @@ Worker and its Watchdog (next section).
   workspace-relative in the Run row and events.
 
 Task rows, Briefs, Runs, approvals, side effects, and results are storage contracts
-for later steps. The Inbox UI, Brief editing, multi-step Tasks, and sandboxing
-belong to later steps.
+used by the Inbox, Brief editing, and multi-step Tasks.
+
+## External CLI sandbox (TASK-08)
+
+On Windows, the external adapter launches CLI processes with a Low integrity token
+with privileges removed, inside a kill-on-close Job Object without breakaway.
+Only the task tree and its temporary directory are labeled Low; DACLs and ancestor
+directories are untouched. Low IL blocks writes to ordinary Medium/High objects,
+but other writable Low objects remain writable. Reads and network are unrestricted.
+`LAVENDER_EXTERNAL_SANDBOX=0` explicitly disables this sandbox; the default is on
+for Windows. Setup errors fail the Run without an unsandboxed fallback.
+
+The core, built-in LLM Worker, script tasks, and verification commands retain their
+existing permissions. POSIX behavior is unchanged. See [TASK-08](docs/TASK-08.md)
+for supported Windows sessions, filesystem limits, CLI state directories, and the
+10 native tests validated in a normal non-admin Windows session.
 
 ## Built-in LLM Worker (TASK-03b)
 
