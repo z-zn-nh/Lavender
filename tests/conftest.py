@@ -11,6 +11,7 @@ from lavender.router import Router
 def _memory_dir(tmp_path, monkeypatch):
     """Keep every test's memory directory out of the repository."""
     monkeypatch.setenv("LAVENDER_MEMORY_DIR", str(tmp_path / "memory"))
+    monkeypatch.delenv("LAVENDER_MODEL_API_KEY", raising=False)
 
 
 @pytest.fixture

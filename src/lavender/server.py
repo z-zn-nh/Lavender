@@ -14,6 +14,7 @@ from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
+from lavender.model.openai_compat import OpenAICompatClient
 from lavender.models import (
     Approval, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
@@ -111,7 +112,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         task_scheduler = scheduler or Scheduler(repo, workspace)
         memory = MemoryStore.from_env(workspace)
         memory.ensure()
-        router = Router(repo, model if model is not None else _OfflineModel(),
+        chosen = model if model is not None else (OpenAICompatClient.from_env() or _OfflineModel())
+        router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *memory_tools()], workspace,
                         scheduler=task_scheduler, memory=memory)
         app.state.repo = repo
