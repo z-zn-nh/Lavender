@@ -100,7 +100,7 @@ async def test_worker_runner_runs_external_cli_from_brief(repo, tmp_path, monkey
                            context={"worker": {"kind": "external", "cli": "fake"}}))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     runner = WorkerRunner(repo, tmp_path / "workspace")
-    assert runner._worker_argv(brief)[1:4] == ["-m", "lavender.worker.external", "fake"]
+    assert runner._worker_argv(brief)[1:5] == ["-I", "-m", "lavender.worker.external", "fake"]
     finished = await asyncio.wait_for(runner.run(run), 30)
     assert finished.status == "delivered"
     result, = repo.list(Result, task_id=task.id)

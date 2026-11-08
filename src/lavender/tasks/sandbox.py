@@ -24,6 +24,26 @@ TOKEN_FLAGS = 0x1  # DISABLE_MAX_PRIVILEGE; no disabled or restricting SIDs.
 CHILD_FLAGS = 0x08080404
 
 
+def validate_workspace(workspace: Path, tasks_root: Path | None) -> Path:
+    """Validate scope before opening tokens or changing any integrity labels."""
+    if tasks_root is None or not Path(tasks_root).is_absolute():
+        raise ValueError("External CLI sandbox setup failed: an absolute LAVENDER_TASKS_ROOT is required")
+    workspace = Path(os.path.abspath(workspace))
+    tasks_root = Path(os.path.abspath(tasks_root))
+    # Resolve for comparison only (e.g. short 8.3 names); preparation still opens
+    # the original path component by component and rejects every reparse point.
+    canonical = workspace.resolve()
+    protected = [Path(__file__).resolve().parents[3], Path.home().resolve()]
+    if (workspace == Path(workspace.anchor) or workspace == tasks_root
+            or not workspace.is_relative_to(tasks_root)
+            or str(workspace).startswith("\\\\") or str(tasks_root).startswith("\\\\")
+            or canonical == tasks_root.resolve() or not canonical.is_relative_to(tasks_root.resolve())
+            or any(path.is_relative_to(canonical) for path in protected)):
+        raise ValueError(f"External CLI sandbox setup failed: unsafe workspace {workspace}; "
+                         "use a task directory strictly beneath the configured tasks root")
+    return workspace
+
+
 class SidAttributes(c.Structure):
     _fields_ = [("sid", c.c_void_p), ("attributes", w.DWORD)]
 
@@ -53,10 +73,31 @@ class FileInfo(c.Structure):
                 ("index_high", w.DWORD), ("index_low", w.DWORD)]
 
 
+class UnicodeString(c.Structure):
+    _fields_ = [("length", w.WORD), ("maximum", w.WORD), ("buffer", w.LPWSTR)]
+
+
+class ObjectAttributes(c.Structure):
+    _fields_ = [("length", w.ULONG), ("root", w.HANDLE), ("name", c.POINTER(UnicodeString)),
+                ("attributes", w.ULONG), ("security", c.c_void_p), ("qos", c.c_void_p)]
+
+
+class IoStatus(c.Structure):
+    _fields_ = [("status", c.c_void_p), ("information", c.c_size_t)]
+
+
+class DirectoryEntry(c.Structure):
+    _fields_ = [("next", w.DWORD), ("index", w.DWORD), ("times_sizes", c.c_int64 * 6),
+                ("attributes", w.DWORD), ("name_length", w.DWORD), ("ea_size", w.DWORD),
+                ("short_length", c.c_byte), ("short_name", w.WCHAR * 12),
+                ("file_id", c.c_int64), ("name", w.WCHAR * 1)]
+
+
 class WindowsAPI:
     def __init__(self):
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
         self.security = c.WinDLL("advapi32", use_last_error=True)
+        self.native = c.WinDLL("ntdll", use_last_error=True)
         p = c.c_void_p
         for dll, signatures in [
             (self.kernel, {
@@ -65,6 +106,7 @@ class WindowsAPI:
                 "LocalFree": ([p], p),
                 "CreateFileW": ([w.LPCWSTR, w.DWORD, w.DWORD, p, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
                 "GetFileInformationByHandle": ([w.HANDLE, p], w.BOOL),
+                "GetFileInformationByHandleEx": ([w.HANDLE, c.c_int, p, w.DWORD], w.BOOL),
                 "GetStdHandle": ([w.DWORD], w.HANDLE),
                 "SetHandleInformation": ([w.HANDLE, w.DWORD, w.DWORD], w.BOOL),
                 "InitializeProcThreadAttributeList": ([p, w.DWORD, w.DWORD, p], w.BOOL),
@@ -73,6 +115,11 @@ class WindowsAPI:
                 "WaitForSingleObject": ([w.HANDLE, w.DWORD], w.DWORD),
                 "GetExitCodeProcess": ([w.HANDLE, p], w.BOOL),
                 "ResumeThread": ([w.HANDLE], w.DWORD),
+            }),
+            (self.native, {
+                "NtCreateFile": ([p, w.DWORD, p, p, p, w.DWORD, w.DWORD, w.DWORD,
+                                   w.DWORD, p, w.DWORD], w.LONG),
+                "RtlNtStatusToDosError": ([w.LONG], w.ULONG),
             }),
             (self.security, {
                 "OpenProcessToken": ([w.HANDLE, w.DWORD, p], w.BOOL),
@@ -138,14 +185,50 @@ class WindowsAPI:
                    "SetTokenInformation(Low integrity)")
         return token
 
-    def label_workspace(self, workspace, stack, *, prepare_temp=False):
-        # Hold directories against rename throughout preparation. Open each object
-        # without following reparse points, and reject hard links before any ACL edit.
+    def open_relative(self, parent, name, access, *, create_dir=False):
+        """Open one component against its pinned parent; never traverse reparse data."""
+        text = c.create_unicode_buffer(name)
+        length = len(name.encode("utf-16-le"))
+        string = UnicodeString(length, length + 2, c.cast(text, w.LPWSTR))
+        attributes = ObjectAttributes(c.sizeof(ObjectAttributes), parent, c.pointer(string),
+                                      0x1040, None, None)  # OBJ_DONT_REPARSE | CASE_INSENSITIVE
+        handle, status = w.HANDLE(), IoStatus()
+        result = self.native.NtCreateFile(
+            c.byref(handle), access | 0x100001, c.byref(attributes), c.byref(status), None,
+            0x10 if create_dir else 0, 1, 3 if create_dir else 1,
+            0x200020 | (1 if create_dir else 0), None, 0)
+        # SYNCHRONIZE/READ_DATA, SHARE_READ, OPEN_IF/OPEN,
+        # OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT [| DIRECTORY_FILE].
+        if result < 0:
+            c.set_last_error(self.native.RtlNtStatusToDosError(result))
+            self.check(False, f"open sandbox component (no reparse) {name}")
+        return handle.value
+
+    def entries(self, handle):
+        """Enumerate the opened directory itself, even if its path becomes a junction."""
+        data = c.create_string_buffer(65536)
+        kind = 11  # FileIdBothDirectoryRestartInfo, then FileIdBothDirectoryInfo.
+        while True:
+            if not self.kernel.GetFileInformationByHandleEx(handle, kind, data, len(data)):
+                if c.get_last_error() == 18:  # ERROR_NO_MORE_FILES
+                    return
+                self.check(False, "enumerate sandbox directory handle")
+            kind, offset = 10, 0
+            while True:
+                entry = DirectoryEntry.from_buffer(data, offset)
+                name = c.wstring_at(c.addressof(data) + offset + DirectoryEntry.name.offset,
+                                    entry.name_length // 2)
+                if name not in {".", ".."}:
+                    yield name
+                if not entry.next:
+                    break
+                offset += entry.next
+
+    def label_workspace(self, workspace, stack, *, tasks_root, prepare_temp=False):
+        workspace = validate_workspace(workspace, tasks_root)
         handles = []
 
-        def visit(path):
-            handle = self.kernel.CreateFileW(str(path), 0x80000, 3, None, 3,
-                                             0x02200000, None)  # WRITE_OWNER for LABEL_SECURITY_INFORMATION
+        def inspect(handle, path):
             if handle == w.HANDLE(-1).value:
                 self.check(False, f"open workspace object {path}")
             stack.callback(self.kernel.CloseHandle, handle)
@@ -155,24 +238,35 @@ class WindowsAPI:
                 raise OSError(f"workspace contains a reparse point: {path}")
             if not info.attributes & 0x10 and info.links != 1:
                 raise OSError(f"workspace contains a hard-linked file: {path}")
+            return info
+
+        # Start at the drive, then walk only by pinned parent handles. No later
+        # path lookup can be redirected through a renamed/reparsed ancestor.
+        path = Path(workspace.anchor)
+        parent = self.kernel.CreateFileW(str(path), 0x100081, 1, None, 3, 0x02200000, None)
+        inspect(parent, path)
+        for name in workspace.parts[1:-1]:
+            path /= name
+            parent = self.open_relative(parent, name, 0x80)
+            inspect(parent, path)  # Ancestors are never relabeled.
+
+        def visit(handle, path):
+            info = inspect(handle, path)
             handles.append(handle)
             if info.attributes & 0x10:
-                for child in path.iterdir():
-                    visit(child)
+                for name in self.entries(handle):
+                    visit(self.open_relative(handle, name, 0x80080), path / name)
+            return info
 
-        visit(workspace)
+        root = self.open_relative(parent, workspace.name, 0x80080)
+        visit(root, workspace)
         if prepare_temp:
-            # Validate and hold the existing tree before creating anything: a
-            # workspace or temp junction must not redirect preparation outside it.
+            # Atomic relative create/open, followed by inspection of that handle.
+            # Never follow a competing temp junction through mkdir/is_dir/stat.
             temp = workspace / TEMP_DIR
-            try:
-                temp.mkdir()
-            except FileExistsError:
-                if not temp.is_dir():
-                    raise OSError(f"CLI temp path is not a directory: {temp}")
-                # An existing temp directory was already inspected by visit().
-            else:
-                visit(temp)
+            handle = self.open_relative(root, TEMP_DIR, 0x80080, create_dir=True)
+            if not visit(handle, temp).attributes & 0x10:
+                raise OSError(f"CLI temp path is not a directory: {temp}")
             # The medium-integrity bootstrap created this directory. Explicitly
             # label it below; do not rely on the creator's integrity level.
         label = c.c_void_p()
@@ -271,13 +365,14 @@ class WindowsAPI:
         return code.value
 
 
-def run_windows_sandbox(argv: list[str], workspace: Path, *, shell: bool = False) -> int:
+def run_windows_sandbox(argv: list[str], workspace: Path, *, tasks_root: Path,
+                        shell: bool = False) -> int:
     # Pin both lpCurrentDirectory and temp env values to the same absolute path.
     # Do not resolve symlinks here: label_workspace must reject the alias itself.
-    workspace = workspace.absolute()
+    workspace = validate_workspace(workspace, tasks_root)
     api = WindowsAPI()
     with ExitStack() as stack:
         token = api.low_token(stack)
         with ExitStack() as files:
-            api.label_workspace(workspace, files, prepare_temp=True)
+            api.label_workspace(workspace, files, tasks_root=tasks_root, prepare_temp=True)
         return api.launch(token, argv, workspace, shell, stack)

@@ -1,4 +1,4 @@
-"""External CLI Worker adapter (TASK-07b): python -m lavender.worker.external <cli> <ticket.json>.
+"""External CLI Worker adapter (TASK-07b): python -I -m lavender.worker.external <cli> <ticket.json>.
 
 Wraps a coding CLI (Codex, Claude Code, pi, ...) in the Worker JSON-line protocol.
 The prompt goes to the CLI on stdin; its stdout is relayed as throttled progress so
@@ -43,6 +43,7 @@ DEFAULT_CLIS: dict[str, list[str]] = {
 SUMMARY_TAIL = 1500
 STDERR_TAIL = 4000
 SANDBOX_DIAGNOSTIC = b"\nLAVENDER_SANDBOX_DIAGNOSTIC: "
+EXIT_DRAIN_GRACE_S = 0.25
 
 
 def sandbox_enabled(env=None) -> bool:
@@ -161,11 +162,13 @@ def decode_stderr(data: bytes) -> str:
 
 
 async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
-                  sandbox: bool | None = None) -> object:
+                  sandbox: bool | None = None, tasks_root: str | Path | None = None) -> object:
     options = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                    stderr=asyncio.subprocess.PIPE, cwd=Path.cwd())
     if (sandbox_enabled() if sandbox is None else sandbox) and os.name == "nt":
         options["sandbox_workspace"] = Path.cwd()
+        root = tasks_root if tasks_root is not None else os.environ.get("LAVENDER_TASKS_ROOT")
+        options["sandbox_tasks_root"] = Path(root) if root else None
     if os.name == "nt" and argv[0].lower().endswith((".cmd", ".bat")):
         # Use Python's shell command-line handling, avoiding list2cmdline's C argv
         # quoting rules. resolve() has rejected expansion and shell syntax.
@@ -197,6 +200,16 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
             write(ProgressEvent(message="external CLI still running"))
 
     beater = asyncio.create_task(beat())
+
+    async def reap_after_exit():
+        # wait() also waits for inherited pipe EOF on asyncio's subprocess transport.
+        # returncode records the OS exit independently of a descendant's open pipes.
+        while process.returncode is None:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(EXIT_DRAIN_GRACE_S)
+        await ScriptRunner._kill_tree(None, process, graceful=False)
+
+    exit_reaper = asyncio.create_task(reap_after_exit())
     try:
         if "sandbox_workspace" in options:
             # The trusted bootstrap acknowledges only after creating the restricted
@@ -268,6 +281,8 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
             raise RuntimeError(f"CLI input pipe closed: {details}") from exc
         raise
     finally:
+        exit_reaper.cancel()
+        await asyncio.gather(exit_reaper, return_exceptions=True)
         beater.cancel()
         await asyncio.gather(beater, return_exceptions=True)
         if not stderr_reader.done():
@@ -289,7 +304,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
 
 async def external_main(args: list[str], *, write=emit_event, env=None):
     if len(args) != 2:
-        report = FailedReport(reason="usage: python -m lavender.worker.external <cli> <ticket.json>")
+        report = FailedReport(reason="usage: python -I -m lavender.worker.external <cli> <ticket.json>")
         write(report)
         return report
     name, ticket_path = args
@@ -312,7 +327,8 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         report = await run_cli(argv, build_prompt(ticket), write,
-                               progress_s=max(1.0, HEARTBEAT_S / 3), sandbox=sandbox)
+                               progress_s=max(1.0, HEARTBEAT_S / 3), sandbox=sandbox,
+                               tasks_root=(os.environ if env is None else env).get("LAVENDER_TASKS_ROOT"))
     except Exception as exc:
         report = FailedReport(reason=f"CLI could not run: {exc}")
     finally:

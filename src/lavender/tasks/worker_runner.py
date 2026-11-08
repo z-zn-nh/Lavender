@@ -120,6 +120,9 @@ class WorkerRunner(ScriptRunner):
             (run_dir / "ticket.json").write_text(
                 ticket.model_dump_json(indent=2), encoding="utf-8")
             options = {} if os.name == "nt" else {"start_new_session": True}
+            worker = brief.context.get("worker")
+            if self._worker_argv_override is None and isinstance(worker, dict) and worker.get("kind") == "external":
+                options["env"] = {**os.environ, "LAVENDER_TASKS_ROOT": str(self.workspace / "tasks")}
             process = await spawn_process(
                 *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
@@ -543,7 +546,8 @@ class WorkerRunner(ScriptRunner):
         value = self._worker_argv_override
         worker = brief.context.get("worker") if brief is not None else None
         if value is None and isinstance(worker, dict) and worker.get("kind") == "external":
-            value = [sys.executable, "-m", "lavender.worker.external", str(worker.get("cli"))]
+            # Task files and PYTHONPATH must never supply code to the trusted adapter.
+            value = [sys.executable, "-I", "-m", "lavender.worker.external", str(worker.get("cli"))]
         if value is None:
             value = list(DEFAULT_WORKER_ARGV)
         if (not isinstance(value, list) or not value

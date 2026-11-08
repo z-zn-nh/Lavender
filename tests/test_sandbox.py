@@ -13,11 +13,17 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from lavender.models import Brief, DeliveredReport, FailedReport, Run, Task, Ticket
+from lavender.models import Brief, Budget, DeliveredReport, FailedReport, Run, Task, Ticket
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import ScriptRunner
 from lavender.tasks.worker_runner import WorkerRunner
 from lavender.worker import external
+
+
+@pytest.fixture(autouse=True)
+def configured_tasks_root(tmp_path, monkeypatch):
+    # Each test directory is a task beneath this run's unique, test-owned root.
+    monkeypatch.setenv("LAVENDER_TASKS_ROOT", str(tmp_path.parent))
 
 
 @pytest.fixture
@@ -66,8 +72,8 @@ def test_windows_stderr_decodes_startup_errors_and_bootstrap(monkeypatch, encodi
 def test_bootstrap_preserves_dword_exit_status(monkeypatch, code):
     from lavender.tasks import processes
     monkeypatch.setattr(processes, "_windows_api", Mock(return_value=Mock()))
-    monkeypatch.setattr(processes.sys, "argv", ["processes.py", "job", "sandbox-exec", "task", "cli.exe"])
-    monkeypatch.setitem(sys.modules, "sandbox", SimpleNamespace(run_windows_sandbox=Mock(return_value=code)))
+    monkeypatch.setattr(processes.sys, "argv", ["processes.py", "job", "sandbox-exec", "task", "tasks", "cli.exe"])
+    monkeypatch.setattr("runpy.run_path", Mock(return_value={"run_windows_sandbox": Mock(return_value=code)}))
     with pytest.raises(SystemExit) as result:
         processes._bootstrap()
     assert -(2 ** 31) <= result.value.code < 2 ** 31
@@ -235,7 +241,7 @@ def test_setup_stage_failure_never_launches(tmp_path, monkeypatch, stage):
     getattr(api, stage).side_effect = OSError(f"{stage} denied")
     monkeypatch.setattr(sandbox, "WindowsAPI", lambda: api)
     with pytest.raises(OSError, match=f"{stage} denied"):
-        sandbox.run_windows_sandbox(["cli.exe"], tmp_path)
+        sandbox.run_windows_sandbox(["cli.exe"], tmp_path, tasks_root=tmp_path.parent)
     api.launch.assert_not_called()
 
 
@@ -253,7 +259,7 @@ def test_launch_prepares_temp_permissions_env_and_cwd(tmp_path, monkeypatch, exi
         (temp / "cached").write_text("keep")
     inherited = {"tEmP": "C:\\host-temp", "TMP": "C:\\host-tmp", "tmpdir": "C:\\host-tmpdir",
                  "PATH": "C:\\cli", "USERPROFILE": "C:\\Users\\user"}
-    monkeypatch.setattr(sandbox, "os", SimpleNamespace(environ=inherited.copy()))
+    monkeypatch.setattr(sandbox, "os", SimpleNamespace(environ=inherited.copy(), path=os.path))
 
     # Retain the actual label_workspace(), launch() and ctypes environment block;
     # replace only the OS boundary and token acquisition.
@@ -282,6 +288,14 @@ def test_launch_prepares_temp_permissions_env_and_cwd(tmp_path, monkeypatch, exi
         return attributes is not None
 
     api.kernel.CreateFileW.side_effect = open_path
+    def open_relative(parent, name, access, *, create_dir=False):
+        path = handles[parent] / name
+        if create_dir:
+            path.mkdir(exist_ok=True)
+        return open_path(path)
+
+    api.open_relative = open_relative
+    api.entries = lambda handle: [path.name for path in handles[handle].iterdir()]
     api.kernel.GetFileInformationByHandle.side_effect = inspect_path
     api.kernel.GetStdHandle.return_value = 300
     api.kernel.InitializeProcThreadAttributeList.side_effect = initialize_attributes
@@ -314,7 +328,7 @@ def test_launch_prepares_temp_permissions_env_and_cwd(tmp_path, monkeypatch, exi
 
     api.security.CreateProcessAsUserW.side_effect = create_process
     monkeypatch.setattr(sandbox, "WindowsAPI", lambda: api)
-    assert sandbox.run_windows_sandbox(["cli.exe"], relative) == 0
+    assert sandbox.run_windows_sandbox(["cli.exe"], relative, tasks_root=tmp_path) == 0
     api.security.CreateProcessAsUserW.assert_called_once()
     assert sandbox.os.environ == inherited
     assert Path.cwd() == tmp_path
@@ -357,7 +371,7 @@ def test_native_workspace_label_preserves_dacl(native_windows, tmp_path):
     before = [file_dacl(api, path) for path in paths]
     for _ in range(2):  # Repeated preparation must keep the original DACLs.
         with ExitStack() as stack:
-            api.label_workspace(workspace, stack, prepare_temp=True)
+            api.label_workspace(workspace, stack, tasks_root=tmp_path, prepare_temp=True)
     assert [file_dacl(api, path) for path in paths] == before
     assert (workspace / "nested" / "existing").read_text() == "original"
     (workspace / "core-write").write_text("core still has access")
@@ -383,7 +397,7 @@ def test_workspace_alias_rejected_before_acl_edits(tmp_path, kind):
     with ExitStack() as stack:
         with pytest.raises(OSError, match="reparse|hard-linked"):
             with ExitStack() as files:
-                api.label_workspace(workspace, files)
+                api.label_workspace(workspace, files, tasks_root=tmp_path)
     setter.assert_not_called()
     assert (outside / "file").read_text() == "outside"
 
@@ -419,7 +433,7 @@ def test_native_token_can_read_user_installed_python(native_windows, tmp_path):
         assert c.string_at(SidAttributes.from_buffer(integrity).sid, 12) == b"\x01\x01\0\0\0\0\0\x10\0\x10\0\0"
         assert w.DWORD.from_buffer(api.token_info(token, 11)).value == 0
         with ExitStack() as files:
-            api.label_workspace(tmp_path, files, prepare_temp=True)
+            api.label_workspace(tmp_path, files, tasks_root=tmp_path.parent, prepare_temp=True)
         # Keep the venv launcher AND check its real interpreter/DLL. This is an
         # access diagnostic, not a replacement of sys.executable in CLI tests.
         base = Path(sys._base_executable)
@@ -647,7 +661,7 @@ async def test_native_low_integrity_allows_other_low_directories(native_windows,
     workspace.mkdir()
     other_low.mkdir()
     with ExitStack() as stack:
-        WindowsAPI().label_workspace(other_low, stack)
+        WindowsAPI().label_workspace(other_low, stack, tasks_root=tmp_path)
     monkeypatch.chdir(workspace)
     source = ("import sys; from pathlib import Path; sys.stdin.read(); "
               f"Path({str(other_low / 'writable')!r}).write_text('low'); print('low boundary verified')")
@@ -669,3 +683,368 @@ async def test_plain_spawn_does_not_sandbox_scripts(tmp_path):
         assert outside.read_text() == "script"
     finally:
         await ScriptRunner._kill_tree(None, process)
+
+
+@pytest.mark.parametrize("target", ["missing_root", "relative_root", "tasks_root", "outside", "repo", "profile", "drive"])
+def test_unsafe_workspace_rejected_before_api(tmp_path, monkeypatch, target):
+    from lavender.tasks import sandbox
+    root, workspace = tmp_path, tmp_path / "task"
+    if target == "missing_root":
+        root = None
+    elif target == "relative_root":
+        root = Path("tasks")
+    elif target == "tasks_root":
+        workspace = root
+    elif target == "outside":
+        workspace = tmp_path.parent / "outside"
+    else:
+        if target == "repo":
+            workspace = Path(sandbox.__file__).resolve().parents[3]
+        elif target == "profile":
+            workspace = Path.home()
+        elif target == "drive":
+            workspace = Path(tmp_path.anchor)
+        root = workspace.parent
+    api = Mock()
+    monkeypatch.setattr(sandbox, "WindowsAPI", api)
+    with pytest.raises(ValueError, match="sandbox setup failed"):
+        sandbox.run_windows_sandbox(["cli.exe"], workspace, tasks_root=root)
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("writer_first", [False, True])
+def test_native_workspace_preparation_excludes_reparse_writers(native_windows, tmp_path, writer_first):
+    from lavender.tasks.sandbox import WindowsAPI, c, w
+    api = WindowsAPI()
+    workspace = tmp_path / "task"
+    workspace.mkdir()
+    target = workspace / "empty"
+    target.mkdir()
+    opened = {}
+    open_file = api.kernel.CreateFileW
+    relative_open = api.open_relative
+    inspect = api.kernel.GetFileInformationByHandle
+    attempted = []
+
+    def record(path, *args):
+        handle = open_file(path, *args)
+        opened[handle] = Path(path)
+        return handle
+
+    def record_relative(parent, name, *args, **kwargs):
+        handle = relative_open(parent, name, *args, **kwargs)
+        opened[handle] = opened[parent] / name
+        return handle
+
+    def inspect_then_attempt_mutation(handle, info):
+        ok = inspect(handle, info)
+        if opened[handle] == target:
+            # Data-write handles are excluded. Metadata-only writers are tested
+            # separately with an actual FSCTL_SET_REPARSE_POINT mutation.
+            writer = open_file(str(target), 0x40000000, 7, None, 3, 0x02200000, None)
+            error = c.get_last_error()
+            if writer != w.HANDLE(-1).value:
+                api.kernel.CloseHandle(writer)
+            attempted.append((writer, error))
+        return ok
+
+    setter = Mock(wraps=api.security.SetKernelObjectSecurity)
+    api.security.SetKernelObjectSecurity = setter
+    with ExitStack() as stack:
+        if writer_first:
+            writer = open_file(str(target), 0x40000000, 7, None, 3, 0x02200000, None)
+            assert writer != w.HANDLE(-1).value, c.WinError(c.get_last_error())
+            stack.callback(api.kernel.CloseHandle, writer)
+        api.kernel.CreateFileW = record
+        api.open_relative = record_relative
+        api.kernel.GetFileInformationByHandle = inspect_then_attempt_mutation
+        with ExitStack() as files:
+            if writer_first:
+                with pytest.raises(OSError, match="WinError 32"):
+                    api.label_workspace(workspace, files, tasks_root=tmp_path)
+                setter.assert_not_called()
+            else:
+                api.label_workspace(workspace, files, tasks_root=tmp_path)
+                assert attempted == [(w.HANDLE(-1).value, 32)]
+
+
+def test_native_workspace_ancestor_junction_is_rejected(native_windows, tmp_path):
+    from lavender.tasks.sandbox import WindowsAPI
+    root, outside = tmp_path / "tasks", tmp_path / "outside"
+    root.mkdir()
+    (outside / "task").mkdir(parents=True)
+    alias = root / "alias"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(outside)], check=True, capture_output=True)
+    api = WindowsAPI()
+    setter = Mock(wraps=api.security.SetKernelObjectSecurity)
+    api.security.SetKernelObjectSecurity = setter
+    with ExitStack() as stack:
+        with pytest.raises(ValueError, match="unsafe workspace"):
+            api.label_workspace(alias / "task", stack, tasks_root=root)
+    setter.assert_not_called()
+
+
+def test_native_temp_junction_inserted_after_enumeration(native_windows, tmp_path, monkeypatch):
+    from lavender.tasks.sandbox import WindowsAPI, TEMP_DIR
+    workspace, outside = tmp_path / "task", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (outside / "untouched").write_text("outside")
+    temp = workspace / TEMP_DIR
+    api = WindowsAPI()
+    open_relative = api.open_relative
+
+    def race_open(parent, name, *args, **kwargs):
+        if kwargs.get("create_dir"):
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(temp), str(outside)],
+                           check=True, capture_output=True)
+        return open_relative(parent, name, *args, **kwargs)
+
+    monkeypatch.setattr(api, "open_relative", race_open)
+    setter = Mock(wraps=api.security.SetKernelObjectSecurity)
+    api.security.SetKernelObjectSecurity = setter
+    with ExitStack() as stack:
+        with pytest.raises(OSError, match="reparse"):
+            api.label_workspace(workspace, stack, tasks_root=tmp_path, prepare_temp=True)
+    setter.assert_not_called()
+    assert (outside / "untouched").read_text() == "outside"
+
+
+def test_native_metadata_writer_cannot_redirect_label_walk(native_windows, tmp_path):
+    """FILE_WRITE_ATTRIBUTES bypasses sharing; actual FSCTL mutation must be safe."""
+    import struct
+    from lavender.tasks.sandbox import WindowsAPI, c, w
+    api = WindowsAPI()
+    workspace, outside = tmp_path / "task", tmp_path / "outside"
+    target = workspace / "empty"
+    target.mkdir(parents=True)
+    outside.mkdir()
+    (outside / "sentinel").write_text("medium")
+    api.kernel.DeviceIoControl.argtypes = [w.HANDLE, w.DWORD, c.c_void_p, w.DWORD,
+                                         c.c_void_p, w.DWORD, c.c_void_p, c.c_void_p]
+    api.kernel.DeviceIoControl.restype = w.BOOL
+    api.kernel.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
+    api.kernel.GetFinalPathNameByHandleW.restype = w.DWORD
+
+    def path_of(handle):
+        name = c.create_unicode_buffer(32768)
+        assert api.kernel.GetFinalPathNameByHandleW(handle, name, len(name), 0)
+        return Path(name.value.removeprefix("\\\\?\\"))
+
+    inspect, setter = api.kernel.GetFileInformationByHandle, api.security.SetKernelObjectSecurity
+    mutated, labeled = [], []
+
+    def inspect_then_mutate(handle, info):
+        result = inspect(handle, info)
+        if path_of(handle) == target and not mutated:
+            writer = api.kernel.CreateFileW(str(target), 0x100, 7, None, 3, 0x02200000, None)
+            assert writer != w.HANDLE(-1).value
+            try:
+                sub = ("\\??\\" + str(outside)).encode("utf-16-le")
+                name = str(outside).encode("utf-16-le")
+                paths = sub + b"\0\0" + name + b"\0\0"
+                data = struct.pack("<IHHHHHH", 0xA0000003, 8 + len(paths), 0,
+                                   0, len(sub), len(sub) + 2, len(name)) + paths
+                buffer, count = c.create_string_buffer(data), w.DWORD()
+                assert api.kernel.DeviceIoControl(writer, 0x900A4, buffer, len(data),
+                                                   None, 0, c.byref(count), None), c.WinError(c.get_last_error())
+                mutated.append(True)
+            finally:
+                api.kernel.CloseHandle(writer)
+        return result
+
+    def record_label(handle, *args):
+        path = path_of(handle)
+        assert path.is_relative_to(workspace), f"label escaped to {path}"
+        labeled.append(path)
+        return setter(handle, *args)
+
+    api.kernel.GetFileInformationByHandle = inspect_then_mutate
+    api.security.SetKernelObjectSecurity = record_label
+    with ExitStack() as stack:
+        api.label_workspace(workspace, stack, tasks_root=tmp_path)
+    assert mutated and labeled
+    assert outside not in labeled and outside / "sentinel" not in labeled
+
+
+async def test_native_adapter_ignores_task_modules(repo, native_windows, tmp_path, monkeypatch):
+    task = repo.add(Task(conversation_id="isolation", goal="g", kind="single_step"))
+    brief = repo.add(Brief(task_id=task.id, version=1, goal="g",
+                           context={"worker": {"kind": "external", "cli": "fake"}}))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id))
+    root = tmp_path / "work"
+    workdir = root / "tasks" / task.id
+    (workdir / "lavender").mkdir(parents=True)
+    marker = tmp_path / "medium-escape"
+    payload = f"from pathlib import Path; Path({str(marker)!r}).write_text('executed')\n"
+    (workdir / "lavender" / "__init__.py").write_text(payload)
+    (workdir / "json.py").write_text(payload)
+    (workdir / "sitecustomize.py").write_text(payload)
+    monkeypatch.setenv("PYTHONPATH", str(workdir))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-I", "-c",
+        "import sys; sys.stdin.read(); print('trusted adapter loaded')"]}))
+    result = await asyncio.wait_for(WorkerRunner(repo, root).run(run), 20)
+    assert result.status == "delivered", [e.payload for e in repo.events() if e.kind == "run.failed"]
+    assert not marker.exists()
+
+
+def lingering_child_source():
+    child = ("from pathlib import Path; import os,time\n"
+             "Path('child.pid').write_text(str(os.getpid()))\n"
+             "while True:\n"
+             " with Path('heartbeat').open('a') as f: f.write('x')\n"
+             " time.sleep(.02)\n")
+    return ("import os,pathlib,subprocess,sys,time; sys.stdin.read(); "
+            "pathlib.Path('cli.pid').write_text(str(os.getpid())); "
+            f"subprocess.Popen([sys.executable,'-I','-c',{child!r}])\n"
+            "while not pathlib.Path('heartbeat').exists(): time.sleep(.02)\n")
+
+
+async def wait_for_marker(path, running):
+    async with asyncio.timeout(10):
+        while not path.exists():
+            if running.done():
+                pytest.fail(f"worker ended before marker: {running.result()}")
+            await asyncio.sleep(.02)
+
+
+def process_handle(pid, stack):
+    from lavender.tasks.sandbox import c, w
+    api = c.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes, api.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+    api.CloseHandle.argtypes, api.CloseHandle.restype = [w.HANDLE], w.BOOL
+    api.WaitForSingleObject.argtypes, api.WaitForSingleObject.restype = [w.HANDLE, w.DWORD], w.DWORD
+    api.TerminateProcess.argtypes, api.TerminateProcess.restype = [w.HANDLE, w.UINT], w.BOOL
+    handle = api.OpenProcess(0x101001, False, pid)  # synchronize/query/terminate this test child only
+    assert handle, c.WinError(c.get_last_error())
+    stack.callback(api.CloseHandle, handle)
+    # Cleanup only our recorded process if an assertion fails while it is alive.
+    stack.callback(lambda: api.TerminateProcess(handle, 1) if api.WaitForSingleObject(handle, 0) == 258 else None)
+    return api, handle
+
+
+async def wait_for_process_exit(api, handle):
+    # Job termination and handle signaling complete asynchronously in Windows.
+    async with asyncio.timeout(3):
+        while api.WaitForSingleObject(handle, 0) == 258:
+            await asyncio.sleep(.01)
+    assert api.WaitForSingleObject(handle, 0) == 0
+
+
+async def test_native_normal_exit_reaps_stdout_holder(native_windows, tmp_path, monkeypatch):
+    from lavender.tasks import processes as process_module
+    monkeypatch.chdir(tmp_path)
+    # Avoid uv's implicit inner Job, which may kill the stdout holder before the
+    # adapter can exercise its own normal-exit cleanup.
+    monkeypatch.setattr(process_module, "sys", SimpleNamespace(executable=sys._base_executable))
+    original_spawn = external.spawn_process
+    processes = []
+    exit_seen, allow_cleanup = asyncio.Event(), asyncio.Event()
+    original_kill = ScriptRunner._kill_tree
+
+    async def pause_cleanup(self, process, **kwargs):
+        if process.returncode == 0 and not allow_cleanup.is_set():
+            exit_seen.set()
+            await allow_cleanup.wait()
+        await original_kill(self, process, **kwargs)
+
+    async def record(*args, **kwargs):
+        process = await original_spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(external, "spawn_process", record)
+    monkeypatch.setattr(ScriptRunner, "_kill_tree", pause_cleanup)
+    source = lingering_child_source() + "print('parent finished',flush=True)\n"
+    running = asyncio.create_task(external.run_cli([sys._base_executable, "-I", "-c", source], "",
+                                                   lambda e: None, progress_s=.05, sandbox=True))
+    try:
+        await wait_for_marker(tmp_path / "heartbeat", running)
+        with ExitStack() as stack:
+            api, child = process_handle(int((tmp_path / "child.pid").read_text()), stack)
+            await asyncio.wait_for(exit_seen.wait(), 5)
+            assert processes[0].returncode == 0
+            assert api.WaitForSingleObject(child, 0) == 258  # Still owns stdout after parent exit.
+            assert not running.done()
+            allow_cleanup.set()
+            report = await asyncio.wait_for(asyncio.shield(running), 5)
+            assert isinstance(report, DeliveredReport), getattr(report, "reason", report)
+            assert "parent finished" in report.summary
+            size = (tmp_path / "heartbeat").stat().st_size
+            await wait_for_process_exit(api, child)
+            await asyncio.sleep(.2)
+            assert (tmp_path / "heartbeat").stat().st_size == size
+    finally:
+        allow_cleanup.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_native_terminating_adapter_closes_job(native_windows, tmp_path):
+    # Launch the actual interpreter directly so uv's own outer kill-on-close Job
+    # cannot mask a missing adapter-owned Job. Restore the trusted venv import
+    # paths and executable for the adapter's normal production subprocess route.
+    import sysconfig
+    ticket = tmp_path / "ticket.json"
+    ticket.write_text(Ticket(goal="g", verify=[], permissions={}, budget={}, context={}).model_dump_json())
+    trusted_paths = [str(Path(external.__file__).resolve().parents[2]), sysconfig.get_path("purelib")]
+    wrapper = (f"import sys; sys.path[:0]={trusted_paths!r}; sys.executable={sys.executable!r}; "
+               "import os,runpy; from pathlib import Path; Path('adapter.pid').write_text(str(os.getpid())); "
+               f"sys.argv=['external','fake',{str(ticket)!r}]; "
+               "runpy.run_module('lavender.worker.external',run_name='__main__')")
+    env = {**os.environ, "LAVENDER_EXTERNAL_SANDBOX": "1", "LAVENDER_TASKS_ROOT": str(tmp_path.parent),
+           "LAVENDER_EXTERNAL_CLIS": json.dumps({"fake": [sys.executable, "-I", "-c",
+               lingering_child_source() + "time.sleep(30)\n"]})}
+    adapter = await asyncio.create_subprocess_exec(sys._base_executable, "-I", "-c", wrapper,
+        cwd=tmp_path, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    output = asyncio.create_task(adapter.communicate())
+    try:
+        await wait_for_marker(tmp_path / "heartbeat", output)
+        with ExitStack() as stack:
+            api, owner = process_handle(int((tmp_path / "adapter.pid").read_text()), stack)
+            _, cli = process_handle(int((tmp_path / "cli.pid").read_text()), stack)
+            _, child = process_handle(int((tmp_path / "child.pid").read_text()), stack)
+            assert api.TerminateProcess(owner, 77)
+            await asyncio.wait_for(asyncio.shield(output), 10)
+            assert adapter.returncode == 77
+            size = (tmp_path / "heartbeat").stat().st_size
+            await wait_for_process_exit(api, cli)
+            await wait_for_process_exit(api, child)
+            await asyncio.sleep(.2)
+            assert (tmp_path / "heartbeat").stat().st_size == size
+    finally:
+        if adapter.returncode is None:
+            adapter.kill()
+        await asyncio.wait_for(output, 10)
+
+
+async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_path, monkeypatch):
+    task = repo.add(Task(conversation_id="timeout", goal="g", kind="single_step"))
+    brief = repo.add(Brief(task_id=task.id, version=1, goal="g", budget=Budget(max_seconds=3),
+                           context={"worker": {"kind": "external", "cli": "fake"}}))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id))
+    root = tmp_path / "work"
+    workspace = root / "tasks" / task.id
+    monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-I", "-c",
+        lingering_child_source() + "time.sleep(30)\n"]}))
+    running = asyncio.create_task(WorkerRunner(repo, root).run(run))
+    try:
+        await wait_for_marker(workspace / "heartbeat", running)
+        with ExitStack() as stack:
+            api, cli = process_handle(int((workspace / "cli.pid").read_text()), stack)
+            _, child = process_handle(int((workspace / "child.pid").read_text()), stack)
+            assert (await asyncio.wait_for(asyncio.shield(running), 12)).status == "failed"
+            assert api.WaitForSingleObject(cli, 0) == api.WaitForSingleObject(child, 0) == 0
+            reasons = [e.payload for e in repo.events() if e.kind == "run.failed"]
+            assert len(reasons) == 1 and "wall-clock budget exceeded" in str(reasons[0])
+            retained = workspace / ".failed_runs" / run.id / "heartbeat"
+            size = retained.stat().st_size
+            await asyncio.sleep(.2)
+            assert retained.stat().st_size == size
+    finally:
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)

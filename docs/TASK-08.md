@@ -19,6 +19,12 @@ uv run lavender
 其他值使任务失败。POSIX 默认关闭；即使设为 `1` 也保留现有进程组行为，不提供本步骤的
 Windows 文件写入限制。
 
+`WorkerRunner` 将配置工作区下的 `<workspace>/tasks` 作为 `LAVENDER_TASKS_ROOT` 传给
+适配器。开启沙箱时，目标必须是该根目录的严格子目录；缺少绝对根路径、目标位于根外、
+目标等于 tasks 根、仓库根、用户主目录或盘符根时，均在修改标签前拒绝。也拒绝覆盖仓库或
+主目录的祖先，以及 UNC/设备路径。直接使用适配器须显式配置此根目录，从其中一个任务
+目录运行 `python -I -m lavender.worker.external <cli> <ticket.json>`；不要把共享目录作为任务目录。
+
 | 对象 | 行为 |
 | --- | --- |
 | 外部适配器启动的 CLI 及其子孙进程 | Low IL、移除特权、Job 管理 |
@@ -31,17 +37,28 @@ Windows 文件写入限制。
 
 实现位于 `src/lavender/tasks/sandbox.py`，使用标准库 `ctypes`，没有新增依赖。
 
-1. 可信 bootstrap 在启动 CLI 前加入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job。
+1. 核心用 `python -I -m lavender.worker.external` 启动可信适配器，bootstrap 也用
+   `-I`，排除 cwd、`PYTHONPATH` 及用户 site-packages。bootstrap 按绝对路径加载同目录的
+   `sandbox.py`，不从任务目录导入模块；Lavender 应已安装在所用环境中。
+   bootstrap 在启动 CLI 前加入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job。
    Job 不设置 breakaway 标志；只有适配器保留其句柄。取消、失败清理及适配器退出会终止
    Job 内的进程树。bootstrap 和 CLI 均使用 `CREATE_NO_WINDOW`。
 2. `CreateRestrictedToken` 只使用 `DISABLE_MAX_PRIVILEGE`（`0x1`），移除除
    `SeChangeNotifyPrivilege` 外的特权，再设置 Low IL（`S-1-16-4096`）。不添加 restricting
    SID，不禁用用户/组 SID，不改令牌默认 DACL，保留普通用户安装目录和私有目录的读取能力。
-3. 检查任务目录及已有内容，拒绝 reparse point（含 junction、符号链接）和硬链接文件。
-   使用不跟随 reparse point 的句柄检查对象，准备期间持有句柄阻止重命名。检查通过后，
+3. 从盘符根开始，以已打开的父目录句柄为 `RootDirectory`，通过 `NtCreateFile` 逐级
+   打开单个子项；使用 `OBJ_DONT_REPARSE | FILE_OPEN_REPARSE_POINT`，拒绝已存在的
+   reparse point（含 junction、符号链接）和硬链接文件。用
+   `GetFileInformationByHandleEx` 枚举目录句柄，不再通过路径 `iterdir()` 枚举。
+   即使元数据写句柄在检查后将目录改为 junction，枚举和相对打开也不跟随其外部目标。
+   持有句柄且只允许 `FILE_SHARE_READ`，另请求 `FILE_READ_DATA / FILE_LIST_DIRECTORY`
+   使共享约束生效，排除数据写入和删除/重命名；属性写句柄仍可能存在，安全性由句柄遍历保证。
+   祖先只读打开，已有冲突写句柄使准备失败。全部检查通过后，
    为任务树逐项设置可继承的 Low 标签 `S:(ML;OICI;NW;;;LW)`；只设置完整性标签，不改 DACL。
 4. 在任务目录内创建或复用 `.lavender-cli-tmp`，同样显式标为 Low。子进程的绝对 cwd
    指向任务目录，`TEMP`、`TMP`、`TMPDIR` 都指向该临时目录。只改子进程环境副本。
+   用相对根句柄的原子 create/open 准备 temp，并检查返回的句柄；拒绝此前枚举后插入的
+   junction，不调用路径 `mkdir/is_dir/stat`。
 5. bootstrap 短暂模拟派生令牌，检查 cwd/temp 遍历、可执行文件的读/执行权限以及临时
    文件创建。写入探针位于任务临时目录，关闭即删除；检查结束恢复 bootstrap 身份。
 6. `CreateProcessAsUserW` 创建挂起的 CLI，继承已有 Job，句柄白名单只有标准输入、输出、
@@ -65,6 +82,10 @@ CLI 若需在用户配置目录写日志、会话或缓存，应使用其支持�
 令牌、标签、访问检查、Job 或进程创建失败时，任务报告 sandbox setup failed 和具体
 Windows API/路径错误；不回退为普通权限进程。核心的已有失败、回滚和重试规则继续适用，
 重试也仍使用沙箱。宿主令牌已含 restricting SID 时拒绝嵌套启动。
+
+适配器独立观察 CLI bootstrap 的 OS 退出状态，不依赖 stdout EOF。退出后留出 250 ms
+排空输出，再终止 Job 中的后代、回收管道并结束报告；后代持续持有 stdout 也不会让心跳
+无限续命。stderr 继续独立排空，保留原父进程退出码。
 
 失败原因保留退出码（十进制及 Windows 十六进制）、最多 4000 字节的 stderr 尾部及
 stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 stdin 提前关闭仍保留
@@ -91,15 +112,33 @@ stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 s
 
 | 检查 | 结果 |
 | --- | --- |
-| 原生测试 `tests/test_sandbox.py -k native` | **10 passed，37 deselected，无跳过** |
-| 完整 pytest（包含上述原生测试） | **275 passed，无跳过** |
+| 原生测试 `tests/test_sandbox.py -k native` | **19 passed，44 deselected，无跳过** |
+| 完整 pytest（包含上述原生测试） | **293 passed，无跳过** |
 | `npm run typecheck` | 通过 |
 | `npm run build` | 通过，Vite 产物生成 |
 
 原生测试验证 venv launcher（仍用 `sys.executable`）、基础解释器/DLL 读取、真实 Node
-`.cmd/.ps1`、工作区内及 temp 写入、普通工作区外写入/删除/修改 DACL 被拒绝、本地 TCP，
-以及取消、父进程退出、breakaway 请求后的进程树终止。私有目录与安装夹具使用原有
-权限，不额外授予读取权限；父目录、同级目录及工作区 DACL 的字节内容保持不变。
+`.cmd/.ps1`、工作区内及 temp 写入、普通工作区外写入/删除/修改 DACL 被拒绝、本地 TCP。
+私有目录与安装夹具使用原有权限，不额外授予读取权限；父目录、同级目录及工作区 DACL
+的字节内容保持不变。
+
+生命周期验证按触发条件分别覆盖：
+
+- 直接取消 `run_cli`、超长 stdout 协议异常、breakaway 请求：检查具体 Lavender Job 归属，
+  清理后心跳停止。原有名为 `parent_exit` 的用例证明的是协议异常清理。
+- CLI 正常退出，后代仍存活并持有 stdout：先观察父进程退出码为 0，再验证适配器主动
+  清理、后代退出、心跳停止并返回交付报告。该用例使用基础解释器，避免 uv 的内层 Job
+  提前代为清理；既有 Python 兼容性用例仍测试 venv launcher。
+- 用 `TerminateProcess` 直接终止真实适配器：以基础解释器和可信 venv 导入路径启动它，
+  避免 uv 外层 Job 掩盖问题；验证 CLI 和后代进程句柄退出、心跳停止。
+- `WorkerRunner` 开启沙箱且预算为 3 秒：验证墙钟超时失败、CLI/后代退出、回滚保留的
+  心跳文件不再变化。
+
+边界回归还验证任务内伪造的 `lavender`、`json.py`、`sitecustomize.py` 及 `PYTHONPATH`
+不能在可信适配器导入阶段执行；检查后申请数据写句柄被拒绝、预先持有数据写句柄时不
+修改标签，以及枚举后插入临时目录 junction 时失败关闭。祖先 junction 同样拒绝。
+另用实际 `FSCTL_SET_REPARSE_POINT` 和 `FILE_WRITE_ATTRIBUTES` 句柄在检查后成功改写
+空目录为 junction，断言每次标签更新的句柄仍位于任务目录，外部目标及文件不被降标。
 
 uv launcher 会创建嵌套 Job。子进程带 `CREATE_BREAKAWAY_FROM_JOB` 创建成功，可能仅
 离开内层 Job，仍属于 Lavender 的外层 Job。因此测试用 `IsProcessInJob` 检查子进程
@@ -107,12 +146,14 @@ uv launcher 会创建嵌套 Job。子进程带 `CREATE_BREAKAWAY_FROM_JOB` 创�
 
 非原生回归覆盖仅去特权的令牌参数、实际 cwd/Unicode 环境块、临时目录在启动前标为
 Low、设置失败不启动 CLI、独立 stderr/高位退出码、父环境不变。完整套件还覆盖真实任务
-失败关闭、链接拒绝、普通脚本和既有进程树终止行为。
+失败关闭、危险根路径拒绝、链接拒绝、普通脚本和既有进程树终止行为。
+`tests/test_g4.py` 通过 Inbox HTTP API 验证相同 task_id、不同 conversation_id 的审批被
+过滤，approve/reject 均返回 409 且审批仍 pending；同会话审批可以正常处理。
 
-原生成功轮使用 `%TEMP%\lav-t08-native-59ad749183564fe5a0a6f3131207af07`；完整套件使用
-`%TEMP%\lav-t08-full-47d6b4ff93ed4037bae3102b228a16f7`。首次简化后的原生结果为
-7 passed / 1 failed，唯一失败是已修正的 breakaway 断言。最终运行的警告为禁用 cacheprovider
-后的 `cache_dir` 配置提示，以及完整套件的既有 Starlette/httpx 弃用提示。
+本轮原生测试使用 `%TEMP%\lav-rv3-native-02fe4994d8a7487796fde56c6ea89345`；
+完整套件使用 `%TEMP%\lav-rv3-full-87c9afa5bf8c41ada86d5663d3283452`。
+警告为禁用 cacheprovider 后的 `cache_dir` 配置提示，以及完整套件的既有
+Starlette/httpx 弃用提示。
 
 从仓库根目录复现（已有依赖，无网络安装）：
 

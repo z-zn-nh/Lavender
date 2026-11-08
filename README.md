@@ -216,11 +216,14 @@ directories are untouched. Low IL blocks writes to ordinary Medium/High objects,
 but other writable Low objects remain writable. Reads and network are unrestricted.
 `LAVENDER_EXTERNAL_SANDBOX=0` explicitly disables this sandbox; the default is on
 for Windows. Setup errors fail the Run without an unsandboxed fallback.
+The trusted adapter starts with `python -I`. The runner sets `LAVENDER_TASKS_ROOT`
+to its configured `<workspace>/tasks`; sandbox entry points reject targets outside
+that root and shared roots such as the repository or user profile.
 
 The core, built-in LLM Worker, script tasks, and verification commands retain their
-existing permissions. POSIX behavior is unchanged. See [TASK-08](docs/TASK-08.md)
+existing permissions. POSIX keeps its process-group management. See [TASK-08](docs/TASK-08.md)
 for supported Windows sessions, filesystem limits, CLI state directories, and the
-10 native tests validated in a normal non-admin Windows session.
+native lifecycle and isolation tests validated in a normal non-admin Windows session.
 
 ## Built-in LLM Worker (TASK-03b)
 

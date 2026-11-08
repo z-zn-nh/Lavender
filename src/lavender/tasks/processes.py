@@ -99,9 +99,13 @@ class _WindowsJob:
 
 
 async def spawn_process(*argv: str, shell: bool = False,
-                        sandbox_workspace: Path | None = None, **options) -> asyncio.subprocess.Process:
+                        sandbox_workspace: Path | None = None,
+                        sandbox_tasks_root: Path | None = None, **options) -> asyncio.subprocess.Process:
     if os.name != "nt":
         return await asyncio.create_subprocess_exec(*argv, **options)
+    if sandbox_workspace is not None:
+        from lavender.tasks.sandbox import validate_workspace
+        sandbox_workspace = validate_workspace(sandbox_workspace, sandbox_tasks_root)
     try:
         job = _WindowsJob()
     except OSError as exc:
@@ -112,9 +116,9 @@ async def spawn_process(*argv: str, shell: bool = False,
         # The bootstrap joins before starting user code. Assigning a newly spawned
         # CLI in the parent races with that CLI spawning children and exiting.
         process = await asyncio.create_subprocess_exec(
-            sys.executable, str(Path(__file__).resolve()), job.name,
+            sys.executable, "-I", str(Path(__file__).resolve()), job.name,
             ("sandbox-" if sandbox_workspace is not None else "") + ("shell" if shell else "exec"),
-            *([str(sandbox_workspace)] if sandbox_workspace is not None else []), *argv,
+            *([str(sandbox_workspace), str(sandbox_tasks_root)] if sandbox_workspace is not None else []), *argv,
             creationflags=subprocess.CREATE_NO_WINDOW, **options,
         )
     except BaseException:
@@ -138,9 +142,11 @@ def _bootstrap():
         # Only the owning runner retains a handle. Its exit kills the job too.
         api.CloseHandle(handle)
     if sys.argv[2].startswith("sandbox-"):
-        # Import by file path: this bootstrap is also run as a standalone script.
-        from sandbox import run_windows_sandbox
-        code = run_windows_sandbox(sys.argv[4:], Path(sys.argv[3]),
+        # -I removes the script directory from sys.path. Load only this trusted
+        # sibling by absolute path; the standalone bootstrap needs no site packages.
+        import runpy
+        run_windows_sandbox = runpy.run_path(str(Path(__file__).with_name("sandbox.py")))["run_windows_sandbox"]
+        code = run_windows_sandbox(sys.argv[5:], Path(sys.argv[3]), tasks_root=Path(sys.argv[4]),
                                    shell=sys.argv[2] == "sandbox-shell")
         # sys.exit parses a signed C int; a Win32 DWORD above INT_MAX otherwise
         # becomes -1, hiding NTSTATUS failures such as STATUS_DLL_INIT_FAILED.
