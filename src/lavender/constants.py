@@ -41,3 +41,14 @@ ROUTER_TOOL_OUTPUT_LIMIT = TOOL_OUTPUT_LIMIT
 ROUTER_TURN_OUTPUT_LIMIT = TURN_OUTPUT_LIMIT
 TOOL_OUTPUT_HEAD = 2000
 TOOL_OUTPUT_TAIL = 1000
+
+# Dreaming (TASK-06c).
+DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
+DREAM_TIMEZONE = "Asia/Shanghai"
+DREAM_NIGHT_HOUR = 3             # nightly run after 03:00 local (off-peak pricing)
+DREAM_CHECK_S = 600.0
+DREAM_INPUT_CHARS = 30000        # cap for user messages and for loaded topics, each
+DREAM_ATTEMPTS = 2
+PROFILE_LIMIT = 4000
+TOPIC_LIMIT = 8000
+INDEX_LIMIT = 3000

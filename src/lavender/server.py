@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from lavender.db import Repository
 from lavender.memory import MemoryStore
+from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.openai_compat import OpenAICompatClient
@@ -119,11 +120,14 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
+        app.state.dreamer = Dreamer(repo, chosen, memory)
         task_scheduler.start()
         router.start()
+        app.state.dreamer.start()
         try:
             yield
         finally:
+            await app.state.dreamer.close()
             await task_scheduler.close()
             await router.close()
             repo.close()
@@ -140,6 +144,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
         message, event = app.state.repo.receive_message(request.conversation_id, request.content)
         return PostMessageResponse(message=message, event_id=event.id)
+
+    @app.post("/memory/dream")
+    async def post_dream() -> dict:
+        try:
+            return await app.state.dreamer.run("manual")
+        except DreamError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
 
     @app.get("/events", response_model=EventsResponse)
     async def get_events(after: Annotated[int, Query(ge=0)] = 0,
