@@ -7,6 +7,12 @@ from lavender.model import ChatResponse, Classification, FakeModelClient
 from lavender.router import Router
 
 
+@pytest.fixture(autouse=True)
+def _memory_dir(tmp_path, monkeypatch):
+    """Keep every test's memory directory out of the repository."""
+    monkeypatch.setenv("LAVENDER_MEMORY_DIR", str(tmp_path / "memory"))
+
+
 @pytest.fixture
 def repo(tmp_path):
     repository = Repository(tmp_path / "core.db")

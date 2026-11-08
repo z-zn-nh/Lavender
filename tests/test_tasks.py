@@ -90,7 +90,7 @@ def test_migration_2_upgrades_v1_and_schema_document(tmp_path):
     try:
         versions = [row[0] for row in repo.connection.execute(
             "SELECT version FROM schema_version ORDER BY version")]
-        assert versions == [1, 2, 3]
+        assert versions == [1, 2, 3, 4]
         assert repo.events()[0].kind == "old"
         assert repo.connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='schedules'").fetchone()

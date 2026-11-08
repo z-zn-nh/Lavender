@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 3.
+then regenerate this document. Schema version: 4.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -30,6 +30,11 @@ Resource keys in active handles provide the persisted inventory; the single core
 serializes acquisition in memory, atomically acquiring all keys or queueing FIFO
 behind overlapping requests. Approvals are pending stubs: no approval execution
 endpoint exists in this step.
+
+`archive_fts` (migration 4) is a trigram FTS5 index of user messages and Router
+replies, filled by triggers on `events`. `epoch_summaries` holds one immutable
+summary per rolled Epoch of a conversation; only `digested_at` may change, for
+Dreaming.
 
 ## Migration 1
 
@@ -180,4 +185,59 @@ CREATE TABLE feedback (
     budget TEXT CHECK (budget IS NULL OR json_valid(budget))
 );
 CREATE INDEX feedback_pending ON feedback(task_id, consumed_by_run_id, created_at);
+```
+
+## Migration 4
+
+```sql
+CREATE VIRTUAL TABLE archive_fts USING fts5(
+    text,
+    conversation_id UNINDEXED,
+    source UNINDEXED,
+    ref_id UNINDEXED,
+    created_at UNINDEXED,
+    tokenize = 'trigram'
+);
+CREATE TRIGGER archive_message AFTER INSERT ON events
+WHEN NEW.kind = 'message.received'
+BEGIN
+    INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+    VALUES (json_extract(NEW.payload, '$.message.content'), NEW.conversation_id, 'message',
+            json_extract(NEW.payload, '$.message.id'), NEW.created_at);
+END;
+CREATE TRIGGER archive_reply AFTER INSERT ON events
+WHEN NEW.kind = 'reply.created'
+BEGIN
+    INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+    VALUES (json_extract(NEW.payload, '$.text'), NEW.conversation_id, 'reply',
+            CAST(NEW.id AS TEXT), NEW.created_at);
+END;
+INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+SELECT json_extract(payload, '$.message.content'), conversation_id, 'message',
+       json_extract(payload, '$.message.id'), created_at
+FROM events WHERE kind = 'message.received' ORDER BY id;
+INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+SELECT json_extract(payload, '$.text'), conversation_id, 'reply', CAST(id AS TEXT), created_at
+FROM events WHERE kind = 'reply.created' ORDER BY id;
+
+CREATE TABLE epoch_summaries (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    first_event_id INTEGER NOT NULL REFERENCES events(id),
+    last_event_id INTEGER NOT NULL REFERENCES events(id),
+    summary TEXT NOT NULL CHECK (length(summary) <= 4000),
+    created_at TEXT NOT NULL,
+    digested_at TEXT,
+    CHECK (first_event_id <= last_event_id),
+    UNIQUE(conversation_id, epoch)
+);
+CREATE TRIGGER epoch_summaries_no_update BEFORE UPDATE ON epoch_summaries
+WHEN NEW.id IS NOT OLD.id OR NEW.conversation_id IS NOT OLD.conversation_id
+    OR NEW.epoch IS NOT OLD.epoch OR NEW.first_event_id IS NOT OLD.first_event_id
+    OR NEW.last_event_id IS NOT OLD.last_event_id OR NEW.summary IS NOT OLD.summary
+    OR NEW.created_at IS NOT OLD.created_at
+BEGIN SELECT RAISE(ABORT, 'epoch summaries are immutable except digested_at'); END;
+CREATE TRIGGER epoch_summaries_no_delete BEFORE DELETE ON epoch_summaries
+BEGIN SELECT RAISE(ABORT, 'epoch summaries are immutable'); END;
 ```

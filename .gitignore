@@ -9,3 +9,4 @@ core.db-wal
 core.db-shm
 .mcp_backup/
 .lavender/
+/memory/

@@ -385,6 +385,73 @@ class Repository:
                     for event_id in event.payload.get("completion_event_ids", [])}
         return [event for event in events if event.kind in TERMINAL_EVENTS and event.id not in consumed]
 
+    # Archive (raw level) and Epoch summaries (summary level).
+
+    def search_archive(self, query: str, conversation_id: str | None = None,
+                       limit: int = 10) -> list[dict]:
+        query = query.strip()
+        if not query:
+            return []
+        limit = max(1, min(int(limit), 50))
+        where, params = "", []
+        if len(query) >= 3:
+            # A quoted phrase is a literal for FTS5; doubled quotes escape user quotes.
+            where = "archive_fts MATCH ?"
+            params.append('"' + query.replace('"', '""') + '"')
+        else:
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where = "text LIKE ? ESCAPE '\\'"
+            params.append(f"%{escaped}%")
+        if conversation_id is not None:
+            where += " AND conversation_id = ?"
+            params.append(conversation_id)
+        rows = self.connection.execute(
+            "SELECT text, conversation_id, source, ref_id, created_at FROM archive_fts "
+            f"WHERE {where} ORDER BY created_at DESC LIMIT ?", [*params, limit])
+        results = []
+        for row in rows:
+            text = row["text"] or ""
+            at = text.casefold().find(query.casefold())
+            start = max(0, at - 100) if at >= 0 else 0
+            results.append({"ref_id": row["ref_id"], "source": row["source"],
+                            "conversation_id": row["conversation_id"],
+                            "created_at": row["created_at"], "snippet": text[start:start + 300]})
+        return results
+
+    def epoch_start(self, conversation_id: str) -> int:
+        row = self.connection.execute(
+            "SELECT MAX(last_event_id) FROM epoch_summaries WHERE conversation_id = ?",
+            (conversation_id,)).fetchone()
+        return row[0] or 0
+
+    def epoch_summaries(self, conversation_id: str, limit: int | None = 5) -> list[dict]:
+        sql = ("SELECT * FROM epoch_summaries WHERE conversation_id = ? ORDER BY epoch DESC"
+               + (" LIMIT ?" if limit is not None else ""))
+        params = [conversation_id] + ([limit] if limit is not None else [])
+        return [dict(row) for row in reversed(self.connection.execute(sql, params).fetchall())]
+
+    def add_epoch_summary(self, conversation_id: str, first_event_id: int, last_event_id: int,
+                          summary: str) -> Event:
+        if not summary.strip():
+            raise ValueError("Empty epoch summary")
+        if last_event_id <= self.epoch_start(conversation_id):
+            raise ValueError("Epoch range overlaps an earlier summary")
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT COALESCE(MAX(epoch), 0) + 1 FROM epoch_summaries WHERE conversation_id = ?",
+                (conversation_id,)).fetchone()
+            epoch = row[0]
+            self.connection.execute(
+                "INSERT INTO epoch_summaries(id, conversation_id, epoch, first_event_id, last_event_id, "
+                "summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (new_id(), conversation_id, epoch, first_event_id, last_event_id,
+                 summary[:4000], utcnow().isoformat()))
+            event = self._event(conversation_id, "epoch.rolled",
+                                {"epoch": epoch, "first_event_id": first_event_id,
+                                 "last_event_id": last_event_id}, "core")
+        self._notify()
+        return event
+
     def conversations(self) -> list[str]:
         return [row[0] for row in self.connection.execute(
             "SELECT DISTINCT conversation_id FROM events ORDER BY conversation_id")]

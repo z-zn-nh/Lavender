@@ -56,6 +56,7 @@ class ApprovalRequired(Exception):
 @dataclass
 class TurnState:
     read_outside_workspace: bool = False
+    output_chars: int = 0
 
 
 class ToolContext:

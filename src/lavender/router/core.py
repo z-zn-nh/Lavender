@@ -1,7 +1,13 @@
 import asyncio
+import json
+import math
 from pathlib import Path
+import uuid
+
+from lavender import constants
 
 from lavender.db import Repository
+from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
 from lavender.models import Approval, Handle, Message
 from lavender.tasks import Scheduler
@@ -14,7 +20,8 @@ INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 
 class Router:
     def __init__(self, repo: Repository, model: ModelClient, tools: list[Tool] = (),
-                 workspace: str | Path = ".", scheduler: Scheduler | None = None) -> None:
+                 workspace: str | Path = ".", scheduler: Scheduler | None = None,
+                 memory: MemoryStore | None = None) -> None:
         self.repo = repo
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
@@ -25,21 +32,84 @@ class Router:
         # unstarted one here, it would silently diverge from the running processes.
         self.scheduler = scheduler
         self.handles = HandleManager(self)
+        # Read-only here; the store is created and versioned by the server (ensure()).
+        self.memory = memory if memory is not None else MemoryStore.from_env(self.workspace)
+        self.epoch_high_water_tokens = constants.EPOCH_HIGH_WATER_TOKENS
         self._classification_lock = asyncio.Lock()
         self._model_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
         self._runner: asyncio.Task | None = None
+
+    def _epoch_events(self, conversation_id: str) -> list:
+        return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
+                if event.kind not in INBOX_ONLY_EVENTS]
+
+    def _memory_context(self, conversation_id: str) -> dict:
+        return {
+            "profile": self.memory.profile(),
+            "index": self.memory.index(),
+            "summaries": [
+                {"epoch": row["epoch"], "first_event_id": row["first_event_id"],
+                 "last_event_id": row["last_event_id"], "summary": row["summary"]}
+                for row in self.repo.epoch_summaries(conversation_id, constants.EPOCH_SUMMARIES_IN_CONTEXT)
+            ],
+        }
 
     def _request(self, conversation_id: str, phase: str, messages: list[Message],
                  results: list[ToolResult] = ()) -> ChatRequest:
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
             handles=self.repo.list(Handle, conversation_id=conversation_id),
-            events=[event for event in self.repo.events(conversation_id=conversation_id)
-                    if event.kind not in INBOX_ONLY_EVENTS],
+            events=self._epoch_events(conversation_id),
             tools=[tool.describe() for tool in self.tools.values()],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
+            context={"memory": self._memory_context(conversation_id)},
         )
+
+    @staticmethod
+    def _tokens(events: list) -> int:
+        chars = sum(len(json.dumps(event.payload, ensure_ascii=False)) for event in events)
+        return math.ceil(chars / constants.CHARS_PER_TOKEN)
+
+    async def maybe_roll_epoch(self, conversation_id: str) -> bool:
+        """End-of-turn check: summarize the oldest part of the Epoch past the high water mark."""
+        events = self._epoch_events(conversation_id)
+        if len(events) < 2 or self._tokens(events) <= self.epoch_high_water_tokens:
+            return False
+        batch = events[:max(1, math.ceil(len(events) * constants.EPOCH_SUMMARIZE_FRACTION))]
+        request = ChatRequest(phase="summarize", conversation_id=conversation_id, messages=[],
+                              events=batch, context={"memory": self._memory_context(conversation_id)})
+        try:
+            response = await self._chat(request)
+            summary = (response.text or "").strip()
+            if not summary:
+                raise ValueError("Model returned an empty summary")
+            self.repo.add_epoch_summary(conversation_id, batch[0].id, batch[-1].id, summary)
+        except Exception as exc:
+            self.repo.append_event(conversation_id, "epoch.failed",
+                                   {"reason": str(exc), "first_event_id": batch[0].id,
+                                    "last_event_id": batch[-1].id})
+            return False
+        return True
+
+    def _clip_output(self, value, turn: TurnState):
+        """Truncate a tool result before it enters context; keep the full text on disk."""
+        text = json.dumps(value, ensure_ascii=False)
+        size = len(text)
+        over_turn = turn.output_chars + size > constants.ROUTER_TURN_OUTPUT_LIMIT
+        if size <= constants.ROUTER_TOOL_OUTPUT_LIMIT and not over_turn:
+            turn.output_chars += size
+            return value
+        folder = self.workspace / ".lavender" / "tool-outputs"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{uuid.uuid4().hex}.json"
+        path.write_text(text, encoding="utf-8")
+        if over_turn:
+            return {"truncated": True, "full": str(path)}
+        clipped = (text[:constants.TOOL_OUTPUT_HEAD] + f"…[truncated, full: {path}]…"
+                   + text[-constants.TOOL_OUTPUT_TAIL:])
+        turn.output_chars += len(clipped)
+        return clipped
 
     async def _chat(self, request: ChatRequest) -> ChatResponse:
         async with self._model_lock:
@@ -162,7 +232,7 @@ class Router:
 
     async def execute_fast(self, context: ToolContext):
         await self.gate(context)
-        result = await context.tool.execute(context, context.arguments)
+        result = self._clip_output(await context.tool.execute(context, context.arguments), context.turn)
         if context.tool.read_path_arg and self._outside(context.arguments[context.tool.read_path_arg]):
             context.turn.read_outside_workspace = True
         self.repo.append_event(context.conversation_id, "tool.completed",
@@ -195,6 +265,7 @@ class Router:
                     "completion_event_ids": [event.id for event in completions],
                     "tool_results": len(results),
                 })
+            await self.maybe_roll_epoch(conversation_id)
             return True
 
     async def _act(self, conversation_id: str, messages: list[Message],

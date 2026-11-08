@@ -37,7 +37,7 @@ class ToolResult(Model):
 
 
 class ChatRequest(Model):
-    phase: Literal["classify", "act"]
+    phase: Literal["classify", "act", "summarize"]
     conversation_id: str
     messages: list[Message]
     handles: list[Handle] = Field(default_factory=list)

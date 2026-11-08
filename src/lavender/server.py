@@ -11,6 +11,8 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 
 from lavender.db import Repository
+from lavender.memory import MemoryStore
+from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.models import (
     Approval, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
@@ -107,9 +109,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def lifespan(app: FastAPI):
         repo = Repository(db_path)
         task_scheduler = scheduler or Scheduler(repo, workspace)
+        memory = MemoryStore.from_env(workspace)
+        memory.ensure()
         router = Router(repo, model if model is not None else _OfflineModel(),
-                        [*tools, *script_task_tools(), *worker_task_tools()], workspace,
-                        scheduler=task_scheduler)
+                        [*tools, *script_task_tools(), *worker_task_tools(), *memory_tools()], workspace,
+                        scheduler=task_scheduler, memory=memory)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
