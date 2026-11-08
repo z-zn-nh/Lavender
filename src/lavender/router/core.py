@@ -65,6 +65,12 @@ class Router:
                             target = next((handle.id for handle in active if handle.id == item.target_handle_id), None)
                         elif len(active) == 1:
                             target = active[0].id
+                    if item.forward_message_id is not None:
+                        original = self.repo.get(Message, item.forward_message_id)
+                        if (kind != "correction" or original.conversation_id != conversation_id
+                                or original.state != "waiting_user" or original.classification != "correction"
+                                or original.target_handle_id is not None):
+                            raise ValueError("forward_message_id must name a pending ambiguous correction")
                     decisions.append((message, item, kind, target))
                 # Apply revokes before correction acknowledgments or any tool action.
                 for message, item, kind, target in decisions:

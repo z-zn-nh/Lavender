@@ -103,3 +103,20 @@ async def test_model_and_derived_events_are_untrusted(core, repo):
         trusts.setdefault(event.kind, set()).add(event.trust)
     for kind in ("model.usage", "permission.revoked", "handle.queued", "approvals.created"):
         assert trusts[kind] == {"untrusted"}
+
+
+async def test_forward_rejects_message_that_is_not_a_pending_correction(core, repo):
+    import pytest
+    plain, _ = repo.receive_message("chat", "Hello")
+    repo.classify(plain.id, "question")
+
+    def bad(request):
+        return ChatResponse(classifications=[
+            Classification(message_id=message.id, kind="correction", forward_message_id=plain.id)
+            for message in request.messages
+        ])
+
+    router = core([bad])
+    repo.receive_message("chat", "The second one")
+    with pytest.raises(ValueError):
+        await router.classify_unread("chat")

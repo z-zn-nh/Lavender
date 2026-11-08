@@ -7,3 +7,4 @@ __pycache__/
 core.db
 core.db-wal
 core.db-shm
+.mcp_backup/
