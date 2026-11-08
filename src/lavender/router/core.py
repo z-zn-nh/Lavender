@@ -9,7 +9,7 @@ from lavender import constants
 from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
-from lavender.models import Approval, Handle, Message
+from lavender.models import Approval, Handle, Message, Task
 from lavender.tasks import Scheduler
 
 from .handles import HandleManager
@@ -224,11 +224,23 @@ class Router:
                 conversation_id=context.conversation_id, tool_name=context.tool.name,
                 arguments=context.arguments, action_tiers=sorted(tiers),
                 message_ids=context.message_ids, handle_id=context.handle_id,
+                task_id=self._approval_task(context.arguments),
             ))
             self.repo.append_event(context.conversation_id, "tool.blocked",
                                    {"tool_name": context.tool.name, "reason": "approval_required",
                                     "approval_id": approval.id})
             raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
+
+    def _approval_task(self, arguments: dict) -> str | None:
+        """G4: an approval belongs to the Task its tool call names, if that Task exists."""
+        task_id = arguments.get("task_id")
+        if not isinstance(task_id, str):
+            return None
+        try:
+            self.repo.get(Task, task_id)
+        except KeyError:
+            return None
+        return task_id
 
     async def execute_fast(self, context: ToolContext):
         await self.gate(context)

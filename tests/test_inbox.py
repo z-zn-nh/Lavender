@@ -247,9 +247,11 @@ def test_inbox_actions_success_and_user_typed_trust(tmp_path):
         approve_task, _ = make_task("approve", "open")
         reject_task, _ = make_task("reject", "open")
         approve = repo.add(Approval(conversation_id="chat", tool_name="send",
-                                    action_tiers=["send"], arguments={"task_id": approve_task.id}))
+                                    action_tiers=["send"], arguments={"task_id": approve_task.id},
+                                    task_id=approve_task.id))
         reject = repo.add(Approval(conversation_id="chat", tool_name="send",
-                                   action_tiers=["send"], arguments={"task_id": reject_task.id}))
+                                   action_tiers=["send"], arguments={"task_id": reject_task.id},
+                                   task_id=reject_task.id))
     finally:
         repo.close()
 

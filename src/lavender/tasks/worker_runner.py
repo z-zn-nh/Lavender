@@ -110,7 +110,7 @@ class WorkerRunner(ScriptRunner):
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
-            argv = [*self._worker_argv(), str(run_dir / "ticket.json")]
+            argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
                 permissions=brief.permissions, budget=brief.budget,
@@ -534,8 +534,11 @@ class WorkerRunner(ScriptRunner):
             context["side_effects"] = side_effects
         return context
 
-    def _worker_argv(self) -> list[str]:
+    def _worker_argv(self, brief: Brief | None = None) -> list[str]:
         value = self._worker_argv_override
+        worker = brief.context.get("worker") if brief is not None else None
+        if value is None and isinstance(worker, dict) and worker.get("kind") == "external":
+            value = [sys.executable, "-m", "lavender.worker.external", str(worker.get("cli"))]
         if value is None:
             value = list(DEFAULT_WORKER_ARGV)
         if (not isinstance(value, list) or not value

@@ -81,6 +81,7 @@ class Approval(Row):
     action_tiers: list[ActionTier]
     message_ids: list[str] = Field(default_factory=list)
     handle_id: str | None = None
+    task_id: str | None = None
     status: Literal["pending", "approved", "denied"] = "pending"
 
 

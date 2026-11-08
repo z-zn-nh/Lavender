@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 5.
+then regenerate this document. Schema version: 6.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -38,6 +38,10 @@ Dreaming.
 
 Migration 5 links multi-step child Tasks to their parent: one child Task per
 (`parent_task_id`, `step_id`), created when the step's dependencies are delivered.
+
+Migration 6 gives approvals an owner Task (`task_id`, null for conversation-level
+approvals), backfilled from `arguments.task_id` when that Task exists. The Inbox
+shows and decides only the approvals a Task owns.
 
 ## Migration 1
 
@@ -252,4 +256,13 @@ ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id);
 ALTER TABLE tasks ADD COLUMN step_id TEXT;
 CREATE UNIQUE INDEX tasks_parent_step ON tasks(parent_task_id, step_id)
     WHERE parent_task_id IS NOT NULL;
+```
+
+## Migration 6
+
+```sql
+ALTER TABLE approvals ADD COLUMN task_id TEXT REFERENCES tasks(id);
+UPDATE approvals SET task_id = json_extract(arguments, '$.task_id')
+    WHERE json_extract(arguments, '$.task_id') IN (SELECT id FROM tasks);
+CREATE INDEX approvals_task ON approvals(task_id, status);
 ```

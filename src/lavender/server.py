@@ -86,9 +86,7 @@ def _task_events(repo: Repository, task: Task) -> list:
 
 
 def _pending_approvals(repo: Repository, task: Task) -> list[Approval]:
-    approvals = repo.list(Approval, conversation_id=task.conversation_id, status="pending")
-    return [approval for approval in approvals
-            if approval.arguments.get("task_id") in (None, task.id)]
+    return repo.list(Approval, task_id=task.id, status="pending")
 
 
 def _needs_user(repo: Repository, task: Task) -> bool:
@@ -264,8 +262,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 if approval_id is None:
                     raise ValueError("approval_id is required")
                 approval = repo.get(Approval, approval_id)
-                if approval.conversation_id != task.conversation_id:
-                    raise ValueError("Approval belongs to another conversation")
+                if approval.task_id != task.id:
+                    raise ValueError("Approval belongs to another Task")
                 approval = repo.decide_approval(
                     approval_id, "approved" if request.action == "approve" else "denied",
                     trust="user_typed",

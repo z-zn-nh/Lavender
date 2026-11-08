@@ -10,6 +10,8 @@ from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
 from lavender.router.tools import Tool
 
+from lavender.worker.external import registry
+
 from .schedule import next_fire
 
 CREATE_PARAMETERS = {
@@ -38,6 +40,7 @@ WORKER_PARAMETERS = {
         "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
         "budget": {"type": ["object", "null"]},
         "handoff_note": {"type": "string"},
+        "worker_cli": {"type": "string", "description": "Run an external coding CLI (e.g. codex, claude, pi) instead of the built-in Worker."},
         "heartbeat_s": {"type": "number"},
         "verify_timeout_s": {"type": "number"},
     },
@@ -223,6 +226,13 @@ async def create_worker_task(context, arguments):
     for name in ("handoff_note", "heartbeat_s", "verify_timeout_s"):
         if name in arguments:
             context_fields[name] = arguments[name]
+
+    cli = arguments.get("worker_cli")
+    if cli is not None:
+        known = registry()
+        if not isinstance(cli, str) or cli not in known:
+            raise ValueError(f"unknown worker_cli {cli!r}; known: {sorted(known)}")
+        context_fields["worker"] = {"kind": "external", "cli": cli}
 
     task = repo.add(Task(
         conversation_id=context.conversation_id, goal=goal.strip(),
