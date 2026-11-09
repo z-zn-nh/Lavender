@@ -120,7 +120,8 @@ cancellation. Windows cleanup deletes through verified handles without following
 junctions. Rollback cleans that state before moving whole entries to the failed-run
 archive; cleanup errors or file/directory conflicts mark rollback incomplete and
 stop automatic retries.
-See [TASK-09](docs/TASK-09.md) for the Codex state setup and its limits.
+See [TASK-09](docs/TASK-09.md) for the Codex state setup and
+[TASK-10](docs/TASK-10.md) for Claude/pi state setup and opt-in smoke tests.
 
 The ticket context includes the previous Run count and last result, handoff note,
 user answer, and on retry an epitaph with dead ends and side effects already
@@ -280,4 +281,7 @@ in `localStorage`.
 Undo the latest profile change with `POST /memory/profile/revert` and
 `{"event_id": <profile_revert_event_id>}`. The ID is required (422 if missing);
 repeating a completed undo returns 409 without changing an earlier version.
-Only `PROFILE.md` is committed by undo. Desktop controls are pending.
+Only `PROFILE.md` is committed by undo. The Inbox's “记忆变更” view shows memory
+events and profile before/after content. Each profile change has a “撤销” button;
+only the current revert target is enabled. Success disables that change and
+refreshes the list; failures appear beside the button. See [TASK-10](docs/TASK-10.md).

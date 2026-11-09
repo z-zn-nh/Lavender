@@ -446,6 +446,12 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
             if builtin_default:
                 argv.insert(-1, "--dangerously-bypass-approvals-and-sandbox")
             argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_state.py")), *argv]
+        elif name in {"claude", "pi"} and sandbox and os.name == "nt":
+            if name == "claude" and builtin_default:
+                # Print mode cannot ask for file-edit approval. The outer Low IL
+                # sandbox still applies; explicit argv overrides stay exact.
+                argv += ["--permission-mode", "acceptEdits"]
+            argv = [sys.executable, "-I", str(Path(__file__).with_name("cli_state.py")), name, *argv]
     except Exception as exc:
         report = FailedReport(reason=redact(str(exc)))
         write(report)

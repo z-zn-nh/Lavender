@@ -311,3 +311,20 @@ input[type="checkbox"] {
   min-width: 14rem;
   min-height: 2.6rem;
 }
+
+.memory-change .row {
+  flex-wrap: wrap;
+}
+
+.memory-change details {
+  margin-top: 0.5rem;
+}
+
+.memory-change summary {
+  cursor: pointer;
+  color: #b9a7ff;
+}
+
+.memory-change pre {
+  font: inherit;
+}

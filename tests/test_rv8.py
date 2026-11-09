@@ -184,19 +184,27 @@ async def test_codex_state_lives_until_descendant_report_and_job_drain(tmp_path,
     path.write_text(ticket().model_dump_json())
     child = (
         "import os,pathlib,sys,time\n"
-        "pathlib.Path('descendant-started').write_text('started')\n"
         "state=pathlib.Path(os.environ['CODEX_HOME'])\n"
-        "for _ in range(12):\n"
+        "deadline=time.monotonic()+60\n"
+        "while not pathlib.Path('release-descendant').exists():\n"
+        " assert time.monotonic()<deadline, 'test did not release descendant'\n"
         " assert (state/'auth.json').exists(), 'state removed before descendants finished'\n"
         " (state/'live').write_text('working')\n"
+        " pathlib.Path('descendant-started').write_text('started')\n"
         " print('working',flush=True)\n"
         " time.sleep(.08)\n"
+        "assert (state/'auth.json').exists(), 'state removed before final report'\n"
+        "(state/'live').write_text('finished')\n"
         "pathlib.Path('descendant-finished').write_text('done')\n"
         "print('LAVENDER_REPORT {\"status\":\"delivered\",\"summary\":\"descendant finished\"}',flush=True)\n"
     )
     stub = tmp_path / "stub.py"
-    stub.write_text("import subprocess,sys\nsys.stdin.read()\n"
-                    f"subprocess.Popen([sys.executable,'-I','-c',{child!r}])\n")
+    stub.write_text("import pathlib,subprocess,sys,time\nsys.stdin.read()\n"
+                    f"subprocess.Popen([sys.executable,'-I','-c',{child!r}])\n"
+                    "deadline=time.monotonic()+30\n"
+                    "while not pathlib.Path('descendant-started').exists():\n"
+                    " assert time.monotonic()<deadline, 'descendant did not start'\n"
+                    " time.sleep(.01)\n")
     monkeypatch.chdir(task)
     monkeypatch.setenv("LAVENDER_CODEX_SEED_HOME", str(seed))
     # Avoid venv launcher's Job ending the descendant when the CLI parent exits.
@@ -224,18 +232,23 @@ async def test_codex_state_lives_until_descendant_report_and_job_drain(tmp_path,
     monkeypatch.setattr(external, "cleanup_cli_state", cleanup)
     running = asyncio.create_task(external.external_main(["codex", str(path)], write=lambda _: None, env={
         "LAVENDER_EXTERNAL_SANDBOX": "1", "LAVENDER_TASKS_ROOT": str(tmp_path),
-        "LAVENDER_EXTERNAL_EXIT_IDLE_S": ".3", "LAVENDER_EXTERNAL_CLIS":
+        "LAVENDER_EXTERNAL_EXIT_IDLE_S": "30", "LAVENDER_EXTERNAL_CLIS":
         json.dumps({"codex": [sys._base_executable, "-I", str(stub)]}),
     }))
     try:
-        async with asyncio.timeout(10):
+        # The descendant cannot finish before these observations, even if the
+        # full suite delays the test coroutine. Idle timing is tested elsewhere.
+        async with asyncio.timeout(45):
             while (not spawned or spawned[0].returncode is None
                    or not (task / "descendant-started").exists()):
                 assert not running.done()
                 await asyncio.sleep(.01)
         assert not running.done() and not cleaned
+        assert spawned[0].returncode == 0
+        assert jobs[0].active_processes() > 0
         assert (task / ".lavender-cli-tmp/codex/auth.json").exists()
-        report = await asyncio.wait_for(running, 15)
+        (task / "release-descendant").touch()
+        report = await asyncio.wait_for(running, 30)
     finally:
         if not running.done():
             running.cancel()
