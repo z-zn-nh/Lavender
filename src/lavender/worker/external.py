@@ -4,7 +4,7 @@ Wraps a coding CLI (Codex, Claude Code, pi, ...) in the Worker JSON-line protoco
 The prompt goes to the CLI on stdin; its stdout is relayed as throttled progress so
 the core's heartbeat sees it alive. A final line `LAVENDER_REPORT {...}` from the CLI
 is honoured; otherwise a natural exit code 0 means delivered with the output tail.
-Terminating lingering descendants before their final report means incomplete.
+Forced cleanup without a final valid report after draining means incomplete.
 
 What the core cannot see inside an external CLI: its tool calls, token usage and side
 effects. Wall-clock budget, heartbeat, verify and rollback still apply.
@@ -200,17 +200,17 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
     last = 0.0
     stderr_tail = bytearray()
     activity = time.monotonic()
-    incomplete = False
+    force_killed = False
     stdout_done = False
     cleanup_task = None
 
     async def cleanup_tree():
-        nonlocal incomplete
+        nonlocal force_killed
         try:
             job = getattr(process, "_lavender_job", None)
-            if (process.returncode is not None and report is None and isinstance(job, _WindowsJob)
+            if (process.returncode is not None and isinstance(job, _WindowsJob)
                     and job.handle and job.active_processes()):
-                incomplete = True
+                force_killed = True
             async with asyncio.timeout(TREE_CLEANUP_TIMEOUT_S):
                 await ScriptRunner._kill_tree(None, process, graceful=False)
         except TimeoutError as exc:
@@ -257,7 +257,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
     beater = asyncio.create_task(beat())
 
     async def reap_after_exit():
-        nonlocal activity, incomplete
+        nonlocal activity, force_killed
         # wait() also waits for inherited pipe EOF on asyncio's subprocess transport.
         # returncode records the OS exit independently of a descendant's open pipes.
         while process.returncode is None:
@@ -268,9 +268,9 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 break
             remaining = activity + idle_grace - time.monotonic()
             if remaining <= 0:
-                # Capture protocol state BEFORE termination, not after truncated
-                # pipe contents become visible. Never infer success from parent 0.
-                incomplete = report is None
+                # Record forced cleanup, then judge the final report only after
+                # draining: output during termination can invalidate an earlier one.
+                force_killed = True
                 break
             await asyncio.sleep(min(.02, remaining))
         await asyncio.shield(start_cleanup())
@@ -398,9 +398,9 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 await asyncio.gather(stderr_reader, return_exceptions=True)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
     stderr = decode_stderr(bytes(stderr_tail))
-    if incomplete:
+    if force_killed and report is None:
         return FailedReport(reason="CLI incomplete: descendants terminated after parent exit "
-                            "before a final report was received; " + failure_details(code, stderr, output))
+                            "without a final valid report after output drained; " + failure_details(code, stderr, output))
     if isinstance(report, FailedReport):
         report.reason += "; " + failure_details(code, stderr)
     if report is not None:

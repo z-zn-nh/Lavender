@@ -93,7 +93,9 @@ Windows API/路径错误；不回退为普通权限进程。核心的已有失�
 
 清理只有一个执行者，EOF 和取消不会打断已经开始的 Job 排空等待。返回报告前确认 Job
 活跃进程为零；Job 排空沿用 5 秒超时，整个清理另有 10 秒硬超时，超时报告失败。
-终止后代前尚未收到最终报告时返回 failed/incomplete，即使父退出码为 0 也不交付。
+记录是否强制终止了后代，再根据输出完全排空后的最终有效报告判定结果。强制终止后若
+没有最终有效报告，返回 failed/incomplete，即使父退出码为 0 也不交付。清理期间的尾部
+输出会使先前的报告失效；若尾部另有最终合法报告，则按该报告处理。
 没有遗留后代、正常结束且无协议报告的 CLI 保留原来的退出码映射。stderr 独立排空，
 保留原父进程退出码。
 
@@ -122,8 +124,8 @@ stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 s
 
 | 检查 | 结果 |
 | --- | --- |
-| 原生测试 `tests/test_sandbox.py -k native` | **23 passed，47 deselected，无跳过** |
-| 完整 pytest（包含上述原生测试） | **300 passed，无跳过** |
+| 原生测试 `tests/test_sandbox.py -k native` | **23 passed，49 deselected，无跳过** |
+| 完整 pytest（包含上述原生测试） | **302 passed，无跳过** |
 | `npm run typecheck` | 通过 |
 | `npm run build` | 通过，Vite 产物生成 |
 
@@ -143,6 +145,9 @@ stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 s
   空闲宽限总时长，随后发送最终成功/失败报告：完整保留报告，返回瞬间查询 Job 为零。
 - 使用真实 Job 清理逻辑和模拟 Windows accounting，令 EOF 出现在 Job 仍有活跃进程时：
   调用继续等待；清空后才返回，清理硬超时则报错而非成功。
+  该测试限定 Windows，避免 POSIX 按假 PID 调用真实 `killpg`。
+- 精确复现先收到 delivered、清理时排出 `continuing work: unfinished`、随后 EOF：
+  完全替换进程启动与清理调用，验证结果为 incomplete；尾部有新的合法最终报告时使用新报告。
 - 用 `TerminateProcess` 直接终止真实适配器：以基础解释器和可信 venv 导入路径启动它，
   避免 uv 外层 Job 掩盖问题；验证 CLI 和后代进程句柄退出、心跳停止。
 - `WorkerRunner` 开启沙箱且预算为 3 秒：验证墙钟超时失败、CLI/后代退出、回滚保留的
@@ -164,8 +169,8 @@ Low、设置失败不启动 CLI、独立 stderr/高位退出码、父环境不�
 `tests/test_g4.py` 通过 Inbox HTTP API 验证相同 task_id、不同 conversation_id 的审批被
 过滤，approve/reject 均返回 409 且审批仍 pending；同会话审批可以正常处理。
 
-本轮原生测试使用 `%TEMP%\lav-rv4-native-23201d766c8e40da9e7cbcc00f96cfa5`；
-完整套件使用 `%TEMP%\lav-rv4-full-0502b0b896164a1d88657c9f73440382`。
+本轮原生测试使用 `%TEMP%\lav-rv5-native-2449fdef49cb41e5807b679119fb0ced`；
+完整套件使用 `%TEMP%\lav-rv5-full-e987e819627346468ba22b28dd8bb6a9`。
 运行时用测试目录内的临时 pytest 入口为每例设置 45 秒线程看门狗；超时打印线程栈并退出，
 无需安装插件。本轮没有触发硬超时。
 警告为禁用 cacheprovider 后的 `cache_dir` 配置提示，以及完整套件的既有

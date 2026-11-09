@@ -4,7 +4,7 @@
 - `lavender/worker/external.py`，运行方式 `python -I -m lavender.worker.external <cli> <ticket.json>`（Windows 沙箱根配置见 [TASK-08](TASK-08.md)），把编程 CLI 包装成 Worker JSON 行协议：
   - 提示词经 stdin 传入，包含目标、验收命令、交接条、回答、反馈、墓志铭、步骤信息和收尾格式；
   - CLI 的输出按每秒最多一条转成 progress，另有定时心跳；
-  - CLI stdout 最后一行 `LAVENDER_REPORT {...}` 会被识别为交付、卡住或失败；正常结束且没有这一行时，退出码 0 算交付，摘要取输出末尾 1500 字，非 0 算失败（可重试）。父退出后等待后代输出；若最终报告到达前终止了后代，则报告 incomplete。stderr 单独读取，失败原因保留退出码及 stderr 尾部，空闲宽限配置详见 [TASK-08](TASK-08.md)。
+  - CLI stdout 最后一行 `LAVENDER_REPORT {...}` 会被识别为交付、卡住或失败；正常结束且没有这一行时，退出码 0 算交付，摘要取输出末尾 1500 字，非 0 算失败（可重试）。父退出后等待后代输出；强制终止后代后，若排空后的最后输出不含有效报告，则报告 incomplete。stderr 单独读取，失败原因保留退出码及 stderr 尾部，空闲宽限配置详见 [TASK-08](TASK-08.md)。
 - **注册表**：默认有 `codex`、`claude`、`pi` 三项，其非交互参数**未核实**。可用环境变量 `LAVENDER_EXTERNAL_CLIS='{"name": ["argv", ...]}'` 覆盖或新增。Windows 上 `.cmd`/`.bat` 经 `cmd /c` 启动。
 - **怎么选用**：Brief 的 `context.worker = {"kind": "external", "cli": name}` 时，`WorkerRunner` 换用这个适配器。Router 工具 `create_worker_task` 新增 `worker_cli` 参数，代码会校验名字在注册表里。
 - **核心看不到的**：CLI 内部的工具调用、token 用量和副作用，所以权限门和 token 预算对它无效。仍然有效的：墙钟预算、心跳、verify、快照回滚、进程树终止。

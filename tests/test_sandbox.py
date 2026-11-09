@@ -1057,6 +1057,7 @@ async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_pat
         await asyncio.gather(running, return_exceptions=True)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job cleanup accounting")
 @pytest.mark.parametrize("times_out", [False, True])
 async def test_eof_during_job_drain_waits_or_reports_failure(tmp_path, monkeypatch, times_out):
     """Use real Job.kill/_kill_tree; EOF must not cancel an active accounting wait."""
@@ -1109,6 +1110,36 @@ async def test_eof_during_job_drain_waits_or_reports_failure(tmp_path, monkeypat
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("final_tail", [False, True])
+async def test_cleanup_tail_uses_final_drained_report(monkeypatch, final_tail):
+    """Reproduce delivered -> cleanup -> unfinished tail -> EOF, without OS calls."""
+    monkeypatch.setattr(external, "os", SimpleNamespace(name="posix", environ={}))
+    stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+    stdout.feed_data(b'LAVENDER_REPORT {"status":"delivered","summary":"early"}\n')
+    process = SimpleNamespace(returncode=0, stdout=stdout, stderr=stderr, stdin=Mock())
+    process.stdin.drain = AsyncMock()
+    process.wait = AsyncMock(return_value=0)
+    monkeypatch.setattr(external, "spawn_process", AsyncMock(return_value=process))
+
+    async def terminate(*args, **kwargs):
+        stdout.feed_data(b'continuing work: unfinished\n')
+        if final_tail:
+            stdout.feed_data(b'LAVENDER_REPORT {"status":"delivered","summary":"final"}\n')
+        stdout.feed_eof()
+        stderr.feed_eof()
+
+    kill = AsyncMock(side_effect=terminate)
+    monkeypatch.setattr(ScriptRunner, "_kill_tree", kill)
+    report = await asyncio.wait_for(external.run_cli(
+        ["fake"], "", lambda e: None, progress_s=10, sandbox=False, exit_idle_s=.05), 2)
+    kill.assert_awaited_once()
+    if final_tail:
+        assert isinstance(report, DeliveredReport) and report.summary == "final"
+    else:
+        assert isinstance(report, FailedReport), report
+        assert "incomplete" in report.reason and "continuing work: unfinished" in report.reason
 
 
 @pytest.mark.parametrize("stream,status", [("stdout", "delivered"), ("stdout", "failed"),
