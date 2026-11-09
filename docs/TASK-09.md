@@ -1,6 +1,6 @@
 # TASK-09：真实 CLI 沙箱集成
 
-2026-11-09。初版通过本机只读 version/help 核实参数；真实 Codex 共运行 **2 次**，第二次成功。rv7/rv8 修复没有新增真实 CLI 调用，下面的 smoke 证据保留为初版记录。
+2026-11-09。初版通过本机只读 version/help 核实参数；真实 Codex 共运行 **2 次**，第二次成功。rv7/rv8/rv9 修复没有新增真实 CLI 调用，下面的 smoke 证据保留为初版记录。
 
 ## CLI 版本与默认 argv
 
@@ -26,9 +26,13 @@ Windows 清理从盘符根开始，以 `NtCreateFile` 对已固定的父句柄�
 
 清理采用 best-effort：文件被外部程序占用、权限拒绝或排空失败时可能暂留，并记录不含文件内容的失败诊断；待安全排空或恢复路径后再处理。源 seed 不删除、不改标签。`.gitignore` 已忽略该目录。
 
-`.lavender-cli-tmp` 和 `.failed_runs` 在任意层级均不进入快照、子任务初始副本、write_globs 合并、依赖产物或结果卡的产物列表。回滚逐项移动普通文件，嵌套的内部目录留在原位置，不进入 `.failed_runs` 归档；恢复普通文件时合并现存目录。旧 manifest 中的内部路径也不参与删除；Worker 报告此类 artifact 时校验失败。判断兼容 Windows 大小写、分隔符、尾部点/空格和 ADS 写法；先解析驱动器前缀，拒绝 `D:.lavender-cli-tmp/...` 及其他依赖隐含驱动器 cwd 的相对路径。
+`.lavender-cli-tmp` 和 `.failed_runs` 在任意层级均不进入快照、子任务初始副本、write_globs 合并、依赖产物或结果卡的产物列表。rv9 删除 `_move_public`：先用现有句柄清理器发现并删除工作区各层的 `.lavender-cli-tmp`（包括历史失败目录中的残留），不跟随普通目录的 junction；再沿用 TASK-08 的整项移动与快照复制流程，不递归移动脏目录、不合并恢复目录。根 `.failed_runs` 保留；其他目录整项归档，其中嵌套的 `.failed_runs` 随所属目录保留，CLI 临时状态已清除。旧 manifest 中的内部路径也不参与删除；Worker 报告此类 artifact 时校验失败。判断兼容 Windows 大小写、分隔符、尾部点/空格和 ADS 写法；先解析驱动器前缀，拒绝 `D:.lavender-cli-tmp/...` 及其他依赖隐含驱动器 cwd 的相对路径。
 
-CLI/Worker 输出在进度事件、报告、持久日志及结果摘要进入存储前，仅对自由文本和协议的 `message/summary/question/reason` 字段脱敏；artifact、handoff_ref、标识符、用量及副作用数据不改写。普通 JSON 日志中的明确认证字段仍会隐藏。识别 Bearer、access/refresh/id/auth token、API key，以及独立出现、后缀至少 16 字符的 `sk-` 值；保留 `sk-utils.py` 等源码文件名。JSON 先解析再处理以保留协议格式。这不是完整秘密检测：短密钥、协议非文本字段、没有标识的任意字符串、编码/拆分的凭据及工具直接写出的普通成果文件仍不保证识别；既有历史日志不重写。自定义配置中的绝对状态路径、hooks、MCP 和认证刷新仍需单独验证。
+回滚前只遍历可信快照，检查工作区对应项是否发生文件/目录类型冲突；冲突、状态清理失败或复制/移动错误均返回 `False`。恢复目标仍存在也视为冲突，避免 `copy2` 将文件 `a` 静默写到 `a/a`。核心记录 `rollback incomplete` 并停止自动重试；取消事件记录 `rollback_complete`。已经移入失败归档的内容及原快照保留，供处理未完成的恢复。
+
+CLI/Worker 输出在进度事件、报告、SideEffect 记录、持久日志及结果摘要进入存储前脱敏。所有结构化 JSON（含协议 payload）递归按键名隐藏 `token/access_token/refresh_token/api_key/apikey/secret/password/authorization/cookie` 的值，大小写不敏感；保留原有 id/auth token、OPENAI_API_KEY 和连字符写法。嵌套对象、列表同样处理，artifact、handoff_ref、path 和普通标识符保持原值。
+
+自由文本及 `message/summary/question/reason` 字段沿用原规则：识别 Bearer、access/refresh/id/auth token、API key，以及独立出现、后缀至少 16 字符的 `sk-` 值；保留 `sk-utils.py` 等源码文件名。没有凭据键名的任意字符串、编码/拆分的凭据及工具直接写出的普通成果文件仍可能包含秘密；既有历史日志不重写。自定义配置中的绝对状态路径、hooks、MCP 和认证刷新仍需单独验证。
 
 依据：[官方配置与状态目录说明](https://developers.openai.com/codex/config-file/config-advanced)、[配置参考](https://developers.openai.com/codex/config-file/config-reference)。具体 CLI 选项以本机上述 help 为准。
 
@@ -56,23 +60,25 @@ CLI/Worker 输出在进度事件、报告、持久日志及结果摘要进入存
 
 | 检查 | 最终结果 |
 | --- | --- |
-| rv8 完整 pytest | **357 passed, 1 skipped, 1 warning**，102.72 秒；唯一跳过为 opt-in Codex smoke |
-| 初版真实 Codex smoke（rv7/rv8 未重跑） | **1 passed, 1 warning**，91.09 秒 |
+| rv9 完整 pytest | **371 passed, 1 skipped, 1 warning**，103.23 秒；唯一跳过为 opt-in Codex smoke |
+| 初版真实 Codex smoke（rv7/rv8/rv9 未重跑） | **1 passed, 1 warning**，91.09 秒 |
 | 客户端 `npm run typecheck` | 通过 |
 | 客户端 `npm run build` | 通过，Vite 产物生成 |
 
-rv7/rv8 完整套件直接使用已有 `.venv`，没有隐藏 Git，真实记忆 Git 撤销测试在自有临时仓库运行。测试确认新提交仅含 PROFILE，无关文件的暂存 diff、工作区 diff、未跟踪状态保持原样。完整套件警告为现有 Starlette/httpx 弃用提示。rv7 历史结果为 339 passed、1 skipped；初版套件为 310 passed、1 skipped，当时隐藏了 Git。初版 smoke 警告为关闭 cacheprovider 后的 cache_dir 配置提示。
+rv7/rv8/rv9 完整套件直接使用已有 `.venv`，没有隐藏 Git，真实记忆 Git 撤销测试在自有临时仓库运行。测试确认新提交仅含 PROFILE，无关文件的暂存 diff、工作区 diff、未跟踪状态保持原样。完整套件警告为现有 Starlette/httpx 弃用提示。rv8 历史结果为 357 passed、1 skipped；rv7 为 339 passed、1 skipped；初版套件为 310 passed、1 skipped，当时隐藏了 Git。初版 smoke 警告为关闭 cacheprovider 后的 cache_dir 配置提示。
 
 回归覆盖：成功/非零退出后的状态清理、部分复制/启动失败后的所有者清理、核心墙钟超时/取消/强杀适配器、清理失败告警及重试；宽泛 glob 和旧 manifest 的内部目录排除；10 种 batch 注入字符；成功/失败文本脱敏；显式覆盖不追加 bypass。
 
 rv8 新增 `tests/test_rv8.py`：实际 FSCTL junction 修改发生在打开前和检查后，外部哨兵保持原样；根/嵌套 junction 仅删除链接，祖先 junction 拒绝；删除前最终路径越界即停止；三种无效沙箱根不触发 cwd 清理；父进程已退出、后代仍在读写状态并输出最终报告，观察到 Job 活跃进程数归零后才清理；排空失败不清理；驱动器相对 artifact 拒绝；嵌套状态不进失败归档；`sk-utils.py` 在报告、日志、结果及卡片中保留原值。
 
-rv8 完整测试目录：`%TEMP%\lavender-rv8-f1b21f598a01440880356767803bbea1\full-tests`。复现完整套件时设置 `LAVENDER_E2E_CODEX=0`，使用 `.venv\Scripts\python.exe -m pytest -q -rfs --basetemp=<新的自有临时目录>`；客户端运行 `npm run typecheck` 和 `npm run build`。
+rv9 完整测试目录：`%TEMP%\lavender-rv9-25bdd41db7f841a3947746eafd17abc3\full-tests`；缓存同属该自有临时根。复现完整套件时设置 `LAVENDER_E2E_CODEX=0`，使用 `.venv\Scripts\python.exe -m pytest -q -rfs --basetemp=<新的自有临时目录> -o cache_dir=<自有临时缓存目录>`；客户端运行 `npm run typecheck` 和 `npm run build`。rv9 新增 14 个回归用例，均在完整套件内通过。
 
 修改：`src/lavender/worker/external.py`、新增 `worker/codex_state.py`、`tasks/snapshots.py`、`memory/dreaming.py`、`models/api.py`、`server.py`、`client/src/api.ts`；新增 `tests/test_codex_e2e.py`、`tests/test_task09.py` 和本文。
 
 rv7 另增加 `src/lavender/artifacts.py`、`redaction.py`、`tasks/runtime_state.py`、`tests/test_rv7.py`，修改 `tasks/multistep.py`、`models/worker.py`、`.gitignore`、README 和上述相关文件。没有迁移变更。
 
 rv8 修改状态删除、适配器/核心清理时序、helper、路径过滤、快照回滚和脱敏，更新 rv7 用例并新增 rv8 回归。数据库结构不变。
+
+rv9 修改 `tasks/runtime_state.py`、`tasks/snapshots.py`、`tasks/worker_runner.py` 和 `redaction.py`，更新 README、本记录及原回归预期，新增 `tests/test_rv9.py`。回归覆盖真实 junction 在打开前、检查后、整项移动前被换入；工作区外哨兵和状态保持原样；顶层/嵌套文件与目录互换、恢复时再出现目标、工作区被替换成文件均失败；清理失败不归档；恢复失败停止自动重试；协议嵌套凭据在数据库、事件与日志中隐藏，artifact 路径在报告、文件、结果及卡片中保留。
 
 剩余：Claude/pi 的认证、状态目录及真实沙箱 E2E；默认完整 Codex 用户配置与 OAuth 刷新兼容性；桌面 Dreaming 展示/撤销按钮；CLI 原生 token 用量及内部副作用尚不解析。早期 TASK-06c/07b/08 中对应的“未验证/未实现”描述，以本记录为准。

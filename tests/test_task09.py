@@ -90,7 +90,7 @@ def test_cli_state_stays_out_of_snapshot_and_rollback(tmp_path):
     assert rollback_directory(task, snapshot, failed)
     assert (task / "result.txt").read_text() == "before"
     assert (failed / "result.txt").read_text() == "after"
-    assert (state / "auth.json").read_text() == "fixture"
+    assert not state.exists()
     assert not (failed / ".lavender-cli-tmp").exists()
 
 

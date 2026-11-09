@@ -37,7 +37,7 @@ def test_nested_state_never_moves_to_failed_runs(tmp_path):
     (task / "src/deep").mkdir(parents=True)
     (task / "src/deep/output.txt").write_text("original")
     snapshot_directory(task, snapshot)
-    hidden = ["src/.lavender-cli-tmp/auth.json", "src/deep/.FAILED_RUNS/private.txt"]
+    hidden = ["src/.lavender-cli-tmp/auth.json", "src/deep/.LAVENDER-CLI-TMP/private.txt"]
     for rel in hidden:
         path = task / rel
         path.parent.mkdir()
@@ -48,7 +48,7 @@ def test_nested_state_never_moves_to_failed_runs(tmp_path):
     assert (failed / "src/deep/output.txt").read_text() == "dirty"
     assert (task / "src/deep/output.txt").read_text() == "original"
     assert all(not (failed / rel).exists() for rel in hidden)
-    assert all((task / rel).read_text() == "private fixture" for rel in hidden)
+    assert all(not (task / rel).exists() for rel in hidden)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows handle cleanup")
@@ -268,7 +268,7 @@ def test_redaction_preserves_protocol_fields_and_source_filenames():
     assert result == {**raw, "summary": "sk-utils.py [REDACTED]"}
     assert redact("src/sk-utils.py and sk-utils.py") == "src/sk-utils.py and sk-utils.py"
     effect = {"type": "side_effect", "action": key, "resource_key": key, "details": {"token": key}}
-    assert json.loads(redact_line(json.dumps(effect))) == effect
+    assert json.loads(redact_line(json.dumps(effect))) == {**effect, "details": {"token": "[REDACTED]"}}
 
 
 async def test_artifact_filename_survives_cli_report_logs_and_card(repo, tmp_path, monkeypatch):

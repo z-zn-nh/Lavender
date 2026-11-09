@@ -4,7 +4,7 @@ import json
 import re
 
 SECRET_KEY = re.compile(r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
-                        r"api[_-]?key|authorization|OPENAI_API_KEY)", re.I)
+                        r"token|api[_-]?key|secret|password|authorization|cookie|OPENAI_API_KEY)", re.I)
 ASSIGNMENT = re.compile(
     r"(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
     r"api[_-]?key|OPENAI_API_KEY)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}]+)")
@@ -33,14 +33,9 @@ def redact_line(text: str) -> str:
     prefix = "LAVENDER_REPORT " if text.startswith("LAVENDER_REPORT ") else ""
     try:
         value = json.loads(text[len(prefix):])
-        if isinstance(value, dict) and (prefix or value.get("type") in {"progress", "report", "usage", "side_effect"}):
-            # Protocol identifiers, paths, usage, and opaque details are data.
-            # Only designated free-text fields may be scrubbed.
-            value = {key: redact(item) if key in TEXT_FIELDS and isinstance(item, str) else item
-                     for key, item in value.items()}
-        else:
-            value = _log_values(value)
-        return prefix + json.dumps(value, ensure_ascii=False)
+        # Credential keys are sensitive in logs AND protocol payloads. Other
+        # values remain data unless explicitly designated as free text.
+        return prefix + json.dumps(_log_values(value), ensure_ascii=False)
     except (ValueError, TypeError):
         return redact(text)
 

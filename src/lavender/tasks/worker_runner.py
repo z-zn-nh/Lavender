@@ -90,7 +90,7 @@ class WorkerRunner(ScriptRunner):
             retryable = outcome.retryable
             will_retry = retryable and current.retry_count < MAX_RETRIES
             failed = self._fail(current, task, reason, outcome, retryable, will_retry)
-            if not will_retry:
+            if not will_retry or not outcome.retryable:
                 return failed
             current = self._next_run(current, task)
             brief = self.repo.get(Brief, current.brief_id)
@@ -393,7 +393,9 @@ class WorkerRunner(ScriptRunner):
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
               retryable: bool, will_retry: bool) -> Run:
         reason = redact(reason)
-        self.rollback(run)
+        if not self.rollback(run):
+            reason += "; rollback incomplete"
+            retryable = will_retry = outcome.retryable = False
         try:
             failed = self.repo.finish_run(run.id, "failed")
         except ValueError:
@@ -417,7 +419,8 @@ class WorkerRunner(ScriptRunner):
 
     def expire(self, run: Run, task: Task, reason: str) -> Run:
         """Fail a Run whose lease expired; the Task still gets a user-facing card."""
-        self.rollback(run)
+        if not self.rollback(run):
+            reason += "; rollback incomplete"
         try:
             failed = self.repo.finish_run(run.id, "failed")
         except ValueError:
@@ -466,19 +469,17 @@ class WorkerRunner(ScriptRunner):
         if process is not None:
             await self._kill_tree(process)
         self._processes.pop(run.id, None)
-        self.rollback(run)
+        restored = self.rollback(run)
         try:
             self.repo.finish_run(run.id, "cancelled")
         except ValueError:
             return
         # Shutdown only cancels the Run; keep the Task and its schedule intact.
         self.repo.append_event(task.conversation_id, "run.cancelled",
-                               {"task_id": task.id, "run_id": run.id})
+                               {"task_id": task.id, "run_id": run.id,
+                                "rollback_complete": restored})
 
     def rollback(self, run: Run) -> bool:
-        workdir = self.workspace / "tasks" / run.task_id
-        if workdir.exists():
-            cleanup_cli_state(workdir)
         stored = self.repo.get(Run, run.id)
         reference = stored.snapshot_ref or run.snapshot_ref
         if not reference:

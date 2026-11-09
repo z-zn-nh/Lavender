@@ -114,10 +114,12 @@ back and its dirty tree is kept in `tasks/<task_id>/.failed_runs/<run_id>/`.
 A stuck Run is not rolled back.
 
 Internal `.lavender-cli-tmp` and `.failed_runs` paths are excluded from snapshots,
-step merges, failed-run archives and deliverable artifact lists. CLI temporary
-state is removed only after its process tree drains, including after timeout or
+step merges and deliverable artifact lists. CLI temporary state at every depth
+is removed only after its process tree drains, including after timeout or
 cancellation. Windows cleanup deletes through verified handles without following
-junctions; cleanup failures are logged.
+junctions. Rollback cleans that state before moving whole entries to the failed-run
+archive; cleanup errors or file/directory conflicts mark rollback incomplete and
+stop automatic retries.
 See [TASK-09](docs/TASK-09.md) for the Codex state setup and its limits.
 
 The ticket context includes the previous Run count and last result, handoff note,

@@ -97,7 +97,24 @@ class _WindowsStateRemover:
                 if info.attributes & 0x400 or not info.attributes & 0x10:
                     raise OSError("workspace alias")
             pinned = self.final_path(parent)
-            self.remove_entry(parent, TEMP_DIR, pinned, pinned / TEMP_DIR)
+            self.remove_states(parent, pinned, pinned)
+
+    def remove_states(self, parent, directory, workspace):
+        """Find state through pinned directories, never through directory links."""
+        for name in list(self.api.entries(parent)):
+            path = directory / name
+            if name.rstrip(" .").casefold() == TEMP_DIR:
+                self.remove_entry(parent, name, workspace, path)
+                continue
+            with ExitStack() as stack:
+                try:
+                    handle = self.open_child(parent, name)
+                except FileNotFoundError:
+                    continue
+                stack.callback(self.api.kernel.CloseHandle, handle)
+                info = self.info(handle)
+                if info.attributes & 0x10 and not info.attributes & 0x400:
+                    self.remove_states(handle, path, workspace)
 
 
 def _remove_posix(workspace):
@@ -110,14 +127,26 @@ def _remove_posix(workspace):
         for name in workspace.parts[1:]:
             parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, parent)
+        _remove_posix_states(parent)
+
+
+def _remove_posix_states(parent):
+    for name in os.listdir(parent):
         try:
-            info = os.stat(TEMP_DIR, dir_fd=parent, follow_symlinks=False)
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            return
-        if stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(TEMP_DIR, dir_fd=parent)
-        else:
-            os.unlink(TEMP_DIR, dir_fd=parent)
+            continue
+        if name.rstrip(" .").casefold() == TEMP_DIR:
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(name, dir_fd=parent)
+            else:
+                os.unlink(name, dir_fd=parent)
+        elif stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                _remove_posix_states(child)
+            finally:
+                os.close(child)
 
 
 def cleanup_cli_state(workspace: Path) -> bool:
