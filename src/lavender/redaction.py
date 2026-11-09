@@ -7,9 +7,9 @@ SECRET_KEY = re.compile(r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|aut
                         r"token|api[_-]?key|secret|password|authorization|cookie|OPENAI_API_KEY)", re.I)
 ASSIGNMENT = re.compile(
     rf"(?<![\w-])(?P<prefix>[\"']?{SECRET_KEY.pattern}[\"']?\s*[:=]\s*)"
-    # JSON-encoded free text can escape the value's delimiters themselves.
-    r'''(?P<value>(?P<escaped_open>\\["'])(?:\[REDACTED\]|(?:(?!\\?["'])[^\s,;{}\]])*)'''
-    r'''(?P<escaped_close>\\?["'])?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|'''
+    # Quoted values include spaces/punctuation until the matching quote or EOF.
+    r'''(?P<value>(?P<escaped_open>\\(?P<escaped_quote>["']))[\s\S]*?'''
+    r'''(?:(?P<escaped_close>\\?(?P=escaped_quote))|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|'''
     r"(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s\"',;}\]]+))", re.I)
 BEARER = re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED\])[^\s\"'\\,;}\]]+")
 KEY = re.compile(r"(?<![\w/\\.-])sk-[A-Za-z0-9_-]{16,}(?![\w.-])")

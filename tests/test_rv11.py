@@ -17,7 +17,7 @@ JSON_DIAGNOSTIC = r'{"diagnostic":"password=\"fixture-private\""}'
     JSON_DIAGNOSTIC,
     r"diagnostic password=\'fixture-private\' next=visible",
     r'diagnostic access_token=\"fixture-private" next=visible',
-    r"diagnostic api_key=\'fixture-private, next=visible",
+    r"diagnostic api_key=\'fixture-private\', next=visible",
 ])
 def test_escaped_credential_value_delimiters(text):
     expected = text.replace("fixture-private", "[REDACTED]")
@@ -25,13 +25,29 @@ def test_escaped_credential_value_delimiters(text):
     assert redact(expected) == expected
 
 
-def test_unclosed_escaped_value_stops_at_text_delimiters():
+def test_unclosed_escaped_value_masks_through_end_of_text():
     for quote in (r'\"', r"\'"):
         for end in (" next=visible", ", next=visible", "} next=visible", ""):
             text = "password=" + quote + "fixture-private" + end
-            expected = "password=" + quote + "[REDACTED]" + end
+            expected = "password=" + quote + "[REDACTED]"
             assert redact(text) == expected
             assert redact(expected) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    (r'password=\"a secret, x\"', r'password=\"[REDACTED]\"'),
+    ('password="a secret"', 'password="[REDACTED]"'),
+    (r'''password=\'a secret, "x" {y}\' next=visible''', r"password=\'[REDACTED]\' next=visible"),
+    ('''password='a secret, "x" {y}' next=visible''', "password='[REDACTED]' next=visible"),
+])
+def test_quoted_value_masks_through_matching_quote(text, expected):
+    assert redact(text) == expected
+    assert redact(expected) == expected
+
+
+def test_unquoted_value_still_stops_at_text_delimiters():
+    for end in (" next=visible", ", next=visible", "} next=visible", ""):
+        assert redact("password=fixture-private" + end) == "password=[REDACTED]" + end
 
 
 async def test_escaped_stdout_credential_absent_from_summary_events_and_logs(repo, tmp_path, monkeypatch):
