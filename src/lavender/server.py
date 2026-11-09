@@ -21,6 +21,7 @@ from lavender.models import (
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
     Run, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
+from lavender.models.api import ProfileRevertRequest
 from lavender.router import Router, Tool
 from lavender.router.tools import ToolContext, TurnState
 from lavender.tasks import Scheduler
@@ -168,6 +169,16 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except DreamError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from None
 
+    @app.post("/memory/profile/revert")
+    async def revert_profile(request: ProfileRevertRequest | None = None) -> dict:
+        try:
+            event = await app.state.dreamer.revert_profile(request.event_id if request else None)
+            return event.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except (DreamError, OSError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
     @app.get("/events", response_model=EventsResponse)
     async def get_events(after: Annotated[int, Query(ge=0)] = 0,
                          limit: Annotated[int, Query(ge=1, le=1000)] = 1000) -> EventsResponse:
@@ -205,7 +216,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             0 if item.needs_user else 1,
             -(item.last_step.created_at.timestamp() if item.last_step else 0),
         ))
-        return InboxResponse(tasks=items)
+        changes = [event for event in repo.events(conversation_id="dreaming")
+                   if event.kind in {"dream.finished", "dream.failed", "memory.profile_changed",
+                                     "memory.profile_reverted"}]
+        return InboxResponse(tasks=items, memory_changes=list(reversed(changes)),
+                             profile_revert_event_id=app.state.dreamer.profile_revert_event_id())
 
     @app.get("/inbox/{task_id}", response_model=InboxDetail)
     async def get_inbox_detail(task_id: str,

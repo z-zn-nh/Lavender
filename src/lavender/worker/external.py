@@ -35,12 +35,14 @@ from lavender.tasks.runner import ScriptRunner
 from lavender.tasks.processes import _WindowsJob, spawn_process
 
 REPORT_PREFIX = "LAVENDER_REPORT "
-# Defaults are guesses about each CLI's non-interactive mode (unverified); override with
-# LAVENDER_EXTERNAL_CLIS='{"name": ["argv", ...]}'. The prompt is written to stdin.
+# Checked against installed CLI help; versions and sandbox setup: docs/TASK-09.md.
+# LAVENDER_EXTERNAL_CLIS overrides argv. Prompts are always sent on stdin.
 DEFAULT_CLIS: dict[str, list[str]] = {
-    "codex": ["codex", "exec", "--skip-git-repo-check", "-"],
-    "claude": ["claude", "-p"],
-    "pi": ["pi", "-p"],
+    "codex": ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "--color", "never",
+              "--disable", "remote_plugin", "--disable", "skill_mcp_dependency_install", "-"],
+    "claude": ["claude", "-p", "--input-format", "text", "--output-format", "text",
+               "--no-session-persistence"],
+    "pi": ["pi", "-p", "--mode", "text", "--no-session"],
 }
 SUMMARY_TAIL = 1500
 STDERR_TAIL = 4000
@@ -424,6 +426,13 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         argv = resolve(clis[name])
         sandbox = sandbox_enabled(env)
         idle_grace = exit_idle_grace(env)
+        if name == "codex" and sandbox and os.name == "nt":
+            # The helper runs INSIDE Low IL, including all state-directory writes.
+            # Codex's own Windows sandbox must not try to provision users/ACLs.
+            # Only our built-in argv gets this flag; explicit overrides stay exact.
+            if clis[name] == DEFAULT_CLIS[name]:
+                argv.insert(-1, "--dangerously-bypass-approvals-and-sandbox")
+            argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_state.py")), *argv]
     except Exception as exc:
         report = FailedReport(reason=str(exc))
         write(report)

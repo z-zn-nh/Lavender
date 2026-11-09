@@ -52,6 +52,12 @@ class InboxItem(Model):
 
 class InboxResponse(Model):
     tasks: list[InboxItem] = Field(default_factory=list)
+    memory_changes: list[Event] = Field(default_factory=list)
+    profile_revert_event_id: int | None = None
+
+
+class ProfileRevertRequest(Model):
+    event_id: int | None = Field(default=None, gt=0)
 
 
 class InboxDetail(Model):

@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 
-IGNORE = shutil.ignore_patterns(".failed_runs")
+RUNTIME_DIRS = {".failed_runs", ".lavender-cli-tmp"}
+IGNORE = shutil.ignore_patterns(*RUNTIME_DIRS)
 
 
 def snapshot_directory(source: Path, target: Path) -> None:
@@ -22,7 +23,9 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path) -> bool:
         return False
     failed.mkdir(parents=True, exist_ok=True)
     for entry in list(source.iterdir()):
-        if entry.name == ".failed_runs":
+        # CLI caches/auth/session state is disposable runtime state, not a task
+        # artifact. Moving it can hit locked DBs and Windows path-length limits.
+        if entry.name in RUNTIME_DIRS:
             continue
         destination = failed / entry.name
         if destination.exists():

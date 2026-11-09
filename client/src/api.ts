@@ -195,6 +195,8 @@ export interface InboxItem {
 
 export interface InboxResponse {
   tasks: InboxItem[];
+  memory_changes: LavenderEvent[];
+  profile_revert_event_id: number | null;
 }
 
 export interface InboxDetail {
@@ -244,6 +246,14 @@ export function getEvents(after: number): Promise<EventsResponse> {
 
 export function getInbox(all: boolean): Promise<InboxResponse> {
   return request<InboxResponse>(all ? "/inbox?all=1" : "/inbox");
+}
+
+export function revertProfile(eventId: number): Promise<LavenderEvent> {
+  return request<LavenderEvent>("/memory/profile/revert", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ event_id: eventId }),
+  });
 }
 
 export function getInboxDetail(taskId: string): Promise<InboxDetail> {

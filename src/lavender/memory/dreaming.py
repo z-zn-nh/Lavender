@@ -206,6 +206,39 @@ class Dreamer:
         async with self._lock:
             return await self._run(reason)
 
+    def profile_revert_target(self):
+        events = self.repo.events(conversation_id="dreaming")
+        reverted = {e.payload.get("change_event_id") for e in events
+                    if e.kind == "memory.profile_reverted" and e.trust == "user_typed"}
+        return next((e for e in reversed(events) if e.kind == "memory.profile_changed"
+                     and e.trust == "core" and e.id not in reverted), None)
+
+    def profile_revert_event_id(self) -> int | None:
+        target = self.profile_revert_target()
+        if target is not None and self.memory.profile() == target.payload.get("after"):
+            return target.id
+        return None
+
+    async def revert_profile(self, expected_event_id: int | None = None):
+        # Serialize with Dreaming, including its model call: undo the committed
+        # latest change, never a half-computed profile. Topics/watermarks stay put.
+        async with self._lock:
+            target = self.profile_revert_target()
+            if target is None:
+                raise ValueError("No profile change to revert")
+            if expected_event_id is not None and expected_event_id != target.id:
+                raise ValueError("Profile change is stale; refresh the Inbox")
+            before, after = target.payload.get("before"), target.payload.get("after")
+            if not isinstance(before, str) or not isinstance(after, str):
+                raise ValueError("Profile change has no restorable content")
+            if self.memory.profile() != after:
+                raise ValueError("Profile was edited after this change; refusing to overwrite it")
+            commit = self._apply({"PROFILE.md": before}, f"revert profile change {target.id}")
+            return self.repo.append_event("dreaming", "memory.profile_reverted", {
+                "change_event_id": target.id, "run_id": target.payload.get("run_id"),
+                "before": after, "after": before, "commit": commit,
+            }, trust="user_typed")
+
     async def _run(self, reason: str) -> dict:
         run_id = new_id()
         try:
@@ -337,7 +370,7 @@ class Dreamer:
                    "notes": result["notes"] if result else ""}
         self.repo.append_event("dreaming", "dream.finished", payload)
         if "PROFILE.md" in changed:
-            # Profile conflicts never raise a card; one revocable record (git commit) goes to the Inbox.
+            # Inbox undo uses these exact contents, even without a memory git repo.
             self.repo.append_event("dreaming", "memory.profile_changed",
                                    {"run_id": run_id, "commit": commit, "before": old_profile,
                                     "after": self.memory.profile()})
