@@ -208,6 +208,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
     force_killed = False
     stdout_done = False
     cleanup_task = None
+    sandbox_ready = False
 
     async def cleanup_tree():
         nonlocal force_killed
@@ -218,6 +219,8 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 force_killed = True
             async with asyncio.timeout(TREE_CLEANUP_TIMEOUT_S):
                 await ScriptRunner._kill_tree(None, process, graceful=False)
+            if sandbox_ready:
+                cleanup_cli_state(options["sandbox_workspace"])
         except TimeoutError as exc:
             raise RuntimeError("CLI process-tree cleanup timed out; completion is unconfirmed") from exc
 
@@ -326,6 +329,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 await stderr_reader
                 details = failure_details(code, decode_stderr(bytes(stderr_tail)), ready)
                 raise RuntimeError(f"External CLI sandbox setup failed before startup: {details}")
+            sandbox_ready = True
         process.stdin.write(prompt.encode("utf-8"))
         await process.stdin.drain()
         process.stdin.close()
@@ -457,8 +461,6 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
     except Exception as exc:
         report = FailedReport(reason=redact(f"CLI could not run: {exc}"))
     finally:
-        if name == "codex" and sandbox and os.name == "nt":
-            cleanup_cli_state(Path.cwd())
         if os.name != "nt":
             loop.remove_signal_handler(signal.SIGTERM)
     write(report)

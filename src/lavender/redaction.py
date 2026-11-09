@@ -9,7 +9,8 @@ ASSIGNMENT = re.compile(
     r"(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
     r"api[_-]?key|OPENAI_API_KEY)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}]+)")
 BEARER = re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED\])[^\s\"'\\,;}\]]+")
-KEY = re.compile(r"\bsk-[A-Za-z0-9_-]+")
+KEY = re.compile(r"(?<![\w/\\.-])sk-[A-Za-z0-9_-]{16,}(?![\w.-])")
+TEXT_FIELDS = frozenset({"message", "summary", "question", "reason"})
 
 
 def redact(text: str) -> str:
@@ -18,19 +19,28 @@ def redact(text: str) -> str:
     return KEY.sub("[REDACTED]", text)
 
 
-def _values(value):
+def _log_values(value):
     if isinstance(value, dict):
-        return {key: "[REDACTED]" if SECRET_KEY.fullmatch(key) else _values(item)
+        return {key: "[REDACTED]" if SECRET_KEY.fullmatch(key)
+                else redact(item) if key in TEXT_FIELDS and isinstance(item, str) else _log_values(item)
                 for key, item in value.items()}
     if isinstance(value, list):
-        return [_values(item) for item in value]
-    return redact(value) if isinstance(value, str) else value
+        return [_log_values(item) for item in value]
+    return value
 
 
 def redact_line(text: str) -> str:
     prefix = "LAVENDER_REPORT " if text.startswith("LAVENDER_REPORT ") else ""
     try:
-        return prefix + json.dumps(_values(json.loads(text[len(prefix):])), ensure_ascii=False)
+        value = json.loads(text[len(prefix):])
+        if isinstance(value, dict) and (prefix or value.get("type") in {"progress", "report", "usage", "side_effect"}):
+            # Protocol identifiers, paths, usage, and opaque details are data.
+            # Only designated free-text fields may be scrubbed.
+            value = {key: redact(item) if key in TEXT_FIELDS and isinstance(item, str) else item
+                     for key, item in value.items()}
+        else:
+            value = _log_values(value)
+        return prefix + json.dumps(value, ensure_ascii=False)
     except (ValueError, TypeError):
         return redact(text)
 

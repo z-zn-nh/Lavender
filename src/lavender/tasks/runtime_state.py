@@ -1,8 +1,6 @@
-"""Best-effort disposal after the owning CLI process tree has stopped.
+"""Dispose of CLI state by pinned handles, only after its process tree is drained."""
 
-Standard library only: codex_state also loads this file by absolute path under -I.
-"""
-
+from contextlib import ExitStack
 import logging
 import os
 from pathlib import Path
@@ -12,34 +10,124 @@ import stat
 TEMP_DIR = ".lavender-cli-tmp"
 
 
+class _WindowsStateRemover:
+    def __init__(self):
+        from .sandbox import WindowsAPI, c, w
+        self.api = WindowsAPI()
+        self.c, self.w = c, w
+        self.api.kernel.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
+        self.api.kernel.GetFinalPathNameByHandleW.restype = w.DWORD
+        self.api.kernel.SetFileInformationByHandle.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD]
+        self.api.kernel.SetFileInformationByHandle.restype = w.BOOL
+
+    def open_child(self, parent, name, *, delete=False):
+        """One literal component, relative to a pinned directory, final link opened."""
+        from .sandbox import IoStatus, ObjectAttributes, UnicodeString
+        c, w = self.c, self.w
+        if name in {".", ".."} or any(ch in name for ch in "\\/:"):
+            raise OSError("invalid cleanup component")
+        text = c.create_unicode_buffer(name)
+        length = len(name.encode("utf-16-le"))
+        string = UnicodeString(length, length + 2, c.cast(text, w.LPWSTR))
+        attributes = ObjectAttributes(c.sizeof(ObjectAttributes), parent, c.pointer(string), 0x40, None, None)
+        handle, status = w.HANDLE(), IoStatus()
+        result = self.api.native.NtCreateFile(
+            c.byref(handle), 0x100081 | (0x10000 if delete else 0), c.byref(attributes),
+            c.byref(status), None, 0, 1, 1, 0x200020, None, 0)
+        # READ_DATA/LIST_DIRECTORY | READ_ATTRIBUTES | SYNCHRONIZE [| DELETE],
+        # SHARE_READ (pin name), FILE_OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT.
+        # No OBJ_DONT_REPARSE: the final link must be opened so we can delete it.
+        # There is no intermediate component to traverse in this relative open.
+        if result < 0:
+            error = self.api.native.RtlNtStatusToDosError(result)
+            raise c.WinError(error)
+        return handle.value
+
+    def info(self, handle):
+        from .sandbox import FileInfo
+        info = FileInfo()
+        self.api.check(self.api.kernel.GetFileInformationByHandle(handle, self.c.byref(info)), "inspect cleanup handle")
+        return info
+
+    def final_path(self, handle):
+        name = self.c.create_unicode_buffer(32768)
+        size = self.api.kernel.GetFinalPathNameByHandleW(handle, name, len(name), 0)
+        if not size or size >= len(name):
+            raise OSError("cannot resolve cleanup handle")
+        return Path(name.value.removeprefix("\\\\?\\"))
+
+    def delete(self, handle, workspace, state_root):
+        # Recheck immediately before disposition, then delete THIS handle. No
+        # path-based delete, even if metadata changed to a reparse point meanwhile.
+        path = self.final_path(handle)
+        if (path == workspace or not path.is_relative_to(workspace)
+                or not path.is_relative_to(state_root)):
+            raise OSError("cleanup handle escaped workspace")
+        disposition = self.w.BOOL(True)
+        self.api.check(self.api.kernel.SetFileInformationByHandle(
+            handle, 4, self.c.byref(disposition), self.c.sizeof(disposition)), "delete cleanup handle")
+
+    def remove_entry(self, parent, name, workspace, state_root):
+        with ExitStack() as stack:
+            try:
+                handle = self.open_child(parent, name, delete=True)
+            except FileNotFoundError:
+                return
+            stack.callback(self.api.kernel.CloseHandle, handle)
+            info = self.info(handle)
+            if info.attributes & 0x10 and not info.attributes & 0x400:
+                # Enumerate the object, not its path. Metadata can become a
+                # junction; relative opens still address this pinned directory.
+                for child in list(self.api.entries(handle)):
+                    self.remove_entry(handle, child, workspace, state_root)
+            self.delete(handle, workspace, state_root)
+
+    def remove(self, workspace):
+        if not workspace.is_absolute() or str(workspace).startswith("\\\\"):
+            raise OSError("cleanup requires a local absolute workspace")
+        with ExitStack() as stack:
+            parent = self.api.kernel.CreateFileW(str(workspace.anchor), 0x100081, 1, None, 3, 0x02200000, None)
+            if parent == self.w.HANDLE(-1).value:
+                raise self.c.WinError(self.c.get_last_error())
+            stack.callback(self.api.kernel.CloseHandle, parent)
+            for name in workspace.parts[1:]:
+                parent = self.open_child(parent, name)
+                stack.callback(self.api.kernel.CloseHandle, parent)
+                info = self.info(parent)
+                if info.attributes & 0x400 or not info.attributes & 0x10:
+                    raise OSError("workspace alias")
+            pinned = self.final_path(parent)
+            self.remove_entry(parent, TEMP_DIR, pinned, pinned / TEMP_DIR)
+
+
+def _remove_posix(workspace):
+    # fd-relative rmtree has its own open/fstat/samestat no-follow checks.
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise OSError("safe fd-relative cleanup unavailable")
+    with ExitStack() as stack:
+        parent = os.open(workspace.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, parent)
+        for name in workspace.parts[1:]:
+            parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        try:
+            info = os.stat(TEMP_DIR, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(TEMP_DIR, dir_fd=parent)
+        else:
+            os.unlink(TEMP_DIR, dir_fd=parent)
+
+
 def cleanup_cli_state(workspace: Path) -> bool:
     workspace = workspace.absolute()
     try:
-        # A stopped worker may have left links. Never traverse workspace aliases;
-        # shutil.rmtree itself unlinks nested symlinks/junctions without following.
-        for part in [*reversed(workspace.parents), workspace]:
-            info = part.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise OSError("workspace alias")
-        target = workspace / TEMP_DIR
-        if not target.exists() and not target.is_symlink():
-            return True
-        # Extended-length paths need no registry setting and cover CLI cache trees.
-        path = str(target)
-        if os.name == "nt" and not path.startswith("\\\\?\\"):
-            path = "\\\\?\\" + path
-        info = target.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            os.unlink(path)
-        elif getattr(info, "st_file_attributes", 0) & 0x400:
-            os.rmdir(path)
-        elif stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(path)
+        if os.name == "nt":
+            _WindowsStateRemover().remove(workspace)
         else:
-            os.unlink(path)
+            _remove_posix(workspace)
         return True
     except OSError:
-        # No exception text: paths can contain sensitive CLI output. The core
-        # retries after Job drain if helper cleanup raced an open descendant file.
         logging.getLogger(__name__).warning("CLI state cleanup incomplete; task-local state may remain")
         return False

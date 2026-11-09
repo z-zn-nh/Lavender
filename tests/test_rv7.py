@@ -22,7 +22,7 @@ from lavender.models.multistep import MultiStepBrief
 from lavender.tasks.multistep import MultiStepRunner
 from lavender.tasks.runtime_state import cleanup_cli_state
 from lavender.tasks.worker_runner import WorkerRunner
-from lavender.tasks import worker_runner
+from lavender.tasks import worker_runner, runtime_state
 from lavender.worker import codex_state
 from lavender.redaction import redact_line
 
@@ -47,7 +47,7 @@ def test_helper_rejects_batch_injection_and_cleans_seed(tmp_path, monkeypatch, a
 
 
 @pytest.mark.parametrize("mode", ["seed_failure", "launch_failure"])
-def test_helper_startup_failure_cleans_partial_credentials(tmp_path, monkeypatch, mode):
+def test_helper_startup_failure_leaves_cleanup_to_drained_owner(tmp_path, monkeypatch, mode):
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "config.toml").write_text('model = "fixture"')
@@ -69,6 +69,8 @@ def test_helper_startup_failure_cleans_partial_credentials(tmp_path, monkeypatch
         monkeypatch.setattr(subprocess, "call", Mock(side_effect=FileNotFoundError("fixture")))
         with pytest.raises(FileNotFoundError):
             codex_state.main()
+    assert (task / ".lavender-cli-tmp/codex/config.toml").exists()
+    assert cleanup_cli_state(task)
     assert not (task / ".lavender-cli-tmp").exists()
 
 
@@ -77,7 +79,10 @@ def test_cleanup_best_effort_reports_failure_and_retries(tmp_path, monkeypatch, 
     target.mkdir()
     (target / "auth.json").write_text("fixture")
     with monkeypatch.context() as m:
-        m.setattr(shutil, "rmtree", Mock(side_effect=PermissionError("fixture")))
+        if os.name == "nt":
+            m.setattr(runtime_state._WindowsStateRemover, "remove", Mock(side_effect=PermissionError("fixture")))
+        else:
+            m.setattr(runtime_state, "_remove_posix", Mock(side_effect=PermissionError("fixture")))
         assert not cleanup_cli_state(tmp_path)
     assert "cleanup incomplete" in caplog.text
     assert cleanup_cli_state(tmp_path)
@@ -224,7 +229,7 @@ async def test_cli_secrets_redacted_before_logs_events_and_result(repo, tmp_path
 
 def test_redaction_preserves_json_and_is_idempotent():
     raw = json.dumps({"access_token": "fixture-access", "nested": {"Authorization": "Bearer fixture"},
-                      "summary": 'Bearer fixture access_token="fixture-access" sk-fixture-key'})
+                      "summary": 'Bearer fixture access_token="fixture-access" sk-fixture0123456789'})
     cleaned = redact_line(raw)
     assert redact_line(cleaned) == cleaned
     assert "fixture" not in cleaned

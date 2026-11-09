@@ -144,10 +144,8 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
-            try:
-                if process is not None:
-                    await self._kill_tree(process)
-            finally:
+            if process is not None:
+                await self._kill_tree(process)
                 cleanup_cli_state(workdir)
 
         self._write_outputs(run_dir, outcome)

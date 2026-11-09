@@ -35,13 +35,26 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path) -> bool:
         destination = failed / entry.name
         if destination.exists():
             shutil.rmtree(destination) if destination.is_dir() else destination.unlink()
-        shutil.move(str(entry), str(destination))
+        _move_public(entry, destination)
     for entry in list(snapshot.iterdir()):
         if internal_path(entry.name):
             continue
         destination = source / entry.name
         if entry.is_dir():
-            shutil.copytree(entry, destination, ignore=IGNORE)
+            shutil.copytree(entry, destination, ignore=IGNORE, dirs_exist_ok=True)
         else:
             shutil.copy2(entry, destination)
     return True
+
+
+def _move_public(source: Path, target: Path) -> None:
+    """Move ordinary files recursively; never carry nested runtime state along."""
+    if source.is_dir() and not source.is_symlink() and not source.is_junction():
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in list(source.iterdir()):
+            if not internal_path(entry.name):
+                _move_public(entry, target / entry.name)
+        if not any(source.iterdir()):
+            source.rmdir()
+    else:
+        shutil.move(str(source), str(target))
