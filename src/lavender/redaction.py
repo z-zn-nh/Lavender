@@ -7,7 +7,9 @@ SECRET_KEY = re.compile(r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|aut
                         r"token|api[_-]?key|secret|password|authorization|cookie|OPENAI_API_KEY)", re.I)
 ASSIGNMENT = re.compile(
     rf"(?<![\w-])(?P<prefix>[\"']?{SECRET_KEY.pattern}[\"']?\s*[:=]\s*)"
-    r'''(?P<value>"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|'''
+    # JSON-encoded free text can escape the value's delimiters themselves.
+    r'''(?P<value>(?P<escaped_open>\\["'])(?:\[REDACTED\]|(?:(?!\\?["'])[^\s,;{}\]])*)'''
+    r'''(?P<escaped_close>\\?["'])?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|'''
     r"(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s\"',;}\]]+))", re.I)
 BEARER = re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED\])[^\s\"'\\,;}\]]+")
 KEY = re.compile(r"(?<![\w/\\.-])sk-[A-Za-z0-9_-]{16,}(?![\w.-])")
@@ -18,7 +20,9 @@ def redact(text: str) -> str:
     def hide_assignment(match):
         value = match["value"]
         hidden = "[REDACTED]"
-        if value[0] in "\"'":
+        if match["escaped_open"]:
+            hidden = match["escaped_open"] + hidden + (match["escaped_close"] or "")
+        elif value[0] in "\"'":
             # Preserve quotes (including an unfinished quoted value) and consume
             # escaped quotes/spaces so no suffix of the credential survives.
             hidden = value[0] + hidden + (value[0] if len(value) > 1 and value[-1] == value[0] else "")
