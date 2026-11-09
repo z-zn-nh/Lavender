@@ -2,7 +2,9 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter, field_validator
+
+from lavender.artifacts import internal_path
 
 from .common import Budget, Model, Permissions, Usage
 
@@ -39,6 +41,13 @@ class DeliveredReport(Model):
     summary: str
     artifacts: list[str] = Field(default_factory=list)
     handoff_ref: str | None = None
+
+    @field_validator("artifacts")
+    @classmethod
+    def reject_internal_artifacts(cls, paths):
+        if any(internal_path(path) for path in paths):
+            raise ValueError("internal task state cannot be an artifact")
+        return paths
 
 
 class StuckReport(Model):

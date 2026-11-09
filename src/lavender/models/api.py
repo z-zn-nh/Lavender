@@ -57,7 +57,7 @@ class InboxResponse(Model):
 
 
 class ProfileRevertRequest(Model):
-    event_id: int | None = Field(default=None, gt=0)
+    event_id: int = Field(gt=0)
 
 
 class InboxDetail(Model):

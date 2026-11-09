@@ -19,7 +19,7 @@ from lavender.worker import external
 from test_external import ticket
 
 
-@pytest.mark.parametrize("sandbox,override", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("sandbox,override", [(False, False), (True, False), (True, True), (True, "same")])
 async def test_codex_bypass_only_with_windows_sandbox(tmp_path, monkeypatch, sandbox, override):
     path = tmp_path / "ticket.json"
     path.write_text(ticket().model_dump_json(), encoding="utf-8")
@@ -28,18 +28,20 @@ async def test_codex_bypass_only_with_windows_sandbox(tmp_path, monkeypatch, san
     monkeypatch.setattr(external, "run_cli", run)
     env = {"LAVENDER_EXTERNAL_SANDBOX": str(int(sandbox))}
     if override:
-        env["LAVENDER_EXTERNAL_CLIS"] = json.dumps({"codex": ["custom-codex", "exec", "-"]})
+        custom = external.DEFAULT_CLIS["codex"] if override == "same" else ["custom-codex", "exec", "-"]
+        env["LAVENDER_EXTERNAL_CLIS"] = json.dumps({"codex": custom})
     await external.external_main(["codex", str(path)], write=lambda _: None, env=env)
     argv = run.call_args.args[0]
     assert ("--dangerously-bypass-approvals-and-sandbox" in argv) == (
         sandbox and os.name == "nt" and not override)
     if override:
-        assert argv[-3:] == ["custom-codex", "exec", "-"]
+        assert argv[-len(custom):] == custom
     assert run.call_args.kwargs["sandbox"] == sandbox
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Low IL state helper")
-async def test_codex_seed_copy_runs_inside_sandbox(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_code", [0, 7])
+async def test_codex_seed_copy_runs_inside_sandbox(tmp_path, monkeypatch, exit_code):
     seed = tmp_path / "seed"
     seed.mkdir()
     original = {'config.toml': 'model = "fixture"\n', 'auth.json': '{"fixture": true}'}
@@ -59,7 +61,7 @@ async def test_codex_seed_copy_runs_inside_sandbox(tmp_path, monkeypatch):
         "except PermissionError: pass\n"
         "else: raise AssertionError('seed was writable')\n"
         "pathlib.Path('hello.txt').write_text('hi')\n"
-        "print('LAVENDER_REPORT {\"status\":\"delivered\",\"summary\":\"done\"}')\n",
+        f"sys.exit({exit_code})\n",
         encoding="utf-8")
     path = tmp_path / "ticket.json"
     path.write_text(ticket().model_dump_json(), encoding="utf-8")
@@ -69,9 +71,9 @@ async def test_codex_seed_copy_runs_inside_sandbox(tmp_path, monkeypatch):
         "LAVENDER_EXTERNAL_SANDBOX": "1", "LAVENDER_TASKS_ROOT": str(tasks),
         "LAVENDER_EXTERNAL_CLIS": json.dumps({"codex": [sys.executable, "-I", str(stub)]}),
     }), 20)
-    assert isinstance(report, DeliveredReport), report
+    assert report.status == ("delivered" if exit_code == 0 else "failed"), report
     assert (task / "hello.txt").read_text() == "hi"
-    assert (task / ".lavender-cli-tmp/codex/state").read_text() == "local"
+    assert not (task / ".lavender-cli-tmp").exists()
     assert {name: (seed / name).read_text() for name in original} == original
 
 
@@ -104,7 +106,9 @@ def test_dreaming_inbox_and_profile_undo_api(tmp_path, monkeypatch):
     app = create_app(tmp_path / "db.sqlite", FakeModelClient([submit(first), submit(second)]), workspace=tmp_path)
     with TestClient(app) as client:
         client.portal.call(app.state.router.close)
-        assert client.post("/memory/profile/revert").status_code == 409
+        assert client.post("/memory/profile/revert").status_code == 422
+        assert client.post("/memory/profile/revert", json={}).status_code == 422
+        assert client.post("/memory/profile/revert", json={"event_id": 1}).status_code == 409
         memory = app.state.dreamer.memory
         for phrase in ["I like tea", "I like coffee"]:
             assert client.post("/messages", json={"conversation_id": "chat", "content": phrase}).status_code == 202
@@ -125,9 +129,9 @@ def test_dreaming_inbox_and_profile_undo_api(tmp_path, monkeypatch):
         assert memory.watermark() == watermark and memory.index() == index
         assert client.post("/memory/profile/revert", json={"event_id": latest["id"]}).status_code == 409
         assert client.get("/inbox").json()["profile_revert_event_id"] == older["id"]
-        assert client.post("/memory/profile/revert").status_code == 200
+        assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 200
         assert memory.profile() == ""
-        assert client.post("/memory/profile/revert").status_code == 409
+        assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 409
         assert client.get("/inbox").json()["memory_changes"][0]["kind"] == "memory.profile_reverted"
 
 

@@ -33,6 +33,8 @@ from lavender.models import (
 from .loop import emit_event
 from lavender.tasks.runner import ScriptRunner
 from lavender.tasks.processes import _WindowsJob, spawn_process
+from lavender.tasks.runtime_state import cleanup_cli_state
+from lavender.redaction import redact, redact_line
 
 REPORT_PREFIX = "LAVENDER_REPORT "
 # Checked against installed CLI help; versions and sandbox setup: docs/TASK-09.md.
@@ -135,6 +137,7 @@ def parse_report(line: str):
 
 
 def failure_details(code: int, stderr: str, stdout: str = "") -> str:
+    stderr, stdout = redact(stderr), redact(stdout)
     exit_code = str(code)
     if os.name == "nt":
         exit_code += f" (0x{code & 0xFFFFFFFF:08X})"
@@ -327,7 +330,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
         await process.stdin.drain()
         process.stdin.close()
         async for raw in lines():
-            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            line = redact_line(raw.decode("utf-8", "replace").rstrip("\r\n"))
             report = None  # Only the final output line may be a report.
             if line.startswith(REPORT_PREFIX):
                 try:
@@ -399,7 +402,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 stderr_reader.cancel()
                 await asyncio.gather(stderr_reader, return_exceptions=True)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
-    stderr = decode_stderr(bytes(stderr_tail))
+    stderr = redact(decode_stderr(bytes(stderr_tail)))
     if force_killed and report is None:
         return FailedReport(reason="CLI incomplete: descendants terminated after parent exit "
                             "without a final valid report after output drained; " + failure_details(code, stderr, output))
@@ -421,6 +424,9 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
     try:
         ticket = Ticket.model_validate_json(Path(ticket_path).read_text(encoding="utf-8"))
         clis = registry(env)
+        values = os.environ if env is None else env
+        overrides = json.loads(values.get("LAVENDER_EXTERNAL_CLIS") or "{}")
+        builtin_default = name in DEFAULT_CLIS and name not in overrides
         if name not in clis:
             raise ValueError(f"unknown external CLI {name!r}; known: {sorted(clis)}")
         argv = resolve(clis[name])
@@ -430,11 +436,11 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
             # The helper runs INSIDE Low IL, including all state-directory writes.
             # Codex's own Windows sandbox must not try to provision users/ACLs.
             # Only our built-in argv gets this flag; explicit overrides stay exact.
-            if clis[name] == DEFAULT_CLIS[name]:
+            if builtin_default:
                 argv.insert(-1, "--dangerously-bypass-approvals-and-sandbox")
             argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_state.py")), *argv]
     except Exception as exc:
-        report = FailedReport(reason=str(exc))
+        report = FailedReport(reason=redact(str(exc)))
         write(report)
         return report
     write(ProgressEvent(message=f"starting {name}"))
@@ -449,8 +455,10 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
                                exit_idle_s=idle_grace,
                                tasks_root=(os.environ if env is None else env).get("LAVENDER_TASKS_ROOT"))
     except Exception as exc:
-        report = FailedReport(reason=f"CLI could not run: {exc}")
+        report = FailedReport(reason=redact(f"CLI could not run: {exc}"))
     finally:
+        if name == "codex" and sandbox and os.name == "nt":
+            cleanup_cli_state(Path.cwd())
         if os.name != "nt":
             loop.remove_signal_handler(signal.SIGTERM)
     write(report)

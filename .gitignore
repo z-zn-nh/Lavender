@@ -9,4 +9,5 @@ core.db-wal
 core.db-shm
 .mcp_backup/
 .lavender/
+.lavender-cli-tmp/
 /memory/

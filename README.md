@@ -113,6 +113,11 @@ blackboard. Before every Run the directory is copied to
 back and its dirty tree is kept in `tasks/<task_id>/.failed_runs/<run_id>/`.
 A stuck Run is not rolled back.
 
+Internal `.lavender-cli-tmp` and `.failed_runs` paths are excluded from snapshots,
+step merges and deliverable artifact lists. CLI temporary state is removed after
+exit, with core cleanup after timeout/cancellation; cleanup failures are logged.
+See [TASK-09](docs/TASK-09.md) for the Codex state setup and its limits.
+
 The ticket context includes the previous Run count and last result, handoff note,
 user answer, and on retry an epitaph with dead ends and side effects already
 recorded. Worker stdout is JSON lines: `progress`, `usage`, `side_effect`, and one
@@ -266,3 +271,9 @@ Chat pane for the `default` conversation and an Inbox backed by `GET /inbox`,
 `GET /inbox/{id}`, and `POST /inbox/{id}/actions`. Events stream over
 `WS /ws?after=<last_event_id>` after a `GET /events` catch-up; the cursor is kept
 in `localStorage`.
+
+`GET /inbox` also returns `memory_changes` and `profile_revert_event_id`.
+Undo the latest profile change with `POST /memory/profile/revert` and
+`{"event_id": <profile_revert_event_id>}`. The ID is required (422 if missing);
+repeating a completed undo returns 409 without changing an earlier version.
+Only `PROFILE.md` is committed by undo. Desktop controls are pending.

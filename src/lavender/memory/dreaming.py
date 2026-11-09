@@ -183,20 +183,25 @@ class Dreamer:
             raise DreamError("; ".join(problems))
         return {"profile": profile, "topics": topics, "notes": str(args.get("notes") or "")}
 
-    def _git_commit(self, message: str) -> str | None:
+    def _git_commit(self, message: str, paths: list[str] | None = None) -> str | None:
         if not (self.memory.root / ".git").exists():
             return None
         if shutil.which("git") is None:
             raise DreamError("memory git commit failed: git is unavailable for the existing repository")
         git = ["git", "-C", str(self.memory.root), "-c", "user.name=Lavender", "-c", "user.email=lavender@localhost"]
         try:
-            subprocess.run([*git, "add", "-A"], check=True, capture_output=True, timeout=30)
-            diff = subprocess.run([*git, "diff", "--cached", "--quiet"], capture_output=True, timeout=30)
+            selected = ["--", *paths] if paths else []
+            subprocess.run([*git, "add", *selected] if paths else [*git, "add", "-A"],
+                           check=True, capture_output=True, timeout=30)
+            diff = subprocess.run([*git, "diff", "--cached", "--quiet", *selected], capture_output=True, timeout=30)
             if diff.returncode == 0:
                 return None
             if diff.returncode != 1:
                 raise DreamError("memory git diff failed")
-            subprocess.run([*git, "commit", "-q", "-m", message], check=True, capture_output=True, timeout=30)
+            # --only excludes unrelated staged changes as well as unstaged ones.
+            subprocess.run([*git, "commit", "-q", "-m", message,
+                            *(["--only", *selected] if paths else [])],
+                           check=True, capture_output=True, timeout=30)
             return subprocess.run([*git, "rev-parse", "--short", "HEAD"], check=True, capture_output=True,
                                   text=True, timeout=30).stdout.strip()
         except (OSError, subprocess.SubprocessError) as exc:
@@ -219,21 +224,22 @@ class Dreamer:
             return target.id
         return None
 
-    async def revert_profile(self, expected_event_id: int | None = None):
+    async def revert_profile(self, expected_event_id: int):
         # Serialize with Dreaming, including its model call: undo the committed
         # latest change, never a half-computed profile. Topics/watermarks stay put.
         async with self._lock:
             target = self.profile_revert_target()
             if target is None:
                 raise ValueError("No profile change to revert")
-            if expected_event_id is not None and expected_event_id != target.id:
+            if expected_event_id != target.id:
                 raise ValueError("Profile change is stale; refresh the Inbox")
             before, after = target.payload.get("before"), target.payload.get("after")
             if not isinstance(before, str) or not isinstance(after, str):
                 raise ValueError("Profile change has no restorable content")
             if self.memory.profile() != after:
                 raise ValueError("Profile was edited after this change; refusing to overwrite it")
-            commit = self._apply({"PROFILE.md": before}, f"revert profile change {target.id}")
+            commit = self._apply({"PROFILE.md": before}, f"revert profile change {target.id}",
+                                 commit_paths=["PROFILE.md"])
             return self.repo.append_event("dreaming", "memory.profile_reverted", {
                 "change_event_id": target.id, "run_id": target.payload.get("run_id"),
                 "before": after, "after": before, "commit": commit,
@@ -304,7 +310,7 @@ class Dreamer:
                 if not (self.memory.root / name).exists()
                 or (self.memory.root / name).read_text(encoding="utf-8") != content}, dropped
 
-    def _apply(self, files: dict[str, str], message: str) -> str | None:
+    def _apply(self, files: dict[str, str], message: str, *, commit_paths: list[str] | None = None) -> str | None:
         # A sibling staging directory stays on the same filesystem and outside git add -A.
         stage = Path(tempfile.mkdtemp(prefix=".lavender-dream-", dir=self.memory.root.parent))
         backups, applied = {}, []
@@ -337,7 +343,7 @@ class Dreamer:
                 applied.append(path)
             if index_path is not None:
                 applied.append(index_path)
-            return self._git_commit(message)
+            return self._git_commit(message, commit_paths)
         except Exception:
             errors = []
             for path in reversed(applied):

@@ -21,6 +21,7 @@ import shutil
 from pydantic import ValidationError
 
 from lavender.constants import HEARTBEAT_S, RESULT_SUMMARY_LIMIT
+from lavender.artifacts import internal_path, public_artifacts
 from lavender.db import Repository
 from lavender.models import Brief, DeliveredReport, Result, Run, Task
 from lavender.models.common import utcnow
@@ -62,8 +63,10 @@ def _files(root: Path) -> dict[str, Path]:
     root = root.resolve()
     files = {}
     for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = [name for name in dirs if name != ".failed_runs"]
+        dirs[:] = [name for name in dirs if not internal_path(name)]
         for name in dirs + names:
+            if internal_path(name):
+                continue
             path = _safe_path(root, Path(directory) / name)
             if path.is_file():
                 files[path.relative_to(root).as_posix()] = path
@@ -148,7 +151,8 @@ class MultiStepRunner:
             child = next(iter(self.repo.list(Task, parent_task_id=parent.id, step_id=dep)), None)
             results = self.repo.list(Result, task_id=child.id) if child else []
             if results:
-                inputs[dep] = {"summary": results[-1].summary, "artifacts": results[-1].artifacts}
+                inputs[dep] = {"summary": results[-1].summary,
+                               "artifacts": public_artifacts(results[-1].artifacts)}
         return inputs
 
     def _start_step(self, parent: Task, brief: Brief, table: MultiStepBrief, step: Step) -> Task:
@@ -198,7 +202,8 @@ class MultiStepRunner:
 
     def _merge(self, parent: Task, child: Task, step: Step) -> None:
         child_dir, parent_dir = self.task_dir(child.id), self.task_dir(parent.id)
-        manifest = json.loads(self._manifest_path(child.id).read_text(encoding="utf-8"))
+        manifest = {rel: value for rel, value in json.loads(
+            self._manifest_path(child.id).read_text(encoding="utf-8")).items() if not internal_path(rel)}
         current = _files(child_dir)
         _files(parent_dir)
         merged, ignored, deleted = [], [], []
@@ -235,7 +240,7 @@ class MultiStepRunner:
             results = self.repo.list(Result, task_id=child.id)
             if results:
                 parts.append(f"[{step_id}] {results[-1].summary}")
-                artifacts.extend(item for item in results[-1].artifacts if item not in artifacts)
+                artifacts.extend(item for item in public_artifacts(results[-1].artifacts) if item not in artifacts)
         budget = max(200, RESULT_SUMMARY_LIMIT // max(1, len(parts)))
         summary = "\n".join(part[:budget] for part in parts)[:RESULT_SUMMARY_LIMIT]
         return self.worker_runner._deliver(run, task, DeliveredReport(summary=summary, artifacts=artifacts))

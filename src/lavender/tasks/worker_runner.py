@@ -18,6 +18,8 @@ from lavender.constants import (
     VERIFY_TIMEOUT_S,
 )
 from lavender.db import Repository
+from lavender.artifacts import public_artifacts
+from lavender.redaction import redact, redact_line, redact_output
 from lavender.models import (
     Brief, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
     SideEffect, SideEffectEvent, StuckReport, Task, Ticket, Usage, UsageEvent,
@@ -28,6 +30,7 @@ from lavender.models.common import utcnow
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
+from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
 EOF_GRACE_S = 1.0
@@ -141,8 +144,11 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
-            if process is not None:
-                await self._kill_tree(process)
+            try:
+                if process is not None:
+                    await self._kill_tree(process)
+            finally:
+                cleanup_cli_state(workdir)
 
         self._write_outputs(run_dir, outcome)
         if outcome.error is None:
@@ -212,9 +218,9 @@ class WorkerRunner(ScriptRunner):
                             outcome.retryable = True
                             await self._kill_tree(process)
                     break
-                outcome.stdout += line
+                text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+                outcome.stdout += (text + "\n").encode("utf-8")
                 self._renew(run.id, lease_s)
-                text = line.decode("utf-8", "replace").rstrip("\r\n")
                 if report is not None:
                     outcome.error = "output after report"
                     outcome.retryable = True
@@ -347,9 +353,10 @@ class WorkerRunner(ScriptRunner):
         return [sys.executable, str(script), *command[1:]]
 
     def _deliver(self, run: Run, task: Task, report: DeliveredReport) -> Run:
-        summary = report.summary[:RESULT_SUMMARY_LIMIT]
+        summary = redact(report.summary)[:RESULT_SUMMARY_LIMIT]
+        artifacts = public_artifacts(report.artifacts)
         result = Result(task_id=task.id, run_id=run.id, summary=summary,
-                        artifacts=list(report.artifacts))
+                        artifacts=artifacts)
         waiting = self._waiting(task)
         self.repo.record_result(result, "result.created", {
             "result": result.model_dump(mode="json"),
@@ -357,7 +364,7 @@ class WorkerRunner(ScriptRunner):
             "waiting_user": waiting, "waiting": waiting,
             "card": {
                 "kind": "task_result", "summary": summary,
-                "artifacts": list(report.artifacts), "waiting_user": waiting,
+                "artifacts": artifacts, "waiting_user": waiting,
             },
         }, "untrusted")
         try:
@@ -375,7 +382,7 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_task(task.id, status="waiting_user")
         self.repo.append_event(task.conversation_id, "card.inserted", {
             "kind": "task_stuck", "task_id": task.id, "run_id": run.id,
-            "question": report.question, "handoff_ref": report.handoff_ref,
+            "question": redact(report.question), "handoff_ref": report.handoff_ref,
             "waiting_user": True,
             "buttons": [
                 {"label": "answer", "action": "answer_task", "task_id": task.id},
@@ -387,12 +394,13 @@ class WorkerRunner(ScriptRunner):
 
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
               retryable: bool, will_retry: bool) -> Run:
+        reason = redact(reason)
         self.rollback(run)
         try:
             failed = self.repo.finish_run(run.id, "failed")
         except ValueError:
             failed = self.repo.get(Run, run.id)
-        stderr = outcome.stderr.decode("utf-8", "replace").replace("\r\n", "\n")[-3000:]
+        stderr = redact(outcome.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))[-3000:]
         self.repo.append_event(task.conversation_id, "run.failed", {
             "task_id": task.id, "run_id": run.id, "reason": reason,
             "retryable": retryable, "will_retry": will_retry,
@@ -470,6 +478,9 @@ class WorkerRunner(ScriptRunner):
                                {"task_id": task.id, "run_id": run.id})
 
     def rollback(self, run: Run) -> bool:
+        workdir = self.workspace / "tasks" / run.task_id
+        if workdir.exists():
+            cleanup_cli_state(workdir)
         stored = self.repo.get(Run, run.id)
         reference = stored.snapshot_ref or run.snapshot_ref
         if not reference:
@@ -483,8 +494,8 @@ class WorkerRunner(ScriptRunner):
 
     def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "stdout.txt").write_bytes(outcome.stdout)
-        (run_dir / "stderr.txt").write_bytes(outcome.stderr)
+        (run_dir / "stdout.txt").write_text(redact_output(outcome.stdout.decode("utf-8", "replace")), encoding="utf-8")
+        (run_dir / "stderr.txt").write_text(redact_output(outcome.stderr.decode("utf-8", "replace")), encoding="utf-8")
 
     def _waiting(self, task: Task) -> bool:
         """No new user message in the conversation since the Task was created."""

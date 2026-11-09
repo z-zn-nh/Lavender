@@ -7,11 +7,12 @@ Only config.toml and auth.json are seeded; never copy sessions, caches or skills
 import os
 from pathlib import Path
 import shutil
+import runpy
 import subprocess
 import sys
 
 
-def main() -> int:
+def _run() -> int:
     source = Path(os.environ.get("LAVENDER_CODEX_SEED_HOME")
                   or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     target = Path.cwd() / ".lavender-cli-tmp" / "codex"
@@ -40,6 +41,15 @@ def main() -> int:
         command = " ".join('"' + arg + '"' for arg in argv)
         return subprocess.call(command, shell=True, env=environment)
     return subprocess.call(argv, env=environment)
+
+
+def main() -> int:
+    cleanup = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tasks" / "runtime_state.py"))[
+        "cleanup_cli_state"]
+    try:
+        return _run()
+    finally:
+        cleanup(Path.cwd())
 
 
 if __name__ == "__main__":

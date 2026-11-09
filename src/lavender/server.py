@@ -170,9 +170,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=502, detail=str(exc)) from None
 
     @app.post("/memory/profile/revert")
-    async def revert_profile(request: ProfileRevertRequest | None = None) -> dict:
+    async def revert_profile(request: ProfileRevertRequest) -> dict:
         try:
-            event = await app.state.dreamer.revert_profile(request.event_id if request else None)
+            event = await app.state.dreamer.revert_profile(request.event_id)
             return event.model_dump(mode="json")
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None

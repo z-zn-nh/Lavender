@@ -79,6 +79,7 @@ async def test_real_codex_task_under_sandbox(monkeypatch):
             pytest.fail("Codex smoke failed; inspect smoke.json and core run logs in " + str(root))
         assert task.status == "completed" and runs[0].status == "delivered"
         assert evidence["hello"] == "hi"
+        assert not (task_dir / ".lavender-cli-tmp").exists()
         assert repo.list(Result, task_id=task.id)
     finally:
         await scheduler.close()
