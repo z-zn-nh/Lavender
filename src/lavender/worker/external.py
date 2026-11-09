@@ -342,6 +342,9 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 except (json.JSONDecodeError, ValidationError, AttributeError):
                     report = FailedReport(reason=f"unreadable report line: {line[:300]}")
                 continue
+            # Ordinary CLI output becomes free-text progress/summary, even when
+            # it happens to be JSON. Protocol paths above remain structured data.
+            line = redact(line)
             if line.strip():
                 tail.append(line)
                 del tail[:-200]

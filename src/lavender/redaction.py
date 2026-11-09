@@ -6,15 +6,25 @@ import re
 SECRET_KEY = re.compile(r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
                         r"token|api[_-]?key|secret|password|authorization|cookie|OPENAI_API_KEY)", re.I)
 ASSIGNMENT = re.compile(
-    r"(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
-    r"api[_-]?key|OPENAI_API_KEY)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}]+)")
+    rf"(?<![\w-])(?P<prefix>[\"']?{SECRET_KEY.pattern}[\"']?\s*[:=]\s*)"
+    r'''(?P<value>"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|'''
+    r"(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED\]|[^\s\"',;}\]]+))", re.I)
 BEARER = re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED\])[^\s\"'\\,;}\]]+")
 KEY = re.compile(r"(?<![\w/\\.-])sk-[A-Za-z0-9_-]{16,}(?![\w.-])")
 TEXT_FIELDS = frozenset({"message", "summary", "question", "reason"})
 
 
 def redact(text: str) -> str:
-    text = ASSIGNMENT.sub(r"\1[REDACTED]", text)
+    def hide_assignment(match):
+        value = match["value"]
+        hidden = "[REDACTED]"
+        if value[0] in "\"'":
+            # Preserve quotes (including an unfinished quoted value) and consume
+            # escaped quotes/spaces so no suffix of the credential survives.
+            hidden = value[0] + hidden + (value[0] if len(value) > 1 and value[-1] == value[0] else "")
+        return match["prefix"] + hidden
+
+    text = ASSIGNMENT.sub(hide_assignment, text)
     text = BEARER.sub("Bearer [REDACTED]", text)
     return KEY.sub("[REDACTED]", text)
 
