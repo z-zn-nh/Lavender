@@ -70,7 +70,7 @@ class _WindowsJob:
             self.api.CloseHandle(self.handle)
             self.handle = None
 
-    async def kill(self, timeout: float):
+    def active_processes(self) -> int:
         import ctypes
         from ctypes import wintypes
 
@@ -79,6 +79,15 @@ class _WindowsJob:
                         ("total", wintypes.DWORD), ("active", wintypes.DWORD),
                         ("terminated", wintypes.DWORD)]
 
+        info = Accounting()
+        if not self.api.QueryInformationJobObject(
+                self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return info.active
+
+    async def kill(self, timeout: float):
+        import ctypes
+
         if self.handle:
             if not self.api.TerminateJobObject(self.handle, 1):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -86,13 +95,7 @@ class _WindowsJob:
             # cannot guarantee that descendants stopped writing before rollback.
             try:
                 async with asyncio.timeout(timeout):
-                    while True:
-                        info = Accounting()
-                        if not self.api.QueryInformationJobObject(
-                                self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
-                            raise ctypes.WinError(ctypes.get_last_error())
-                        if info.active == 0:
-                            break
+                    while self.active_processes():
                         await asyncio.sleep(0.01)
             finally:
                 self.close()

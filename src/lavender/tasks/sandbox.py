@@ -33,11 +33,11 @@ def validate_workspace(workspace: Path, tasks_root: Path | None) -> Path:
     # Resolve for comparison only (e.g. short 8.3 names); preparation still opens
     # the original path component by component and rejects every reparse point.
     canonical = workspace.resolve()
+    canonical_root = tasks_root.resolve()
     protected = [Path(__file__).resolve().parents[3], Path.home().resolve()]
-    if (workspace == Path(workspace.anchor) or workspace == tasks_root
-            or not workspace.is_relative_to(tasks_root)
+    if (canonical == Path(canonical.anchor)
             or str(workspace).startswith("\\\\") or str(tasks_root).startswith("\\\\")
-            or canonical == tasks_root.resolve() or not canonical.is_relative_to(tasks_root.resolve())
+            or canonical == canonical_root or not canonical.is_relative_to(canonical_root)
             or any(path.is_relative_to(canonical) for path in protected)):
         raise ValueError(f"External CLI sandbox setup failed: unsafe workspace {workspace}; "
                          "use a task directory strictly beneath the configured tasks root")

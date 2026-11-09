@@ -3,7 +3,8 @@
 Wraps a coding CLI (Codex, Claude Code, pi, ...) in the Worker JSON-line protocol.
 The prompt goes to the CLI on stdin; its stdout is relayed as throttled progress so
 the core's heartbeat sees it alive. A final line `LAVENDER_REPORT {...}` from the CLI
-is honoured; otherwise exit code 0 means delivered with the output tail as summary.
+is honoured; otherwise a natural exit code 0 means delivered with the output tail.
+Terminating lingering descendants before their final report means incomplete.
 
 What the core cannot see inside an external CLI: its tool calls, token usage and side
 effects. Wall-clock budget, heartbeat, verify and rollback still apply.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import locale
+import math
 import os
 from pathlib import Path
 import shutil
@@ -30,7 +32,7 @@ from lavender.models import (
 
 from .loop import emit_event
 from lavender.tasks.runner import ScriptRunner
-from lavender.tasks.processes import spawn_process
+from lavender.tasks.processes import _WindowsJob, spawn_process
 
 REPORT_PREFIX = "LAVENDER_REPORT "
 # Defaults are guesses about each CLI's non-interactive mode (unverified); override with
@@ -43,7 +45,19 @@ DEFAULT_CLIS: dict[str, list[str]] = {
 SUMMARY_TAIL = 1500
 STDERR_TAIL = 4000
 SANDBOX_DIAGNOSTIC = b"\nLAVENDER_SANDBOX_DIAGNOSTIC: "
-EXIT_DRAIN_GRACE_S = 0.25
+EXIT_IDLE_GRACE_S = 3.0
+TREE_CLEANUP_TIMEOUT_S = 10.0
+
+
+def exit_idle_grace(env=None) -> float:
+    values = os.environ if env is None else env
+    try:
+        value = float(values.get("LAVENDER_EXTERNAL_EXIT_IDLE_S", EXIT_IDLE_GRACE_S))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("LAVENDER_EXTERNAL_EXIT_IDLE_S must be a finite positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("LAVENDER_EXTERNAL_EXIT_IDLE_S must be a finite positive number of seconds")
+    return value
 
 
 def sandbox_enabled(env=None) -> bool:
@@ -162,7 +176,10 @@ def decode_stderr(data: bytes) -> str:
 
 
 async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
-                  sandbox: bool | None = None, tasks_root: str | Path | None = None) -> object:
+                  sandbox: bool | None = None, tasks_root: str | Path | None = None,
+                  exit_idle_s: float | None = None) -> object:
+    idle_grace = exit_idle_grace() if exit_idle_s is None else exit_idle_grace(
+        {"LAVENDER_EXTERNAL_EXIT_IDLE_S": exit_idle_s})
     options = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                    stderr=asyncio.subprocess.PIPE, cwd=Path.cwd())
     if (sandbox_enabled() if sandbox is None else sandbox) and os.name == "nt":
@@ -182,10 +199,48 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
     report = None
     last = 0.0
     stderr_tail = bytearray()
+    activity = time.monotonic()
+    incomplete = False
+    stdout_done = False
+    cleanup_task = None
+
+    async def cleanup_tree():
+        nonlocal incomplete
+        try:
+            job = getattr(process, "_lavender_job", None)
+            if (process.returncode is not None and report is None and isinstance(job, _WindowsJob)
+                    and job.handle and job.active_processes()):
+                incomplete = True
+            async with asyncio.timeout(TREE_CLEANUP_TIMEOUT_S):
+                await ScriptRunner._kill_tree(None, process, graceful=False)
+        except TimeoutError as exc:
+            raise RuntimeError("CLI process-tree cleanup timed out; completion is unconfirmed") from exc
+
+    def start_cleanup():
+        nonlocal cleanup_task
+        if cleanup_task is None:
+            cleanup_task = asyncio.create_task(cleanup_tree())
+        return cleanup_task
+
+    async def finish_cleanup():
+        # EOF and caller cancellation may end the reader, but cannot interrupt
+        # a Job drain already in progress. Its own hard timeout bounds the wait.
+        task = start_cleanup()
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def read_stderr():
+        nonlocal activity
         if process.stderr is not None:
             while chunk := await process.stderr.read(8192):
+                activity = time.monotonic()
                 stderr_tail.extend(chunk)
                 del stderr_tail[:-STDERR_TAIL]
 
@@ -202,14 +257,58 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
     beater = asyncio.create_task(beat())
 
     async def reap_after_exit():
+        nonlocal activity, incomplete
         # wait() also waits for inherited pipe EOF on asyncio's subprocess transport.
         # returncode records the OS exit independently of a descendant's open pipes.
         while process.returncode is None:
             await asyncio.sleep(0.02)
-        await asyncio.sleep(EXIT_DRAIN_GRACE_S)
-        await ScriptRunner._kill_tree(None, process, graceful=False)
+        activity = time.monotonic()  # Give descendants a full grace after parent exit.
+        while True:
+            if stdout_done and stderr_reader.done():
+                break
+            remaining = activity + idle_grace - time.monotonic()
+            if remaining <= 0:
+                # Capture protocol state BEFORE termination, not after truncated
+                # pipe contents become visible. Never infer success from parent 0.
+                incomplete = report is None
+                break
+            await asyncio.sleep(min(.02, remaining))
+        await asyncio.shield(start_cleanup())
 
     exit_reaper = asyncio.create_task(reap_after_exit())
+    stdout_read = None
+
+    async def read_chunk():
+        nonlocal stdout_read, activity
+        stdout_read = asyncio.create_task(process.stdout.read(8192))
+        done, _ = await asyncio.wait([stdout_read, exit_reaper], return_when=asyncio.FIRST_COMPLETED)
+        if exit_reaper in done:
+            exit_reaper.result()  # Propagate cleanup failure even if EOF never comes.
+        chunk = await stdout_read
+        stdout_read = None
+        if chunk:
+            activity = time.monotonic()
+        return chunk
+
+    async def lines():
+        nonlocal report
+        # Count bytes as activity even before a newline arrives. Preserve the
+        # existing maximum-line protocol error instead of buffering without limit.
+        pending = bytearray()
+        while chunk := await read_chunk():
+            pending.extend(chunk)
+            while (end := pending.find(b"\n")) != -1:
+                if end > 65536:
+                    raise ValueError("CLI stdout line exceeds 65536 bytes")
+                raw = bytes(pending[:end + 1])
+                del pending[:end + 1]
+                yield raw
+            if pending:
+                report = None  # A partial trailing line invalidates an earlier final report.
+            if len(pending) > 65536:
+                raise ValueError("CLI stdout line exceeds 65536 bytes")
+        if pending:
+            yield bytes(pending)
     try:
         if "sandbox_workspace" in options:
             # The trusted bootstrap acknowledges only after creating the restricted
@@ -225,10 +324,7 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
         process.stdin.write(prompt.encode("utf-8"))
         await process.stdin.drain()
         process.stdin.close()
-        while True:
-            raw = await process.stdout.readline()
-            if not raw:
-                break
+        async for raw in lines():
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             report = None  # Only the final output line may be a report.
             if line.startswith(REPORT_PREFIX):
@@ -244,11 +340,13 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 if now - last >= 1.0:
                     write(ProgressEvent(message=line[:300]))
                     last = now
+        stdout_done = True
         # Process.wait() can wait for inherited pipes even after the leader exits.
         # Observe the OS exit first so cleanup can close a descendant's stderr.
         while process.returncode is None:
             await asyncio.sleep(0.01)
         code = process.returncode
+        await asyncio.shield(exit_reaper)
     except BaseException as exc:
         broken_stdin = isinstance(exc, (BrokenPipeError, ConnectionResetError))
         failure_code = process.returncode
@@ -264,7 +362,10 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                 pass
             failure_code = process.returncode
         # Reap the CLI tree before failure reaches the core and triggers rollback.
-        await ScriptRunner._kill_tree(None, process, graceful=False)
+        await finish_cleanup()
+        if stdout_read is not None:
+            stdout_read.cancel()
+            await asyncio.gather(stdout_read, return_exceptions=True)
         # Drain inherited pipes after the entire CLI tree has stopped.
         cleanup_code = await process.wait()
         if process.stdout is not None:
@@ -285,14 +386,21 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
         await asyncio.gather(exit_reaper, return_exceptions=True)
         beater.cancel()
         await asyncio.gather(beater, return_exceptions=True)
-        if not stderr_reader.done():
-            # On success, kill descendants before waiting for inherited stderr to
-            # close. On failure the tree was already reaped above.
-            await ScriptRunner._kill_tree(None, process, graceful=False)
-        await stderr_reader
-    await ScriptRunner._kill_tree(None, process, graceful=False)
+        try:
+            await finish_cleanup()
+            await stderr_reader
+        finally:
+            if stdout_read is not None:
+                stdout_read.cancel()
+                await asyncio.gather(stdout_read, return_exceptions=True)
+            if not stderr_reader.done():
+                stderr_reader.cancel()
+                await asyncio.gather(stderr_reader, return_exceptions=True)
     output = "\n".join(tail)[-SUMMARY_TAIL:]
     stderr = decode_stderr(bytes(stderr_tail))
+    if incomplete:
+        return FailedReport(reason="CLI incomplete: descendants terminated after parent exit "
+                            "before a final report was received; " + failure_details(code, stderr, output))
     if isinstance(report, FailedReport):
         report.reason += "; " + failure_details(code, stderr)
     if report is not None:
@@ -315,6 +423,7 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
             raise ValueError(f"unknown external CLI {name!r}; known: {sorted(clis)}")
         argv = resolve(clis[name])
         sandbox = sandbox_enabled(env)
+        idle_grace = exit_idle_grace(env)
     except Exception as exc:
         report = FailedReport(reason=str(exc))
         write(report)
@@ -328,6 +437,7 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
     try:
         report = await run_cli(argv, build_prompt(ticket), write,
                                progress_s=max(1.0, HEARTBEAT_S / 3), sandbox=sandbox,
+                               exit_idle_s=idle_grace,
                                tasks_root=(os.environ if env is None else env).get("LAVENDER_TASKS_ROOT"))
     except Exception as exc:
         report = FailedReport(reason=f"CLI could not run: {exc}")

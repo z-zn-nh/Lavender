@@ -24,6 +24,8 @@ Windows 文件写入限制。
 目标等于 tasks 根、仓库根、用户主目录或盘符根时，均在修改标签前拒绝。也拒绝覆盖仓库或
 主目录的祖先，以及 UNC/设备路径。直接使用适配器须显式配置此根目录，从其中一个任务
 目录运行 `python -I -m lavender.worker.external <cli> <ticket.json>`；不要把共享目录作为任务目录。
+包含关系使用两条路径的 `resolve()` 结果，接受同一位置的长路径和 8.3 短路径混用。
+实际降标准备仍沿原路径逐级打开句柄并拒绝 reparse point，保留危险根目录检查。
 
 | 对象 | 行为 |
 | --- | --- |
@@ -83,9 +85,17 @@ CLI 若需在用户配置目录写日志、会话或缓存，应使用其支持�
 Windows API/路径错误；不回退为普通权限进程。核心的已有失败、回滚和重试规则继续适用，
 重试也仍使用沙箱。宿主令牌已含 restricting SID 时拒绝嵌套启动。
 
-适配器独立观察 CLI bootstrap 的 OS 退出状态，不依赖 stdout EOF。退出后留出 250 ms
-排空输出，再终止 Job 中的后代、回收管道并结束报告；后代持续持有 stdout 也不会让心跳
-无限续命。stderr 继续独立排空，保留原父进程退出码。
+适配器独立观察 CLI bootstrap 的 OS 退出状态，不依赖 stdout EOF。父退出后继续读取
+后代输出；stdout 或 stderr 每次收到字节（包括未换行内容）都会重置空闲计时。
+`LAVENDER_EXTERNAL_EXIT_IDLE_S` 设置连续无输出的宽限秒数，默认 `3`，必须为有限正数。
+两条流自然结束，或达到空闲宽限时，才清理剩余进程。持续输出仍受已有任务墙钟预算约束；
+没有墙钟预算时，持续输出可以继续等待。
+
+清理只有一个执行者，EOF 和取消不会打断已经开始的 Job 排空等待。返回报告前确认 Job
+活跃进程为零；Job 排空沿用 5 秒超时，整个清理另有 10 秒硬超时，超时报告失败。
+终止后代前尚未收到最终报告时返回 failed/incomplete，即使父退出码为 0 也不交付。
+没有遗留后代、正常结束且无协议报告的 CLI 保留原来的退出码映射。stderr 独立排空，
+保留原父进程退出码。
 
 失败原因保留退出码（十进制及 Windows 十六进制）、最多 4000 字节的 stderr 尾部及
 stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 stdin 提前关闭仍保留
@@ -112,8 +122,8 @@ stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 s
 
 | 检查 | 结果 |
 | --- | --- |
-| 原生测试 `tests/test_sandbox.py -k native` | **19 passed，44 deselected，无跳过** |
-| 完整 pytest（包含上述原生测试） | **293 passed，无跳过** |
+| 原生测试 `tests/test_sandbox.py -k native` | **23 passed，47 deselected，无跳过** |
+| 完整 pytest（包含上述原生测试） | **300 passed，无跳过** |
 | `npm run typecheck` | 通过 |
 | `npm run build` | 通过，Vite 产物生成 |
 
@@ -126,9 +136,13 @@ stdout 尾部。stdout 承载报告协议，stderr 独立排空；大输出和 s
 
 - 直接取消 `run_cli`、超长 stdout 协议异常、breakaway 请求：检查具体 Lavender Job 归属，
   清理后心跳停止。原有名为 `parent_exit` 的用例证明的是协议异常清理。
-- CLI 正常退出，后代仍存活并持有 stdout：先观察父进程退出码为 0，再验证适配器主动
-  清理、后代退出、心跳停止并返回交付报告。该用例使用基础解释器，避免 uv 的内层 Job
+- CLI 正常退出，后代仍存活并持有 stdout：先观察父进程退出码为 0，再验证适配器在空闲后
+  清理、返回 incomplete，且返回时 Job 已无活跃进程。该用例使用基础解释器，避免 uv 的内层 Job
   提前代为清理；既有 Python 兼容性用例仍测试 venv launcher。
+- 父退出后后代持续向 stdout/stderr 写入未换行内容，超过旧的 250 ms 截止时间和配置的
+  空闲宽限总时长，随后发送最终成功/失败报告：完整保留报告，返回瞬间查询 Job 为零。
+- 使用真实 Job 清理逻辑和模拟 Windows accounting，令 EOF 出现在 Job 仍有活跃进程时：
+  调用继续等待；清空后才返回，清理硬超时则报错而非成功。
 - 用 `TerminateProcess` 直接终止真实适配器：以基础解释器和可信 venv 导入路径启动它，
   避免 uv 外层 Job 掩盖问题；验证 CLI 和后代进程句柄退出、心跳停止。
 - `WorkerRunner` 开启沙箱且预算为 3 秒：验证墙钟超时失败、CLI/后代退出、回滚保留的
@@ -150,8 +164,10 @@ Low、设置失败不启动 CLI、独立 stderr/高位退出码、父环境不�
 `tests/test_g4.py` 通过 Inbox HTTP API 验证相同 task_id、不同 conversation_id 的审批被
 过滤，approve/reject 均返回 409 且审批仍 pending；同会话审批可以正常处理。
 
-本轮原生测试使用 `%TEMP%\lav-rv3-native-02fe4994d8a7487796fde56c6ea89345`；
-完整套件使用 `%TEMP%\lav-rv3-full-87c9afa5bf8c41ada86d5663d3283452`。
+本轮原生测试使用 `%TEMP%\lav-rv4-native-23201d766c8e40da9e7cbcc00f96cfa5`；
+完整套件使用 `%TEMP%\lav-rv4-full-0502b0b896164a1d88657c9f73440382`。
+运行时用测试目录内的临时 pytest 入口为每例设置 45 秒线程看门狗；超时打印线程栈并退出，
+无需安装插件。本轮没有触发硬超时。
 警告为禁用 cacheprovider 后的 `cache_dir` 配置提示，以及完整套件的既有
 Starlette/httpx 弃用提示。
 

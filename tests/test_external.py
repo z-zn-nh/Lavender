@@ -125,14 +125,14 @@ async def test_stderr_only_descendant_is_reaped_after_leader_exits(tmp_path, mon
     child = ("from pathlib import Path; import sys,time\n"
              "while True:\n"
              " with Path('heartbeat').open('a') as f: f.write('x')\n"
-             " sys.stderr.write('working\\n'); sys.stderr.flush(); time.sleep(.02)\n")
+             " time.sleep(.02)\n")
     source = ("import pathlib,subprocess,sys,time; sys.stdin.read(); "
               f"subprocess.Popen([sys.executable,'-c',{child!r}], "
               "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=sys.stderr)\n"
               "while not pathlib.Path('heartbeat').exists(): time.sleep(.02)\n"
-              "print('done',flush=True)\n")
+              "print('LAVENDER_REPORT {\"status\":\"delivered\",\"summary\":\"done\"}',flush=True)\n")
     report = await asyncio.wait_for(external.run_cli([sys.executable, "-c", source], "", lambda e: None,
-                                                    progress_s=10, sandbox=False), 10)
+                                                    progress_s=10, sandbox=False, exit_idle_s=.3), 10)
     assert isinstance(report, DeliveredReport), report
     heartbeat = tmp_path / "heartbeat"
     size = heartbeat.stat().st_size

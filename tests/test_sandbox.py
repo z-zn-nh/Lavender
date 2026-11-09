@@ -87,8 +87,8 @@ async def test_external_dispatch_and_startup_handshake(tmp_path, monkeypatch, en
     process = Mock(returncode=0)
     process.stdin.drain = AsyncMock()
     process.stderr.read = AsyncMock(return_value=b"")
-    lines = ([b"LAVENDER_SANDBOX_READY\n"] if enabled else []) + [b"done\n", b""]
-    process.stdout.readline = AsyncMock(side_effect=lines)
+    process.stdout.readline = AsyncMock(return_value=b"LAVENDER_SANDBOX_READY\n")
+    process.stdout.read = AsyncMock(side_effect=[b"done\n", b""])
     process.wait = AsyncMock(return_value=0)
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(external, "spawn_process", spawn)
@@ -147,8 +147,8 @@ async def test_launcher_failure_retains_exit_code_and_stderr(tmp_path, monkeypat
             asyncio.get_running_loop().call_soon(setattr, process, "returncode", 0xFFFFFFFF)
             raise BrokenPipeError()
         process.stdin.drain.side_effect = broken_pipe_before_exit
-    process.stdout.readline = AsyncMock(side_effect=[b"LAVENDER_SANDBOX_READY\n", b"stdout tail\n", b""])
-    process.stdout.read = AsyncMock(return_value=b"")
+    process.stdout.readline = AsyncMock(return_value=b"LAVENDER_SANDBOX_READY\n")
+    process.stdout.read = AsyncMock(side_effect=[b"stdout tail\n", b"", b""])
     process.stderr.read = AsyncMock(side_effect=[b"x" * 70000,
         b"warning: Failed to set cwd to temp dir\nbase interpreter failed\n", b""])
     process.wait = AsyncMock(return_value=0xFFFFFFFF)
@@ -940,6 +940,7 @@ async def test_native_normal_exit_reaps_stdout_holder(native_windows, tmp_path, 
     monkeypatch.setattr(process_module, "sys", SimpleNamespace(executable=sys._base_executable))
     original_spawn = external.spawn_process
     processes = []
+    queries = []
     exit_seen, allow_cleanup = asyncio.Event(), asyncio.Event()
     original_kill = ScriptRunner._kill_tree
 
@@ -951,6 +952,12 @@ async def test_native_normal_exit_reaps_stdout_holder(native_windows, tmp_path, 
 
     async def record(*args, **kwargs):
         process = await original_spawn(*args, **kwargs)
+        query = process._lavender_job.active_processes
+        def record_query():
+            active = query()
+            queries.append(active)
+            return active
+        process._lavender_job.active_processes = record_query
         processes.append(process)
         return process
 
@@ -958,7 +965,7 @@ async def test_native_normal_exit_reaps_stdout_holder(native_windows, tmp_path, 
     monkeypatch.setattr(ScriptRunner, "_kill_tree", pause_cleanup)
     source = lingering_child_source() + "print('parent finished',flush=True)\n"
     running = asyncio.create_task(external.run_cli([sys._base_executable, "-I", "-c", source], "",
-                                                   lambda e: None, progress_s=.05, sandbox=True))
+                                                   lambda e: None, progress_s=.05, sandbox=True, exit_idle_s=.3))
     try:
         await wait_for_marker(tmp_path / "heartbeat", running)
         with ExitStack() as stack:
@@ -969,10 +976,10 @@ async def test_native_normal_exit_reaps_stdout_holder(native_windows, tmp_path, 
             assert not running.done()
             allow_cleanup.set()
             report = await asyncio.wait_for(asyncio.shield(running), 5)
-            assert isinstance(report, DeliveredReport), getattr(report, "reason", report)
-            assert "parent finished" in report.summary
+            assert isinstance(report, FailedReport), report
+            assert "incomplete" in report.reason and "parent finished" in report.reason
+            assert queries[-1] == 0  # No post-return drain or polling allowed.
             size = (tmp_path / "heartbeat").stat().st_size
-            await wait_for_process_exit(api, child)
             await asyncio.sleep(.2)
             assert (tmp_path / "heartbeat").stat().st_size == size
     finally:
@@ -1048,3 +1055,148 @@ async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_pat
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+async def test_eof_during_job_drain_waits_or_reports_failure(tmp_path, monkeypatch, times_out):
+    """Use real Job.kill/_kill_tree; EOF must not cancel an active accounting wait."""
+    from lavender.tasks.processes import _WindowsJob
+    monkeypatch.setattr(external, "os", SimpleNamespace(name="nt", environ={}))
+    stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+    stdout.feed_data(b'LAVENDER_REPORT {"status":"delivered","summary":"done"}\n')
+    process = SimpleNamespace(returncode=0, stdout=stdout, stderr=stderr, stdin=Mock(), pid=42)
+    process.stdin.drain = AsyncMock()
+    process.wait = AsyncMock(return_value=0)
+    job = object.__new__(_WindowsJob)
+    job.handle, job.api = 123, Mock()
+    process._lavender_job = job
+    started = asyncio.Event()
+    active = 1
+
+    def terminate(*args):
+        stdout.feed_eof()
+        stderr.feed_eof()
+        started.set()
+        return True
+
+    def query(handle, kind, info, size, returned):
+        info._obj.active = active
+        return True
+
+    job.api.TerminateJobObject.side_effect = terminate
+    job.api.QueryInformationJobObject.side_effect = query
+    monkeypatch.setattr(external, "spawn_process", AsyncMock(return_value=process))
+    if times_out:
+        monkeypatch.setattr(external, "TREE_CLEANUP_TIMEOUT_S", .15)
+    running = asyncio.create_task(external.run_cli(["fake"], "", lambda e: None,
+                                                   progress_s=10, sandbox=False, exit_idle_s=.05))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.sleep(.03)
+        assert not running.done() and job.handle == 123
+        if times_out:
+            with pytest.raises(RuntimeError, match="cleanup timed out"):
+                await asyncio.wait_for(asyncio.shield(running), 2)
+            assert getattr(process, "_lavender_reaped", False) is False
+        else:
+            active = 0
+            report = await asyncio.wait_for(asyncio.shield(running), 2)
+            assert isinstance(report, DeliveredReport)
+            assert active == 0 and process._lavender_reaped is True
+        job.api.TerminateJobObject.assert_called_once()
+    finally:
+        active = 0
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stream,status", [("stdout", "delivered"), ("stdout", "failed"),
+                                          ("stderr", "delivered")])
+async def test_native_descendant_output_and_final_report_after_parent_exit(
+        native_windows, tmp_path, monkeypatch, stream, status):
+    from lavender.tasks import processes as process_module
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(process_module, "sys", SimpleNamespace(executable=sys._base_executable))
+    processes, observers = [], []
+    original = external.spawn_process
+    with ExitStack() as stack:
+        async def record(*args, **kwargs):
+            process = await original(*args, **kwargs)
+            processes.append(process)
+            job = process._lavender_job
+            observer = object.__new__(process_module._WindowsJob)
+            observer.api = job.api
+            observer.handle = job.api.OpenJobObjectW(4, False, job.name)  # QUERY only, never inherited.
+            assert observer.handle
+            stack.callback(observer.close)
+            observers.append(observer)
+            return process
+
+        monkeypatch.setattr(external, "spawn_process", record)
+        final = 'LAVENDER_REPORT ' + json.dumps({"status": status, "summary": "late delivery",
+                                               "reason": "late failure"})
+        child = ("import pathlib,sys,time\n"
+                 "pathlib.Path('ready').touch()\n"
+                 "while not pathlib.Path('parent-exited').exists(): time.sleep(.01)\n"
+                 "for i in range(12):\n"
+                 f" sys.{stream}.write('still working '); sys.{stream}.flush(); time.sleep(.1)\n"
+                 f"sys.{stream}.write('\\n'); sys.{stream}.flush()\n"
+                 f"print({final!r},flush=True)\n")
+        source = ("import pathlib,subprocess,sys,time; sys.stdin.read(); "
+                  f"subprocess.Popen([sys.executable,'-I','-c',{child!r}])\n"
+                  "while not pathlib.Path('ready').exists(): time.sleep(.01)\n")
+        running = asyncio.create_task(external.run_cli([sys._base_executable, "-I", "-c", source], "",
+                                                       lambda e: None, progress_s=.1, sandbox=True, exit_idle_s=.5))
+        try:
+            await wait_for_marker(tmp_path / "ready", running)
+            async with asyncio.timeout(5):
+                while processes[0].returncode is None:
+                    await asyncio.sleep(.01)
+            assert processes[0].returncode == 0
+            (tmp_path / "parent-exited").touch()
+            report = await asyncio.wait_for(asyncio.shield(running), 5)
+            assert observers[0].active_processes() == 0  # Assert at return, never wait afterwards.
+            if status == "delivered":
+                assert isinstance(report, DeliveredReport), report
+                assert report.summary == "late delivery"
+            else:
+                assert isinstance(report, FailedReport) and "late failure" in report.reason
+        finally:
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+
+def test_native_workspace_accepts_mixed_short_and_long_paths(native_windows, tmp_path):
+    from lavender.tasks.sandbox import WindowsAPI, validate_workspace, c, w
+    root = tmp_path / "tasks with a long name"
+    task = root / "task with a long name"
+    task.mkdir(parents=True)
+    api = WindowsAPI()
+    api.kernel.GetShortPathNameW.argtypes = [w.LPCWSTR, w.LPWSTR, w.DWORD]
+    api.kernel.GetShortPathNameW.restype = w.DWORD
+
+    def short(path):
+        buffer = c.create_unicode_buffer(32768)
+        assert api.kernel.GetShortPathNameW(str(path), buffer, len(buffer))
+        return Path(buffer.value)
+
+    short_root, short_task = short(root), short(task)
+    assert short_root != root, "test volume must provide 8.3 names"
+    assert validate_workspace(task, short_root).resolve() == task.resolve()
+    assert validate_workspace(short_task, root).resolve() == task.resolve()
+    with ExitStack() as stack:
+        api.label_workspace(task, stack, tasks_root=short_root)
+    for rejected, boundary in [(short_root, root), (tmp_path / "sibling", short_root),
+                               (short(Path.home()), Path(Path.home().anchor))]:
+        with pytest.raises(ValueError, match="unsafe workspace"):
+            validate_workspace(rejected, boundary)
+
+
+def test_exit_idle_grace_configuration():
+    assert external.exit_idle_grace({}) == 3
+    assert external.exit_idle_grace({"LAVENDER_EXTERNAL_EXIT_IDLE_S": "4.5"}) == 4.5
+    for value in ["0", "-1", "nan", "inf", "bad"]:
+        with pytest.raises(ValueError, match="LAVENDER_EXTERNAL_EXIT_IDLE_S"):
+            external.exit_idle_grace({"LAVENDER_EXTERNAL_EXIT_IDLE_S": value})
