@@ -68,7 +68,8 @@ def test_inbox_filters_and_rejects_cross_conversation_approval(tmp_path, action,
         assert client.post(f"/inbox/{task.id}/actions",
                            json={"action": action, "approval_id": owned.id}).status_code == 200
         assert client.get(f"/inbox/{task.id}").json()["approvals"] == []
-        entry, = client.get("/inbox").json()["tasks"]
+        assert client.get("/inbox").json()["tasks"] == []
+        entry, = client.get("/inbox?all=1").json()["tasks"]
         assert entry["needs_user"] is False  # Foreign approval cannot flag this task.
         check = Repository(db_path)
         try:

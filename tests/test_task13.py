@@ -36,10 +36,10 @@ async def close(router):
     ("open", "running", "running", None),
     ("open", "open", "running", None),
     ("running", "open", "pending", None),
-    ("open", "completed", "delivered", "已完成"),
-    ("running", "failed", "failed", "已失败"),
-    ("open", "cancelled", "cancelled", "已取消"),
-    ("running", "waiting_user", "stuck", "等待用户处理"),
+    ("open", "completed", "delivered", "已经做完了"),
+    ("running", "failed", "failed", "没能做完"),
+    ("open", "cancelled", "cancelled", "已经取消了"),
+    ("running", "waiting_user", "stuck", "需要你来确认下一步"),
     ("waiting_user", "waiting_user", "failed", None),
     ("completed", "completed", "delivered", None),
 ])
@@ -66,7 +66,8 @@ async def test_creation_race_preserves_entire_reply(repo, tmp_path, initial, fin
         reply, = [e for e in repo.events() if e.kind == "reply.created"]
         text = reply.payload["text"]
         task, = repo.list(Task)
-        assert text == original + (f"\n\n任务 {task.id} 最新状态：{expected}。" if expected else "")
+        assert text == original + (f"\n\n刚看了下，这个任务{expected}。" if expected else "")
+        assert task.id not in text
         assert reply.payload["waiting_user"] is True
         assert repo.get(Message, message.id).state == "waiting_user"
         assert len(router.model.requests) == 4
@@ -92,11 +93,10 @@ async def test_only_changed_created_tasks_get_status_lines(repo, tmp_path):
         await router.run_turn("chat")
         reply, = [e.payload["text"] for e in repo.events() if e.kind == "reply.created"]
         assert reply.startswith("时间答案；已创建三个任务。\n\n")
-        assert reply.count("最新状态") == 2
+        assert reply == "时间答案；已创建三个任务。\n\n刚看了下，第1个任务已经做完了。\n刚看了下，第2个任务需要你来确认下一步。"
         assert unrelated.id not in reply
         states = router.model.requests[-1].context["created_tasks"]
-        assert states[0]["task_id"] in reply and states[1]["task_id"] in reply
-        assert states[2]["task_id"] not in reply
+        assert all(state["task_id"] not in reply for state in states)
     finally:
         await close(router)
 

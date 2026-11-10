@@ -15,6 +15,7 @@ from lavender.models.common import utcnow
 from lavender.tasks import Scheduler
 
 from .handles import HandleManager
+from .text import chat_text, plain_reply
 from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
@@ -92,14 +93,22 @@ class Router:
 
     def _task_status_updates(self, request: ChatRequest, results: list[ToolResult]) -> str:
         previous = {item["task_id"]: item["status"] for item in request.context["created_tasks"]}
-        labels = {"completed": "已完成", "failed": "已失败", "cancelled": "已取消",
-                  "waiting_user": "等待用户处理"}
+        labels = {"completed": "已经做完了", "failed": "没能做完",
+                  "cancelled": "已经取消了", "waiting_user": "需要你来确认下一步"}
+        multiple = len(previous) > 1
         return "\n".join(
-            f"任务 {item['task_id']} 最新状态：{labels[item['status']]}。"
-            for item in self._created_tasks(request.conversation_id, results)
+            f"刚看了下，{'第' + str(index) + '个任务' if multiple else '这个任务'}{labels[item['status']]}。"
+            for index, item in enumerate(self._created_tasks(request.conversation_id, results), 1)
             if item["task_id"] in previous and item["status"] in labels
             and item["status"] != previous[item["task_id"]]
         )
+
+    def _user_text(self, conversation_id: str) -> str:
+        messages = self.repo.list(Message, conversation_id=conversation_id)
+        return messages[-1].content if messages else ""
+
+    def _say(self, conversation_id: str, chinese: str, english: str) -> str:
+        return chat_text(self._user_text(conversation_id), chinese, english)
 
     @staticmethod
     def _tokens(events: list) -> int:
@@ -212,17 +221,16 @@ class Router:
                         self.repo.append_event(conversation_id, "handle.correction",
                                                {"handle_id": target, "message_id": original.id,
                                                 "content": original.content}, "user_typed")
-                        self.repo.reply(conversation_id, f"Forwarded your correction to {target}.",
+                        self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."),
                                         [message.id, original.id], trust="core")
                     elif kind == "correction":
                         if target is not None:
-                            self.repo.reply(conversation_id, f"Forwarded your correction to {target}.", [message.id], trust="core")
+                            self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."), [message.id], trust="core")
                         else:
-                            self.repo.reply(conversation_id, "Which running action should receive this correction?",
+                            self.repo.reply(conversation_id, self._say(conversation_id, "你想改的是哪件事？", "Which piece of work would you like to change?"),
                                             [message.id], waiting_user=True, trust="core")
                     elif kind == "revoke":
-                        scope = self._revoke_scope(item.revoke_scope) if item.revoke_scope else "all tools"
-                        self.repo.reply(conversation_id, f"Stopped permission for {scope}.",
+                        self.repo.reply(conversation_id, self._say(conversation_id, "好，你不允许的操作我会停下。", "Got it, I’ll stop the actions you no longer allow."),
                                         [message.id], trust="core")
                 # Messages arriving during classification are read before proceeding.
 
@@ -339,7 +347,8 @@ class Router:
                 if not set(ids) <= available:
                     raise ValueError("Reply references messages outside this turn")
                 if response.text:
-                    text = response.text
+                    text = plain_reply(response.text, "\n".join(m.content for m in messages)
+                                       or self._user_text(conversation_id))
                     # No await between this read and reply: a task can finish while
                     # the model is composing. Preserve its answer and append facts.
                     updates = self._task_status_updates(request, results)
@@ -349,7 +358,7 @@ class Router:
                     available.difference_update(ids)
                 # Keep an omitted message visible and avoid a silent retry loop.
                 if available:
-                    self.repo.reply(conversation_id, "I need more information to finish this request.",
+                    self.repo.reply(conversation_id, self._say(conversation_id, "还差一点信息，能再说具体些吗？", "Could you give me a little more detail?"),
                                     list(available), waiting_user=True, trust="core")
                 return
             for call in response.tool_calls:
@@ -367,18 +376,22 @@ class Router:
                 try:
                     if tool.slow:
                         await self.gate(context)
-                        handle = self.handles.submit(Handle(
+                        self.handles.submit(Handle(
                             conversation_id=conversation_id, tool_name=tool.name,
                             arguments=call.arguments, message_ids=ids,
                             resource_keys=self.resource_keys(tool, call.arguments),
                         ))
-                        self.repo.reply(conversation_id, response.text or f"Started {tool.name} ({handle.id}).",
+                        text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
+                            conversation_id, "好，我来处理，有结果就告诉你。", "I’ll take care of it and let you know how it goes.")
+                        self.repo.reply(conversation_id, text,
                                         ids, preserve_wait=True)
                         return
                     value = await self.execute_fast(context)
                     results.append(ToolResult(name=call.name, value=value))
                 except (PermissionRevoked, ApprovalRequired) as exc:
-                    self.repo.reply(conversation_id, str(exc), ids, waiting_user=True, trust="core")
+                    text = self._say(conversation_id, "这一步需要你确认后才能继续。", "I need your approval before I can continue.") if isinstance(exc, ApprovalRequired) else self._say(
+                        conversation_id, "这一步你已经不允许了，我先停在这里。", "You’ve withdrawn permission for this step, so I’ll stop here.")
+                    self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
                     return
                 except Exception as exc:
                     results.append(ToolResult(name=call.name, error=str(exc)))
@@ -397,7 +410,7 @@ class Router:
                                 Message, conversation_id=conversation_id, state="open")]
                             self.repo.append_event(conversation_id, "router.error", {"reason": str(exc)})
                             if ids:
-                                self.repo.reply(conversation_id, f"Router could not finish: {exc}", ids,
+                                self.repo.reply(conversation_id, self._say(conversation_id, "刚才出了点问题，这次没处理完。你可以稍后再试。", "Something went wrong and I couldn’t finish. You can try again in a moment."), ids,
                                                 waiting_user=True, trust="core")
                             pending = self.repo.pending_completions(conversation_id)
                             if pending:

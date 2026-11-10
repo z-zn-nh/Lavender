@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type {
   Budget, InboxActionRequest, InboxDetail, InboxResponse, LavenderEvent,
 } from "./api";
-import { getInbox, getInboxDetail, postInboxAction, revertProfile } from "./api";
+import { getInbox, getInboxDetail, postInboxAction } from "./api";
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -28,103 +28,6 @@ function cardLabel(card: LavenderEvent): string {
 }
 
 type ActionHandler = (request: InboxActionRequest) => Promise<boolean>;
-
-const memoryLabels: Record<string, string> = {
-  "dream.finished": "记忆整理完成",
-  "dream.failed": "记忆整理失败",
-  "memory.profile_changed": "档案已更新",
-  "memory.profile_reverted": "档案变更已撤销",
-};
-
-function MemoryChanges({ inbox, refresh }: {
-  inbox: InboxResponse | null;
-  refresh: (event?: LavenderEvent) => void;
-}) {
-  const [pending, setPending] = useState<number | null>(null);
-  const pendingRef = useRef(false);
-  const [errors, setErrors] = useState<Record<number, string>>({});
-  const [succeeded, setSucceeded] = useState<number[]>([]);
-  const changes = inbox?.memory_changes ?? [];
-  const reverted = new Set([
-    ...succeeded,
-    ...changes.filter((event) => event.kind === "memory.profile_reverted"
-      && event.trust === "user_typed").map((event) => event.payload.change_event_id),
-  ]);
-
-  async function undo(eventId: number): Promise<void> {
-    if (pendingRef.current || reverted.has(eventId)
-      || eventId !== inbox?.profile_revert_event_id) return;
-    pendingRef.current = true;
-    setPending(eventId);
-    setErrors((current) => ({ ...current, [eventId]: "" }));
-    try {
-      const event = await revertProfile(eventId);
-      setSucceeded((current) => [...current, eventId]);
-      refresh(event);
-    } catch (exc) {
-      setErrors((current) => ({ ...current, [eventId]: describeError(exc) }));
-      refresh();
-    } finally {
-      pendingRef.current = false;
-      setPending(null);
-    }
-  }
-
-  return (
-    <>
-      <h2 className="detail-title">记忆变更</h2>
-      {changes.length === 0 && <p className="hint">{inbox === null ? "正在加载…" : "暂无记忆变更。"}</p>}
-      {changes.map((event) => {
-        const profile = event.kind === "memory.profile_changed";
-        const undone = reverted.has(event.id);
-        const available = event.id === inbox?.profile_revert_event_id;
-        const changed = Array.isArray(event.payload.changed)
-          ? event.payload.changed.filter((path): path is string => typeof path === "string") : [];
-        return (
-          <section className="section memory-change" key={event.id}>
-            <div className="row">
-              <h3>{memoryLabels[event.kind] ?? event.kind}</h3>
-              <time className="meta" dateTime={event.created_at}>
-                {new Date(event.created_at).toLocaleString()}
-              </time>
-            </div>
-            {event.kind === "dream.finished" && (
-              <>
-                <p className="summary">{changed.length > 0 ? changed.join(" · ") : "无文件变更"}</p>
-                {typeof event.payload.notes === "string" && event.payload.notes !== ""
-                  && <p className="summary">{event.payload.notes}</p>}
-              </>
-            )}
-            {event.kind === "dream.failed" && typeof event.payload.reason === "string"
-              && <p className="error summary">{event.payload.reason}</p>}
-            {(profile || event.kind === "memory.profile_reverted") && (
-              <details>
-                <summary>查看档案变更</summary>
-                <p className="hint">变更前</p>
-                <pre className="summary">{typeof event.payload.before === "string" ? event.payload.before || "（空）" : "无记录"}</pre>
-                <p className="hint">变更后</p>
-                <pre className="summary">{typeof event.payload.after === "string" ? event.payload.after || "（空）" : "无记录"}</pre>
-              </details>
-            )}
-            {profile && (
-              <>
-                <div className="actions">
-                  <button type="button" disabled={pending !== null || undone || !available}
-                    onClick={() => void undo(event.id)}>
-                    {pending === event.id ? "正在撤销…" : undone ? "已撤销" : "撤销"}
-                  </button>
-                  {undone ? <span role="status">已撤销此档案变更。</span>
-                    : !available && <span className="hint">仅可撤销最近且未被修改的档案变更。</span>}
-                </div>
-                {errors[event.id] && <p className="error summary" role="alert">撤销失败：{errors[event.id]}</p>}
-              </>
-            )}
-          </section>
-        );
-      })}
-    </>
-  );
-}
 
 function TaskDetail({ detail, busy, act }: {
   detail: InboxDetail;
@@ -328,17 +231,14 @@ export default function Inbox({ seq, activeTask, onSelect }: {
   activeTask: string | null;
   onSelect: (taskId: string) => void;
 }) {
-  const [showAll, setShowAll] = useState(false);
   const [inbox, setInbox] = useState<InboxResponse | null>(null);
-  const [showMemory, setShowMemory] = useState(activeTask === null);
-  const [refreshSeq, setRefreshSeq] = useState(0);
   const [detail, setDetail] = useState<InboxDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    getInbox(showAll).then(
+    getInbox().then(
       (response) => {
         if (!cancelled) {
           setInbox(response);
@@ -352,22 +252,7 @@ export default function Inbox({ seq, activeTask, onSelect }: {
     return () => {
       cancelled = true;
     };
-  }, [showAll, seq, refreshSeq]);
-
-  useEffect(() => {
-    if (activeTask !== null) setShowMemory(false);
-  }, [activeTask]);
-
-  function refreshMemory(event?: LavenderEvent): void {
-    if (event !== undefined) {
-      setInbox((current) => current === null ? current : {
-        ...current,
-        memory_changes: [event, ...current.memory_changes.filter((item) => item.id !== event.id)],
-        profile_revert_event_id: null,
-      });
-    }
-    setRefreshSeq((value) => value + 1);
-  }
+  }, [seq]);
 
   const activeRef = useRef(activeTask);
   activeRef.current = activeTask;
@@ -398,7 +283,7 @@ export default function Inbox({ seq, activeTask, onSelect }: {
       await postInboxAction(taskId, request);
       const [nextDetail, nextInbox] = await Promise.all([
         getInboxDetail(taskId),
-        getInbox(showAll),
+        getInbox(),
       ]);
       if (activeRef.current === taskId) setDetail(nextDetail);
       setInbox(nextInbox);
@@ -414,26 +299,13 @@ export default function Inbox({ seq, activeTask, onSelect }: {
   return (
     <div className="inbox">
       <div className="inbox-list">
-        <button type="button" className={showMemory ? "item active" : "item"}
-          onClick={() => setShowMemory(true)}>
-          <span className="item-name">记忆变更</span>
-          <span className="item-meta">{inbox?.memory_changes.length ?? 0} 条记录</span>
-        </button>
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={showAll}
-            onChange={(event) => setShowAll(event.currentTarget.checked)}
-          />
-          Show all
-        </label>
-        {inbox?.tasks.length === 0 && <p className="hint">No tasks yet.</p>}
+        {inbox?.tasks.length === 0 && <p className="hint">Nothing needs your attention right now.</p>}
         {(inbox?.tasks ?? []).map((item) => (
           <button
             type="button"
             key={item.task_id}
-            className={!showMemory && item.task_id === activeTask ? "item active" : "item"}
-            onClick={() => { setShowMemory(false); onSelect(item.task_id); }}
+            className={item.task_id === activeTask ? "item active" : "item"}
+            onClick={() => onSelect(item.task_id)}
           >
             <span className="item-name">{item.name}</span>
             <span className="item-meta">{item.kind} · {item.status}</span>
@@ -443,7 +315,7 @@ export default function Inbox({ seq, activeTask, onSelect }: {
       </div>
       <div className="inbox-detail">
         {error !== null && <div className="error">{error}</div>}
-        {showMemory ? <MemoryChanges inbox={inbox} refresh={refreshMemory} /> : detail === null
+        {detail === null
           ? <p className="hint">Select a Task to see its Runs, results, and actions.</p>
           : <TaskDetail key={detail.task.id} detail={detail} busy={busy} act={act} />}
       </div>

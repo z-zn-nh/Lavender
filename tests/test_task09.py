@@ -98,7 +98,7 @@ def submit(profile):
     return ChatResponse(tool_calls=[ToolCall(name="submit_memory", arguments={"profile": profile})])
 
 
-def test_dreaming_inbox_and_profile_undo_api(tmp_path, monkeypatch):
+def test_dreaming_and_profile_undo_api_without_inbox_memory(tmp_path, monkeypatch):
     # This suite also runs where git exists; do not create commits for this test.
     original_which = shutil.which
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "git" else original_which(name))
@@ -114,10 +114,10 @@ def test_dreaming_inbox_and_profile_undo_api(tmp_path, monkeypatch):
             assert client.post("/messages", json={"conversation_id": "chat", "content": phrase}).status_code == 202
             assert client.post("/memory/dream").status_code == 200
         inbox = client.get("/inbox").json()
-        changes = [e for e in inbox["memory_changes"] if e["kind"] == "memory.profile_changed"]
-        latest, older = changes
-        assert inbox["profile_revert_event_id"] == latest["id"]
-        assert inbox["tasks"] == []  # No interrupting task/card for profile changes.
+        changes = [e for e in client.get("/events").json()["events"] if e["kind"] == "memory.profile_changed"]
+        older, latest = changes
+        assert client.portal.call(app.state.dreamer.profile_revert_event_id) == latest["id"]
+        assert inbox == {"tasks": []}  # Memory stays out of the Inbox.
         watermark = memory.watermark()
         index = memory.index()
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 409
@@ -128,11 +128,12 @@ def test_dreaming_inbox_and_profile_undo_api(tmp_path, monkeypatch):
         assert memory.profile() == first
         assert memory.watermark() == watermark and memory.index() == index
         assert client.post("/memory/profile/revert", json={"event_id": latest["id"]}).status_code == 409
-        assert client.get("/inbox").json()["profile_revert_event_id"] == older["id"]
+        assert client.portal.call(app.state.dreamer.profile_revert_event_id) == older["id"]
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 200
         assert memory.profile() == ""
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 409
-        assert client.get("/inbox").json()["memory_changes"][0]["kind"] == "memory.profile_reverted"
+        assert client.get("/inbox").json() == {"tasks": []}
+        assert client.get("/events").json()["events"][-1]["kind"] == "memory.profile_reverted"
 
 
 @pytest.mark.parametrize("failure", ["external_edit", "write_error"])

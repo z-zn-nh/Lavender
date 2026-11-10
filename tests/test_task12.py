@@ -245,7 +245,7 @@ async def test_failed_task_creation_reply_preserves_answer_and_updates_status(re
     async def compose(request):
         state, = request.context["created_tasks"]
         system, _ = build_messages(request)
-        assert "say only that it was created (已创建)" in system["content"]
+        assert "say naturally what you will do" in system["content"]
         if timing == "during_reply":
             assert state["run_status"] == "pending"
             await scheduler.worker_runner.run(repo.get(Run, state["run_id"]))
@@ -266,7 +266,7 @@ async def test_failed_task_creation_reply_preserves_answer_and_updates_status(re
         assert failure.id < reply.id
         assert "已创建" in reply.payload["text"]
         assert reply.payload["text"].startswith("现在是 13:41，已创建任务。")
-        assert ("等待用户处理" in reply.payload["text"]) == (timing == "during_reply")
+        assert ("需要你来确认下一步" in reply.payload["text"]) == (timing == "during_reply")
         assert len(repo.list(Run)) == 1 and len(model.requests) == 3
     finally:
         await router.close()

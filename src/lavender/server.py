@@ -203,24 +203,21 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = app.state.repo
         items = []
         for task in repo.list(Task):
-            if not all and task.one_shot and task.status in {"completed", "failed", "cancelled"}:
-                continue
             events = _task_events(repo, task)
+            needs_user = _needs_user(repo, task)
+            if not all and not needs_user and not any(event.kind == "result.created" for event in events):
+                continue
             items.append(InboxItem(
                 task_id=task.id, name=task.goal[:60], kind=task.kind, status=task.status,
                 conversation_id=task.conversation_id,
                 last_step=events[-1] if events else None,
-                needs_user=_needs_user(repo, task),
+                needs_user=needs_user,
             ))
         items.sort(key=lambda item: (
             0 if item.needs_user else 1,
             -(item.last_step.created_at.timestamp() if item.last_step else 0),
         ))
-        changes = [event for event in repo.events(conversation_id="dreaming")
-                   if event.kind in {"dream.finished", "dream.failed", "memory.profile_changed",
-                                     "memory.profile_reverted"}]
-        return InboxResponse(tasks=items, memory_changes=list(reversed(changes)),
-                             profile_revert_event_id=app.state.dreamer.profile_revert_event_id())
+        return InboxResponse(tasks=items)
 
     @app.get("/inbox/{task_id}", response_model=InboxDetail)
     async def get_inbox_detail(task_id: str,

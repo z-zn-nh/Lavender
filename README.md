@@ -218,12 +218,25 @@ described in [TASK-08](docs/TASK-08.md).
   messages and tool results, keeping the stable prompt prefix unchanged.
   Router answers current time/date directly from `context.clock`, including in
   mixed requests; it never delegates the clock question or adds `date` to a Task.
-- Task creation replies acknowledge creation (`已创建`) without claiming a live
-  queue/run status. The context includes current states for Tasks created this
-  turn. If a Task moves to `completed`, `failed`, `cancelled`, or `waiting_user`
-  while a reply is generated, the core preserves the full model reply and appends
-  a short factual status line for that Task, without another model call. Ordinary
-  startup transitions such as `pending` to `running` leave the reply unchanged.
+- Lavender is the user's main chat partner: natural spoken Chinese when the user
+  speaks Chinese, following the user's language, conclusion first, warm and able
+  to banter, usually in 1–3 short sentences. Replies use plain text because Chat
+  renders plain text. The stable prompt keeps internal IDs, codes, tool names and
+  paths out of chat unless requested, retells finished results, and uses memory
+  without announcing memory operations. Creation replies naturally describe the
+  intended work rather than issuing a creation receipt.
+- Current states for Tasks created this turn are included in context. If a Task
+  moves to `completed`, `failed`, `cancelled`, or `waiting_user` while a reply is
+  generated, the core preserves its answers and appends deterministic Chinese,
+  such as “刚看了下，这个任务已经做完了。”, without IDs or another model call.
+  Multiple tasks use creation order (“第1个任务”). Ordinary startup transitions
+  such as `pending` to `running` leave the reply unchanged.
+- Before saving a Router reply (including questions and slow-tool acknowledgments),
+  a deterministic safety net strips clear bold, heading, list and short inline-code
+  wrappers. It preserves indentation and fenced code contents. Explicit requests
+  for code, commands or literal text pass through conservatively; the prompt still
+  asks for plain text. Tool results and memory contents are untouched. See
+  [TASK-14](docs/TASK-14.md) for the exact boundary and offline regressions.
 - Slow tools are trusted in-process async callbacks. They receive a `ToolContext`
   and read corrections through its durable inbox (`corrections()` or
   `next_correction()`). They must use `checkpoint()` immediately before repeated
@@ -358,11 +371,16 @@ Chat pane for the `default` conversation and an Inbox backed by `GET /inbox`,
 `WS /ws?after=<last_event_id>` after a `GET /events` catch-up; the cursor is kept
 in `localStorage`.
 
-`GET /inbox` also returns `memory_changes` and `profile_revert_event_id`.
-Undo the latest profile change with `POST /memory/profile/revert` and
-`{"event_id": <profile_revert_event_id>}`. The ID is required (422 if missing);
-repeating a completed undo returns 409 without changing an earlier version.
-Only `PROFILE.md` is committed by undo. The Inbox's “记忆变更” view shows memory
-events and profile before/after content. Each profile change has a “撤销” button;
-only the current revert target is enabled. Success disables that change and
-refreshes the list; failures appear beside the button. See [TASK-10](docs/TASK-10.md).
+`GET /inbox` returns only `tasks`: pending approvals, tasks waiting for the user,
+and tasks with published result cards (including completed one-off tasks).
+Running tasks without these items and silent results stay out of the default list.
+The client has no memory list, undo button, memory page or “Show all” toggle.
+`GET /inbox?all=1` remains available to API callers for task history, with the same
+memory-free response shape; conversation-level approvals retain their Chat cards.
+
+Nightly distillation and the memory store continue independently. The existing
+`POST /memory/profile/revert` is retained as an API only. Find the latest eligible
+`memory.profile_changed` event through `GET /events` and submit `{"event_id": <id>}`.
+The ID is required (422 if missing); stale, edited or already reverted targets
+return 409 without changing an earlier version. Only `PROFILE.md` is committed
+by undo. [TASK-14](docs/TASK-14.md) supersedes TASK-10's memory UI.
