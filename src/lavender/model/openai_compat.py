@@ -8,6 +8,7 @@ the blocking HTTP read runs in a worker thread.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import http.client
 import json
 import logging
@@ -15,6 +16,7 @@ import os
 import random
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -29,6 +31,15 @@ RETRY_STATUS = {402, 408, 409, 425, 429}
 EVENT_TEXT_LIMIT = 1500
 CLASSIFY_TOOL = "submit_classifications"
 ASK_TOOL = "ask_user"
+MODEL_ENV_VARS = frozenset({
+    "LAVENDER_MODEL_BASE_URL", "LAVENDER_MODEL_API_KEY", "LAVENDER_MODEL", "LAVENDER_MODEL_API",
+})
+
+
+class ModelConfigError(ValueError):
+    """Invalid local configuration; messages name fields, never their values."""
+
+    retryable = False
 
 
 class ModelError(RuntimeError):
@@ -84,6 +95,7 @@ Kinds: new_work (a new request), question (asks about something, or answers your
 When a clarification identifies the target of an earlier waiting_user correction, classify the clarification as correction, set target_handle_id to that handle, and set forward_message_id to the original correction's message ID so its content is forwarded.""",
     "act": f"""Answer the open user messages. Either call tools, or reply with plain text.
 Plain text is your reply and covers the open messages. When you cannot go on without the user, call {ASK_TOOL} with your question instead.
+When acknowledging a task created this turn, say only that it was created (已创建). Do not claim it is queued, pending, running, or completed: creation results are not a current status check, and the task may change while you compose the reply.
 Use search_archive to recall earlier chat and read_topic for long-term memory topics listed in INDEX.""",
     "summarize": """Summarize the conversation events below for your own later recall, in the user's language.
 Keep: what the user asked and decided (quote their words where they matter), open work and handles, facts learned, promises made. Drop chit-chat. At most 300 words, plain text.""",
@@ -156,6 +168,12 @@ def build_messages(request: ChatRequest) -> list[dict[str, Any]]:
         parts.append("Tool results so far this turn [untrusted]:\n" + "\n".join(
             f"- {r.name}: " + (f"ERROR {r.error}" if r.error else _clip(json.dumps(r.value, ensure_ascii=False, default=str), 4000))
             for r in request.tool_results))
+    if request.context.get("created_tasks"):
+        parts.append("Tasks created this turn (current core state at request time):\n"
+                     + json.dumps(request.context["created_tasks"], ensure_ascii=False))
+    clock = request.context.get("clock")
+    if clock:
+        parts.append(f"Current local date/time (core clock): {clock['local_time']} ({clock['timezone']})")
     return [{"role": "system", "content": "\n\n".join(system)},
             {"role": "user", "content": "\n\n".join(parts)}]
 
@@ -397,7 +415,24 @@ class OpenAICompatClient:
     def __init__(self, base_url: str, api_key: str, model: str, *, timeout: float = 300,
                  retries: int = 3, extra_body: dict | None = None, api: str = "chat") -> None:
         if api not in {"chat", "responses"}:
-            raise ValueError("LAVENDER_MODEL_API must be 'chat' or 'responses'")
+            raise ModelConfigError("LAVENDER_MODEL_API must be 'chat' or 'responses'")
+        if not api_key or not api_key.strip():
+            raise ModelConfigError("LAVENDER_MODEL_API_KEY is required")
+        if not api_key.isascii() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+            raise ModelConfigError("LAVENDER_MODEL_API_KEY must contain only ASCII characters without whitespace or controls")
+        if not model or not model.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            raise ModelConfigError("LAVENDER_MODEL must be a non-empty model name without control characters")
+        try:
+            parsed = urllib.parse.urlsplit(base_url)
+            valid_url = (parsed.scheme in {"http", "https"} and parsed.hostname
+                         and not parsed.username and not parsed.password
+                         and not parsed.query and not parsed.fragment
+                         and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base_url))
+            parsed.port  # Validate malformed/out-of-range ports before any request.
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ModelConfigError("LAVENDER_MODEL_BASE_URL must be an HTTP(S) URL without credentials, query or fragment")
         self.api = api
         self.url = base_url.rstrip("/") + ("/responses" if api == "responses" else "/chat/completions")
         self.api_key = api_key
@@ -407,13 +442,17 @@ class OpenAICompatClient:
         self.extra_body = extra_body or {}
 
     @classmethod
-    def from_env(cls) -> "OpenAICompatClient | None":
-        key = os.environ.get("LAVENDER_MODEL_API_KEY")
+    def from_env(cls, env: Mapping[str, str] | None = None, *,
+                 model: str | None = None, required: bool = False) -> "OpenAICompatClient | None":
+        values = os.environ if env is None else env
+        key = values.get("LAVENDER_MODEL_API_KEY")
         if not key:
+            if required:
+                raise ModelConfigError("LAVENDER_MODEL_API_KEY is required for the built-in Worker")
             return None
-        return cls(os.environ.get("LAVENDER_MODEL_BASE_URL", "https://api.deepseek.com/v1"), key,
-                   os.environ.get("LAVENDER_MODEL", "deepseek-v4.1-flash"),
-                   api=os.environ.get("LAVENDER_MODEL_API", "chat"))
+        return cls(values.get("LAVENDER_MODEL_BASE_URL", "https://api.deepseek.com/v1"), key,
+                   values.get("LAVENDER_MODEL", "deepseek-v4.1-flash") if model is None else model,
+                   api=values.get("LAVENDER_MODEL_API", "chat"))
 
     def _body(self, request: ChatRequest) -> dict:
         tools, choice = build_tools(request)

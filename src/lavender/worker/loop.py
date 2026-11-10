@@ -10,6 +10,7 @@ from pydantic import JsonValue, ValidationError
 
 from lavender.constants import TOOL_OUTPUT_LIMIT, TURN_OUTPUT_LIMIT
 from lavender.model import ChatRequest, ModelClient, ToolCall, ToolDescription, ToolResult
+from lavender.model.openai_compat import ModelError
 from lavender.models import (
     Budget, DeliveredReport, FailedReport, Message, ProgressEvent, SideEffectEvent,
     StuckReport, Ticket, UsageEvent, WorkerEvent,
@@ -258,6 +259,10 @@ class Worker:
         except WatchdogBreach as breach:
             self._emit(breach.report)
             return breach.report
+        except ModelError as exc:
+            report = FailedReport(reason=f"model error: {exc}", retryable=exc.retryable)
+            self._emit(report)
+            return report
         except Exception as exc:
             report = FailedReport(reason=f"worker error: {exc}")
             self._emit(report)

@@ -61,6 +61,7 @@ class FailedReport(Model):
     type: Literal["report"] = "report"
     status: Literal["failed"] = "failed"
     reason: str = Field(min_length=1)
+    retryable: bool = True
     handoff_ref: str | None = None
 
 

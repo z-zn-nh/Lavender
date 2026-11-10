@@ -202,5 +202,6 @@ async def test_invalid_model_environment_fails(tmp_path, monkeypatch):
     events = []
     report = await worker_main([str(ticket_path)], output=events.append)
     assert isinstance(report, FailedReport)
-    assert "真实客户端未接入" in report.reason
+    assert "LAVENDER_MODEL_API_KEY is required" in report.reason
+    assert report.retryable is False
     assert events[-1] == report

@@ -13,6 +13,9 @@ def _memory_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("LAVENDER_MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.delenv("LAVENDER_MODEL_API_KEY", raising=False)
     monkeypatch.delenv("LAVENDER_MODEL_API", raising=False)
+    monkeypatch.delenv("LAVENDER_MODEL_BASE_URL", raising=False)
+    monkeypatch.delenv("LAVENDER_MODEL", raising=False)
+    monkeypatch.delenv("LAVENDER_WORKER_MODEL", raising=False)
 
 
 @pytest.fixture

@@ -18,6 +18,7 @@ from lavender.constants import (
     VERIFY_TIMEOUT_S,
 )
 from lavender.db import Repository
+from lavender.model.openai_compat import MODEL_ENV_VARS
 from lavender.artifacts import public_artifacts
 from lavender.redaction import redact, redact_line, redact_output
 from lavender.models import (
@@ -123,9 +124,10 @@ class WorkerRunner(ScriptRunner):
             (run_dir / "ticket.json").write_text(
                 ticket.model_dump_json(indent=2), encoding="utf-8")
             options = {} if os.name == "nt" else {"start_new_session": True}
+            options["env"] = self._worker_env(brief)
             worker = brief.context.get("worker")
             if self._worker_argv_override is None and isinstance(worker, dict) and worker.get("kind") == "external":
-                options["env"] = {**os.environ, "LAVENDER_TASKS_ROOT": str(self.workspace / "tasks")}
+                options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
             process = await spawn_process(
                 *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
@@ -298,6 +300,8 @@ class WorkerRunner(ScriptRunner):
                 raise
         outcome.exit_code = process.returncode
         outcome.report = report
+        if outcome.error is None and isinstance(report, FailedReport):
+            outcome.retryable = report.retryable
         if report is None and outcome.error is None:
             outcome.error = "worker exited without report"
             outcome.retryable = True
@@ -551,6 +555,18 @@ class WorkerRunner(ScriptRunner):
             context["dead_ends"] = dead_ends
             context["side_effects"] = side_effects
         return context
+
+    def _worker_env(self, brief: Brief) -> dict[str, str]:
+        # Only the built-in Worker needs Router credentials. Never persist this
+        # environment or forward model settings to custom workers/CLI adapters.
+        values = {key: value for key, value in os.environ.items()
+                  if key.upper() != "LAVENDER_MODEL" and not key.upper().startswith("LAVENDER_MODEL_")}
+        worker = brief.context.get("worker")
+        builtin = (self._worker_argv_override is None
+                   and not (isinstance(worker, dict) and worker.get("kind") == "external"))
+        if builtin and not values.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
+            values.update({key: os.environ[key] for key in MODEL_ENV_VARS if key in os.environ})
+        return values
 
     def _worker_argv(self, brief: Brief | None = None) -> list[str]:
         value = self._worker_argv_override

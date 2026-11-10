@@ -3,13 +3,15 @@ import json
 import math
 from pathlib import Path
 import uuid
+from zoneinfo import ZoneInfo
 
 from lavender import constants
 
 from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
-from lavender.models import Approval, Handle, Message, Task
+from lavender.models import Approval, Handle, Message, Run, Task
+from lavender.models.common import utcnow
 from lavender.tasks import Scheduler
 
 from .handles import HandleManager
@@ -63,8 +65,27 @@ class Router:
             events=self._epoch_events(conversation_id),
             tools=[tool.describe() for tool in self.tools.values()],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
-            context={"memory": self._memory_context(conversation_id)},
+            context={"memory": self._memory_context(conversation_id),
+                     "created_tasks": self._created_tasks(conversation_id, results), "clock": {
+                "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
+                "timezone": constants.DREAM_TIMEZONE,
+            }},
         )
+
+    def _created_tasks(self, conversation_id: str, results: list[ToolResult]) -> list[dict]:
+        states = []
+        for result in results:
+            if (result.error or result.name not in {
+                    "create_worker_task", "create_script_task", "create_multi_step_task"}
+                    or not isinstance(result.value, dict) or not result.value.get("task_id")):
+                continue
+            task = self.repo.get(Task, result.value["task_id"])
+            if task.conversation_id == conversation_id:
+                runs = self.repo.list(Run, task_id=task.id)
+                states.append({"task_id": task.id, "status": task.status,
+                               "run_id": runs[-1].id if runs else None,
+                               "run_status": runs[-1].status if runs else None})
+        return states
 
     @staticmethod
     def _tokens(events: list) -> int:
@@ -288,13 +309,20 @@ class Router:
                    results: list[ToolResult], turn: TurnState) -> None:
         available = {message.id for message in messages}
         while True:
-            response = await self._chat(self._request(conversation_id, "act", messages, results))
+            request = self._request(conversation_id, "act", messages, results)
+            response = await self._chat(request)
             if not response.tool_calls:
                 ids = response.message_ids or list(available)
                 if not set(ids) <= available:
                     raise ValueError("Reply references messages outside this turn")
                 if response.text:
-                    self.repo.reply(conversation_id, response.text, ids, waiting_user=response.waiting_user)
+                    text = response.text
+                    created = self._created_tasks(conversation_id, results)
+                    # No await between this read and reply: a task can finish while
+                    # the model is composing. Use a factual receipt for that race.
+                    if created != request.context["created_tasks"]:
+                        text = "已创建任务：" + "、".join(item["task_id"] for item in created) + "。最新进展见任务卡片。"
+                    self.repo.reply(conversation_id, text, ids, waiting_user=response.waiting_user)
                     available.difference_update(ids)
                 # Keep an omitted message visible and avoid a silent retry loop.
                 if available:

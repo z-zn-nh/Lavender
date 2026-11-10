@@ -35,15 +35,16 @@ Invoke-RestMethod http://127.0.0.1:8000/messages -Method Post -ContentType appli
 Invoke-RestMethod 'http://127.0.0.1:8000/events?after=0'
 ```
 
-## Model API (TASK-11)
+## Model API (TASK-11 / TASK-12)
 
 The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set
 `LAVENDER_MODEL_API=chat` (default) for `POST {base}/chat/completions`, or
 `LAVENDER_MODEL_API=responses` for `POST {base}/responses`. Both use the same
 `LAVENDER_MODEL_API_KEY`, `LAVENDER_MODEL_BASE_URL` (default
 `https://api.deepseek.com/v1`), and `LAVENDER_MODEL` (default
-`deepseek-v4.1-flash`). Keep credentials in the launch environment. An invalid API
-value fails configuration when a key is present.
+`deepseek-v4.1-flash`). Keep credentials in the launch environment. When a key is
+present, invalid API mode, URL, key format, or empty model name fails configuration
+before any request; diagnostics name the field without echoing its value.
 
 Router classification, actions, summaries, and Dreaming share the selected client
 and the same `ChatResponse` contract: text, tool calls, classifications, and usage
@@ -52,7 +53,7 @@ and the same `ChatResponse` contract: text, tool calls, classifications, and usa
 Native assistant/tool histories map to `function_call`/`function_call_output`
 items with matching call IDs. Existing Router and Worker `ToolResult` context
 continues to be rendered as untrusted text, as in chat mode. The built-in Worker
-accepts either client when injected; its CLI still uses `LAVENDER_WORKER_MODEL=fake:`.
+CLI shares this client and configuration by default; see its model selection below.
 
 Both modes stream and retry transport failures and incomplete streams up to three
 times with backoff. HTTP errors include their status and a short redacted provider
@@ -169,8 +170,9 @@ Delivered reports run the Brief `verify` commands in order with cwd = the
 blackboard. A verify failure is a failed Run. Protocol and verify failures retry at
 most twice with a fresh Run; then the Task waits for the user and writes
 `card.inserted` with kind `task_paused` and retry/cancel buttons. Failures that are
-not retryable at all (heartbeat loss, wall clock, token budget, launch failure,
-lease expiry after a restart) go straight to `waiting_user` with `card.inserted`
+not retryable at all (model configuration/authentication errors, heartbeat loss,
+wall clock, token budget, launch failure, lease expiry after a restart) go straight
+to `waiting_user` with `card.inserted`
 kind `task_failed`, `retryable: false`, and the same retry/cancel buttons, so
 `retry_task` still works. Stuck writes `card.inserted` with kind `task_stuck` and
 the question.
@@ -204,6 +206,14 @@ described in [TASK-08](docs/TASK-08.md).
   A start acknowledgment preserves `waiting_handle`; completion reopens the
   message for a final reply. A clarification uses `waiting_user`; the next user
   message brings the waiting question back into the action context.
+- Router classify/action requests include the current local ISO date/time, UTC
+  offset, and IANA timezone using the core's existing `constants.DREAM_TIMEZONE`
+  setting (default `Asia/Shanghai`). The clock is rendered last, after events,
+  messages and tool results, keeping the stable prompt prefix unchanged.
+- Task creation replies acknowledge creation (`已创建`) without claiming a live
+  queue/run status. The context includes current states for Tasks created this
+  turn; if their state changes while a reply is generated, the core replaces that
+  reply with a creation receipt pointing to the task cards, without another model call.
 - Slow tools are trusted in-process async callbacks. They receive a `ToolContext`
   and read corrections through its durable inbox (`corrections()` or
   `next_correction()`). They must use `checkpoint()` immediately before repeated
@@ -278,9 +288,29 @@ The Worker-side Watchdog stops on: the same tool with the same arguments 3 times
 3 times, A-B-A-B oscillation, an unchanged state fingerprint for 8 turns (stuck), a second path
 overreach, or `max_seconds`. The Runner still enforces heartbeat, wall-clock, and token budgets.
 
-`LAVENDER_WORKER_MODEL=fake:<path.json>` loads a scripted `FakeModelClient` for tests. The CLI
-loader accepts only this format; any other value makes the Worker report failed. `Budget` has no
-turn limit field yet. All thresholds are pending experiment.
+`LAVENDER_WORKER_MODEL` selects the built-in Worker's model:
+
+- Unset or `inherit`: use the Router's `LAVENDER_MODEL_BASE_URL`,
+  `LAVENDER_MODEL_API_KEY`, `LAVENDER_MODEL`, and `LAVENDER_MODEL_API`, including
+  the same defaults and support for both `chat` and `responses`.
+- An explicit model name: override only the model; keep the same base URL, key,
+  and API mode. For example, `cline-pass/deepseek-v4.1-flash`.
+- `fake:<path.json>`: load a scripted `FakeModelClient` for offline tests.
+
+The core passes only those four known model variables to the real built-in Worker
+through its subprocess environment. It removes all `LAVENDER_MODEL_*` variables
+and `LAVENDER_MODEL` for external CLI adapters, custom Worker commands, and fake
+Workers. Configuration is never added to tickets, logs, events, or run files.
+External CLIs continue to use their own provider/auth configuration.
+
+A missing key or invalid configuration reports `failed` with `retryable: false`:
+one Run, a `task_failed` card, and `waiting_user`, with manual retry/cancel still
+available. HTTP authentication errors also stop without automatic Run retries.
+Older failed reports that omit `retryable` retain their existing retry behavior.
+The Router server still starts in offline mode when its key is absent.
+See [TASK-12](docs/TASK-12.md) for local HTTP and race regressions.
+
+`Budget` has no turn limit field yet. All thresholds are pending experiment.
 
 ## Desktop client (TASK-05)
 

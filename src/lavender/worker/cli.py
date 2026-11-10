@@ -10,25 +10,29 @@ from pathlib import Path
 import sys
 
 from lavender.model import ChatResponse, FakeModelClient, ModelClient
+from lavender.model.openai_compat import ModelConfigError, OpenAICompatClient
 from lavender.models import FailedReport, Ticket, WorkerEvent
 
 from .loop import Worker, emit_event
 
 
-def load_model(value: str | None) -> ModelClient:
-    if not value or not value.startswith("fake:"):
-        raise ValueError(f"真实客户端未接入: LAVENDER_WORKER_MODEL={value!r}")
+def load_model(value: str | None, *, env: Mapping[str, str] | None = None) -> ModelClient:
+    if value is None or not value.startswith("fake:"):
+        if value is not None and not value.strip():
+            raise ModelConfigError("LAVENDER_WORKER_MODEL must be inherit, a model name, or fake:<path.json>")
+        return OpenAICompatClient.from_env(
+            env, model=None if value in {None, "inherit"} else value, required=True)
     path = Path(value[len("fake:"):])
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise ValueError(f"fake model script could not be loaded: {exc}") from exc
+    except (OSError, ValueError):
+        raise ModelConfigError("fake model script could not be loaded; check its path and JSON format") from None
     if not isinstance(data, list):
-        raise ValueError("fake model script must be a JSON list of ChatResponse objects")
+        raise ModelConfigError("fake model script must be a JSON list of ChatResponse objects")
     try:
         script = [ChatResponse.model_validate(item) for item in data]
-    except Exception as exc:
-        raise ValueError(f"invalid ChatResponse in fake model script: {exc}") from exc
+    except ValueError:
+        raise ModelConfigError("invalid ChatResponse in fake model script") from None
     return FakeModelClient(script)
 
 
@@ -51,9 +55,9 @@ async def worker_main(argv: list[str], *,
 
     values = os.environ if env is None else env
     try:
-        model = load_model(values.get("LAVENDER_WORKER_MODEL"))
-    except Exception as exc:
-        report = FailedReport(reason=str(exc))
+        model = load_model(values.get("LAVENDER_WORKER_MODEL"), env=values)
+    except ModelConfigError as exc:
+        report = FailedReport(reason=f"model configuration error: {exc}", retryable=False)
         write(report)
         return report
 
