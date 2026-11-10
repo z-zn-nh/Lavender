@@ -83,7 +83,11 @@ async def test_06b_2_errors_never_expose_api_key(monkeypatch, caplog, repo, sour
     exposed = str(caught.value) + caplog.text + "".join(traceback.format_exception(caught.value))
     exposed += json.dumps([e.payload for e in repo.events()])
     assert secret not in exposed
-    assert "raw-gateway-body" not in exposed
+    # TASK-11 keeps a short redacted provider message for HTTP/SSE errors.
+    if source in {"http", "sse"}:
+        assert "[REDACTED]" in exposed
+    else:
+        assert "raw-gateway-body" not in exposed
 
 
 @pytest.mark.parametrize("failure", [501, 507, "incomplete_read"])

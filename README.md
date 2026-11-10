@@ -25,14 +25,47 @@ The server listens at `http://127.0.0.1:8000`; interactive HTTP documentation is
 writer, tool resource locks, and the scheduler. The database is `core.db` in the
 current directory.
 
-The default server acknowledges messages in offline mode. It makes no LLM or
-external tool calls. Tests inject `FakeModelClient` scripts and registered tools
-through `create_app(db_path, model, tools, workspace)` or `Router` directly.
+Without `LAVENDER_MODEL_API_KEY`, the server acknowledges messages in offline mode
+and makes no LLM or external tool calls. Tests inject `FakeModelClient` scripts
+and registered tools through `create_app(db_path, model, tools, workspace)` or
+`Router` directly.
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/messages -Method Post -ContentType application/json -Body '{"conversation_id":"default","content":"Hello"}'
 Invoke-RestMethod 'http://127.0.0.1:8000/events?after=0'
 ```
+
+## Model API (TASK-11)
+
+The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set
+`LAVENDER_MODEL_API=chat` (default) for `POST {base}/chat/completions`, or
+`LAVENDER_MODEL_API=responses` for `POST {base}/responses`. Both use the same
+`LAVENDER_MODEL_API_KEY`, `LAVENDER_MODEL_BASE_URL` (default
+`https://api.deepseek.com/v1`), and `LAVENDER_MODEL` (default
+`deepseek-v4.1-flash`). Keep credentials in the launch environment. An invalid API
+value fails configuration when a key is present.
+
+Router classification, actions, summaries, and Dreaming share the selected client
+and the same `ChatResponse` contract: text, tool calls, classifications, and usage
+(input, output, and cached tokens). Responses translates system prompts to
+`instructions`, messages to `input`, and function tools to the Responses schema.
+Native assistant/tool histories map to `function_call`/`function_call_output`
+items with matching call IDs. Existing Router and Worker `ToolResult` context
+continues to be rendered as untrusted text, as in chat mode. The built-in Worker
+accepts either client when injected; its CLI still uses `LAVENDER_WORKER_MODEL=fake:`.
+
+Both modes stream and retry transport failures and incomplete streams up to three
+times with backoff. HTTP errors include their status and a short redacted provider
+message. HTTP 402/408/409/425/429, all 5xx responses, and rate/load-limit errors
+use `RetryableModelError`; authentication errors are not retried. Responses output
+is accepted only after `response.completed`, so failed or truncated streams never
+return partial tool calls. See [TASK-11](docs/TASK-11.md) for protocol details and
+local HTTP tests.
+
+On this workstation, `D:\window-mcp\workspace\start-lavender-any.ps1` reads
+`providers.any.apiKey` from `C:\Users\30130\.pi\agent\models.json` at launch and
+starts the server with `https://anyrouter.top/v1`, `gpt-6-astra`, and `responses`.
+It keeps the key in process memory/environment and writes no credential file.
 
 ## Client and Worker contracts
 
@@ -245,8 +278,8 @@ The Worker-side Watchdog stops on: the same tool with the same arguments 3 times
 3 times, A-B-A-B oscillation, an unchanged state fingerprint for 8 turns (stuck), a second path
 overreach, or `max_seconds`. The Runner still enforces heartbeat, wall-clock, and token budgets.
 
-`LAVENDER_WORKER_MODEL=fake:<path.json>` loads a scripted `FakeModelClient` for tests. No real
-model client is connected yet; any other value makes the Worker report failed. `Budget` has no
+`LAVENDER_WORKER_MODEL=fake:<path.json>` loads a scripted `FakeModelClient` for tests. The CLI
+loader accepts only this format; any other value makes the Worker report failed. `Budget` has no
 turn limit field yet. All thresholds are pending experiment.
 
 ## Desktop client (TASK-05)

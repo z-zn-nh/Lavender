@@ -1,4 +1,4 @@
-"""OpenAI-compatible streaming chat client for the Router (TASK-06b).
+"""OpenAI-compatible streaming Chat Completions and Responses client.
 
 Streaming is required: the happycoding gateway times out (524) on non-streamed
 requests that take longer than about 30 seconds. Uses only the standard library;
@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any
 
 from lavender.models import Event, Usage
+from lavender.redaction import redact
 
 from .client import ChatRequest, ChatResponse, Classification, ToolCall
 
@@ -31,7 +32,46 @@ ASK_TOOL = "ask_user"
 
 
 class ModelError(RuntimeError):
-    pass
+    retryable = False
+
+    def __init__(self, message: str, *, status: int | str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class RetryableModelError(ModelError):
+    retryable = True
+
+
+def _safe_message(message: str, api_key: str = "") -> str:
+    # Scrub before clipping so a credential crossing the limit cannot leak.
+    if api_key:
+        message = message.replace(api_key, "[REDACTED]")
+    return _clip(" ".join(redact(message).split()), 300)
+
+
+def _api_error(error, *, label: str, status: int | str | None = None,
+               api_key: str = "") -> ModelError:
+    if isinstance(error, dict):
+        status = status if status is not None else error.get("status_code") or error.get("status")
+        code = error.get("code")
+        message = error.get("message") or "model request failed"
+    else:
+        code, message = None, error or "model request failed"
+    detail = f"{label}"
+    if status is not None:
+        detail += f" (status={status})"
+    if code:
+        detail += f" [{code}]"
+    detail += f": {message}"
+    normalized = detail.lower().replace("_", " ").replace("-", " ")
+    retryable = (str(status) in {str(value) for value in RETRY_STATUS}
+                 or (str(status).isdigit() and 500 <= int(status) < 600)
+                 or any(term in normalized for term in ("load limit", "rate limit", "overloaded")))
+    error_type = RetryableModelError if retryable else ModelError
+    # Never retain the untrusted error object on the public exception.
+    safe_status = _safe_message(status, api_key) if isinstance(status, str) else status
+    return error_type(_safe_message(detail, api_key), status=safe_status)
 
 
 SYSTEM = """You are Lavender, the user's personal assistant (the Router). Reply in the user's language, short and direct.
@@ -153,7 +193,125 @@ def build_tools(request: ChatRequest) -> tuple[list[dict], Any]:
     return tools, "auto"
 
 
-def parse_sse(lines) -> dict:
+def responses_body(body: dict) -> dict:
+    """Translate the chat wire format without changing callers' ChatRequest contract."""
+    result = {key: value for key, value in body.items()
+              if key not in {"messages", "stream_options", "tools", "tool_choice"}}
+    instructions, items = [], []
+    for message in body["messages"]:
+        role, content = message["role"], message.get("content")
+        if role == "system":
+            instructions.append(content or "")
+        elif role == "tool":
+            items.append({"type": "function_call_output", "call_id": message["tool_call_id"],
+                          "output": content or ""})
+        elif role in {"user", "assistant"}:
+            if content is not None:
+                items.append({"role": role, "content": content})
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                items.append({"type": "function_call", "call_id": call["id"],
+                              "name": function["name"], "arguments": function["arguments"]})
+        else:
+            raise ModelError("unsupported message role for Responses")
+    result["input"] = items
+    if instructions:
+        result["instructions"] = "\n\n".join(instructions)
+    if body.get("tools"):
+        # Responses defaults to strict schemas. Existing tools have optional
+        # properties and open objects; keep their Chat Completions semantics.
+        result["tools"] = [{"type": "function", "strict": False, **tool["function"]}
+                           for tool in body["tools"]]
+    choice = body.get("tool_choice")
+    if choice is not None:
+        result["tool_choice"] = ({"type": "function", "name": choice["function"]["name"]}
+                                 if isinstance(choice, dict) else choice)
+    result["stream"] = True
+    return result
+
+
+def _response_events(lines):
+    """Decode SSE frames, including comments, CRLF and multiline data fields."""
+    data, event = [], None
+    for raw in lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        line = line.rstrip("\r\n")
+        if not line:
+            if data:
+                yield event, "\n".join(data)
+            data, event = [], None
+        elif line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+    if data:
+        yield event, "\n".join(data)
+
+
+def parse_responses_sse(lines, *, api_key: str = "") -> dict:
+    """Fold Responses events into the same text/calls/usage shape as parse_sse."""
+    texts, calls = {}, {}
+
+    def record_item(index, item):
+        if item.get("type") == "function_call":
+            slot = calls.setdefault(index, {"name": "", "arguments": ""})
+            for field in ("name", "arguments"):
+                if field in item:
+                    slot[field] = item[field]
+        elif item.get("type") == "message":
+            for content_index, part in enumerate(item.get("content") or []):
+                if part.get("type") == "output_text":
+                    texts[index, content_index] = part["text"]
+
+    for event, data in _response_events(lines):
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            raise ModelError("invalid JSON in model stream") from None
+        kind = chunk.get("type") or event
+        if kind == "response.failed":
+            response = chunk.get("response") or {}
+            raise _api_error(response.get("error"), label=kind,
+                             status=response.get("status") or "failed", api_key=api_key)
+        if kind == "error" or chunk.get("error"):
+            raise _api_error(chunk.get("error") or chunk, label="model stream error", api_key=api_key)
+        if kind == "response.incomplete":
+            raise ModelError("response.incomplete (status=incomplete)", status="incomplete")
+        if kind == "response.output_text.delta":
+            key = (chunk["output_index"], chunk["content_index"])
+            texts[key] = texts.get(key, "") + chunk["delta"]
+        elif kind == "response.output_text.done":
+            texts[chunk["output_index"], chunk["content_index"]] = chunk["text"]
+        elif kind in {"response.output_item.added", "response.output_item.done"}:
+            record_item(chunk["output_index"], chunk["item"])
+        elif kind in {"response.function_call_arguments.delta", "response.function_call_arguments.done"}:
+            slot = calls.setdefault(chunk["output_index"], {"name": "", "arguments": ""})
+            if kind.endswith(".delta"):
+                slot["arguments"] += chunk["delta"]
+            else:
+                slot["arguments"] = chunk["arguments"]
+        elif kind == "response.completed":
+            response = chunk["response"]
+            if response.get("error") or response.get("status", "completed") != "completed":
+                raise _api_error(response.get("error"), label=kind,
+                                 status=response.get("status"), api_key=api_key)
+            for index, item in enumerate(response.get("output") or []):
+                record_item(index, item)
+            if any(not call["name"] for call in calls.values()):
+                raise ModelError("model returned a function call without a name")
+            usage = response.get("usage") or {}
+            return {"text": "".join(texts[key] for key in sorted(texts)),
+                    "calls": [calls[index] for index in sorted(calls)],
+                    "usage": {"prompt_tokens": usage.get("input_tokens", 0),
+                              "completion_tokens": usage.get("output_tokens", 0),
+                              "prompt_tokens_details": usage.get("input_tokens_details") or {}}}
+    # Output-item/argument completion alone does not authorize tool execution.
+    raise ModelError("model stream ended before response.completed")
+
+
+def parse_sse(lines, *, api_key: str = "") -> dict:
     """Fold OpenAI chat.completion.chunk lines into text, tool calls and usage."""
     text, calls, usage = [], {}, {}
     done, finish_reason = False, None
@@ -170,7 +328,7 @@ def parse_sse(lines) -> dict:
         except json.JSONDecodeError:
             raise ModelError("invalid JSON in model stream") from None
         if "error" in chunk:
-            raise ModelError("model stream reported an error")
+            raise _api_error(chunk["error"], label="model stream error", api_key=api_key)
         usage = chunk.get("usage") or usage
         for choice in chunk.get("choices") or []:
             if choice.get("index", 0) != 0:
@@ -237,8 +395,11 @@ def to_response(request: ChatRequest, folded: dict) -> ChatResponse:
 
 class OpenAICompatClient:
     def __init__(self, base_url: str, api_key: str, model: str, *, timeout: float = 300,
-                 retries: int = 3, extra_body: dict | None = None) -> None:
-        self.url = base_url.rstrip("/") + "/chat/completions"
+                 retries: int = 3, extra_body: dict | None = None, api: str = "chat") -> None:
+        if api not in {"chat", "responses"}:
+            raise ValueError("LAVENDER_MODEL_API must be 'chat' or 'responses'")
+        self.api = api
+        self.url = base_url.rstrip("/") + ("/responses" if api == "responses" else "/chat/completions")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
@@ -251,7 +412,8 @@ class OpenAICompatClient:
         if not key:
             return None
         return cls(os.environ.get("LAVENDER_MODEL_BASE_URL", "https://api.deepseek.com/v1"), key,
-                   os.environ.get("LAVENDER_MODEL", "deepseek-v4.1-flash"))
+                   os.environ.get("LAVENDER_MODEL", "deepseek-v4.1-flash"),
+                   api=os.environ.get("LAVENDER_MODEL_API", "chat"))
 
     def _body(self, request: ChatRequest) -> dict:
         tools, choice = build_tools(request)
@@ -260,7 +422,7 @@ class OpenAICompatClient:
         if tools:
             body["tools"] = tools
             body["tool_choice"] = choice
-        return body
+        return responses_body(body) if self.api == "responses" else body
 
     def _post(self, body: dict) -> dict:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -273,18 +435,29 @@ class OpenAICompatClient:
                 "Accept": "text/event-stream"})
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    return parse_sse(response)
+                    parser = parse_responses_sse if self.api == "responses" else parse_sse
+                    return parser(response, api_key=self.api_key)
             except urllib.error.HTTPError as exc:
-                # Gateway bodies and exception messages may echo Authorization.
-                # Keep only locally constructed diagnostics at this boundary.
-                last = ModelError(f"HTTP {exc.code}")
-                exc.close()
-                if exc.code not in RETRY_STATUS and not 500 <= exc.code < 600:
+                try:
+                    raw = exc.read(65537)
+                    detail = raw.decode("utf-8", "replace") if len(raw) <= 65536 else "error body too large"
+                    try:
+                        payload = json.loads(detail)
+                        detail = payload.get("error", payload) if isinstance(payload, dict) else detail
+                    except ValueError:
+                        pass
+                    last = _api_error(detail, label=f"HTTP {exc.code}", status=exc.code, api_key=self.api_key)
+                except (OSError, http.client.HTTPException):
+                    last = _api_error("could not read error body", label=f"HTTP {exc.code}",
+                                      status=exc.code, api_key=self.api_key)
+                finally:
+                    exc.close()
+                if not last.retryable:
                     break
             except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-                last = ModelError(f"model connection failed ({type(exc).__name__})")
+                last = RetryableModelError(f"model connection failed ({type(exc).__name__})")
             except ModelError as exc:
-                last = ModelError(str(exc).replace(self.api_key, "[redacted]") if self.api_key else str(exc))
+                last = type(exc)(_safe_message(str(exc), self.api_key), status=exc.status)
             except (ValueError, TypeError, KeyError, AttributeError):
                 last = ModelError("invalid model stream response")
             log.warning("model request failed (attempt %d): %s", attempt + 1, last)
@@ -295,7 +468,7 @@ class OpenAICompatClient:
         try:
             return to_response(request, folded)
         except ModelError as exc:
-            raise ModelError(str(exc).replace(self.api_key, "[redacted]") if self.api_key else str(exc)) from None
+            raise type(exc)(_safe_message(str(exc), self.api_key), status=exc.status) from None
         except (ValueError, TypeError, KeyError, AttributeError):
             # Validation errors include the offending input, which is untrusted.
             raise ModelError("invalid model response") from None
