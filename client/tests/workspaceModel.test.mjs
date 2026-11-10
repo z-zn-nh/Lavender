@@ -28,6 +28,19 @@ test("result read state clears attention while keeping the letter and ignores si
   assert.equal(read.filter(card => !card.read).length, 0);
 });
 
+test("result titles prefer the task name, then the first summary sentence, without truncating the result", () => {
+  const summary = "检查已完成。第一项通过。\n第二项需要处理，详情保留在结果中。";
+  const delivered = event(1, "result.created", { task_id: "task-one", result: { id: "report", summary } });
+  const card = buildCards([delivered], [], [], new Set())[0];
+  assert.equal(card.title, "检查已完成。");
+  assert.equal(card.body, summary);
+  const task = { task: { id: "task-one", goal: "检查发布结果", status: "completed" } };
+  assert.equal(buildCards([delivered], [task], [], new Set())[0].title, "检查发布结果");
+  assert.equal(buildCards([result], [], [], new Set())[0].title, "One");
+  const versioned = event(2, "result.created", { task_id: "task-two", result: { summary: "版本 1.2 检查完成。详情如下。" } });
+  assert.equal(buildCards([versioned], [], [], new Set())[0].title, "版本 1.2 检查完成。");
+});
+
 test("retry, answer and cancellation remove obsolete pause cards", () => {
   const pause = event(1, "card.inserted", { task_id: "task-one", kind: "task_stuck", question: "Which folder?" });
   for (const kind of ["task.retried", "task.answer", "task.cancelled", "runs.created"]) {

@@ -47,9 +47,9 @@ export function AttentionItem({ card, onOpen, onDecide, onRevise, onConnect, onR
   onRead: (card: AttentionCard) => void;
 }) {
   const labels = { approval: "等你确认", result: "结果到了", attention: "需要你的回复", connection: "需要连接", error: "暂时卡住了" };
-  return <article className="attention-card">
+  return <article className={`attention-card attention-${card.kind}`}>
     <div className="card-kicker"><Icon name={card.kind === "result" ? "file" : card.kind === "connection" ? "plug" : "inbox"} size={14} />{labels[card.kind]}</div>
-    <h3>{card.title}</h3>
+    <h3 title={card.title}>{card.title}</h3>
     {card.approval ? <><ApprovalBody approval={card.approval} /><ApprovalActions approval={card.approval} onDecide={onDecide} onRevise={onRevise} /></>
       : <><p className="card-body plain-text">{card.body || "打开查看完整内容。"}</p>
         <div className="card-actions">

@@ -14,7 +14,11 @@
       {
         "title": "Lavender",
         "width": 1100,
-        "height": 750
+        "height": 750,
+        "minWidth": 1040,
+        "minHeight": 640,
+        "decorations": false,
+        "shadow": true
       }
     ],
     "security": {

@@ -7,6 +7,7 @@ import Attention from "./Attention";
 import Sidebar from "./Sidebar";
 import type { SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
+import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon } from "./ui";
 import { approvalPreview, errorText, stateLabels } from "./workspaceModel";
 import type { AttentionCard, BotState } from "./workspaceModel";
@@ -58,7 +59,8 @@ export default function App() {
   const actions = { onOpen: openCard, onDecide: data.decide, onRevise: revise,
     onConnect: () => setSettings("connectors"), onRead: data.markRead };
 
-  return <div className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"}`}>
+  return <div className={`app ${desktop ? "desktop" : ""} ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"}`}>
+    <WindowControls />
     <Sidebar collapsed={collapsed} state={state} count={data.pending.length} view={view} schedules={schedules} unreadTasks={unreadTasks}
       onCollapse={() => { setCollapsed(true); requestAnimationFrame(() => expandRef.current?.focus()); }}
       onChat={() => { setView("chat"); if (window.innerWidth <= 760) setCollapsed(true); }}
@@ -66,12 +68,13 @@ export default function App() {
       onTask={openTask} onSettings={setSettings} />
     {!collapsed && <button className="sidebar-scrim" aria-label="收起侧边栏" onClick={() => setCollapsed(true)} />}
     <main className="workspace">
+      {desktop && view === "inbox" && <div className="inbox-drag-space" data-tauri-drag-region aria-hidden="true" />}
       {collapsed && <button ref={expandRef} className="icon-button expand-button" aria-label="展开侧边栏" aria-controls="sidebar" aria-expanded={false}
         onClick={() => { setCollapsed(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".collapse-button")?.focus()); }}><Icon name="panel" /></button>}
       <div className="chat-layout" hidden={view !== "chat"}>
         <section className="conversation" aria-label="聊天">
-          <header className="chat-header"><div className="bot-identity">
-            <Avatar state={state} size={collapsed ? 88 : 28} badge={collapsed ? data.pending.length : 0} />
+          <header className="chat-header" data-tauri-drag-region={desktop || undefined}><div className="bot-identity">
+            <Avatar state={state} size={collapsed ? 104 : 28} badge={collapsed ? data.pending.length : 0} />
             <span className="header-name">Lavender</span><div className="header-status-line"><span className="header-status" role="status">{stateLabels[state]}</span>
               {running && <span className="job-actions">{background !== running.task.id ? <button onClick={() => setBackground(running.task.id)}>转后台</button> : <span>后台继续中</span>}<span>·</span><button disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button></span>}
             </div>

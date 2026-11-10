@@ -78,8 +78,10 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
     if (event.kind === "result.created" && taskId) {
       const result = record(p.result);
       const id = `result:${text(result.id) || event.id}:${event.created_at}`;
-      cards.set(id, { id, kind: "result", title: taskNames.get(taskId) || "结果已送达",
-        body: text(record(p.card).summary ?? result.summary), taskId,
+      const body = text(record(p.card).summary ?? result.summary);
+      const summaryTitle = body.trim().split(/\r?\n|(?<=[。！？!?])|(?<=\.)\s+/u, 1)[0];
+      cards.set(id, { id, kind: "result", title: taskNames.get(taskId)?.trim() || summaryTitle || "结果已送达",
+        body, taskId,
         createdAt: event.created_at, read: read.has(id) });
     }
     if (event.conversation_id === "default") {

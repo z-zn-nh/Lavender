@@ -73,7 +73,7 @@ export default function Chat({ events, thinking, draftRequest, onSending, onEven
         <h1>今天，想一起做点什么？</h1>
         <p>一个问题，或一件想交给我的事。<br />从这里开始就好。</p>
       </div>}
-      {entries.map(entry => <div key={entry.id} className={`message-row ${entry.user ? "from-user" : "from-bot"}`}>
+      {entries.map((entry, index) => <div key={entry.id} className={`message-row ${entry.user ? "from-user" : "from-bot"} ${index > 0 && entries[index - 1].user === entry.user ? "message-continuation" : ""}`}>
         {!entry.user && <Avatar state="idle" size={26} />}
         <div className={`bubble ${entry.user ? "user" : "reply"}`}>{entry.text}</div>
       </div>)}
@@ -90,7 +90,7 @@ export default function Chat({ events, thinking, draftRequest, onSending, onEven
           placeholder="和 Lavender 说说…" onChange={event => setDraft(event.currentTarget.value)} onKeyDown={handleKey} />
         <button className="send-button" type="submit" disabled={sending || !draft.trim()} aria-label="发送消息" title="发送消息"><Icon name="arrow" size={20} /></button>
       </form>
-      <p className="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</p>
+      <p className="composer-hint"><span><kbd>Enter</kbd> 发送</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span></p>
     </div>
   </div>;
 }
