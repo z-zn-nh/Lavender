@@ -51,9 +51,10 @@ and the same `ChatResponse` contract: text, tool calls, classifications, and usa
 (input, output, and cached tokens). Responses translates system prompts to
 `instructions`, messages to `input`, and function tools to the Responses schema.
 Native assistant/tool histories map to `function_call`/`function_call_output`
-items with matching call IDs. Existing Router and Worker `ToolResult` context
-continues to be rendered as untrusted text, as in chat mode. The built-in Worker
-CLI shares this client and configuration by default; see its model selection below.
+items with matching call IDs. Router `ToolResult` context is rendered as untrusted
+text. The built-in Worker sends its accumulated tool calls and results as native
+assistant/tool history, with results marked untrusted, in both modes. Its CLI
+shares this client and configuration by default; see its model selection below.
 
 Both modes stream and retry transport failures and incomplete streams up to three
 times with backoff. HTTP errors include their status and a short redacted provider
@@ -182,7 +183,12 @@ Delivered writes a `Result` and `result.created`. The result card's
 appeared in the conversation since the Task was created. `answer_task` only accepts
 a stuck Task and carries the question as the handoff note; `retry_task` accepts a
 Task that is `waiting_user` after a failed Run. `cancel_task` also kills a running
-Worker.
+Worker. Router cancellation requires an explicit user request for that Task:
+classification records `cancel_task_ids` as an untrusted `task.cancel_requested`
+event tied to the user message. The tool checks that the request targets this Task
+and belongs to an actionable message in the current call and conversation.
+An old, paused, failed, or similar Task is mentioned rather than cancelled as
+cleanup. The Inbox's explicit cancel action continues to work directly.
 
 `task.answer` carries only the model-supplied answer, and `task.handoff` only the
 Worker-supplied question; both events are `untrusted`. No part of that chain is
@@ -210,10 +216,14 @@ described in [TASK-08](docs/TASK-08.md).
   offset, and IANA timezone using the core's existing `constants.DREAM_TIMEZONE`
   setting (default `Asia/Shanghai`). The clock is rendered last, after events,
   messages and tool results, keeping the stable prompt prefix unchanged.
+  Router answers current time/date directly from `context.clock`, including in
+  mixed requests; it never delegates the clock question or adds `date` to a Task.
 - Task creation replies acknowledge creation (`已创建`) without claiming a live
   queue/run status. The context includes current states for Tasks created this
-  turn; if their state changes while a reply is generated, the core replaces that
-  reply with a creation receipt pointing to the task cards, without another model call.
+  turn. If a Task moves to `completed`, `failed`, `cancelled`, or `waiting_user`
+  while a reply is generated, the core preserves the full model reply and appends
+  a short factual status line for that Task, without another model call. Ordinary
+  startup transitions such as `pending` to `running` leave the reply unchanged.
 - Slow tools are trusted in-process async callbacks. They receive a `ToolContext`
   and read corrections through its durable inbox (`corrections()` or
   `next_correction()`). They must use `checkpoint()` immediately before repeated
@@ -287,6 +297,14 @@ and truncates tool output to 3000 characters per call and 10000 per turn (`laven
 The Worker-side Watchdog stops on: the same tool with the same arguments 3 times, the same error
 3 times, A-B-A-B oscillation, an unchanged state fingerprint for 8 turns (stuck), a second path
 overreach, or `max_seconds`. The Runner still enforces heartbeat, wall-clock, and token budgets.
+
+The Worker has its own system prompt and only those four tools. It retains ordered
+call arguments and results throughout the Run, including errors and read-back
+content; each turn's results are clipped before entering history. A successful
+write is a receipt, and requested read-back uses `read_file`. After a matching
+read-back completes the requested work, the Worker is instructed to call `finish`
+immediately and report the content. A concrete mismatch can still be corrected.
+See [TASK-13](docs/TASK-13.md) for the live-run diagnosis and offline regressions.
 
 `LAVENDER_WORKER_MODEL` selects the built-in Worker's model:
 

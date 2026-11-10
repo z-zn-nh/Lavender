@@ -539,6 +539,11 @@ async def test_cancel_task_kills_running_worker(repo, tmp_path):
         run_id = repo.list(Run, task_id=task_id)[0].id
         await until(repo, lambda: (
             repo.get(Run, run_id).status == "running" and heartbeat.exists()))
+        repo.classify(message.id, "new_work")
+        repo.reply("chat", "Started", [message.id])
+        message, _ = repo.receive_message("chat", f"Cancel task {task_id}")
+        router.model = FakeModelClient([classify(cancel_task_ids=[task_id])])
+        await router.classify_unread("chat")
         cancel = router.tools["cancel_task"]
         await cancel.execute(
             ToolContext(router, "chat", cancel, {"task_id": task_id}, [message.id], TurnState()),

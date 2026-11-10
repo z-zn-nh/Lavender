@@ -19,7 +19,7 @@ from lavender.server import create_app
 from lavender.tasks import Scheduler, ScriptRunner, next_fire
 from lavender.tasks.tools import script_task_tools
 
-from conftest import until
+from conftest import classify, until
 
 
 CHILD = (
@@ -330,6 +330,11 @@ async def test_create_script_task_and_cancel(repo, tmp_path):
     scheduler.start()
     try:
         await until(repo, lambda: repo.list(Run, task_id=immediate["task_id"])[0].status == "running")
+        repo.classify(message.id, "new_work")
+        repo.reply("chat", "Created", [message.id])
+        message, _ = repo.receive_message("chat", f"Cancel tasks {immediate['task_id']} and {task.id}")
+        router.model = FakeModelClient([classify(cancel_task_ids=[immediate["task_id"], task.id])])
+        await router.classify_unread("chat")
         await cancel.execute(context(cancel, {"task_id": immediate["task_id"]}),
                              {"task_id": immediate["task_id"]})
         assert repo.get(Task, immediate["task_id"]).status == "cancelled"

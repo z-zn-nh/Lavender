@@ -11,3 +11,4 @@ core.db-shm
 .lavender/
 .lavender-cli-tmp/
 /memory/
+/tasks/

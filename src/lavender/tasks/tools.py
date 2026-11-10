@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from lavender.models import Brief, Budget, Feedback, Run, Schedule, Task
+from lavender.models import Brief, Budget, Feedback, Message, Run, Schedule, Task
 from lavender.models.common import Trust, utcnow
 from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
@@ -100,10 +100,13 @@ FEEDBACK_PARAMETERS = {
 def script_task_tools() -> list[Tool]:
     return [
         Tool("create_script_task", create_script_task,
-             description="Create a script Task inside the workspace and schedule it (or run it once).",
+             description="Create a script Task inside the workspace and schedule it (or run it once). "
+                         "Answer current time/date questions directly from context.clock; never delegate them.",
              parameters=CREATE_PARAMETERS),
         Tool("cancel_task", cancel_task,
-             description="Cancel a Task, disable its schedule, and kill its running process.",
+             description="Cancel only a Task the user explicitly asked to cancel. Never cancel old, paused, "
+                         "failed, or duplicate Tasks as cleanup; mention them instead. "
+                         "Disables its schedule and kills its running process.",
              parameters=CANCEL_PARAMETERS, resources=_cancel_resources),
     ]
 
@@ -111,11 +114,14 @@ def script_task_tools() -> list[Tool]:
 def worker_task_tools() -> list[Tool]:
     return [
         Tool("create_worker_task", create_worker_task,
-             description="Create a single-step Worker Task and queue its first Run.",
+             description="Create a single-step Worker Task and queue its first Run. "
+                         "Answer current time/date questions directly from context.clock; never put them "
+                         "or a date command in the goal or handoff. The built-in Worker has file tools, no shell.",
              parameters=WORKER_PARAMETERS),
         Tool("create_multi_step_task", create_multi_step_task,
              description="Create a multi-step Task from a step table. Independent steps run in parallel; "
-                         "each step may only write files matching its write_globs, which must not overlap.",
+                         "each step may only write files matching its write_globs, which must not overlap. "
+                         "Answer current time/date questions directly from context.clock; never delegate them.",
              parameters=MULTI_STEP_PARAMETERS),
         Tool("answer_task", answer_task,
              description="Answer a stuck Worker Task and start a fresh Run.",
@@ -358,6 +364,24 @@ async def _cancel_task(context, arguments, trust: Trust = "core"):
 
 
 async def cancel_task(context, arguments):
+    # The classification pass interprets the user's request independently of the
+    # action model. A task in history, or a new similar task, is not permission.
+    repo = context.router.repo
+    _scheduler(context)
+    task_id = arguments.get("task_id")
+    actionable = {
+        message.id for message in repo.list(Message, conversation_id=context.conversation_id)
+        if message.id in context.message_ids and message.state in {"open", "waiting_user"}
+        and message.classification in {"new_work", "question"}
+    }
+    authorized = any(
+        event.kind == "task.cancel_requested"
+        and event.payload.get("message_id") in actionable
+        and task_id in event.payload.get("task_ids", [])
+        for event in repo.events(conversation_id=context.conversation_id)
+    )
+    if not authorized:
+        raise ValueError("The user did not request cancellation of this Task. Leave it unchanged and mention it instead.")
     return await _cancel_task(context, arguments, "core")
 
 

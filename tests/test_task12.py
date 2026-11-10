@@ -233,7 +233,7 @@ async def test_router_clock_is_local_fresh_and_last(repo, tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("timing", ["before_request", "during_reply"])
-async def test_failed_task_creation_reply_is_not_stale(repo, tmp_path, timing):
+async def test_failed_task_creation_reply_preserves_answer_and_updates_status(repo, tmp_path, timing):
     scheduler = Scheduler(repo, tmp_path)
 
     async def create(context, arguments):
@@ -249,10 +249,10 @@ async def test_failed_task_creation_reply_is_not_stale(repo, tmp_path, timing):
         if timing == "during_reply":
             assert state["run_status"] == "pending"
             await scheduler.worker_runner.run(repo.get(Run, state["run_id"]))
-            return ChatResponse(text="已排队，pending。")
+            return ChatResponse(text="现在是 13:41，已创建任务。")
         assert state["status"] == "waiting_user" and state["run_status"] == "failed"
         assert any(e.kind == "run.failed" for e in request.events)
-        return ChatResponse(text="已创建任务。")
+        return ChatResponse(text="现在是 13:41，已创建任务。")
 
     model = FakeModelClient([classify(), ChatResponse(tool_calls=[
         ToolCall(name="create_worker_task", arguments={"goal": "job"})]), compose])
@@ -265,7 +265,8 @@ async def test_failed_task_creation_reply_is_not_stale(repo, tmp_path, timing):
         reply, = [e for e in repo.events() if e.kind == "reply.created"]
         assert failure.id < reply.id
         assert "已创建" in reply.payload["text"]
-        assert "pending" not in reply.payload["text"] and "已排队" not in reply.payload["text"]
+        assert reply.payload["text"].startswith("现在是 13:41，已创建任务。")
+        assert ("等待用户处理" in reply.payload["text"]) == (timing == "during_reply")
         assert len(repo.list(Run)) == 1 and len(model.requests) == 3
     finally:
         await router.close()

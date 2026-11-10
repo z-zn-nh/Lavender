@@ -15,6 +15,7 @@ class Classification(Model):
     target_handle_id: str | None = None
     revoke_scope: str | None = None  # '*', action tier, tool name, or resource key
     forward_message_id: str | None = None  # original correction after an ambiguous ask
+    cancel_task_ids: list[str] = Field(default_factory=list)  # explicit user cancellation requests only
 
 
 class ToolCall(Model):
@@ -36,14 +37,21 @@ class ToolResult(Model):
     error: str | None = None
 
 
+class ToolExchange(Model):
+    call: ToolCall
+    result: ToolResult
+
+
 class ChatRequest(Model):
     phase: Literal["classify", "act", "summarize", "dream"]
+    role: Literal["router", "worker"] = "router"
     conversation_id: str
     messages: list[Message]
     handles: list[Handle] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
     tools: list[ToolDescription] = Field(default_factory=list)
     tool_results: list[ToolResult] = Field(default_factory=list)
+    tool_history: list[ToolExchange] = Field(default_factory=list)
     revoked_scopes: list[str] = Field(default_factory=list)
     context: dict[str, JsonValue] = Field(default_factory=dict)
 

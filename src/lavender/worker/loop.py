@@ -9,7 +9,7 @@ from typing import Callable
 from pydantic import JsonValue, ValidationError
 
 from lavender.constants import TOOL_OUTPUT_LIMIT, TURN_OUTPUT_LIMIT
-from lavender.model import ChatRequest, ModelClient, ToolCall, ToolDescription, ToolResult
+from lavender.model import ChatRequest, ModelClient, ToolCall, ToolDescription, ToolExchange, ToolResult
 from lavender.model.openai_compat import ModelError
 from lavender.models import (
     Budget, DeliveredReport, FailedReport, Message, ProgressEvent, SideEffectEvent,
@@ -20,7 +20,8 @@ from lavender.worker.watchdog import Watchdog, WatchdogBreach
 TOOLS = [
     ToolDescription(
         name="read_file",
-        description="Read a UTF-8 text file inside the working directory.",
+        description="Read a UTF-8 text file inside the working directory. Use for requested read-back; "
+                    "if the content matches and the work is complete, call finish next.",
         parameters={
             "type": "object",
             "properties": {"path": {"type": "string"}},
@@ -29,7 +30,8 @@ TOOLS = [
     ),
     ToolDescription(
         name="write_file",
-        description="Write a UTF-8 text file inside the working directory.",
+        description="Write a UTF-8 text file inside the working directory. A success result confirms "
+                    "the write; do not rewrite unchanged content to verify it. Use read_file for read-back.",
         parameters={
             "type": "object",
             "properties": {
@@ -122,13 +124,11 @@ class Worker:
         self.watchdog = Watchdog(self.workdir)
         self._turns = 0
         self._last_results: list[ToolResult] = []
+        self._history: list[ToolExchange] = []
         self._message = Message(
             conversation_id="worker",
             content=(
-                "You are the Lavender single-step Worker.\n"
                 f"Working directory: {self.workdir}\n"
-                "Use read_file, write_file, and list_dir. Every path must stay inside "
-                "the working directory. Call finish exactly once when done.\n"
                 f"Ticket:\n{json.dumps(ticket.model_dump(mode='json'), ensure_ascii=False, indent=2)}"
             ),
         )
@@ -139,10 +139,12 @@ class Worker:
     def _request(self, results: list[ToolResult]) -> ChatRequest:
         return ChatRequest(
             phase="act",
+            role="worker",
             conversation_id="worker",
             messages=[self._message],
             tools=TOOLS,
             tool_results=results,
+            tool_history=list(self._history),
             context={
                 "ticket": self.ticket.model_dump(mode="json"),
                 "working_directory": str(self.workdir),
@@ -255,6 +257,10 @@ class Worker:
                     results.append(result)
 
                 self._last_results = self._truncate_turn(results)
+                self._history.extend(
+                    ToolExchange(call=call, result=result)
+                    for call, result in zip(response.tool_calls, self._last_results, strict=True)
+                )
                 self.watchdog.after_turn(errors)
         except WatchdogBreach as breach:
             self._emit(breach.report)

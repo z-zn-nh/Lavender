@@ -66,6 +66,9 @@ class Router:
             tools=[tool.describe() for tool in self.tools.values()],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
             context={"memory": self._memory_context(conversation_id),
+                     "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
+                               for task in self.repo.list(Task, conversation_id=conversation_id)
+                               if task.status not in {"completed", "cancelled"}],
                      "created_tasks": self._created_tasks(conversation_id, results), "clock": {
                 "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
                 "timezone": constants.DREAM_TIMEZONE,
@@ -86,6 +89,17 @@ class Router:
                                "run_id": runs[-1].id if runs else None,
                                "run_status": runs[-1].status if runs else None})
         return states
+
+    def _task_status_updates(self, request: ChatRequest, results: list[ToolResult]) -> str:
+        previous = {item["task_id"]: item["status"] for item in request.context["created_tasks"]}
+        labels = {"completed": "已完成", "failed": "已失败", "cancelled": "已取消",
+                  "waiting_user": "等待用户处理"}
+        return "\n".join(
+            f"任务 {item['task_id']} 最新状态：{labels[item['status']]}。"
+            for item in self._created_tasks(request.conversation_id, results)
+            if item["task_id"] in previous and item["status"] in labels
+            and item["status"] != previous[item["task_id"]]
+        )
 
     @staticmethod
     def _tokens(events: list) -> int:
@@ -161,6 +175,11 @@ class Router:
                 for message in unread:
                     item = classifications[message.id]
                     kind = "correction" if item.kind == "ambiguous" else item.kind
+                    if item.cancel_task_ids:
+                        if kind not in {"new_work", "question"} or any(
+                                self._approval_task({"task_id": tid}, conversation_id) is None
+                                for tid in item.cancel_task_ids):
+                            raise ValueError("Cancellation requests must name Tasks in this conversation on an actionable message")
                     target = None
                     if kind == "correction":
                         active = [handle for handle in self.repo.list(Handle, conversation_id=conversation_id)
@@ -184,6 +203,10 @@ class Router:
                     if kind != "revoke":
                         self.repo.classify(message.id, kind,
                                            target_handle_id=None if item.forward_message_id else target)
+                    if item.cancel_task_ids:
+                        self.repo.append_event(conversation_id, "task.cancel_requested", {
+                            "message_id": message.id, "task_ids": list(dict.fromkeys(item.cancel_task_ids)),
+                        }, "untrusted")
                     if kind == "correction" and item.forward_message_id and target is not None:
                         original = self.repo.get(Message, item.forward_message_id)
                         self.repo.append_event(conversation_id, "handle.correction",
@@ -317,11 +340,11 @@ class Router:
                     raise ValueError("Reply references messages outside this turn")
                 if response.text:
                     text = response.text
-                    created = self._created_tasks(conversation_id, results)
                     # No await between this read and reply: a task can finish while
-                    # the model is composing. Use a factual receipt for that race.
-                    if created != request.context["created_tasks"]:
-                        text = "已创建任务：" + "、".join(item["task_id"] for item in created) + "。最新进展见任务卡片。"
+                    # the model is composing. Preserve its answer and append facts.
+                    updates = self._task_status_updates(request, results)
+                    if updates:
+                        text += "\n\n" + updates
                     self.repo.reply(conversation_id, text, ids, waiting_user=response.waiting_user)
                     available.difference_update(ids)
                 # Keep an omitted message visible and avoid a silent retry loop.
