@@ -159,6 +159,7 @@ input[type="checkbox"] {
 
 .card-summary {
   color: #c9c2d8;
+  white-space: pre-wrap;
 }
 
 .meta {

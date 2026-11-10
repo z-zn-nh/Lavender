@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Callable
 
 from pydantic import JsonValue, ValidationError
@@ -81,6 +82,22 @@ def _optional_string(arguments: dict[str, JsonValue], name: str) -> str | None:
     return value
 
 
+def _normalize_display_text(text: str) -> str:
+    """Repair double-escaped lists only in built-in Worker display fields."""
+    if "\n" in text or "\r" in text or r"\n" not in text:
+        return text
+    # Preserve code (including inline/indented code), drive paths and UNC paths.
+    # Skip the whole message when ambiguous rather than decoding embedded data.
+    if ("`" in text or "~~~" in text or text.startswith(("    ", "\t", r"\t"))
+            or re.search(r"(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\", text)):
+        return text
+    # An escaped newline followed by a list marker is evidence of formatting;
+    # ordinary prose such as a literal escape explanation is left untouched.
+    if not re.search(r"\\n(?:[ \t]|\\t)*(?:\d+[.)、]|[-*+•])(?:[ \t]|\\t)", text):
+        return text
+    return text.replace(r"\r\n", "\r\n").replace(r"\n", "\n").replace(r"\t", "\t")
+
+
 def _report_from_arguments(arguments: dict[str, JsonValue]) -> DeliveredReport | StuckReport | FailedReport:
     status = arguments.get("status")
     if status == "delivered":
@@ -90,7 +107,7 @@ def _report_from_arguments(arguments: dict[str, JsonValue]) -> DeliveredReport |
         artifacts = arguments.get("artifacts", [])
         if not isinstance(artifacts, list) or any(not isinstance(item, str) for item in artifacts):
             raise ValueError("artifacts must be a list of strings")
-        return DeliveredReport(summary=summary, artifacts=artifacts,
+        return DeliveredReport(summary=_normalize_display_text(summary), artifacts=artifacts,
                                handoff_ref=_optional_string(arguments, "handoff_ref"))
     if status == "stuck":
         question = arguments.get("question")
@@ -134,6 +151,8 @@ class Worker:
         )
 
     def _emit(self, event: WorkerEvent) -> None:
+        if isinstance(event, ProgressEvent):
+            event = event.model_copy(update={"message": _normalize_display_text(event.message)})
         self.emit(event)
 
     def _request(self, results: list[ToolResult]) -> ChatRequest:
