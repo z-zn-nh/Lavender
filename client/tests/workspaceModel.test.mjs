@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { approvalPreview, buildCards, conversationState, needsConnection } from "../src/workspaceModel.ts";
+
+const stamp = "2026-11-10T12:00:00Z";
+const event = (id, kind, payload, conversation_id = "default") => ({ id, kind, payload, conversation_id, created_at: stamp, trust: "core" });
+const approval = { id: "approval-one", created_at: stamp, conversation_id: "default", task_id: null,
+  tool_name: "send_email", arguments: { to: "review@example.test", subject: "Review", body: "First line\nSecond line" },
+  action_tiers: ["send"], message_ids: [], handle_id: null, status: "pending" };
+const result = event(4, "result.created", { task_id: "task-one", result: { id: "result-one", summary: "One\nTwo" } });
+
+test("approval reassignment and decisions produce one actionable card", () => {
+  const events = [event(1, "approvals.created", { ...approval, task_id: "old-task" }), event(2, "approval.reassigned", approval)];
+  assert.equal(buildCards(events, [], [], new Set()).length, 1);
+  assert.equal(buildCards(events, [], [], new Set())[0].taskId, null);
+  assert.equal(buildCards([...events, event(3, "approval.decided", { ...approval, status: "approved" })], [], [], new Set()).length, 0);
+  assert.equal(buildCards(events, [], [], new Set(), { [approval.id]: "denied" }).length, 0);
+});
+
+test("result read state clears attention while keeping the letter and ignores silent results", () => {
+  const events = [result, event(5, "card.inserted", { kind: "task_result", task_id: "task-one" }),
+    event(6, "result.silent", { task_id: "task-two", result: { id: "silent" } })];
+  const cards = buildCards(events, [], [], new Set());
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].body, "One\nTwo");
+  const read = buildCards(events, [], [], new Set([cards[0].id]));
+  assert.equal(read.length, 1);
+  assert.equal(read.filter(card => !card.read).length, 0);
+});
+
+test("retry, answer and cancellation remove obsolete pause cards", () => {
+  const pause = event(1, "card.inserted", { task_id: "task-one", kind: "task_stuck", question: "Which folder?" });
+  for (const kind of ["task.retried", "task.answer", "task.cancelled", "runs.created"]) {
+    assert.equal(buildCards([pause, event(2, kind, { task_id: "task-one" })], [], [], new Set()).length, 0);
+  }
+  assert.equal(buildCards([pause, event(3, "task.updated", { id: "task-one", status: "completed" })], [], [], new Set()).length, 0);
+});
+
+test("external send preview preserves recipient and full draft before approval", () => {
+  const preview = approvalPreview(approval);
+  assert.equal(preview.recipient, "review@example.test");
+  assert.equal(preview.draft, "First line\nSecond line");
+  assert.equal(preview.outbound, true);
+});
+
+test("connection cards require a real failure mentioning missing account credentials", () => {
+  assert.equal(needsConnection("Missing account credentials"), true);
+  assert.equal(needsConnection("未连接邮箱账号"), true);
+  assert.equal(needsConnection("permission_revoked"), false);
+  const failed = event(1, "router.error", { reason: "API key not configured" });
+  assert.equal(buildCards([failed], [], [], new Set())[0].kind, "connection");
+  assert.equal(buildCards([failed, event(2, "reply.created", { text: "Recovered" })], [], [], new Set()).length, 0);
+});
+
+test("thinking tracks real message states and does not stick after a failed turn", () => {
+  const received = event(1, "message.received", { message: { id: "message-one", state: "open" } });
+  assert.equal(conversationState([received]).thinking, true);
+  assert.equal(conversationState([received, event(2, "reply.created", { text: "Hello", message_ids: ["message-one"] })]).thinking, false);
+  assert.equal(conversationState([received, event(2, "router.error", { reason: "Timeout" })]).thinking, false);
+  assert.equal(conversationState([received, event(2, "message.updated", { message: { id: "message-one", state: "waiting_handle" } })]).thinking, false);
+});
+
+test("conversation approvals from another conversation do not leak into the default chat", () => {
+  assert.equal(buildCards([event(1, "approvals.created", { ...approval, conversation_id: "another" }, "another")], [], [], new Set()).length, 0);
+});

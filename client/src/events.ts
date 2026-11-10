@@ -34,6 +34,7 @@ export class EventStream {
   private timer: number | null = null;
   private attempt = 0;
   private stopped = false;
+  private connectionListener: ((connected: boolean) => void) | null = null;
 
   constructor(cursor: number = readCursor()) {
     this.cursor = cursor;
@@ -60,6 +61,10 @@ export class EventStream {
     if (!this.stopped) this.connect();
   }
 
+  onConnection(listener: (connected: boolean) => void): void {
+    this.connectionListener = listener;
+  }
+
   close(): void {
     this.stopped = true;
     if (this.timer !== null) {
@@ -80,6 +85,7 @@ export class EventStream {
       }
     }
     this.listeners.clear();
+    this.connectionListener = null;
   }
 
   private async catchUp(): Promise<void> {
@@ -108,6 +114,7 @@ export class EventStream {
     this.socket = socket;
     socket.onopen = () => {
       this.attempt = 0;
+      this.connectionListener?.(true);
     };
     socket.onmessage = (message: MessageEvent) => {
       if (this.stopped) return;
@@ -131,6 +138,7 @@ export class EventStream {
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.socket = null;
+      this.connectionListener?.(false);
       this.scheduleReconnect();
     };
   }

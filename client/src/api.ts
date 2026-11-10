@@ -157,6 +157,7 @@ export interface Approval {
   action_tiers: ActionTier[];
   message_ids: string[];
   handle_id: string | null;
+  task_id?: string | null;
   status: "pending" | "approved" | "denied";
 }
 
@@ -208,6 +209,18 @@ export interface InboxDetail {
   cards: LavenderEvent[];
   side_effects: SideEffect[];
   approvals: Approval[];
+}
+
+export interface TaskView {
+  task: Task;
+  brief: Brief | null;
+  schedule: Schedule | null;
+  runs: Run[];
+  results: Result[];
+}
+
+export function getTasks(): Promise<{ tasks: TaskView[] }> {
+  return request<{ tasks: TaskView[] }>("/tasks");
 }
 
 export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject";
