@@ -326,3 +326,221 @@ $ grep -o "blur(12px)" dist/assets/*.js | wc -l
 ```
 
 （工作区里另有与本任务无关的未跟踪文件 `review-task45.out.md`，未提交。）
+
+---
+
+# TASK-18e：聊天顶部头部仍压着消息（堆叠 / 渐变不透明区修复）
+
+基于 `690daef`（18d），只改 `client/src`（另加本文件与 `client/tests/chatHeader.test.mjs`）。未 push。
+
+## 复现与根因
+
+把仓库里 18d 的真实窗口截图（`D:\window-mcp\workspace\cap.jpg`，1116×759，即窗口 1116×759 → 该尺寸 ≥980px，右栏 300px 存在）用无头 Edge 画到 canvas 上做逐像素分析，并对照同尺寸下的真实布局探针，得到：
+
+```
+purple  bbox  x0=92 y0=75 x1=891 y1=542      # 全图紫色（含右栏按钮）
+row profile   y=104: P[598,600,2]            # 会话列里第一块用户气泡出现
+              y=120: P[432,783,333]          # 气泡已近乎实心，x 432..783
+color samples y=90  x=500:24,20,34   y=100 x=500:49,43,71   y=119 x=500:78,64,143
+```
+
+而同尺寸（viewport 1116×759）下探针给出的头部几何是：
+
+```
+avatar [12, 84]      name [88, 105.5]      status [107.5, 123.5]
+veil   rect [0, 120] gradient = linear-gradient(#000 0%, #000 55%, rgba(0,0,0,0) 100%)
+```
+
+结论（截图里气泡顶边在 y≈104，说明日志被 `nearBottom` 自动滚到底、离顶只差约 16px，并不是滚到顶——探针确认滚到顶时首条消息本来就在 y=120）：
+
+1. **黑渐变的不透明区太短。** 渐变只在 120px 的 55%（= 66px）之前是纯黑，之后线性变淡。头像（12..84）尚可，而名称（88..105.5）处的 alpha 只有 59%→27%，状态行（107.5..123.5）只有 49%→0%。于是滚上来的用户气泡直接透出：y=90 采样已是 (24,20,34)、y=100 是 (49,43,71)，正是被 50% 左右黑盖住的 `#4f3c8f`。这就是「气泡整个透出来」。
+2. **消息层的 padding-top 与渐变尾段重叠。** padding 与反转层同为 120px，即渐变透明端正好落在第一条消息的顶边，头部内容（状态行 123.5）本身就超出了 120px 的头部盒子——没有任何「已经纯黑」的余量留给淡出。
+3. **堆叠顺序只是隐式成立。** `header z-50 / veil z-40` 在 `.conversation`（`position: relative`、`z-index: auto`）里，按 CSS 绘制规则会被提升到最近的真实层叠上下文（根元素）；探针的 `elementsFromPoint` 确认当时顺序恰好是对的，但只要消息层里出现任何 `position`/`transform` 层叠上下文就有翻盘风险，`z-index` 也没有被限制在聊天列内。
+4. **<980px 时反转层右边界停在 `right-[140px]`**（18d 为了避开窗口三键），在窄窗口下会留出一条 140px 宽的无覆盖区，右对齐的用户气泡正好从那里露出来。
+
+## 改动
+
+1. **把反转层做成真正的一层，并把不透明区拉满整个头部**（`App.tsx` / `index.css` / `Chat.tsx`）
+   - 新增 token：`--chat-fade-h: 24px`、`--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h))`（= 144px）。
+   - `chatVeil = "linear-gradient(to bottom, #000 0px, #000 var(--chat-header-h), rgba(0,0,0,0) var(--chat-content-top))"`：整个 120px 头部都是纯黑（头像、名称、状态行下面什么都不透），淡出只发生在头部下方 24px 的尾段。
+   - 反转层高度改为 `h-[var(--chat-content-top)]`，消息列表顶部内边距改为 `pt-[var(--chat-content-top)]`：滚到顶时第一条消息正好落在渐变已经全透明的位置（y=144），滚动时消息在 120→144 这段化开。
+   - 反转层本身仍是 `pointer-events-none`，`backdrop-filter: blur(12px)` 用同一条 ramp 做 mask（渐进模糊）。
+2. **显式化堆叠顺序**
+   - `.conversation` 加 `isolate`（`isolation: isolate`），把头部/反转层的 `z-index` 关在聊天列内；
+   - `Chat` 根节点改为 `relative z-0`，整个消息层被钉在 0 层，内部任何层叠上下文都不可能跑到头部之上；
+   - 顺序固定为：消息层 z-0 < 反转层 z-40 < 头部内容 z-50。
+3. **反转层改为 `inset-x-0`**：不再为窗口三键留 `right-[140px]`。`WindowControls` 在 `.app` 里是 `absolute z-30`，位于被 isolate 的聊天列之外、层级更高，所以三键仍然画在反转层之上；而聊天列现在被 100% 覆盖，窄窗口下气泡也不会从右侧露出。
+4. **新增静态回归测试** `client/tests/chatHeader.test.mjs`：读取真实的 `index.css` / `App.tsx` / `Chat.tsx`，解析 `--chat-*` token（含 `calc(var()+var())`）、解析 `chatVeil` 的渐变停靠点并做插值，断言：整条 120px 头部 alpha 恒为 1、头像/名称处 alpha 恒为 1、状态行下沿 ≥0.85、`--chat-content-top` = 头部+尾段且此处 alpha 为 0、padding 用的是 `--chat-content-top`、以及 `isolate` / `z-0` / `z-40` / `z-50` 的堆叠契约。
+
+## 验证输出（真实粘贴）
+
+命令通过 Windows 版 `node.exe E:/Nodejs/node-v24.5.0-win-x64/node_modules/corepack/dist/pnpm.js <script>` 执行（pnpm 10.33.2，node v24.5.0），每条都用 `timeout 90` 包住。
+
+### pnpm typecheck
+
+```
+> client@0.1.0 typecheck D:\Lavender\client
+> tsc --noEmit
+
+```
+退出码 0。
+
+### pnpm build
+
+```
+> client@0.1.0 build D:\Lavender\client
+> tsc && vite build
+
+vite v8.3.6 building client environment for production...
+transforming...
+✓ 2182 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.46 kB │ gzip:   0.29 kB
+dist/assets/index-DRbz8l2B.css   45.52 kB │ gzip:   9.09 kB
+dist/assets/index-CeJDLLCg.js   446.65 kB │ gzip: 140.02 kB
+
+✓ built in 239ms
+```
+退出码 0。
+
+### pnpm test
+
+```
+> client@0.1.0 test D:\Lavender\client
+> node --experimental-strip-types --test tests/*.test.mjs
+
+✔ veil is opaque black behind the whole avatar and name (0.8912ms)
+✔ veil fades out below the header, before the first message (0.1433ms)
+✔ message list padding puts the first message below the 120px header (0.181ms)
+✔ header is a stacking layer above the message layer (0.212ms)
+✔ typical markdown renders real structure within budget (6.6463ms)
+✔ pathological markdown (long text, unclosed fence, many newlines) never hangs (245.866ms)
+✔ workspace model handles typical cards within budget (7.5511ms)
+✔ workspace model survives pathological event volume and long text (53.2045ms)
+✔ approval reassignment and decisions produce one actionable card (1.0958ms)
+✔ result read state clears attention while keeping the letter and ignores silent results (0.3058ms)
+✔ result titles prefer the task name, then the first summary sentence, without truncating the result (0.2291ms)
+✔ retry, answer and cancellation remove obsolete pause cards (0.8731ms)
+✔ external send preview preserves recipient and full draft before approval (0.1434ms)
+✔ connection cards require a real failure mentioning missing account credentials (0.4079ms)
+✔ thinking tracks real message states and does not stick after a failed turn (0.2815ms)
+✔ conversation approvals from another conversation do not leak into the default chat (0.123ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 460.4761
+```
+退出码 0。
+
+### 构建产物抽查（确认类/变量真的落在正确的元素上）
+
+```
+$ grep -o '\.pt-\[var\(--chat-content-top\)\]{[^}]*}' dist/assets/*.css
+.pt-\[var\(--chat-content-top\)\]{padding-top:var(--chat-content-top)}
+$ grep -o '\.h-\[var\(--chat-content-top\)\]{[^}]*}' dist/assets/*.css
+.h-\[var\(--chat-content-top\)\]{height:var(--chat-content-top)}
+$ grep -o '\.isolate{[^}]*}' dist/assets/*.css ; grep -o '\.z-0{[^}]*}' dist/assets/*.css
+.isolate{isolation:isolate}
+.z-0{z-index:0}
+$ grep -o '\-\-chat[a-z-]*:[^;}]*' dist/assets/*.css
+--chat-header-h:120px
+--chat-fade-h:24px
+--chat-content-top:calc(var(--chat-header-h) + var(--chat-fade-h))
+$ grep -c 'pt-\[var(--chat-header-h)\]' dist/assets/*.css dist/assets/*.js
+dist/assets/index-DRbz8l2B.css:0
+dist/assets/index-CeJDLLCg.js:0          # 旧 padding 已彻底消失
+$ grep -c 'linear-gradient(to bottom, #000 0px, #000 var(--chat-header-h), rgba(0, 0, 0, 0) var(--chat-content-top))' dist/assets/*.js
+1
+$ grep -c 'conversation relative isolate flex' dist/assets/*.js
+1
+$ grep -c 'relative z-0 flex min-h-0 flex-1 flex-col' dist/assets/*.js
+1
+```
+
+### 无头 Edge / WebView2 真实布局探针（viewport 1116×759，与截图窗口一致）
+
+把 `client/dist` 的产物 + 24 条会话事件 fixture 挂在本地 HTTP 上，用 CDP 驱动 `msedge --headless=new` 取值：
+
+```json
+{ "viewport": [1116, 759],
+  "paddingTop": "144px",
+  "firstRowTopAt0": 144, "firstUserTopAt0": 144,
+  "log": { "scrollTop": 0, "scrollHeight": 1731, "clientHeight": 448 },
+  "veil":   { "rect": [0, 144, 248, 816], "height": "144px", "z": "40",
+              "bg": "linear-gradient(rgb(0,0,0) 0px, rgb(0,0,0) 120px, rgba(0,0,0,0) 144px)" },
+  "header": { "rect": [0, 120, 248, 816], "z": "50", "position": "absolute" },
+  "section": { "isolation": "isolate", "position": "relative" },
+  "chatRoot": { "z": "0", "position": "relative" },
+  "avatar": [12, 84, 496, 568], "name": [88, 105.5, 500.4, 563.6], "status": [107.5, 123.5, 520, 544] }
+```
+
+`paddingTop` 在真实滚动容器内容上 = 144px，`--chat-*` 变量与 `h-[...]` 都命中；滚到顶 `scrollTop=0` 时第一条消息 `top=144`（> 120）。把首条用户气泡滚到 `y=60..121.5`（深埋头部之下）后 `elementsFromPoint`（临时把 `pointer-events` 打开，否则会被 `pointer-events-none` 跳过）在 x=中心、y=12/60/88/100/118/130 的顺序全部是：
+
+```
+y=12/60   circle → svg → SPAN.avatar → HEADER → DIV.absolute.inset-0 → DIV.pointer-events-none.absolute
+y=88/100  SPAN.mt-1.text-sm → HEADER → DIV.absolute.inset-0 → DIV.pointer-events-none.absolute
+y=118     SPAN.text-xs.text-dim → HEADER → DIV.absolute.inset-0 → …
+y=130     DIV.absolute.inset-0 → DIV.pointer-events-none.absolute → DIV.mt-auto.flex → …
+```
+
+即头部内容 / 反转层始终排在消息行之前（更晚绘制、更靠上）。
+
+### 前后对照：同一份产物、同一气泡位置，只换渐变
+
+把首条用户气泡都固定在 `y=60..121.5`，只把反转层换回 18d 的 `#000 0%,#000 55%,transparent 100%` / 高 120px（`padding` 同步回到 120px、`scrollTop=60`）与新版对比，数会话列（x 248..816）里被判为 `#4f3c8f` 的像素：
+
+```
+--- old ---  {"padding":"120px","veilHeight":"120px",
+              "veilBg":"linear-gradient(rgb(0,0,0) 0%, rgb(0,0,0) 55%, rgba(0,0,0,0) 100%)",
+              "scrollTop":60,"bubble":[60,121.5]}
+  above avatar  0-12      0
+  avatar band   12-84     44
+  name band     84-108    1214      <- 气泡在名称后面透出来
+  status band   108-120   4166      <- 状态行后面几乎整块可见
+  fade 120-132  120-132   655
+  fade 132-144  132-144   0
+  below veil    144-200   2079
+--- new ---  {"padding":"144px","veilHeight":"144px",
+              "veilBg":"linear-gradient(rgb(0,0,0) 0px, rgb(0,0,0) 120px, rgba(0,0,0,0) 144px)",
+              "scrollTop":84,"bubble":[60,121.5]}
+  above avatar  0-12      0
+  avatar band   12-84     35        <- 只剩头像自带 lavender 光晕（44-35 是气泡透出量）
+  name band     84-108    0
+  status band   108-120   0
+  fade 120-132  120-132   0
+  fade 132-144  132-144   0
+  below veil    144-200   2079      <- 反转层之下气泡照常显示
+```
+
+### 窄窗口（viewport 896×621 < 980px）
+
+```
+{"viewport":[896,621],
+ "veil":[0,144,248,896],            <- 覆盖整条聊天列（旧版会停在 896-140=756）
+ "bubble":[60,121.5,272,872],
+ "veilCoversBubble":true,
+ "controlChain":["DIV.absolute.right-1.5",      <- .app 层的 z-30 控件（用同层替身验证）
+                 "DIV.absolute.inset-0",
+                 "DIV.pointer-events-none.absolute", ...],
+ "stripChain":["DIV.absolute.inset-0",
+               "DIV.pointer-events-none.absolute",  <- x=836,y=100 处反转层仍压住气泡
+               "DIV.max-w-[70%].whitespace-pre-wrap", ...]}
+```
+
+（`WindowControls` 只在 Tauri 里渲染，无头浏览器里用 `.app` 下同层 `absolute z-30` 的替身元素验证，其上仍排在反转层之前。）
+
+### 改动文件
+
+```
+ M client/src/App.tsx
+ M client/src/Chat.tsx
+ M client/src/index.css
+?? client/tests/chatHeader.test.mjs
+```
+
+（工作区里另有与本任务无关的未跟踪文件 `review-task45.out.md`，未提交。）

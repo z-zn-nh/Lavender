@@ -73,11 +73,11 @@ export default function Chat({ events, thinking, draftRequest, onSending, onEven
 	const busy = thinking || sending;
 	const canSend = !sending && draft.trim() !== "";
 
-	return <div className="flex min-h-0 flex-1 flex-col">
+	return <div className="relative z-0 flex min-h-0 flex-1 flex-col">
 		<div className="chat-log min-h-0 flex-1 overflow-y-auto"
 			ref={logRef} role="log" aria-label="与 Lavender 的连续对话" aria-live="polite"
 			onScroll={() => { const log = logRef.current; if (log) nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < 100; }}>
-			<div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-[var(--chat-header-h)]">
+			<div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-[var(--chat-content-top)]">
 				{entries.length === 0 && !optimistic && !busy
 					? <div className="flex flex-1 flex-col items-center justify-center pb-16 text-center">
 						<span className="text-xs tracking-wide text-dim">留一点空间，给想做的事</span>

@@ -86,8 +86,17 @@
 	--sidebar-ring: #4f3c8f;
 
 	/* Height of the fixed chat-top header (12px gap + 72px avatar + name +
-	   status). Shared by App (the backdrop/header) and Chat (the list padding). */
+	   status). Shared by App (the veil/header) and Chat (the list padding). */
 	--chat-header-h: 120px;
+
+	/* Extra band below the header where the veil fades from opaque black to
+	   transparent, so messages scrolling up dissolve into the black instead of
+	   popping out from under a hard edge. */
+	--chat-fade-h: 24px;
+
+	/* Where the veil has finished fading out: the top of the message list. The
+	   first message starts exactly here when the log is scrolled to the top. */
+	--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h));
 
 	/* Written by the mascot component. */
 	--avatar-size: 32px;

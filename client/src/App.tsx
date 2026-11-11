@@ -14,6 +14,14 @@ import type { AttentionCard, BotState } from "./workspaceModel";
 import { useWorkspace } from "./useWorkspace";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
 
+// Chat-top veil. Opaque black across the whole `--chat-header-h` band, so no
+// message bubble can ever show through behind the avatar, the name or the
+// status line, then a short fade to transparent over the `--chat-fade-h` tail
+// below it, where messages scrolling up dissolve into the black. The message
+// list's top padding is `--chat-content-top` (header + tail), so at scrollTop 0
+// the first message starts exactly where the veil has finished fading out.
+const chatVeil = "linear-gradient(to bottom, #000 0px, #000 var(--chat-header-h), rgba(0, 0, 0, 0) var(--chat-content-top))";
+
 export default function App() {
 	const data = useWorkspace();
 	const [view, setView] = useState<"chat" | "inbox">("chat");
@@ -83,19 +91,23 @@ export default function App() {
 				</Tooltip>
 			</div>}
 			<div className="grid h-full grid-cols-[minmax(0,1fr)] min-[980px]:grid-cols-[minmax(0,1fr)_300px]" hidden={view !== "chat"}>
-				<section className="conversation relative flex min-h-0 min-w-0 flex-col" aria-label="聊天">
-					{/* Fixed 120px header backdrop. The outer layer carries the opaque black
-					    gradient and the inner layer carries the backdrop blur with a mask that
-					    fades it out downward (progressive blur), so the black is not double
-					    faded. It never captures pointer events, so scrolling over the header
-					    keeps working. When the window controls share this column the layer
-					    stops short of them, so the three buttons never sit on top. */}
-					<div aria-hidden="true" className="pointer-events-none absolute left-0 right-[140px] top-0 z-40 h-[var(--chat-header-h)] min-[980px]:right-0"
-						style={{ background: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)" }}>
+				<section className="conversation relative isolate flex min-h-0 min-w-0 flex-col" aria-label="聊天">
+					{/* The veil is its own stacking layer, and the chat column is `isolate`d so
+					    the stacking order can never escape it: Chat's message layer is pinned to
+					    z-0, the veil sits at z-40 and the header content at z-50, so the veil is
+					    always painted above every bubble. It spans the whole chat column: the
+					    window controls live in a higher layer of the app shell (z-30 inside
+					    `.app`, above this isolated column), so the veil no longer has to dodge
+					    them and a bubble can never peek out beside them. The outer layer carries
+					    the opaque black gradient, the inner layer adds the backdrop blur masked
+					    with the same ramp (progressive blur) so the black is not double faded. It
+					    never captures pointer events, so scrolling over the header keeps
+					    working. */}
+					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
+						style={{ background: chatVeil }}>
 						<div className="absolute inset-0" style={{
 							backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
-							maskImage: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)",
-							WebkitMaskImage: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)",
+							maskImage: chatVeil, WebkitMaskImage: chatVeil,
 						}} />
 					</div>
 					{/* Window drag strip, kept below the header backdrop. */}
