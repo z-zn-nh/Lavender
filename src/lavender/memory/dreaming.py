@@ -28,6 +28,15 @@ log = logging.getLogger(__name__)
 QUOTE = re.compile(r"「([^」]+)」|“([^”]+)”|\"([^\"]+)\"")
 SUBMIT = "submit_memory"
 
+# Dreaming writes long-term memory only. SOUL.md (the editable persona) is
+# deliberately absent: it may change only through an approved propose_soul_edit.
+WRITE_WHITELIST = ("PROFILE.md", "INDEX.md", ".dream_watermark.json")
+WRITE_PREFIXES = ("topics/",)
+
+
+def writable(name: str) -> bool:
+    return name in WRITE_WHITELIST or any(name.startswith(prefix) for prefix in WRITE_PREFIXES)
+
 
 class DreamError(RuntimeError):
     pass
@@ -311,6 +320,9 @@ class Dreamer:
                 or (self.memory.root / name).read_text(encoding="utf-8") != content}, dropped
 
     def _apply(self, files: dict[str, str], message: str, *, commit_paths: list[str] | None = None) -> str | None:
+        for name in files:
+            if not writable(name):
+                raise DreamError(f"Dreaming may not write {name}")
         # A sibling staging directory stays on the same filesystem and outside git add -A.
         stage = Path(tempfile.mkdtemp(prefix=".lavender-dream-", dir=self.memory.root.parent))
         backups, applied = {}, []

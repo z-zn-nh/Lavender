@@ -22,6 +22,7 @@ from lavender.models import (
     Run, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
 from lavender.models.api import ProfileRevertRequest
+from lavender.persona import SOUL_LIMIT, persona_tools
 from lavender.router import Router, Tool
 from lavender.router.tools import ToolContext, TurnState
 from lavender.router.workspace import (
@@ -121,7 +122,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         ensure_workspace(router_home)
         router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),
-                         *workspace_tools(), *memory_tools()], workspace,
+                         *workspace_tools(), *memory_tools(), *persona_tools()], workspace,
                         scheduler=task_scheduler, memory=memory, router_workspace=router_home)
         app.state.repo = repo
         app.state.router = router
@@ -164,10 +165,18 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         if request.action not in {"approve", "reject"}:
             raise HTTPException(status_code=422, detail="Expected approve or reject")
         try:
-            return repo.decide_approval(approval_id,
-                "approved" if request.action == "approve" else "denied").model_dump(mode="json")
+            decided = repo.decide_approval(approval_id,
+                "approved" if request.action == "approve" else "denied")
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
+        await app.state.router.apply_approval(decided)
+        return decided.model_dump(mode="json")
+
+    @app.get("/persona")
+    async def get_persona() -> dict:
+        """Read-only view of the current persona for a future settings page."""
+        content, source = app.state.router.soul.read()
+        return {"content": content, "source": source, "cap": SOUL_LIMIT}
 
     @app.post("/memory/dream")
     async def post_dream() -> dict:

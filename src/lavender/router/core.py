@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 from pathlib import Path
 import uuid
@@ -12,6 +13,7 @@ from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
 from lavender.models import Approval, Handle, Message, Run, Task
 from lavender.models.common import utcnow
+from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.tasks import Scheduler
 
 from .activity import Activity, ActivityStream, short_result, summarize
@@ -23,6 +25,8 @@ from .workspace import router_workspace as default_router_workspace
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
+
+log = logging.getLogger(__name__)
 
 
 class Router:
@@ -46,6 +50,9 @@ class Router:
         self.handles = HandleManager(self)
         # Read-only here; the store is created and versioned by the server (ensure()).
         self.memory = memory if memory is not None else MemoryStore.from_env(self.workspace)
+        # The editable persona lives in the memory directory; the repo holds the default.
+        self.soul = SoulStore(self.memory.root)
+        self.soul.ensure()
         self.epoch_high_water_tokens = constants.EPOCH_HIGH_WATER_TOKENS
         self._classification_lock = asyncio.Lock()
         self._model_lock = asyncio.Lock()
@@ -63,6 +70,7 @@ class Router:
 
     def _memory_context(self, conversation_id: str) -> dict:
         return {
+            "soul": self.soul.text(),
             "profile": self.memory.profile(),
             "index": self.memory.index(),
             "summaries": [
@@ -313,6 +321,38 @@ class Router:
         except KeyError:
             return None
         return task_id if task.conversation_id == conversation_id else None
+
+    async def apply_approval(self, approval: Approval) -> bool:
+        """Run the approved side effect of a conversation approval.
+
+        Only persona edits have one: the approval records the proposal, and the
+        file changes here, after the user approved it. Other approvals stay
+        pending stubs. Returns True when a change was written.
+        """
+        if approval.tool_name != EDIT_TOOL or approval.status != "approved":
+            return False
+        content = approval.arguments.get("new_content")
+        if not isinstance(content, str):
+            return False
+        try:
+            self.soul.write(content)
+        except (OSError, ValueError) as exc:
+            log.warning("could not apply the persona edit: %s", exc)
+            self.repo.reply(approval.conversation_id,
+                            self._say(approval.conversation_id, "没改成，SOUL 还是原来的。",
+                                      "The change didn't go through; SOUL is unchanged."),
+                            list(approval.message_ids), trust="core")
+            return False
+        self.repo.append_event(approval.conversation_id, "persona.updated",
+                               {"approval_id": approval.id}, "core")
+        self.repo.reply(approval.conversation_id,
+                        self._say(approval.conversation_id, "改好了，以后我就照这个来。",
+                                  "Updated — that's my persona from now on."),
+                        list(approval.message_ids), trust="core")
+        return True
+
+    async def apply_soul_edit(self, approval: Approval) -> bool:
+        return await self.apply_approval(approval)
 
     async def execute_fast(self, context: ToolContext):
         summary = summarize(context.tool.name, context.arguments)

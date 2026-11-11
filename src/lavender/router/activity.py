@@ -92,6 +92,8 @@ def summarize(tool: str, arguments: dict) -> str:
         text = "重试任务"
     elif tool == "give_feedback":
         text = "记录反馈"
+    elif tool == "propose_soul_edit":
+        text = "改性格"
     else:
         text = tool
     return clip(redact(" ".join(text.split())), STRING_LIMIT)

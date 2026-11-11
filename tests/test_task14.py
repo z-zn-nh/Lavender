@@ -12,6 +12,7 @@ from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer
 from lavender.model import ChatResponse, FakeModelClient, ToolCall
 from lavender.model.openai_compat import SYSTEM, build_messages, responses_body
+from lavender.persona import default_soul
 from lavender.models import Approval, Brief, Handle, Message, Result, Run, Task
 from lavender.router import Tool
 from lavender.server import create_app
@@ -27,24 +28,24 @@ def replies(repo):
 
 @pytest.mark.parametrize("api", ["chat", "responses"])
 async def test_stable_voice_prompt_and_clock_in_both_protocols(core, repo, api):
-    prefixes = []
+    systems = []
 
     def inspect(request):
         messages = build_messages(request)
         system = messages[0]["content"]
         if api == "responses":
             system = responses_body({"messages": messages})["instructions"]
-        prefixes.append(system.split("\n\n")[0])
+        systems.append(system)
         for rule in (
-            "main chat partner", "natural, conversational Chinese", "follow the user's language",
-            "Lead with the conclusion", "short sentences", "warm without gushing", "banter back",
-            "1-3 short sentences", "only when the content needs it", "Use no Markdown",
-            "backticks, headings, tables, or bullet syntax", "unless the user asks",
-            "task/run/brief/event/handle IDs", "status codes, tool names, or file paths",
+            "Use no Markdown", "backticks, headings, tables, or bullet syntax",
+            "unless the user asks", "task/run/brief/event/handle IDs",
+            "status codes, tool names, or file paths",
             "retell the actual result in your own words", "Never narrate memory mechanics",
-            "已写入记忆", "我记下了档案", "context.clock",
+            "已写入记忆", "我记下了档案", "context.clock", "propose_soul_edit",
         ):
             assert rule in system
+        for persona in ("zining", "先给结论", "有自己的看法", "你是别人生活里的客人"):
+            assert persona in system
         assert request.context["clock"]["local_time"] not in system
         assert messages[-1]["content"].endswith(
             f"{request.context['clock']['local_time']} ({request.context['clock']['timezone']})")
@@ -56,7 +57,11 @@ async def test_stable_voice_prompt_and_clock_in_both_protocols(core, repo, api):
     router = core([inspect, inspect])
     repo.receive_message("chat", "今天脑子不转了，借你的用用。")
     await router.run_turn("chat")
-    assert prefixes == [SYSTEM, SYSTEM]
+    assert len(systems) == 2
+    # The editable persona comes first; the mechanical rules follow it unchanged.
+    for system in systems:
+        assert system.startswith(default_soul().strip())
+        assert system.index(default_soul().strip()) < system.index(SYSTEM)
     assert replies(repo)[0].payload["text"] == "行，今天就当你的外置大脑。"
 
 
