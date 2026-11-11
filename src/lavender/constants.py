@@ -62,6 +62,9 @@ ACTIVITY_OUTPUT_CHUNK = 4096      # bytes per emitted activity.output chunk
 ACTIVITY_OUTPUT_TOTAL = 65536     # bytes per activity before "…(已截断)"
 ACTIVITY_TRUNCATED = "…(已截断)"
 
+# Layered security (TASK-22).
+TRASH_PURGE_INTERVAL_S = 3600.0   # hourly trash sweep; a startup purge runs first
+
 # Dreaming (TASK-06c).
 DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
 DREAM_TIMEZONE = "Asia/Shanghai"

@@ -24,6 +24,7 @@ import urllib.request
 from html.parser import HTMLParser
 
 from lavender import constants
+from lavender.router.security import snapshot_version, trash_delete
 from lavender.router.tools import Tool, ToolContext
 from lavender.tasks.processes import (
     SANDBOX_EXIT_CODE, SANDBOX_SETUP_FAILED, spawn_process,
@@ -197,6 +198,9 @@ async def _ws_write(context: ToolContext, arguments: dict):
     if not isinstance(content, str):
         raise ValueError("content must be a string")
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        # TASK-22: keep the previous content recoverable before overwriting.
+        snapshot_version(workspace, relative_path(workspace, target), target)
     data = content.encode("utf-8")
     target.write_bytes(data)
     return {"path": relative_path(workspace, target), "bytes": len(data)}
@@ -217,8 +221,25 @@ async def _ws_edit(context: ToolContext, arguments: dict):
     count = text.count(old)
     if count != 1:
         raise ValueError(f"old must appear exactly once (found {count})")
+    # TASK-22: snapshot the pre-edit content before writing the replacement.
+    snapshot_version(workspace, relative_path(workspace, target), target)
     target.write_text(text.replace(old, new, 1), encoding="utf-8")
     return {"path": relative_path(workspace, target), "replaced": 1}
+
+
+async def _ws_delete(context: ToolContext, arguments: dict):
+    """Recoverable delete: move workspace paths into the trash (TASK-22)."""
+    workspace = ensure_workspace(context.router.router_workspace)
+    raw = arguments.get("paths")
+    if (not isinstance(raw, list) or not raw
+            or any(not isinstance(value, str) or not value.strip() for value in raw)):
+        raise ValueError("paths must be a non-empty list of strings")
+    reason = arguments.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+    rels = [relative_path(workspace, safe_workspace_path(workspace, value)) for value in raw]
+    return trash_delete(workspace, rels, reason=reason,
+                        conversation_id=getattr(context, "conversation_id", ""))
 
 
 def _powershell() -> str:
@@ -561,6 +582,14 @@ def workspace_tools(env=None) -> list[Tool]:
              {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"},
                                                "new": {"type": "string"}},
               "required": ["path", "old", "new"]}, ledger=False),
+        Tool("ws_delete", _ws_delete,
+             "Move files or directories inside the Router workspace to the recoverable trash. "
+             "This is the only way to delete: never delete with run_command, os.remove/unlink, "
+             "Remove-Item, del, rd or rmdir. A directory, more than a few files, or a large total "
+             "needs the user's approval. Supply a short reason.",
+             {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}},
+                                               "reason": {"type": "string"}},
+              "required": ["paths", "reason"]}, ledger=False),
         Tool("run_command", _run_command,
              "Run a whitelisted program (default python, powershell) with cwd in the Router workspace. "
              "Pass an argv list, never a shell string.",

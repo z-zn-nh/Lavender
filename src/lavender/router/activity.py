@@ -68,6 +68,11 @@ def summarize(tool: str, arguments: dict) -> str:
         text = f"修改 {path}"
     elif tool == "ws_read":
         text = f"读取 {path}"
+    elif tool == "ws_delete":
+        raw = arguments.get("paths")
+        first = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], str) else path
+        count = len(raw) if isinstance(raw, list) else 0
+        text = f"删除 {first}" + (f" 等 {count} 项" if count > 1 else "")
     elif tool == "ws_list":
         text = f"查看目录 {path or '.'}"
     elif tool == "run_command":
@@ -111,6 +116,9 @@ def short_result(tool: str, value: JsonValue) -> str | None:
         text = f"{value.get('path')} · {value.get('bytes')} 字节"
     elif tool == "ws_edit" and isinstance(value, dict):
         text = f"{value.get('path')} · 替换 {value.get('replaced')} 处"
+    elif tool == "ws_delete" and isinstance(value, dict):
+        files = value.get("files")
+        text = f"删除 {len(files)} 项" if isinstance(files, list) else "已删除"
     elif tool == "run_command" and isinstance(value, dict):
         text = f"退出码 {value.get('exit_code')}" + (" · 超时" if value.get("timeout") else "")
     elif tool == "web_fetch" and isinstance(value, dict):

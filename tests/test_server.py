@@ -11,7 +11,7 @@ def test_http_and_websocket_live_events_and_reconnect(tmp_path):
     app = create_app(tmp_path / "core.db", FakeModelClient([
         classify("question"), ChatResponse(text="Hello!"),
         classify("question"), ChatResponse(text="Again!"),
-    ]))
+    ]), workspace=tmp_path)
     with TestClient(app) as client:
         with client.websocket_connect("/ws?after=0") as websocket:
             response = client.post("/messages", json={"conversation_id": "chat", "content": "Hi"})
@@ -45,7 +45,7 @@ def test_http_and_websocket_live_events_and_reconnect(tmp_path):
 
 
 def test_http_validation_pagination_and_offline_default(tmp_path):
-    app = create_app(tmp_path / "core.db")
+    app = create_app(tmp_path / "core.db", workspace=tmp_path)
     with TestClient(app) as client:
         assert client.post("/messages", json={"content": ""}).status_code == 422
         assert client.post("/messages", json={"content": "hello", "trust": "core"}).status_code == 422
@@ -67,5 +67,5 @@ def test_http_validation_pagination_and_offline_default(tmp_path):
         assert pages == whole["events"]
         assert any(e["kind"] == "reply.created" and "offline" in e["payload"]["text"] for e in pages)
     # Reopening the app keeps the event cursor and ledger.
-    with TestClient(create_app(tmp_path / "core.db")) as client:
+    with TestClient(create_app(tmp_path / "core.db", workspace=tmp_path)) as client:
         assert client.get("/events").json() == whole

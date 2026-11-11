@@ -18,8 +18,12 @@ from lavender.tasks import Scheduler
 
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
+from .security import SecurityGuard
 from .text import chat_text, plain_reply
-from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
+from .tools import (
+    ApprovalRequired, PermissionRevoked, SecurityDenied, Tool, ToolContext,
+    TurnState, resource_key,
+)
 from .workspace import router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
@@ -48,6 +52,8 @@ class Router:
         # unstarted one here, it would silently diverge from the running processes.
         self.scheduler = scheduler
         self.handles = HandleManager(self)
+        # TASK-22: policy file, trash/versions, breaker window and audit ids.
+        self.security = SecurityGuard(self.workspace, self.router_workspace)
         # Read-only here; the store is created and versioned by the server (ensure()).
         self.memory = memory if memory is not None else MemoryStore.from_env(self.workspace)
         # The editable persona lives in the memory directory; the repo holds the default.
@@ -63,6 +69,7 @@ class Router:
         self._activity_cursor = 0
         self._activity_ready = False
         self._task_activities: dict[str, Activity] = {}
+        self._purge_task: asyncio.Task | None = None
 
     def _epoch_events(self, conversation_id: str) -> list:
         return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
@@ -298,6 +305,26 @@ class Router:
 
     async def gate(self, context: ToolContext) -> None:
         await self.check_revocations(context)
+        outcome = self.security.inspect(context)
+        if outcome.decision == "deny":
+            self.security.record_denied(context, outcome)
+            hit = ", ".join(outcome.matches) or ", ".join(outcome.paths)
+            raise SecurityDenied(f"Refused by the security policy ({hit})")
+        if outcome.decision == "approve":
+            approval = self.repo.add(Approval(
+                conversation_id=context.conversation_id, tool_name=context.tool.name,
+                arguments=self.security.approval_arguments(context, outcome),
+                action_tiers=sorted(outcome.tiers),
+                message_ids=context.message_ids, handle_id=context.handle_id,
+                task_id=self._approval_task(context.arguments, context.conversation_id),
+            ))
+            self.repo.append_event(context.conversation_id, "tool.blocked",
+                                   {"tool_name": context.tool.name, "reason": "approval_required",
+                                    "approval_id": approval.id})
+            notice = self._security_notice(context.conversation_id, outcome.reason)
+            raise ApprovalRequired(
+                f"Approval {approval.id} required for {', '.join(outcome.categories)}",
+                notice=notice)
         tiers = self._tiers(context)
         if tiers:
             approval = self.repo.add(Approval(
@@ -310,6 +337,22 @@ class Router:
                                    {"tool_name": context.tool.name, "reason": "approval_required",
                                     "approval_id": approval.id})
             raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
+
+    def _security_notice(self, conversation_id: str, reason: str | None) -> str | None:
+        if reason not in {"bulk", "dangerous", "breaker", "taint"}:
+            return None
+        messages = {
+            "bulk": ("要删的东西有点多，我先列出来，你确认一下再删。",
+                     "That's a lot to delete — please confirm before I go ahead."),
+            "dangerous": ("这条命令看着有破坏性，需要你确认。",
+                          "That command looks destructive, so I need your confirmation."),
+            "breaker": ("短时间内删改太频繁了，我先停一下，需要你确认才继续。",
+                        "Too many changes in a short time — I've paused and need your approval to continue."),
+            "taint": ("刚读过外部内容，这一步我先请你确认。",
+                      "I just read outside content, so I'd like your confirmation for this step."),
+        }
+        chinese, english = messages[reason]
+        return self._say(conversation_id, chinese, english)
 
     def _approval_task(self, arguments: dict, conversation_id: str) -> str | None:
         """Only attach approvals to Tasks in the requesting conversation."""
@@ -325,12 +368,20 @@ class Router:
     async def apply_approval(self, approval: Approval) -> bool:
         """Run the approved side effect of a conversation approval.
 
-        Only persona edits have one: the approval records the proposal, and the
-        file changes here, after the user approved it. Other approvals stay
-        pending stubs. Returns True when a change was written.
+        Persona edits write ``SOUL.md``; a security approval (bulk delete, a
+        destructive-looking command, the breaker or taint) re-runs the stored
+        tool call here, after the user approved it. Other approvals stay pending
+        stubs. Returns True when a side effect was carried out.
         """
-        if approval.tool_name != EDIT_TOOL or approval.status != "approved":
+        if approval.status != "approved":
             return False
+        if approval.tool_name == EDIT_TOOL:
+            return await self._apply_soul_edit(approval)
+        if isinstance(approval.arguments, dict) and isinstance(approval.arguments.get("security"), dict):
+            return await self._apply_security(approval)
+        return False
+
+    async def _apply_soul_edit(self, approval: Approval) -> bool:
         content = approval.arguments.get("new_content")
         if not isinstance(content, str):
             return False
@@ -351,6 +402,31 @@ class Router:
                         list(approval.message_ids), trust="core")
         return True
 
+    async def _apply_security(self, approval: Approval) -> bool:
+        """Run an approved security action and write its ``security.action`` event."""
+        tool = self.tools.get(approval.tool_name)
+        if tool is None or tool.slow:
+            return False
+        context = ToolContext(self, approval.conversation_id, tool, approval.arguments,
+                              list(approval.message_ids), TurnState(), handle_id=approval.handle_id)
+        self.security.inspect(context)
+        try:
+            raw = await tool.execute(context, approval.arguments)
+        except Exception as exc:  # noqa: BLE001 - report the failure, keep the core alive
+            log.warning("could not apply the approved %s: %s", approval.tool_name, exc)
+            self.repo.reply(approval.conversation_id,
+                            self._say(approval.conversation_id, "没做成，这一步已经取消了。",
+                                      "That didn't go through; the step is cancelled."),
+                            list(approval.message_ids), trust="core")
+            return False
+        self.security.after(context, raw)
+        self.security.reset_breaker()
+        self.repo.reply(approval.conversation_id,
+                        self._say(approval.conversation_id, "好了，按你说的做完了。",
+                                  "Done — that's carried out now."),
+                        list(approval.message_ids), trust="core")
+        return True
+
     async def apply_soul_edit(self, approval: Approval) -> bool:
         return await self.apply_approval(approval)
 
@@ -362,7 +438,9 @@ class Router:
         context.activity = activity
         try:
             await self.gate(context)
-            result = self._tool_output(await context.tool.execute(context, context.arguments), context)
+            raw = await context.tool.execute(context, context.arguments)
+            result = self._tool_output(raw, context)
+            self.security.after(context, raw)
         except BaseException:
             self.activity.finish(activity, False)
             raise
@@ -519,8 +597,15 @@ class Router:
                     value = await self.execute_fast(context)
                     results.append(ToolResult(name=call.name, value=value))
                 except (PermissionRevoked, ApprovalRequired) as exc:
-                    text = self._say(conversation_id, "这一步需要你确认后才能继续。", "I need your approval before I can continue.") if isinstance(exc, ApprovalRequired) else self._say(
-                        conversation_id, "这一步你已经不允许了，我先停在这里。", "You’ve withdrawn permission for this step, so I’ll stop here.")
+                    if isinstance(exc, ApprovalRequired) and exc.notice:
+                        text = exc.notice
+                    elif isinstance(exc, ApprovalRequired):
+                        text = self._say(conversation_id, "这一步需要你确认后才能继续。",
+                                         "I need your approval before I can continue.")
+                    else:
+                        text = self._say(
+                            conversation_id, "这一步你已经不允许了，我先停在这里。",
+                            "You’ve withdrawn permission for this step, so I’ll stop here.")
                     self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
                     return
                 except Exception as exc:
@@ -565,8 +650,22 @@ class Router:
             raise RuntimeError("Router already started")
         self.handles.recover()
         self._runner = asyncio.create_task(self._serve(), name="router")
+        self._purge_task = asyncio.create_task(self._purge_trash(), name="trash-purge")
+
+    async def _purge_trash(self) -> None:
+        """Hourly trash sweep; a single Router startup purge already ran."""
+        while True:
+            await asyncio.sleep(constants.TRASH_PURGE_INTERVAL_S)
+            try:
+                self.security.purge()
+            except OSError as exc:
+                log.warning("trash purge failed: %s", exc)
 
     async def close(self) -> None:
+        if self._purge_task is not None:
+            self._purge_task.cancel()
+            await asyncio.gather(self._purge_task, return_exceptions=True)
+            self._purge_task = None
         if self._runner is not None:
             self._runner.cancel()
             await asyncio.gather(self._runner, return_exceptions=True)

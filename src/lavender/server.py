@@ -21,12 +21,15 @@ from lavender.models import (
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
     Run, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
-from lavender.models.api import ProfileRevertRequest
+from lavender.models.api import ProfileRevertRequest, VersionRestoreRequest
 from lavender.persona import SOUL_LIMIT, persona_tools
 from lavender.router import Router, Tool
+from lavender.router.security import (
+    list_trash, list_versions, load_policy, restore_trash, restore_version,
+)
 from lavender.router.tools import ToolContext, TurnState
 from lavender.router.workspace import (
-    ensure_workspace, list_directory, read_file,
+    ensure_workspace, list_directory, read_file, relative_path, safe_workspace_path,
     router_workspace as resolve_router_workspace, workspace_tools,
 )
 from lavender.tasks import Scheduler
@@ -117,6 +120,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         task_scheduler = scheduler or Scheduler(repo, workspace)
         memory = MemoryStore.from_env(workspace)
         memory.ensure()
+        # TASK-22: create the security policy on first core start, never overwrite.
+        load_policy(workspace)
         chosen = model if model is not None else (OpenAICompatClient.from_env() or _OfflineModel())
         router_home = resolve_router_workspace(workspace)
         ensure_workspace(router_home)
@@ -208,6 +213,69 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             return read_file(app.state.router.router_workspace, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    # -- TASK-22: security policy, trash and versions (read + explicit undo) --
+
+    @app.get("/security/policy")
+    async def get_security_policy() -> dict:
+        """Read-only view of the loaded policy (defaults are written on first run)."""
+        return app.state.router.security.policy
+
+    @app.get("/trash")
+    async def get_trash() -> dict:
+        return {"entries": list_trash(app.state.router.router_workspace)}
+
+    @app.post("/trash/{entry_id}/restore")
+    async def post_trash_restore(entry_id: str) -> dict:
+        try:
+            return restore_trash(app.state.router.router_workspace, entry_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @app.get("/workspace/versions")
+    async def get_workspace_versions(path: str) -> dict:
+        workspace = app.state.router.router_workspace
+        try:
+            rel = relative_path(workspace, safe_workspace_path(workspace, path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {"path": rel, "versions": list_versions(workspace, rel)}
+
+    @app.post("/workspace/versions/restore")
+    async def post_workspace_version_restore(request: VersionRestoreRequest) -> dict:
+        workspace = app.state.router.router_workspace
+        try:
+            rel = relative_path(workspace, safe_workspace_path(workspace, request.path))
+            return restore_version(workspace, rel, request.version)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/security/undo/{event_id}")
+    async def post_security_undo(event_id: int) -> dict:
+        repo = app.state.repo
+        workspace = app.state.router.router_workspace
+        events = repo.events(after=max(0, event_id - 1), limit=1)
+        if not events or events[0].id != event_id:
+            raise HTTPException(status_code=404, detail="Event not found")
+        event = events[0]
+        if event.kind != "security.action":
+            raise HTTPException(status_code=409, detail="Not an undoable security action")
+        undo = event.payload.get("undo")
+        if not isinstance(undo, dict):
+            raise HTTPException(status_code=409, detail="Nothing to undo for this action")
+        kind = undo.get("kind")
+        try:
+            if kind == "trash":
+                result = restore_trash(workspace, undo.get("id"))
+            elif kind == "version":
+                result = restore_version(workspace, undo.get("path"), undo.get("version"))
+            else:
+                raise HTTPException(status_code=409, detail="Nothing to undo for this action")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        repo.append_event(event.conversation_id, "security.undo",
+                          {"event_id": event_id, "kind": kind, "result": result}, "core")
+        return {"event_id": event_id, "kind": kind, "result": result}
 
     @app.get("/events", response_model=EventsResponse)
     async def get_events(after: Annotated[int, Query(ge=0)] = 0,

@@ -58,6 +58,11 @@ class ProfileRevertRequest(Model):
     event_id: int = Field(gt=0)
 
 
+class VersionRestoreRequest(Model):
+    path: str = Field(min_length=1, max_length=4000)
+    version: str | None = None
+
+
 class InboxDetail(Model):
     task: Task
     briefs: list[Brief] = Field(default_factory=list)

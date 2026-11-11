@@ -14,3 +14,4 @@ core.db-shm
 /tasks/
 router-workspace/
 .tmp-*/
+security-policy.json

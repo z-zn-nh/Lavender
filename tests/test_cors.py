@@ -13,7 +13,7 @@ def preflight(client: TestClient, origin: str):
 
 def test_cors_preflight_allows_tauri_origins(tmp_path, monkeypatch):
     monkeypatch.delenv("LAVENDER_CORS_ORIGINS", raising=False)
-    app = create_app(tmp_path / "core.db")
+    app = create_app(tmp_path / "core.db", workspace=tmp_path)
     with TestClient(app) as client:
         for origin in (
             "http://localhost:1420",
@@ -31,7 +31,7 @@ def test_cors_preflight_allows_tauri_origins(tmp_path, monkeypatch):
 
 def test_cors_origins_env_override(tmp_path, monkeypatch):
     monkeypatch.setenv("LAVENDER_CORS_ORIGINS", "http://example.test:1234, http://other.test")
-    app = create_app(tmp_path / "core.db")
+    app = create_app(tmp_path / "core.db", workspace=tmp_path)
     with TestClient(app) as client:
         allowed = preflight(client, "http://other.test")
         assert allowed.headers["access-control-allow-origin"] == "http://other.test"
@@ -44,7 +44,7 @@ def test_websocket_rejects_foreign_origin(tmp_path, monkeypatch):
     from starlette.websockets import WebSocketDisconnect
 
     monkeypatch.delenv("LAVENDER_CORS_ORIGINS", raising=False)
-    app = create_app(tmp_path / "core.db")
+    app = create_app(tmp_path / "core.db", workspace=tmp_path)
     with TestClient(app) as client:
         with pytest.raises(WebSocketDisconnect) as info:
             with client.websocket_connect("/ws", headers={"Origin": "http://evil.test"}) as ws:

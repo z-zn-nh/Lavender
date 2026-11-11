@@ -52,7 +52,19 @@ class PermissionRevoked(Exception):
 
 
 class ApprovalRequired(Exception):
-    pass
+    """Raised when the security layer needs the user to confirm one action.
+
+    ``notice`` is an optional, already-localized chat line explaining why (used
+    by the breaker and the destructive-command heuristics).
+    """
+
+    def __init__(self, message: str = "", notice: str | None = None) -> None:
+        super().__init__(message)
+        self.notice = notice
+
+
+class SecurityDenied(Exception):
+    """A protected path or a ``deny`` policy decision: refused without an approval."""
 
 
 @dataclass
@@ -61,6 +73,8 @@ class TurnState:
     # Cumulative JSON characters produced, including results saved only to disk.
     output_chars: int = 0
     output_exhausted: bool = False
+    # TASK-22: untrusted content entered this turn; later mutations need approval.
+    tainted: bool = False
 
 
 class ToolContext:
@@ -74,6 +88,8 @@ class ToolContext:
         self.turn = turn
         self.handle_id = handle_id
         self.activity = None  # set by the Router while an activity is live (TASK-20)
+        # TASK-22: filled in by ``SecurityGuard.inspect`` before execution.
+        self.security: dict | None = None
         self._correction_cursor = 0
 
     def activity_output(self, stream: str, chunk) -> None:
