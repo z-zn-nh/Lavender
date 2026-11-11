@@ -82,12 +82,16 @@ export default function App() {
 					<TooltipContent side="bottom">展开侧边栏</TooltipContent>
 				</Tooltip>
 			</div>}
-			<div className="grid h-full grid-cols-[minmax(0,1fr)] min-[980px]:grid-cols-[minmax(0,1fr)_360px]" hidden={view !== "chat"}>
+			<div className="grid h-full grid-cols-[minmax(0,1fr)] min-[980px]:grid-cols-[minmax(0,1fr)_300px]" hidden={view !== "chat"}>
 				<section className="conversation relative flex min-h-0 min-w-0 flex-col" aria-label="聊天">
-					<header className="relative z-20 flex shrink-0 flex-col items-center gap-1.5 px-6 pb-4 pt-3" data-tauri-drag-region={desktop || undefined}>
-						<Avatar state={state} size={80} />
-						<span className="text-sm font-semibold tracking-[-0.01em] text-ink">Lavender</span>
-						<div className="flex flex-wrap items-center justify-center gap-2">
+					{/* 96px gradient blur veil: the avatar block floats here and messages scroll underneath it. */}
+					<div aria-hidden="true" className="top-veil pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/85 via-black/45 to-transparent backdrop-blur-md" />
+					{/* Keeps the frameless window draggable across the top of the chat. */}
+					<div aria-hidden="true" className="absolute inset-x-0 top-0 z-20 h-8" data-tauri-drag-region={desktop || undefined} />
+					<header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex flex-col items-center pt-3">
+						<Avatar state={state} size={72} />
+						<span className="mt-1 text-sm font-semibold tracking-[-0.01em] text-ink">Lavender</span>
+						<div className="pointer-events-auto mt-0.5 flex flex-wrap items-center justify-center gap-2">
 							<span className="text-xs text-dim" role="status">{stateLabels[state]}</span>
 							{running && <span className="flex items-center gap-2 text-xs text-dim">
 								{background !== running.task.id
@@ -98,14 +102,16 @@ export default function App() {
 							</span>}
 						</div>
 					</header>
-					{running && background !== running.task.id && <div className="flex shrink-0 items-center justify-center gap-2 px-6 pb-1 text-xs text-dim">
-						<span className="breathe size-1 rounded-full bg-dim" /><span className="truncate">{running.task.goal}</span>
+					{((running && background !== running.task.id) || data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-24 z-20 flex flex-col items-center gap-1 px-6">
+						{running && background !== running.task.id && <span className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-dim">
+							<span className="breathe size-1 shrink-0 rounded-full bg-dim" /><span className="truncate">{running.task.goal}</span>
+						</span>}
+						{(data.error || !data.connected) && <span className="pointer-events-auto flex items-center gap-3 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-dim" role="status">
+							<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+							{data.error && <button className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+						</span>}
+						{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full bg-white/[0.06] px-3 py-1 text-xs text-ink">{actionError}</span>}
 					</div>}
-					{(data.error || !data.connected) && <div className="mx-6 mb-1 flex shrink-0 items-center justify-center gap-3 rounded-md bg-white/[0.03] px-3 py-1.5 text-xs text-dim" role="status">
-						<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-						{data.error && <button className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-					</div>}
-					{actionError && <p role="alert" className="mx-6 mb-1 shrink-0 rounded-md bg-white/[0.04] px-3 py-2 text-xs text-ink">{actionError}</p>}
 					<Chat events={data.events} thinking={thinking} draftRequest={draftRequest} onSending={setSending} onEvent={data.ingest} />
 					<button className="absolute right-4 top-4 z-30 inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] px-2.5 py-1.5 text-xs text-dim transition-colors hover:text-ink min-[980px]:hidden"
 						onClick={() => { setView("inbox"); setTaskId(null); setCardId(null); }}>

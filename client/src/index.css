@@ -348,9 +348,10 @@
 		pointer-events: none;
 	}
 
-	/* Faint ring on the large avatar. State-specific rings below override it. */
+	/* Thin lavender ring on the large avatar, backed by the soft purple glow in
+	   `.avatar-glow::before`. State-specific rings below override it. */
 	.avatar-glow .avatar-ring {
-		box-shadow: 0 0 0 1.5px rgb(255 255 255 / 8%);
+		box-shadow: 0 0 0 1px rgb(191 160 250 / 35%);
 	}
 
 	.avatar > svg {

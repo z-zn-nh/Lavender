@@ -32,6 +32,11 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A short, one-line task name. Mirrors the server's `InboxItem.name` (goal[:60]). */
+export function taskName(goal: string): string {
+  return goal.split(/\r?\n/, 1)[0].trim().slice(0, 60);
+}
+
 export function needsConnection(reason: string): boolean {
   return /(?:missing|no|not configured|not connected|unavailable).{0,32}(?:credentials?|account|api[ _-]?key)|(?:credentials?|account|api[ _-]?key).{0,32}(?:missing|not configured|not connected)|(?:未连接|未配置|缺少|尚未绑定).{0,12}(?:账号|账户|凭据|密钥)|(?:账号|账户).{0,12}(?:未连接|未绑定)/i.test(reason);
 }
@@ -80,7 +85,8 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
       const id = `result:${text(result.id) || event.id}:${event.created_at}`;
       const body = text(record(p.card).summary ?? result.summary);
       const summaryTitle = body.trim().split(/\r?\n|(?<=[。！？!?])|(?<=\.)\s+/u, 1)[0];
-      cards.set(id, { id, kind: "result", title: taskNames.get(taskId)?.trim() || summaryTitle || "结果已送达",
+      const named = taskNames.get(taskId)?.trim();
+      cards.set(id, { id, kind: "result", title: named ? taskName(named) : summaryTitle || "结果已送达",
         body, taskId,
         createdAt: event.created_at, read: read.has(id) });
     }
@@ -102,16 +108,17 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
     if (["cancelled", "completed", "running"].includes(taskStates.get(taskId) ?? "")) continue;
     const body = text(event.payload.question ?? event.payload.reason);
     const connection = needsConnection(body);
+    const named = taskNames.get(taskId)?.trim();
     const id = `attention:${taskId}`;
     cards.set(id, { id, kind: connection ? "connection" : "attention",
-      title: connection ? "连接账号后继续" : taskNames.get(taskId) || "有件事需要你",
+      title: connection ? "连接账号后继续" : named ? taskName(named) : "有件事需要你",
       body, taskId, createdAt: event.created_at, read: false });
   }
   for (const detail of details) {
     const task = detail.task;
     if (taskStates.get(task.id) !== "waiting_user" || [...cards.values()].some(card => card.taskId === task.id && card.kind !== "result")) continue;
     const id = `attention:${task.id}`;
-    cards.set(id, { id, kind: "attention", title: task.goal, body: "任务正在等待你的回复。",
+    cards.set(id, { id, kind: "attention", title: taskName(task.goal) || "有件事需要你", body: "任务正在等待你的回复。",
       taskId: task.id, createdAt: task.created_at, read: false });
   }
   if (failure !== null) {

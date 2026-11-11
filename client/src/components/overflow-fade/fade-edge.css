@@ -2,6 +2,15 @@
  * Vendored from Paradev (https://github.com/ParadevAI/Paradev), packages/ui.
  * MIT License, Copyright (c) 2025-2026 Superset Inc.
  * See client/THIRD_PARTY_NOTICES.md for the full license text.
+ *
+ * Local edit (TASK-18b): the upstream file wraps these rules in `@layer
+ * utilities { ... }`. Because this stylesheet is pulled in by a component
+ * module it is emitted *before* `src/index.css` (and therefore before
+ * Tailwind's `@layer theme, base, components, utilities;` declaration), which
+ * made `utilities` the first and lowest-priority layer. Tailwind's preflight
+ * (`@layer base`, which resets `margin`/`padding` to 0 on every element) then
+ * outranked every spacing utility and collapsed the layout. The rules are
+ * unlayered here on purpose so they can never reorder the Tailwind layers.
  */
 /**
  * Edge-fade mask utilities.
@@ -11,61 +20,59 @@
  * Override the fade size per element with `[--fade-edge-size:2rem]`.
  */
 
-@layer utilities {
-	.fade-edge-t,
-	.fade-edge-r,
-	.fade-edge-b,
-	.fade-edge-l {
-		--fade-edge-size: 1.5rem;
-		--fade-edge-t-size: 0px;
-		--fade-edge-r-size: 0px;
-		--fade-edge-b-size: 0px;
-		--fade-edge-l-size: 0px;
+.fade-edge-t,
+.fade-edge-r,
+.fade-edge-b,
+.fade-edge-l {
+	--fade-edge-size: 1.5rem;
+	--fade-edge-t-size: 0px;
+	--fade-edge-r-size: 0px;
+	--fade-edge-b-size: 0px;
+	--fade-edge-l-size: 0px;
 
-		mask-image:
-			linear-gradient(
-				to bottom,
-				transparent,
-				black var(--fade-edge-t-size),
-				black calc(100% - var(--fade-edge-b-size)),
-				transparent
-			),
-			linear-gradient(
-				to right,
-				transparent,
-				black var(--fade-edge-l-size),
-				black calc(100% - var(--fade-edge-r-size)),
-				transparent
-			);
-		-webkit-mask-image:
-			linear-gradient(
-				to bottom,
-				transparent,
-				black var(--fade-edge-t-size),
-				black calc(100% - var(--fade-edge-b-size)),
-				transparent
-			),
-			linear-gradient(
-				to right,
-				transparent,
-				black var(--fade-edge-l-size),
-				black calc(100% - var(--fade-edge-r-size)),
-				transparent
-			);
-		mask-composite: intersect;
-		-webkit-mask-composite: source-in;
-	}
+	mask-image:
+		linear-gradient(
+			to bottom,
+			transparent,
+			black var(--fade-edge-t-size),
+			black calc(100% - var(--fade-edge-b-size)),
+			transparent
+		),
+		linear-gradient(
+			to right,
+			transparent,
+			black var(--fade-edge-l-size),
+			black calc(100% - var(--fade-edge-r-size)),
+			transparent
+		);
+	-webkit-mask-image:
+		linear-gradient(
+			to bottom,
+			transparent,
+			black var(--fade-edge-t-size),
+			black calc(100% - var(--fade-edge-b-size)),
+			transparent
+		),
+		linear-gradient(
+			to right,
+			transparent,
+			black var(--fade-edge-l-size),
+			black calc(100% - var(--fade-edge-r-size)),
+			transparent
+		);
+	mask-composite: intersect;
+	-webkit-mask-composite: source-in;
+}
 
-	.fade-edge-t {
-		--fade-edge-t-size: var(--fade-edge-size);
-	}
-	.fade-edge-r {
-		--fade-edge-r-size: var(--fade-edge-size);
-	}
-	.fade-edge-b {
-		--fade-edge-b-size: var(--fade-edge-size);
-	}
-	.fade-edge-l {
-		--fade-edge-l-size: var(--fade-edge-size);
-	}
+.fade-edge-t {
+	--fade-edge-t-size: var(--fade-edge-size);
+}
+.fade-edge-r {
+	--fade-edge-r-size: var(--fade-edge-size);
+}
+.fade-edge-b {
+	--fade-edge-b-size: var(--fade-edge-size);
+}
+.fade-edge-l {
+	--fade-edge-l-size: var(--fade-edge-size);
 }

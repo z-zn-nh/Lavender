@@ -49,7 +49,7 @@ export default function Sidebar({ collapsed, state, count, view, schedules, unre
 }) {
 	const [menu, setMenu] = useState(false);
 	return <aside id="sidebar" className="sidebar min-w-0 overflow-hidden" inert={collapsed} aria-hidden={collapsed}>
-		<div className="flex h-full w-[248px] flex-col border-r border-white/[0.06] bg-sidebar px-3">
+		<div className="flex h-full w-[248px] flex-col border-r border-white/[0.06] bg-sidebar p-3">
 			{/* Inbox row + collapse control */}
 			<div className="flex h-11 shrink-0 items-center gap-1 pt-1.5">
 				<button onClick={onInbox} aria-current={view === "inbox" ? "page" : undefined}
@@ -70,7 +70,7 @@ export default function Sidebar({ collapsed, state, count, view, schedules, unre
 			</div>
 
 			{/* Identity */}
-			<div className="flex shrink-0 flex-col items-center gap-2 pb-5 pt-4" data-tauri-drag-region={desktop || undefined}>
+			<div className="flex shrink-0 flex-col items-center gap-1.5 pb-4 pt-2" data-tauri-drag-region={desktop || undefined}>
 				<button className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={onChat} aria-label="回到聊天">
 					<Avatar state={state} size={80} />
 				</button>
@@ -95,12 +95,13 @@ export default function Sidebar({ collapsed, state, count, view, schedules, unre
 
 			{/* Scheduled work */}
 			<section className="flex min-h-0 flex-1 flex-col" aria-label="定时">
-				<h2 className="shrink-0 px-2 pb-1 text-xs font-medium tracking-wide text-dim">定时</h2>
+				<h2 className="flex shrink-0 items-center gap-1.5 px-2 pb-1 text-xs font-medium tracking-wide text-dim">
+					<Icon name="clock" size={13} />定时
+				</h2>
 				<OverflowFadeContainer className="min-h-0 flex-1 overflow-y-auto pb-2" fadeEdges={["bottom"]}>
 					{schedules.length === 0
 						? <div className="px-2 py-8 text-center">
-							<Icon name="clock" size={18} className="mx-auto text-dim/60" />
-							<p className="mt-3 text-xs text-dim">还没有定时推送</p>
+							<p className="text-xs text-dim">还没有定时推送</p>
 						</div>
 						: schedules.map(item => {
 							const unread = unreadTasks.has(item.task.id);
