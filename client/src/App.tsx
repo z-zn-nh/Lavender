@@ -84,14 +84,26 @@ export default function App() {
 			</div>}
 			<div className="grid h-full grid-cols-[minmax(0,1fr)] min-[980px]:grid-cols-[minmax(0,1fr)_300px]" hidden={view !== "chat"}>
 				<section className="conversation relative flex min-h-0 min-w-0 flex-col" aria-label="聊天">
-					{/* 96px gradient blur veil: the avatar block floats here and messages scroll underneath it. */}
-					<div aria-hidden="true" className="top-veil pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/85 via-black/45 to-transparent backdrop-blur-md" />
-					{/* Keeps the frameless window draggable across the top of the chat. */}
+					{/* Fixed 120px header backdrop. The outer layer carries the opaque black
+					    gradient and the inner layer carries the backdrop blur with a mask that
+					    fades it out downward (progressive blur), so the black is not double
+					    faded. It never captures pointer events, so scrolling over the header
+					    keeps working. When the window controls share this column the layer
+					    stops short of them, so the three buttons never sit on top. */}
+					<div aria-hidden="true" className="pointer-events-none absolute left-0 right-[140px] top-0 z-40 h-[var(--chat-header-h)] min-[980px]:right-0"
+						style={{ background: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)" }}>
+						<div className="absolute inset-0" style={{
+							backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
+							maskImage: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)",
+							WebkitMaskImage: "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)",
+						}} />
+					</div>
+					{/* Window drag strip, kept below the header backdrop. */}
 					<div aria-hidden="true" className="absolute inset-x-0 top-0 z-20 h-8" data-tauri-drag-region={desktop || undefined} />
-					<header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex flex-col items-center pt-3">
+					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-3">
 						<Avatar state={state} size={72} />
-						<span className="mt-1 text-sm font-semibold tracking-[-0.01em] text-ink">Lavender</span>
-						<div className="pointer-events-auto mt-0.5 flex flex-wrap items-center justify-center gap-2">
+						<span className="mt-1 text-sm font-semibold leading-tight tracking-[-0.01em] text-ink">Lavender</span>
+						<div className="pointer-events-auto mt-0.5 flex flex-wrap items-center justify-center gap-2 leading-tight">
 							<span className="text-xs text-dim" role="status">{stateLabels[state]}</span>
 							{running && <span className="flex items-center gap-2 text-xs text-dim">
 								{background !== running.task.id
@@ -102,7 +114,7 @@ export default function App() {
 							</span>}
 						</div>
 					</header>
-					{((running && background !== running.task.id) || data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-24 z-20 flex flex-col items-center gap-1 px-6">
+					{((running && background !== running.task.id) || data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-24 z-40 flex flex-col items-center gap-1 px-6">
 						{running && background !== running.task.id && <span className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-dim">
 							<span className="breathe size-1 shrink-0 rounded-full bg-dim" /><span className="truncate">{running.task.goal}</span>
 						</span>}
@@ -113,7 +125,7 @@ export default function App() {
 						{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full bg-white/[0.06] px-3 py-1 text-xs text-ink">{actionError}</span>}
 					</div>}
 					<Chat events={data.events} thinking={thinking} draftRequest={draftRequest} onSending={setSending} onEvent={data.ingest} />
-					<button className="absolute right-4 top-4 z-30 inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] px-2.5 py-1.5 text-xs text-dim transition-colors hover:text-ink min-[980px]:hidden"
+					<button className="absolute right-4 top-12 z-50 inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] px-2.5 py-1.5 text-xs text-dim transition-colors hover:text-ink min-[980px]:hidden"
 						onClick={() => { setView("inbox"); setTaskId(null); setCardId(null); }}>
 						<Icon name="inbox" size={14} />等你处理<span className="tabular-nums">{data.pending.length}</span>
 					</button>

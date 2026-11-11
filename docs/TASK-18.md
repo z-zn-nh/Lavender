@@ -211,3 +211,118 @@ dist/assets/index-BAVB3iZn.js   446.40 kB │ gzip: 139.88 kB
 ```
 
 说明：本机 WSL 侧没有 `node`，命令实际通过 Windows 版 `node.exe E:/Nodejs/node-v24.5.0-win-x64/node_modules/corepack/dist/pnpm.js <script>` 执行（pnpm 10.33.2，node v24.5.0），输出与 `pnpm <script>` 一致。
+
+---
+
+# TASK-18d：聊天顶部固定头图 + 头像白环 + 右栏标题对齐
+
+基于 `0f54bc0`，只改 `client/src`（另加本文件）。未 push。
+
+## 改动
+
+1. **聊天顶部头像块不再压住消息**（`App.tsx` / `Chat.tsx` / `index.css`）
+   - 顶部改为固定 120px 的头部（新增 `--chat-header-h: 120px`，即 12px 上边距 + 72px 头像 + 名称 + 状态），`absolute` 覆盖在消息滚动区之上。
+   - 背景层真实遮住下方内容：外层 `background: linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)`，内层 `backdrop-filter: blur(12px)`（带 `-webkit-` 前缀）并用同形状 `mask-image` 让模糊向下淡出（渐进模糊）；黑色只由外层负责，不被 mask 二次淡出。整层为 `pointer-events-none`，不挡滚动。
+   - 消息列表顶部改为 `padding-top: var(--chat-header-h)`，原 `h-24` 占位 `<div>` 删除；列表滚到顶时第一条消息正好落在头部下方。
+   - 层级重排：拖拽条 `z-20` 落在头部背景层（`z-40`）之下；头部内容 `z-50`；窗口三键改为 `z-30`，并在 <980px 时让头部背景层右边界停在 `right-[140px]`（≥980px 时为 `right-0`，因为此时三键在右栏），按钮不再压在背景层上；右下角「等你处理」浮动按钮下移到 `top-12`，避开窗口三键。
+2. **头像白环**（`index.css`）
+   - 删除 `.avatar-glow::before` 的额外光晕和 `.avatar-glow .avatar-ring` 的 1px 环，改为在大头像本体上一条 `box-shadow: 0 0 0 1px rgba(191,160,250,.35), 0 0 24px rgba(191,160,250,.25)`（构建产物压缩为 `#bfa0fa59` / `#bfa0fa40`）。
+   - 删除 `.avatar-waiting .avatar-ring` 的 `#f2f2f2` 白环（等待态不再有第二道更亮的白边），脸色仍为 `#BFA0FA`。侧栏与聊天顶部同时生效。
+3. **右栏标题对齐**（`Attention.tsx`）
+   - 右栏 `aside` 改用 `p-3`，标题行改成与侧栏 Inbox 行相同的 `h-11 + pt-1.5 + items-center`（`h2` 与计数同在一条 44px 行内），两者中心线一致；该行同时充当窗口拖拽区。
+
+## 验证输出（真实粘贴）
+
+命令通过 Windows 版 `node.exe E:/Nodejs/node-v24.5.0-win-x64/node_modules/corepack/dist/pnpm.js <script>` 执行（pnpm 10.33.2，node v24.5.0），每条都用 `timeout 90` 包住。
+
+### pnpm typecheck
+
+```
+> client@0.1.0 typecheck D:\Lavender\client
+> tsc --noEmit
+
+```
+
+退出码 0。
+
+### pnpm build
+
+```
+> client@0.1.0 build D:\Lavender\client
+> tsc && vite build
+
+vite v8.3.6 building client environment for production...
+transforming...
+✓ 2182 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.46 kB │ gzip:   0.29 kB
+dist/assets/index-DbV3548B.css   45.05 kB │ gzip:   9.00 kB
+dist/assets/index-CpVP_qbY.js   446.73 kB │ gzip: 140.00 kB
+
+✓ built in 237ms
+```
+
+退出码 0。
+
+### pnpm test
+
+```
+> client@0.1.0 test D:\Lavender\client
+> node --experimental-strip-types --test tests/*.test.mjs
+
+✔ typical markdown renders real structure within budget (6.573ms)
+✔ pathological markdown (long text, unclosed fence, many newlines) never hangs (239.8481ms)
+✔ workspace model handles typical cards within budget (7.4977ms)
+✔ workspace model survives pathological event volume and long text (54.3587ms)
+✔ approval reassignment and decisions produce one actionable card (1.024ms)
+✔ result read state clears attention while keeping the letter and ignores silent results (0.3076ms)
+✔ result titles prefer the task name, then the first summary sentence, without truncating the result (0.2533ms)
+✔ retry, answer and cancellation remove obsolete pause cards (0.7892ms)
+✔ external send preview preserves recipient and full draft before approval (0.1238ms)
+✔ connection cards require a real failure mentioning missing account credentials (0.4817ms)
+✔ thinking tracks real message states and does not stick after a failed turn (0.2801ms)
+✔ conversation approvals from another conversation do not leak into the default chat (0.1006ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 442.4635
+```
+
+退出码 0。
+
+### 构建产物抽查
+
+```
+$ grep -o "\.avatar-glow{[^}]*}" dist/assets/*.css
+.avatar-glow{box-shadow:0 0 0 1px #bfa0fa59,0 0 24px #bfa0fa40}
+
+$ grep -o "\-\-chat-header-h:[^;]*" dist/assets/*.css
+--chat-header-h:120px
+
+$ grep -o "linear-gradient(to bottom, #000 0%, #000 55%, rgba(0,0,0,0) 100%)" dist/assets/*.js | wc -l
+3
+
+$ grep -o "blur(12px)" dist/assets/*.js | wc -l
+2
+```
+
+（同一个渐变串在 JS 出现 3 次：外层 `background`、内层 `maskImage`、`WebkitMaskImage`；`blur(12px)` 出现 2 次：`backdropFilter` 与 `WebkitBackdropFilter`。）
+
+即压缩后的 `#bfa0fa59` = `rgba(191,160,250,.35)`、`#bfa0fa40` = `rgba(191,160,250,.25)` 正确；旧的等待态白环已在产物中消失。
+
+### 改动文件
+
+```
+ M client/src/App.tsx
+ M client/src/Attention.tsx
+ M client/src/Chat.tsx
+ M client/src/WindowControls.tsx
+ M client/src/index.css
+```
+
+（工作区里另有与本任务无关的未跟踪文件 `review-task45.out.md`，未提交。）

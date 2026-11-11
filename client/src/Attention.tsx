@@ -98,15 +98,16 @@ export function AttentionItem({ card, compact = false, onOpen, onDecide, onRevis
 export default function Attention({ cards, loading, ...actions }: {
 	cards: AttentionCard[]; loading: boolean;
 } & Omit<Parameters<typeof AttentionItem>[0], "card" | "compact">) {
-	return <aside className="hidden min-[980px]:flex min-w-0 flex-col overflow-hidden" aria-label="等你处理">
-		{/* 40px reserved for the top-right window controls; also a drag handle. */}
-		<div className="h-10 shrink-0" data-tauri-drag-region={desktop || undefined} />
-		<div className="flex min-h-0 flex-1 flex-col p-4">
-			<div className="flex items-center gap-2">
-				<h2 className="text-sm font-semibold text-ink">等你处理</h2>
-				<span className="text-xs tabular-nums text-dim">{cards.length}</span>
-			</div>
-			<p className="mt-1 text-xs text-dim">需要你时，我会放在这里。</p>
+	return <aside className="hidden min-[980px]:flex min-w-0 flex-col overflow-hidden p-3" aria-label="等你处理">
+		{/* Same 44px row plus 6px top offset as the sidebar Inbox row, so the two
+		    headers share a baseline. The row also keeps the top-right area free
+		    for the window controls and doubles as a drag handle. */}
+		<div className="flex h-11 shrink-0 items-center gap-2 px-2 pt-1.5" data-tauri-drag-region={desktop || undefined}>
+			<h2 className="text-sm font-semibold text-ink">等你处理</h2>
+			<span className="text-xs tabular-nums text-dim">{cards.length}</span>
+		</div>
+		<div className="flex min-h-0 flex-1 flex-col">
+			<p className="px-2 text-xs text-dim">需要你时，我会放在这里。</p>
 			<OverflowFadeContainer className="mt-2 min-h-0 flex-1 overflow-y-auto" fadeEdges={["bottom"]}>
 				{cards.map((card, index) => <div key={card.id}>
 					{index > 0 && <Separator className="bg-white/[0.06]" />}

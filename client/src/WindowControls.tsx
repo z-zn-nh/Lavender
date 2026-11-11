@@ -49,7 +49,7 @@ export default function WindowControls() {
 
 	if (!desktop) return null;
 	return <>
-		<div className="absolute right-1.5 top-1 z-50 flex gap-0.5" role="group" aria-label="窗口控制">
+		<div className="absolute right-1.5 top-1 z-30 flex gap-0.5" role="group" aria-label="窗口控制">
 			<button className={controlClass} aria-label="最小化" title="最小化" disabled={busy} onClick={() => void act("minimize")}><Icon name="minimize" size={15} /></button>
 			<button className={controlClass} aria-label={maximized ? "还原" : "最大化"} title={maximized ? "还原" : "最大化"} disabled={busy} onClick={() => void act("toggleMaximize")}><Icon name={maximized ? "restore" : "maximize"} size={13} /></button>
 			<button className={`${controlClass} hover:bg-[#ff655d] hover:text-white`} aria-label="关闭窗口" title="关闭窗口" disabled={busy} onClick={() => void act("close")}><Icon name="close" size={15} /></button>

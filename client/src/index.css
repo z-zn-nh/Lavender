@@ -85,6 +85,10 @@
 	--sidebar-border: rgb(255 255 255 / 6%);
 	--sidebar-ring: #4f3c8f;
 
+	/* Height of the fixed chat-top header (12px gap + 72px avatar + name +
+	   status). Shared by App (the backdrop/header) and Chat (the list padding). */
+	--chat-header-h: 120px;
+
 	/* Written by the mascot component. */
 	--avatar-size: 32px;
 	--ring-width: 1px;
@@ -163,13 +167,6 @@
 
 @utility animate-out {
 	animation: lav-exit 120ms ease-in both;
-}
-
-/* Gradient veil: blurs and darkens content that scrolls under the top bar with
-   no hard edge. */
-@utility top-veil {
-	mask-image: linear-gradient(to bottom, black, transparent);
-	-webkit-mask-image: linear-gradient(to bottom, black, transparent);
 }
 
 @keyframes lav-enter {
@@ -334,24 +331,14 @@
 		height: var(--avatar-size);
 		flex-shrink: 0;
 		isolation: isolate;
-	}
-
-	.avatar-glow::before {
-		content: "";
-		position: absolute;
-		inset: -16%;
-		z-index: -1;
 		border-radius: 50%;
-		background: #bfa0fa;
-		opacity: 0.15;
-		filter: blur(calc(var(--avatar-size) * 0.22));
-		pointer-events: none;
 	}
 
-	/* Thin lavender ring on the large avatar, backed by the soft purple glow in
-	   `.avatar-glow::before`. State-specific rings below override it. */
-	.avatar-glow .avatar-ring {
-		box-shadow: 0 0 0 1px rgb(191 160 250 / 35%);
+	/* The large avatar (sidebar + chat top) gets exactly one decoration: a 1px
+	   lavender ring and a soft 24px lavender halo, drawn on the wrapper itself.
+	   There is no separate white outer ring and no extra glow circle. */
+	.avatar-glow {
+		box-shadow: 0 0 0 1px rgb(191 160 250 / 35%), 0 0 24px rgb(191 160 250 / 25%);
 	}
 
 	.avatar > svg {
@@ -422,9 +409,9 @@
 		animation: lav-orbit 1.4s linear infinite;
 	}
 
-	.avatar-waiting .avatar-ring {
-		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #f2f2f2;
-	}
+	/* The waiting state has no ring of its own: the lavender wrapper ring above
+	   is the only decoration, so the avatar never shows a second, brighter
+	   (white) outline. The gaze/blink animation still marks the state. */
 
 	.avatar-stuck .avatar-ring {
 		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #ff655d;
