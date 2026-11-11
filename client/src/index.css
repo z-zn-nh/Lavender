@@ -1,0 +1,473 @@
+/*
+ * Lavender client styles.
+ *
+ * Design tokens follow the Paradev UI language: a dark-only palette, an
+ * 8-10px radius scale and a small type ramp. Everything structural is expressed
+ * with Tailwind utilities in the components; this file only carries the theme,
+ * the base reset and the Lavender mascot animation.
+ */
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+	--radius-sm: calc(var(--radius) - 4px);
+	--radius-md: calc(var(--radius) - 2px);
+	--radius-lg: var(--radius);
+	--radius-xl: calc(var(--radius) + 4px);
+
+	--color-background: var(--background);
+	--color-foreground: var(--foreground);
+	--color-card: var(--card);
+	--color-card-foreground: var(--card-foreground);
+	--color-popover: var(--popover);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-primary: var(--primary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-secondary: var(--secondary);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-muted: var(--muted);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-accent: var(--accent);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-destructive: var(--destructive);
+	--color-warning: var(--warning);
+	--color-warning-foreground: var(--warning-foreground);
+	--color-success: var(--success);
+	--color-border: var(--border);
+	--color-input: var(--input);
+	--color-ring: var(--ring);
+	--color-link: var(--link);
+	--color-sidebar: var(--sidebar);
+	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar-accent: var(--sidebar-accent);
+	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-border: var(--sidebar-border);
+	--color-sidebar-ring: var(--sidebar-ring);
+
+	/* Lavender brand tokens. */
+	--color-lav: #4f3c8f;
+	--color-bot: #bfa0fa;
+	--color-ink: #f2f2f2;
+	--color-dim: #8f8f92;
+}
+
+:root {
+	color-scheme: dark;
+	--radius: 10px;
+
+	--background: #000000;
+	--foreground: #f2f2f2;
+	--card: #0b0b0c;
+	--card-foreground: #f2f2f2;
+	--popover: #141417;
+	--popover-foreground: #f2f2f2;
+	--primary: #4f3c8f;
+	--primary-foreground: #f2f2f2;
+	--secondary: rgb(255 255 255 / 4%);
+	--secondary-foreground: #f2f2f2;
+	--muted: rgb(255 255 255 / 4%);
+	--muted-foreground: #8f8f92;
+	--accent: rgb(255 255 255 / 7%);
+	--accent-foreground: #f2f2f2;
+	--destructive: oklch(0.704 0.191 22.216);
+	--warning: oklch(0.828 0.189 84.429);
+	--warning-foreground: oklch(0.205 0 0);
+	--success: oklch(0.696 0.17 162.48);
+	--border: rgb(255 255 255 / 8%);
+	--input: rgb(255 255 255 / 8%);
+	--ring: #4f3c8f;
+	--link: #bfa0fa;
+	--sidebar: #0b0b0c;
+	--sidebar-foreground: #f2f2f2;
+	--sidebar-accent: rgb(255 255 255 / 4%);
+	--sidebar-accent-foreground: #f2f2f2;
+	--sidebar-border: rgb(255 255 255 / 6%);
+	--sidebar-ring: #4f3c8f;
+
+	/* Written by the mascot component. */
+	--avatar-size: 32px;
+	--ring-width: 1px;
+	--ring-gap: 3px;
+	--badge-size: 16px;
+}
+
+@layer base {
+	* {
+		@apply border-border;
+	}
+
+	html,
+	body,
+	#root {
+		height: 100%;
+	}
+
+	body {
+		@apply bg-background text-foreground;
+		margin: 0;
+		font-family:
+			"Inter", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui,
+			sans-serif;
+		font-size: 14px;
+		line-height: 1.6;
+		overflow: hidden;
+		-webkit-font-smoothing: antialiased;
+		text-rendering: optimizeLegibility;
+	}
+
+	h1,
+	h2,
+	h3,
+	p {
+		margin: 0;
+	}
+
+	button {
+		cursor: pointer;
+	}
+
+	[hidden] {
+		display: none !important;
+	}
+
+	/* Scrollbars stay hidden while native wheel, touchpad and keyboard scrolling
+	   keep working. */
+	* {
+		scrollbar-width: none;
+	}
+
+	*::-webkit-scrollbar {
+		display: none;
+	}
+
+	::selection {
+		background: rgb(79 60 143 / 55%);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		*,
+		*::before,
+		*::after {
+			animation: none !important;
+			transition: none !important;
+		}
+	}
+}
+
+/* Enter/exit animation used by the vendored Radix surfaces. Tailwind variants
+   such as `data-[state=open]:animate-in` resolve through these utilities. */
+@utility animate-in {
+	animation: lav-enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@utility animate-out {
+	animation: lav-exit 120ms ease-in both;
+}
+
+/* Gradient veil: blurs and darkens content that scrolls under the top bar with
+   no hard edge. */
+@utility top-veil {
+	mask-image: linear-gradient(to bottom, black, transparent);
+	-webkit-mask-image: linear-gradient(to bottom, black, transparent);
+}
+
+@keyframes lav-enter {
+	from {
+		opacity: 0;
+	}
+
+	to {
+		opacity: 1;
+	}
+}
+
+@keyframes lav-exit {
+	from {
+		opacity: 1;
+	}
+
+	to {
+		opacity: 0;
+	}
+}
+
+@keyframes lav-orbit {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@keyframes lav-ripple {
+	from {
+		transform: scale(1);
+		opacity: 0.7;
+	}
+
+	to {
+		transform: scale(1.6);
+		opacity: 0;
+	}
+}
+
+@keyframes lav-blink {
+	0%,
+	93%,
+	100% {
+		transform: scaleY(1);
+	}
+
+	96% {
+		transform: scaleY(0.1);
+	}
+}
+
+@keyframes lav-thinking {
+	0%,
+	70%,
+	100% {
+		opacity: 0.4;
+		transform: translateY(0);
+	}
+
+	35% {
+		opacity: 1;
+		transform: translateY(-3px);
+	}
+}
+
+@keyframes lav-breathe {
+	50% {
+		opacity: 0.35;
+	}
+}
+
+@keyframes lav-appear {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+@layer components {
+	/* App shell. Kept in CSS because the collapsed rail and the narrow-screen
+	   overlay both change the grid definition, which utilities cannot express
+	   across a media-query boundary reliably. */
+	.app {
+		position: relative;
+		display: grid;
+		width: 100%;
+		height: 100%;
+		overflow: hidden;
+		background: #000;
+		grid-template-columns: 248px minmax(0, 1fr);
+		transition: grid-template-columns 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+	}
+
+	.app.sidebar-collapsed {
+		grid-template-columns: 0 minmax(0, 1fr);
+	}
+
+	.sidebar,
+	.conversation {
+		min-width: 0;
+	}
+
+	kbd {
+		font: inherit;
+		font-size: 12px;
+		padding: 1px 4px;
+		border-radius: 4px;
+		background: rgb(255 255 255 / 6%);
+		color: #8f8f92;
+	}
+
+	/* The design keeps every scrollbar hidden. */
+	[data-slot="scroll-area-scrollbar"] {
+		display: none;
+	}
+
+	@media (max-width: 760px) {
+		.app,
+		.app.sidebar-collapsed {
+			grid-template-columns: 0 minmax(0, 1fr);
+		}
+
+		.sidebar {
+			position: absolute;
+			inset: 0 auto 0 0;
+			z-index: 40;
+			width: 248px;
+			transition: transform 0.25s ease;
+		}
+
+		.app.sidebar-collapsed .sidebar {
+			transform: translateX(-100%);
+		}
+
+		.sidebar-scrim {
+			position: absolute;
+			inset: 0;
+			z-index: 30;
+			display: block;
+			background: rgb(0 0 0 / 50%);
+		}
+	}
+
+	@media (min-width: 761px) {
+		.sidebar-scrim {
+			display: none;
+		}
+	}
+
+	/* The Lavender mascot: a lavender circle with two eyes. Kept as CSS so the
+	   per-state gaze, blink and ripple motion stays in one place. */
+	.avatar {
+		display: inline-block;
+		position: relative;
+		width: var(--avatar-size);
+		height: var(--avatar-size);
+		flex-shrink: 0;
+		isolation: isolate;
+	}
+
+	.avatar-glow::before {
+		content: "";
+		position: absolute;
+		inset: -16%;
+		z-index: -1;
+		border-radius: 50%;
+		background: #bfa0fa;
+		opacity: 0.15;
+		filter: blur(calc(var(--avatar-size) * 0.22));
+		pointer-events: none;
+	}
+
+	/* Faint ring on the large avatar. State-specific rings below override it. */
+	.avatar-glow .avatar-ring {
+		box-shadow: 0 0 0 1.5px rgb(255 255 255 / 8%);
+	}
+
+	.avatar > svg {
+		position: relative;
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
+	.avatar-face {
+		fill: #bfa0fa;
+	}
+
+	.avatar-eyes {
+		fill: #000;
+		stroke: #000;
+	}
+
+	.avatar-gaze {
+		transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+	}
+
+	.avatar-thinking .avatar-gaze {
+		transform: translate(4px, -9px);
+	}
+
+	.avatar-working .avatar-gaze {
+		transform: translateY(5px);
+	}
+
+	.avatar-waiting .avatar-gaze {
+		transform: translateX(6px);
+	}
+
+	.avatar-idle .avatar-eyes,
+	.avatar-waiting .avatar-eyes {
+		transform-box: fill-box;
+		transform-origin: center;
+		animation: lav-blink 5.5s infinite;
+	}
+
+	.avatar-ring {
+		position: absolute;
+		inset: calc(-1 * var(--ring-gap));
+		border-radius: 50%;
+		pointer-events: none;
+	}
+
+	.avatar-thinking .avatar-ring {
+		inset: 0;
+		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #bfa0fa;
+		animation: lav-ripple 1.6s cubic-bezier(0.25, 0.6, 0.35, 1) infinite;
+	}
+
+	.avatar-thinking .avatar-ripple-two {
+		animation-delay: 0.53s;
+	}
+
+	.avatar-thinking .avatar-ripple-three {
+		animation-delay: 1.06s;
+	}
+
+	.avatar-working .avatar-ring {
+		border: calc(var(--ring-width) * 1.6) solid transparent;
+		border-top-color: #bfa0fa;
+		border-right-color: rgb(191 160 250 / 50%);
+		box-shadow: 0 0 0 var(--ring-width) rgb(191 160 250 / 15%);
+		animation: lav-orbit 1.4s linear infinite;
+	}
+
+	.avatar-waiting .avatar-ring {
+		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #f2f2f2;
+	}
+
+	.avatar-stuck .avatar-ring {
+		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #ff655d;
+	}
+
+	.avatar-badge {
+		position: absolute;
+		top: -2%;
+		right: -2%;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: var(--badge-size);
+		height: var(--badge-size);
+		padding: 0 5px;
+		border-radius: 999px;
+		background: #4f3c8f;
+		color: #f2f2f2;
+		font-size: calc(var(--badge-size) * 0.58);
+		font-weight: 650;
+		line-height: 1;
+	}
+
+	.appear {
+		animation: lav-appear 0.22s ease both;
+	}
+
+	.breathe {
+		animation: lav-breathe 1.8s ease-in-out infinite;
+	}
+
+	.thinking-dot {
+		width: 4px;
+		height: 4px;
+		border-radius: 50%;
+		background: #8f8f92;
+		animation: lav-thinking 1.3s ease-in-out infinite;
+	}
+
+	.thinking-dot:nth-child(2) {
+		animation-delay: 0.18s;
+	}
+
+	.thinking-dot:nth-child(3) {
+		animation-delay: 0.36s;
+	}
+}

@@ -3,75 +3,103 @@ import type { Approval } from "./api";
 import { approvalPreview, errorText } from "./workspaceModel";
 import type { AttentionCard } from "./workspaceModel";
 import { Icon } from "./ui";
+import { Button } from "./components/ui/button";
+import { Separator } from "./components/ui/separator";
+import { OverflowFadeContainer } from "./components/overflow-fade/OverflowFadeContainer";
+
+const cardLabels: Record<AttentionCard["kind"], string> = {
+	approval: "等你确认", result: "结果到了", attention: "需要你的回复", connection: "需要连接", error: "暂时卡住了",
+};
 
 export function ApprovalBody({ approval }: { approval: Approval }) {
-  const preview = approvalPreview(approval);
-  return <div className="approval-preview">
-    {preview.outbound ? <>
-      <div className="recipient"><span>收件人</span><strong>{preview.recipient || "此操作未提供收件人"}</strong></div>
-      {preview.subject && <p className="draft-subject">{preview.subject}</p>}
-      <p className="draft-preview plain-text">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
-    </> : <><span className="meta">{approval.tool_name}</span><p className="plain-text">{preview.description || "请确认是否允许这项操作。"}</p></>}
-  </div>;
+	const preview = approvalPreview(approval);
+	return <div className="text-sm">
+		{preview.outbound ? <>
+			<div className="mb-2 flex flex-col gap-0.5">
+				<span className="text-xs text-dim">收件人</span>
+				<strong className="break-words text-sm font-normal text-ink">{preview.recipient || "此操作未提供收件人"}</strong>
+			</div>
+			{preview.subject && <p className="mb-1.5 text-sm font-medium text-ink">{preview.subject}</p>}
+			<p className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-white/[0.04] px-3 py-2 text-xs leading-relaxed text-dim">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
+		</> : <>
+			<span className="text-xs text-dim">{approval.tool_name}</span>
+			<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{preview.description || "请确认是否允许这项操作。"}</p>
+		</>}
+	</div>;
 }
 
 export function ApprovalActions({ approval, onDecide, onRevise }: {
-  approval: Approval;
-  onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
-  onRevise: (approval: Approval) => void;
+	approval: Approval;
+	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	onRevise: (approval: Approval) => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function decide(action: "approve" | "reject", revise = false) {
-    setBusy(true); setError(null);
-    try { await onDecide(approval, action); if (revise) onRevise(approval); }
-    catch (exc) { setError(errorText(exc)); }
-    finally { setBusy(false); }
-  }
-  const outbound = approval.action_tiers.includes("send");
-  return <>
-    <div className="card-actions">
-      <button className="primary" disabled={busy} onClick={() => void decide("approve")}>{busy ? "处理中…" : outbound ? "发吧" : "允许"}</button>
-      <button className="secondary" disabled={busy} onClick={() => void decide("reject", outbound)}>{outbound ? "改一下" : "拒绝"}</button>
-    </div>
-    {error && <p className="inline-error" role="alert">{error}</p>}
-  </>;
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	async function decide(action: "approve" | "reject", revise = false) {
+		setBusy(true); setError(null);
+		try { await onDecide(approval, action); if (revise) onRevise(approval); }
+		catch (exc) { setError(errorText(exc)); }
+		finally { setBusy(false); }
+	}
+	const outbound = approval.action_tiers.includes("send");
+	return <>
+		<div className="mt-3 flex flex-wrap items-center gap-1">
+			<Button size="sm" disabled={busy} className="h-7 rounded-full px-3 text-xs" onClick={() => void decide("approve")}>{busy ? "处理中…" : outbound ? "发吧" : "允许"}</Button>
+			<Button size="sm" variant="ghost" disabled={busy} className="h-7 rounded-full px-2.5 text-xs font-normal text-dim hover:text-ink" onClick={() => void decide("reject", outbound)}>{outbound ? "改一下" : "拒绝"}</Button>
+		</div>
+		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
+	</>;
 }
 
 export function AttentionItem({ card, onOpen, onDecide, onRevise, onConnect, onRead }: {
-  card: AttentionCard;
-  onOpen: (card: AttentionCard) => void;
-  onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
-  onRevise: (approval: Approval) => void;
-  onConnect: () => void;
-  onRead: (card: AttentionCard) => void;
+	card: AttentionCard;
+	onOpen: (card: AttentionCard) => void;
+	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	onRevise: (approval: Approval) => void;
+	onConnect: () => void;
+	onRead: (card: AttentionCard) => void;
 }) {
-  const labels = { approval: "等你确认", result: "结果到了", attention: "需要你的回复", connection: "需要连接", error: "暂时卡住了" };
-  return <article className={`attention-card attention-${card.kind}`}>
-    <div className="card-kicker"><Icon name={card.kind === "result" ? "file" : card.kind === "connection" ? "plug" : "inbox"} size={14} />{labels[card.kind]}</div>
-    <h3 title={card.title}>{card.title}</h3>
-    {card.approval ? <><ApprovalBody approval={card.approval} /><ApprovalActions approval={card.approval} onDecide={onDecide} onRevise={onRevise} /></>
-      : <><p className="card-body plain-text">{card.body || "打开查看完整内容。"}</p>
-        <div className="card-actions">
-          {card.kind === "connection" && <button className="primary" onClick={onConnect}>去连接</button>}
-          {card.taskId && <button className={card.kind === "connection" ? "secondary" : "primary"} onClick={() => onOpen(card)}>{card.kind === "result" ? "查看结果" : "打开回复"}</button>}
-          {card.kind === "result" && <button className="secondary" onClick={() => onRead(card)}>已阅</button>}
-          {!card.taskId && <button className="secondary" onClick={() => onRead(card)}>知道了</button>}
-        </div>
-      </>}
-  </article>;
+	return <article className="py-4">
+		<div className="flex items-center gap-1.5 text-xs text-dim">
+			<Icon name={card.kind === "result" ? "file" : card.kind === "connection" ? "plug" : "inbox"} size={13} />
+			{cardLabels[card.kind]}
+		</div>
+		<h3 className="mt-1.5 break-words text-sm font-medium leading-snug text-ink" title={card.title}>{card.title}</h3>
+		{card.approval
+			? <><div className="mt-2"><ApprovalBody approval={card.approval} /></div><ApprovalActions approval={card.approval} onDecide={onDecide} onRevise={onRevise} /></>
+			: <>
+				<p className="mt-1.5 line-clamp-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-dim">{card.body || "打开查看完整内容。"}</p>
+				<div className="mt-3 flex flex-wrap items-center gap-1">
+					{card.kind === "connection" && <Button size="sm" className="h-7 rounded-full px-3 text-xs" onClick={onConnect}>去连接</Button>}
+					{card.taskId && <Button size="sm" variant={card.kind === "connection" ? "ghost" : "default"}
+						className={`h-7 rounded-full px-3 text-xs ${card.kind === "connection" ? "font-normal text-dim hover:text-ink" : ""}`}
+						onClick={() => onOpen(card)}>{card.kind === "result" ? "查看结果" : "打开回复"}</Button>}
+					{card.kind === "result" && <Button size="sm" variant="ghost" className="h-7 rounded-full px-2.5 text-xs font-normal text-dim hover:text-ink" onClick={() => onRead(card)}>已阅</Button>}
+					{!card.taskId && <Button size="sm" variant="ghost" className="h-7 rounded-full px-2.5 text-xs font-normal text-dim hover:text-ink" onClick={() => onRead(card)}>知道了</Button>}
+				</div>
+			</>}
+	</article>;
 }
 
 export default function Attention({ cards, loading, ...actions }: {
-  cards: AttentionCard[]; loading: boolean;
+	cards: AttentionCard[]; loading: boolean;
 } & Omit<Parameters<typeof AttentionItem>[0], "card">) {
-  return <aside className="attention" aria-label="等你处理">
-    <div className="attention-heading"><h2>等你处理</h2><span className="quiet-count">{cards.length}</span></div>
-    <p className="attention-subtitle">需要你时，我会放在这里。</p>
-    <div className="attention-list">
-      {cards.map(card => <AttentionItem key={card.id} card={card} {...actions} />)}
-      {!cards.length && <div className="attention-empty"><span className="empty-symbol"><Icon name="check" size={21} /></span>
-        <p>{loading ? "正在同步…" : "暂时没有待处理的事"}</p><span>{loading ? "稍等一下" : "你可以专心聊聊。"}</span></div>}
-    </div>
-  </aside>;
+	return <aside className="hidden min-[980px]:flex min-w-0 flex-col overflow-hidden pb-4 pl-2" aria-label="等你处理">
+		<div className="flex items-center gap-2">
+			<h2 className="text-sm font-semibold text-ink">等你处理</h2>
+			<span className="text-xs tabular-nums text-dim">{cards.length}</span>
+		</div>
+		<p className="mt-1 text-xs text-dim">需要你时，我会放在这里。</p>
+		<OverflowFadeContainer className="mt-2 min-h-0 flex-1 overflow-y-auto pr-2" fadeEdges={["bottom"]}>
+			{cards.map((card, index) => <div key={card.id}>
+				{index > 0 && <Separator className="bg-white/[0.06]" />}
+				<AttentionItem card={card} {...actions} />
+			</div>)}
+			{!cards.length && <div className="flex flex-col items-center gap-3 px-3 py-12 text-center">
+				<span className="flex size-9 items-center justify-center rounded-full bg-white/[0.04] text-dim"><Icon name="check" size={18} /></span>
+				<p className="text-sm text-dim">{loading ? "正在同步…" : "暂时没有待处理的事"}</p>
+				<span className="text-xs text-dim/80">{loading ? "稍等一下" : "你可以专心聊聊。"}</span>
+			</div>}
+		</OverflowFadeContainer>
+	</aside>;
 }
