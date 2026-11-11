@@ -42,6 +42,17 @@ ROUTER_TURN_OUTPUT_LIMIT = TURN_OUTPUT_LIMIT
 TOOL_OUTPUT_HEAD = 2000
 TOOL_OUTPUT_TAIL = 1000
 
+# Router on-the-spot workspace tools (TASK-19).
+ROUTER_WORKSPACE_NAME = "router-workspace"
+ROUTER_WS_LIST_LIMIT = 200
+ROUTER_WS_READ_LIMIT = 200_000     # bytes read from one file before clipping
+ROUTER_WS_READ_LINES = 2000        # default line window for ws_read
+ROUTER_COMMAND_TIMEOUT_S = 120.0   # hard ceiling for run_command
+ROUTER_COMMAND_OUTPUT_LIMIT = 20_000  # bytes kept per stream after the run
+ROUTER_FETCH_TIMEOUT_S = 15.0
+ROUTER_FETCH_BYTES = 2_000_000     # 2 MB body cap for web_fetch
+ROUTER_SEARCH_LIMIT = 10
+
 # Dreaming (TASK-06c).
 DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
 DREAM_TIMEZONE = "Asia/Shanghai"

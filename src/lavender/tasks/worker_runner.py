@@ -90,14 +90,31 @@ class WorkerRunner(ScriptRunner):
                 reason = report.reason if isinstance(report, FailedReport) else "worker failed"
             retryable = outcome.retryable
             will_retry = retryable and current.retry_count < MAX_RETRIES
+            if task.kind == "background":
+                # A one-off background run is not steerable; tell chat once instead of retrying.
+                will_retry = False
             failed = self._fail(current, task, reason, outcome, retryable, will_retry)
             if not will_retry or not outcome.retryable:
                 return failed
             current = self._next_run(current, task)
             brief = self.repo.get(Brief, current.brief_id)
 
+    def _workdir(self, task: Task, brief: Brief | None = None) -> Path:
+        """Background Runs work inside the Router workspace so chat can read the outputs."""
+        brief = brief if brief is not None else self.repo.current_brief(task.id)
+        value = brief.context.get("workdir") if brief is not None else None
+        if not isinstance(value, str) or not value:
+            return self.workspace / "tasks" / task.id
+        path = Path(value)
+        if not path.is_absolute():
+            path = self.workspace / path
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise ValueError("background workdir must stay inside the workspace")
+        return resolved
+
     async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
-        workdir = self.workspace / "tasks" / task.id
+        workdir = self._workdir(task, brief)
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         snapshot_directory(workdir, snapshot)
@@ -357,8 +374,12 @@ class WorkerRunner(ScriptRunner):
     def _deliver(self, run: Run, task: Task, report: DeliveredReport) -> Run:
         summary = redact(report.summary)[:RESULT_SUMMARY_LIMIT]
         artifacts = public_artifacts(report.artifacts)
+        if task.kind == "background":
+            artifacts = self._background_artifacts(run, artifacts)
         result = Result(task_id=task.id, run_id=run.id, summary=summary,
                         artifacts=artifacts)
+        if task.kind == "background":
+            return self._deliver_background(run, task, result)
         waiting = self._waiting(task)
         self.repo.record_result(result, "result.created", {
             "result": result.model_dump(mode="json"),
@@ -376,7 +397,36 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_task(task.id, status="completed")
         return finished
 
+    def _background_artifacts(self, run: Run, artifacts: list[str]) -> list[str]:
+        """Rewrite workdir-relative artifacts as Router-workspace-relative paths."""
+        brief = self.repo.get(Brief, run.brief_id)
+        prefix = brief.context.get("artifact_prefix")
+        if not isinstance(prefix, str) or not prefix:
+            return artifacts
+        mapped = []
+        for path in artifacts:
+            clean = str(path).replace("\\", "/").lstrip("/")
+            while clean.startswith("./"):
+                clean = clean[2:]
+            mapped.append(f"{prefix.rstrip('/')}/{clean}" if clean else prefix.rstrip("/"))
+        return mapped
+
+    def _deliver_background(self, run: Run, task: Task, result: Result) -> Run:
+        self.repo.record_result(result, "background.completed", {
+            "task_id": task.id, "run_id": run.id,
+            "summary": result.summary, "artifacts": result.artifacts,
+        }, "untrusted")
+        try:
+            finished = self.repo.finish_run(run.id, "delivered")
+        except ValueError:
+            finished = self.repo.get(Run, run.id)
+        self.repo.update_task(task.id, status="completed")
+        return finished
+
     def _stuck(self, run: Run, task: Task, report: StuckReport) -> Run:
+        if task.kind == "background":
+            return self._fail(run, task, f"needs input: {report.question}",
+                              _Outcome(), False, False)
         try:
             finished = self.repo.finish_run(run.id, "stuck")
         except ValueError:
@@ -397,6 +447,8 @@ class WorkerRunner(ScriptRunner):
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
               retryable: bool, will_retry: bool) -> Run:
         reason = redact(reason)
+        if task.kind == "background":
+            return self._fail_background(run, task, reason)
         if not self.rollback(run):
             reason += "; rollback incomplete"
             retryable = will_retry = outcome.retryable = False
@@ -421,8 +473,23 @@ class WorkerRunner(ScriptRunner):
             self._failed_card(task, failed, reason)
         return failed
 
+    def _fail_background(self, run: Run, task: Task, reason: str) -> Run:
+        if not self.rollback(run):
+            reason += "; rollback incomplete"
+        try:
+            failed = self.repo.finish_run(run.id, "failed")
+        except ValueError:
+            failed = self.repo.get(Run, run.id)
+        self.repo.append_event(task.conversation_id, "background.failed", {
+            "task_id": task.id, "run_id": run.id, "reason": reason[:1000],
+        }, "untrusted")
+        self.repo.update_task(task.id, status="failed")
+        return failed
+
     def expire(self, run: Run, task: Task, reason: str) -> Run:
         """Fail a Run whose lease expired; the Task still gets a user-facing card."""
+        if task.kind == "background":
+            return self._fail(run, task, reason, _Outcome(), False, False)
         if not self.rollback(run):
             reason += "; rollback incomplete"
         try:
@@ -491,7 +558,9 @@ class WorkerRunner(ScriptRunner):
         snapshot = Path(reference)
         if not snapshot.is_absolute():
             snapshot = self.workspace / snapshot
-        workdir = self.workspace / "tasks" / run.task_id
+        task = self.repo.get(Task, run.task_id)
+        brief = self.repo.get(Brief, run.brief_id)
+        workdir = self._workdir(task, brief)
         failed = workdir / ".failed_runs" / run.id
         return rollback_directory(workdir, snapshot, failed)
 

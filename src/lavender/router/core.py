@@ -17,6 +17,7 @@ from lavender.tasks import Scheduler
 from .handles import HandleManager
 from .text import chat_text, plain_reply
 from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
+from .workspace import router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 
@@ -24,13 +25,18 @@ INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 class Router:
     def __init__(self, repo: Repository, model: ModelClient, tools: list[Tool] = (),
                  workspace: str | Path = ".", scheduler: Scheduler | None = None,
-                 memory: MemoryStore | None = None) -> None:
+                 memory: MemoryStore | None = None,
+                 router_workspace: str | Path | None = None) -> None:
         self.repo = repo
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
         if len(self.tools) != len(tools):
             raise ValueError("Duplicate tool name")
         self.workspace = Path(workspace).resolve()
+        # Persistent, confined home for the Router's own files; never under the
+        # tasks directory and never touched by task cleanup.
+        self.router_workspace = (Path(router_workspace).resolve() if router_workspace is not None
+                                 else default_router_workspace(self.workspace))
         # Task tools refuse to run without an attached Scheduler; never invent an
         # unstarted one here, it would silently diverge from the running processes.
         self.scheduler = scheduler
@@ -303,8 +309,9 @@ class Router:
     async def execute_fast(self, context: ToolContext):
         await self.gate(context)
         result = self._tool_output(await context.tool.execute(context, context.arguments), context)
-        self.repo.append_event(context.conversation_id, "tool.completed",
-                               {"tool_name": context.tool.name, "result": result}, "untrusted")
+        if context.tool.ledger:
+            self.repo.append_event(context.conversation_id, "tool.completed",
+                                   {"tool_name": context.tool.name, "result": result}, "untrusted")
         return result
 
     def has_work(self, conversation_id: str) -> bool:

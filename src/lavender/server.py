@@ -24,10 +24,14 @@ from lavender.models import (
 from lavender.models.api import ProfileRevertRequest
 from lavender.router import Router, Tool
 from lavender.router.tools import ToolContext, TurnState
+from lavender.router.workspace import (
+    ensure_workspace, list_directory, read_file,
+    router_workspace as resolve_router_workspace, workspace_tools,
+)
 from lavender.tasks import Scheduler
 from lavender.tasks.tools import (
-    _answer_task, _cancel_task, _give_feedback, _retry_task, script_task_tools,
-    worker_task_tools,
+    _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
+    script_task_tools, worker_task_tools,
 )
 
 HANDLED_CARD_EVENTS = {"task.retried", "task.answer", "task.cancelled", "runs.created"}
@@ -113,9 +117,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         memory = MemoryStore.from_env(workspace)
         memory.ensure()
         chosen = model if model is not None else (OpenAICompatClient.from_env() or _OfflineModel())
+        router_home = resolve_router_workspace(workspace)
+        ensure_workspace(router_home)
         router = Router(repo, chosen,
-                        [*tools, *script_task_tools(), *worker_task_tools(), *memory_tools()], workspace,
-                        scheduler=task_scheduler, memory=memory)
+                        [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),
+                         *workspace_tools(), *memory_tools()], workspace,
+                        scheduler=task_scheduler, memory=memory, router_workspace=router_home)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
@@ -179,6 +186,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except (DreamError, OSError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from None
 
+    @app.get("/workspace/list")
+    async def get_workspace_list(path: str = ".") -> dict:
+        try:
+            return list_directory(app.state.router.router_workspace, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.get("/workspace/files")
+    async def get_workspace_file(path: str = "") -> dict:
+        try:
+            return read_file(app.state.router.router_workspace, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
     @app.get("/events", response_model=EventsResponse)
     async def get_events(after: Annotated[int, Query(ge=0)] = 0,
                          limit: Annotated[int, Query(ge=1, le=1000)] = 1000) -> EventsResponse:
@@ -203,6 +224,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = app.state.repo
         items = []
         for task in repo.list(Task):
+            if task.kind == "background":
+                # Tier 2: the conclusion is relayed into chat, never the Inbox.
+                continue
             events = _task_events(repo, task)
             needs_user = _needs_user(repo, task)
             if not all and not needs_user and not any(event.kind == "result.created" for event in events):

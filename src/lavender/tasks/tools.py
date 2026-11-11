@@ -96,6 +96,15 @@ FEEDBACK_PARAMETERS = {
     "required": ["task_id", "text"],
 }
 
+BACKGROUND_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "goal": {"type": "string"},
+        "deliver": {"type": "string", "enum": ["chat"]},
+    },
+    "required": ["goal"],
+}
+
 
 def script_task_tools() -> list[Tool]:
     return [
@@ -132,6 +141,17 @@ def worker_task_tools() -> list[Tool]:
         Tool("give_feedback", give_feedback,
              description="Record feedback for a Task, optionally revising its goal, verify, or budget.",
              parameters=FEEDBACK_PARAMETERS),
+    ]
+
+
+def background_task_tools() -> list[Tool]:
+    return [
+        Tool("run_background", run_background,
+             description="Hand one long-running or web-heavy one-off to a background Worker and keep chatting. "
+                         "Use it when the work takes minutes or many web pages and only the conclusion matters. "
+                         "The conclusion comes back to chat; nothing lands in the Inbox. Do not use it for "
+                         "work that needs steering, a schedule, or several workers (open a Task instead).",
+             parameters=BACKGROUND_PARAMETERS),
     ]
 
 
@@ -250,6 +270,36 @@ async def create_worker_task(context, arguments):
     ))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
+
+
+async def run_background(context, arguments):
+    """One background single-step Worker; only its conclusion returns to chat."""
+    repo = context.router.repo
+    _scheduler(context)
+    goal = arguments.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("goal is required")
+    deliver = arguments.get("deliver", "chat")
+    if deliver != "chat":
+        raise ValueError("deliver must be 'chat'")
+    core = context.router.workspace
+    router_workspace = context.router.router_workspace
+    try:
+        base = router_workspace.relative_to(core)
+    except ValueError:
+        raise ValueError(
+            "Router workspace must be inside the core workspace for background runs") from None
+    task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(),
+                         kind="background", one_shot=True))
+    workdir = (base / "bg" / task.id).as_posix()
+    prefix = (Path("bg") / task.id).as_posix()
+    brief = repo.add(Brief(
+        task_id=task.id, version=1, goal=task.goal,
+        context={"background": True, "workdir": workdir, "artifact_prefix": prefix,
+                 "source_message_ids": list(context.message_ids)},
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    return {"task_id": task.id, "run_id": run.id, "status": "background"}
 
 
 async def create_multi_step_task(context, arguments):

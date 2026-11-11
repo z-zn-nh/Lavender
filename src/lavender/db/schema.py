@@ -239,6 +239,18 @@ FROM approvals AS a JOIN events AS e ON e.id = (
 )
 WHERE a.task_id IS NULL AND json_extract(e.payload, '$.task_id') IS NOT NULL;
 """,
+    """
+-- TASK-19: the Router's tier-2 one-off runs get their own Task kind. SQLite
+-- cannot alter a CHECK constraint, and a table rebuild would rewrite the child
+-- tables' REFERENCES clauses. Update the stored CHECK text in place instead.
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master
+SET sql = replace(sql,
+    'kind IN (''script'', ''single_step'', ''multi_step'')',
+    'kind IN (''script'', ''single_step'', ''multi_step'', ''background'')')
+WHERE type = 'table' AND name = 'tasks';
+PRAGMA writable_schema = RESET;
+""",
 ]
 
 
@@ -316,6 +328,12 @@ Migration 7 clears approval owners from other conversations. Migration 8 appends
 `approval.reassigned` snapshots for affected creation events, so Chat can show
 conversation-level approval cards to both fresh and reconnecting clients without
 rewriting event history. Decisions use the conversation approval endpoint.
+
+Migration 9 adds the `background` Task kind used by the Router's tier-2 one-off
+runs (TASK-19). It rewrites the stored CHECK constraint text in `sqlite_master`
+because SQLite cannot alter a CHECK in place and a table rebuild would rewrite
+the child tables' foreign keys. Those Tasks keep the single-step Brief/Worker
+machinery but relay only their conclusion into chat and never appear in the Inbox.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
@@ -325,4 +343,4 @@ rewriting event history. Decisions use the conversation approval endpoint.
 
 
 if __name__ == "__main__":
-    Path("docs/schema.md").write_text(schema_markdown(), encoding="utf-8")
+    Path("docs/schema.md").write_text(schema_markdown(), encoding="utf-8", newline="\n")

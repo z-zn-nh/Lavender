@@ -26,7 +26,7 @@ class Row(Model):
 class Task(Row):
     conversation_id: str
     goal: str
-    kind: Literal["script", "single_step", "multi_step"] = "single_step"
+    kind: Literal["script", "single_step", "multi_step", "background"] = "single_step"
     status: Literal["open", "running", "waiting_user", "completed", "failed", "cancelled"] = "open"
     one_shot: bool = False
     parent_task_id: str | None = None

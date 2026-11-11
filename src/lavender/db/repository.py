@@ -24,7 +24,8 @@ JSON_FIELDS = {
     "verify", "permissions", "budget", "context", "usage", "arguments", "action_tiers",
     "message_ids", "resource_keys", "result", "details", "artifacts",
 }
-TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled"}
+TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled",
+                   "background.completed", "background.failed"}
 
 
 def replay_messages(events: list[Event]) -> dict[str, Message]:

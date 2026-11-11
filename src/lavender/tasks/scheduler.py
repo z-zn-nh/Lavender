@@ -43,7 +43,7 @@ class Scheduler:
         # their Tasks running. Explicit user cancellation also cancels the Task.
         for task in self.repo.list(Task, status="running"):
             runs = self.repo.list(Run, task_id=task.id)
-            if (task.kind in {"multi_step", "single_step"} and runs
+            if (task.kind in {"multi_step", "single_step", "background"} and runs
                     and runs[-1].status == "cancelled"
                     and (not task.parent_task_id or self.repo.get(Task, task.parent_task_id).status != "cancelled")):
                 self._queue(task)
@@ -98,7 +98,7 @@ class Scheduler:
             if run.lease_until is not None and run.lease_until > current:
                 continue
             task = self.repo.get(Task, run.task_id)
-            if task.kind == "single_step":
+            if task.kind in {"single_step", "background"}:
                 self.worker_runner.expire(run, task, "lease expired")
                 continue
             if task.kind == "multi_step":
@@ -134,7 +134,7 @@ class Scheduler:
                 try:
                     self.repo.finish_run(run.id, "cancelled")
                     task = self.repo.get(Task, run.task_id)
-                    if task.status not in {"cancelled", "completed"} and task.kind in {"multi_step", "single_step"}:
+                    if task.status not in {"cancelled", "completed"} and task.kind in {"multi_step", "single_step", "background"}:
                         self.repo.update_task(task.id, status="open")
                         self.repo.add(Run(task_id=task.id, brief_id=run.brief_id, status="pending"))
                 except Exception:
@@ -198,7 +198,7 @@ class Scheduler:
                     self.repo.finish_run(run.id, "cancelled")
                 self.repo.update_task(task.id, status="cancelled")
                 return
-            if task.kind == "single_step":
+            if task.kind in {"single_step", "background"}:
                 await self.worker_runner.run(run)
             elif task.kind == "multi_step":
                 await self.multistep.run(run)
@@ -211,7 +211,7 @@ class Scheduler:
             try:
                 task = self.repo.get(Task, run.task_id)
                 if self.repo.get(Run, run.id).status in {"pending", "running"}:
-                    if task.kind == "single_step":
+                    if task.kind in {"single_step", "background"}:
                         self.worker_runner.expire(run, task, str(exc))
                     elif task.kind == "multi_step":
                         self.multistep._fail(run, task, str(exc), retryable=True)

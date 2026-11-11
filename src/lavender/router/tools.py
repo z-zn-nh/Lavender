@@ -28,6 +28,8 @@ class Tool:
     read_path_arg: str | None = None
     write_path_arg: str | None = None
     resources: Callable[[dict], list[str]] = lambda _: []
+    # Tier-1 inline tools do not append tool.completed to the Ledger (TASK-19).
+    ledger: bool = True
 
     def describe(self) -> ToolDescription:
         return ToolDescription(name=self.name, description=self.description,
