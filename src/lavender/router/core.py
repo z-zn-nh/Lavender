@@ -14,12 +14,15 @@ from lavender.models import Approval, Handle, Message, Run, Task
 from lavender.models.common import utcnow
 from lavender.tasks import Scheduler
 
+from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
 from .text import chat_text, plain_reply
 from .tools import ApprovalRequired, PermissionRevoked, Tool, ToolContext, TurnState, resource_key
 from .workspace import router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
+TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
+TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
 
 
 class Router:
@@ -48,6 +51,11 @@ class Router:
         self._model_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
         self._runner: asyncio.Task | None = None
+        # TASK-20: transient, in-memory live activity (never the Ledger).
+        self.activity = ActivityStream()
+        self._activity_cursor = 0
+        self._activity_ready = False
+        self._task_activities: dict[str, Activity] = {}
 
     def _epoch_events(self, conversation_id: str) -> list:
         return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
@@ -307,12 +315,87 @@ class Router:
         return task_id if task.conversation_id == conversation_id else None
 
     async def execute_fast(self, context: ToolContext):
-        await self.gate(context)
-        result = self._tool_output(await context.tool.execute(context, context.arguments), context)
+        summary = summarize(context.tool.name, context.arguments)
+        activity = self.activity.start(
+            conversation_id=context.conversation_id, tool=context.tool.name,
+            summary=summary, message_ids=list(context.message_ids), arguments=context.arguments)
+        context.activity = activity
+        try:
+            await self.gate(context)
+            result = self._tool_output(await context.tool.execute(context, context.arguments), context)
+        except BaseException:
+            self.activity.finish(activity, False)
+            raise
+        finally:
+            context.activity = None
         if context.tool.ledger:
             self.repo.append_event(context.conversation_id, "tool.completed",
                                    {"tool_name": context.tool.name, "result": result}, "untrusted")
+        self.activity.finish(activity, True, short_result(context.tool.name, result))
         return result
+
+    def _task_goal(self, task_id) -> tuple[str, str] | None:
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        try:
+            task = self.repo.get(Task, task_id)
+        except KeyError:
+            return None
+        if task.kind not in TASK_ACTIVITY_KINDS:
+            return None
+        label = "后台" if task.kind == "background" else "任务"
+        return task.conversation_id, f"{label}：{task.goal}"
+
+    def _start_task_activity(self, task_id) -> Activity | None:
+        if task_id in self._task_activities:
+            return self._task_activities[task_id]
+        found = self._task_goal(task_id)
+        if found is None:
+            return None
+        conversation_id, summary = found
+        activity = self.activity.start(conversation_id=conversation_id, tool="task", summary=summary,
+                                       message_ids=[])
+        self._task_activities[task_id] = activity
+        return activity
+
+    def _finish_task_activity(self, task_id, ok: bool, short: str | None = None) -> None:
+        activity = self._task_activities.pop(task_id, None)
+        if activity is not None:
+            self.activity.finish(activity, ok, short)
+
+    def _sync_task_activities(self) -> None:
+        """Map durable Task/Worker progress into the transient activity feed.
+
+        ``run.started`` opens the activity, ``worker.progress`` feeds it and a
+        terminal Task update closes it. A run with no progress event therefore
+        still produces a started/finished pair (TASK-20 rule 3).
+        """
+        while True:
+            events = self.repo.events(self._activity_cursor, limit=1000)
+            if not events:
+                return
+            for event in events:
+                self._activity_cursor = event.id
+                payload = event.payload
+                if event.kind == "run.started":
+                    self._start_task_activity(payload.get("task_id"))
+                elif event.kind == "worker.progress":
+                    task_id = payload.get("task_id")
+                    activity = self._task_activities.get(task_id) or self._start_task_activity(task_id)
+                    if activity is not None:
+                        message = payload.get("message")
+                        if isinstance(message, str) and message:
+                            self.activity.output(activity, "progress", message + "\n")
+                elif event.kind in {"background.completed", "background.failed"}:
+                    summary = payload.get("summary") or payload.get("reason")
+                    self._finish_task_activity(payload.get("task_id"),
+                                               event.kind == "background.completed",
+                                               summary if isinstance(summary, str) else None)
+                elif event.kind == "task.updated" and payload.get("status") in TASK_ACTIVITY_TERMINAL:
+                    self._finish_task_activity(payload.get("id"),
+                                               payload.get("status") == "completed")
+            if len(events) < 1000:
+                return
 
     def has_work(self, conversation_id: str) -> bool:
         return bool(self.repo.list(Message, conversation_id=conversation_id, state="open")
@@ -406,8 +489,14 @@ class Router:
     async def _serve(self) -> None:
         listener = self.repo.subscribe()
         try:
+            if not self._activity_ready:
+                # Never replay history as live activity; only wake up for new work.
+                history = self.repo.events()
+                self._activity_cursor = history[-1].id if history else 0
+                self._activity_ready = True
             while True:
                 listener.clear()
+                self._sync_task_activities()
                 for conversation_id in self.repo.conversations():
                     if self.has_work(conversation_id):
                         try:
@@ -427,7 +516,6 @@ class Router:
                                     "error": str(exc),
                                 })
                 if not any(self.has_work(cid) for cid in self.repo.conversations()):
-                    listener.clear()
                     await listener.wait()
         finally:
             self.repo.unsubscribe(listener)

@@ -73,7 +73,18 @@ class ToolContext:
         self.message_ids = message_ids
         self.turn = turn
         self.handle_id = handle_id
+        self.activity = None  # set by the Router while an activity is live (TASK-20)
         self._correction_cursor = 0
+
+    def activity_output(self, stream: str, chunk) -> None:
+        """Stream a command's output to the client activity feed (transient)."""
+        activity = getattr(self, "activity", None)
+        if activity is None or chunk is None:
+            return
+        if isinstance(chunk, (bytes, bytearray)):
+            chunk = bytes(chunk).decode("utf-8", "replace")
+        if isinstance(chunk, str):
+            self.router.activity.output(activity, stream, chunk)
 
     async def checkpoint(self) -> None:
         """Call immediately before each repeated action inside a slow tool."""

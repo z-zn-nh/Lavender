@@ -136,7 +136,7 @@ export default function App() {
 						</span>}
 						{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full bg-white/[0.06] px-3 py-1 text-xs text-ink">{actionError}</span>}
 					</div>}
-					<Chat events={data.events} thinking={thinking} draftRequest={draftRequest} onSending={setSending} onEvent={data.ingest} />
+					<Chat events={data.events} activities={data.activities} thinking={thinking} draftRequest={draftRequest} onSending={setSending} onEvent={data.ingest} />
 					<button className="absolute right-4 top-12 z-50 inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] px-2.5 py-1.5 text-xs text-dim transition-colors hover:text-ink min-[980px]:hidden"
 						onClick={() => { setView("inbox"); setTaskId(null); setCardId(null); }}>
 						<Icon name="inbox" size={14} />等你处理<span className="tabular-nums">{data.pending.length}</span>

@@ -1,5 +1,6 @@
 import type { LavenderEvent } from "./api";
-import { getEvents, websocketUrl } from "./api";
+import { getActivity, getEvents, websocketUrl } from "./api";
+import type { ActivityEvent } from "./activity";
 
 const STORAGE_KEY = "lavender.last_event_id";
 const RECONNECT_MIN_MS = 1000;
@@ -25,11 +26,15 @@ function writeCursor(id: number): void {
 }
 
 export type EventListener = (event: LavenderEvent) => void;
+export type ActivityListener = (event: ActivityEvent) => void;
 
 export class EventStream {
   private readonly listeners = new Set<EventListener>();
+  private readonly activityListeners = new Set<ActivityListener>();
   private readonly seen = new Set<number>();
   private cursor: number;
+  // Transient: deliberately not persisted, so a core restart simply starts over.
+  private activityCursor = 0;
   private socket: WebSocket | null = null;
   private timer: number | null = null;
   private attempt = 0;
@@ -48,6 +53,13 @@ export class EventStream {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  onActivity(listener: ActivityListener): () => void {
+    this.activityListeners.add(listener);
+    return () => {
+      this.activityListeners.delete(listener);
     };
   }
 
@@ -85,16 +97,29 @@ export class EventStream {
       }
     }
     this.listeners.clear();
+    this.activityListeners.clear();
     this.connectionListener = null;
   }
 
   private async catchUp(): Promise<void> {
+    await this.catchUpActivity();
     for (;;) {
       const before = this.cursor;
       const page = await getEvents(before);
       if (before > 0 && page.events.length === 0 && (await this.serverWasReset(before))) continue;
       for (const event of page.events) this.deliver(event);
       if (page.events.length === 0 || this.cursor <= before) return;
+    }
+  }
+
+  // Only a reconnecting client has an activity cursor; a fresh one wants live only.
+  private async catchUpActivity(): Promise<void> {
+    if (this.activityCursor <= 0) return;
+    try {
+      const page = await getActivity(this.activityCursor);
+      for (const frame of page.activities as ActivityEvent[]) this.deliverActivity(frame);
+    } catch {
+      // The activity feed is best-effort; the socket reconnect will retry.
     }
   }
 
@@ -110,7 +135,7 @@ export class EventStream {
   }
 
   private connect(): void {
-    const socket = new WebSocket(websocketUrl(this.cursor));
+    const socket = new WebSocket(websocketUrl(this.cursor, this.activityCursor));
     this.socket = socket;
     socket.onopen = () => {
       this.attempt = 0;
@@ -122,8 +147,10 @@ export class EventStream {
         const frame = JSON.parse(String(message.data)) as {
           type?: string;
           event?: LavenderEvent;
+          activity?: ActivityEvent;
         };
         if (frame.type === "event" && frame.event !== undefined) this.deliver(frame.event);
+        if (frame.type === "activity" && frame.activity !== undefined) this.deliverActivity(frame.activity);
       } catch {
         // Ignore frames that are not Lavender events.
       }
@@ -165,5 +192,10 @@ export class EventStream {
       writeCursor(event.id);
     }
     for (const listener of this.listeners) listener(event);
+  }
+
+  private deliverActivity(frame: ActivityEvent): void {
+    if (typeof frame.seq === "number" && frame.seq > this.activityCursor) this.activityCursor = frame.seq;
+    for (const listener of this.activityListeners) listener(frame);
   }
 }

@@ -254,7 +254,8 @@ class WorkerRunner(ScriptRunner):
 
                 if isinstance(event, ProgressEvent):
                     self.repo.append_event(task.conversation_id, "worker.progress",
-                                           event.model_dump(mode="json"), "untrusted")
+                                           {**event.model_dump(mode="json"),
+                                            "task_id": task.id, "run_id": run.id}, "untrusted")
                 elif isinstance(event, UsageEvent):
                     usage = _add_usage(usage, event.usage)
                     outcome.usage = usage

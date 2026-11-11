@@ -53,6 +53,15 @@ ROUTER_FETCH_TIMEOUT_S = 15.0
 ROUTER_FETCH_BYTES = 2_000_000     # 2 MB body cap for web_fetch
 ROUTER_SEARCH_LIMIT = 10
 
+# Router live activity (TASK-20). Transient, in-memory only: never in core.db.
+ACTIVITY_BUFFER = 500             # ring-buffer entries kept for reconnect catch-up
+ACTIVITY_SUMMARY_LIMIT = 80       # characters in the one-line activity summary
+ACTIVITY_RESULT_LIMIT = 240       # characters in the collapsed short_result line
+ACTIVITY_OUTPUT_THROTTLE_S = 0.3  # merge streamed chunks for at most this long
+ACTIVITY_OUTPUT_CHUNK = 4096      # bytes per emitted activity.output chunk
+ACTIVITY_OUTPUT_TOTAL = 65536     # bytes per activity before "…(已截断)"
+ACTIVITY_TRUNCATED = "…(已截断)"
+
 # Dreaming (TASK-06c).
 DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
 DREAM_TIMEZONE = "Asia/Shanghai"

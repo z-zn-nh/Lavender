@@ -285,6 +285,49 @@ def _strip_ready(data: bytes) -> bytes:
     return data
 
 
+class _ReadyFilter:
+    """Strip the sandbox's SANDBOX_READY line while streaming."""
+
+    MARKERS = (SANDBOX_READY.encode() + b"\r\n", SANDBOX_READY.encode() + b"\n")
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self._buffer = b""
+        self._done = not enabled
+
+    def feed(self, data: bytes) -> bytes:
+        if self._done:
+            return data
+        self._buffer += data
+        for marker in self.MARKERS:
+            if self._buffer.startswith(marker):
+                self._done = True
+                out, self._buffer = self._buffer[len(marker):], b""
+                return out
+        if any(marker.startswith(self._buffer) for marker in self.MARKERS):
+            return b""  # Ambiguous prefix: wait for more before deciding.
+        self._done = True
+        out, self._buffer = self._buffer, b""
+        return out
+
+
+async def _pump(reader, stream: str, context: ToolContext, sink: list[bytes],
+                ready: _ReadyFilter) -> None:
+    """Read one pipe to EOF, collecting it and mirroring it to the activity feed."""
+    emit = getattr(context, "activity_output", None)
+    while True:
+        chunk = await reader.read(4096)
+        if not chunk:
+            break
+        if stream == "stdout":
+            chunk = ready.feed(chunk)
+        if not chunk:
+            continue
+        sink.append(chunk)
+        if callable(emit):
+            emit(stream, chunk)
+
+
 async def _run_command(context: ToolContext, arguments: dict):
     command = _command_argv(arguments.get("argv"), command_prefixes())
     timeout = _command_timeout(arguments.get("timeout_s"))
@@ -292,7 +335,8 @@ async def _run_command(context: ToolContext, arguments: dict):
     options: dict = {}
     if os.name != "nt":
         options["start_new_session"] = True
-    if sandbox_enabled():
+    sandboxed = sandbox_enabled()
+    if sandboxed:
         # Low IL + Job Object; only the workspace and its temp dir are writable.
         options["sandbox_workspace"] = workspace
         options["sandbox_tasks_root"] = workspace.parent
@@ -300,22 +344,28 @@ async def _run_command(context: ToolContext, arguments: dict):
         *command, cwd=workspace, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, **options,
     )
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    ready = _ReadyFilter(sandboxed)
+    pumps = [asyncio.create_task(_pump(process.stdout, "stdout", context, stdout_chunks, ready)),
+             asyncio.create_task(_pump(process.stderr, "stderr", context, stderr_chunks, ready))]
     timed_out = False
-    communicate = asyncio.ensure_future(process.communicate())
     try:
-        stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate), timeout)
+        await asyncio.wait_for(asyncio.shield(asyncio.gather(*pumps)), timeout)
     except TimeoutError:
         timed_out = True
         await ScriptRunner._kill_tree(None, process)
-        stdout, stderr = await communicate
+        await asyncio.gather(*pumps, return_exceptions=True)
     finally:
         await ScriptRunner._kill_tree(None, process)
-    if options.get("sandbox_workspace") is not None:
-        stdout, stderr = _strip_ready(stdout or b""), _strip_ready(stderr or b"")
-    out, out_clipped = _clip_bytes(stdout or b"")
-    err, err_clipped = _clip_bytes(stderr or b"")
-    if (options.get("sandbox_workspace") is not None
-            and process.returncode == SANDBOX_EXIT_CODE
+        await process.wait()
+    stdout = b"".join(stdout_chunks)
+    stderr = b"".join(stderr_chunks)
+    if sandboxed:
+        stdout, stderr = _strip_ready(stdout), _strip_ready(stderr)
+    out, out_clipped = _clip_bytes(stdout)
+    err, err_clipped = _clip_bytes(stderr)
+    if (sandboxed and process.returncode == SANDBOX_EXIT_CODE
             and SANDBOX_SETUP_FAILED in (err or out)):
         # The trusted bootstrap never started the child. Surface the concrete
         # exception type and message instead of a bare exit code.

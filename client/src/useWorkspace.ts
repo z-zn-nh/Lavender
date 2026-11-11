@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Approval, InboxActionRequest, InboxDetail, LavenderEvent, TaskView } from "./api";
 import { API_BASE, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
 import { EventStream } from "./events";
+import { reduceActivity } from "./activity";
+import type { ActivityItem } from "./activity";
 import { buildCards, conversationState, errorText } from "./workspaceModel";
 import type { AttentionCard } from "./workspaceModel";
 
@@ -15,6 +17,7 @@ function readReviewed(): Set<string> {
 
 export function useWorkspace() {
   const [events, setEvents] = useState<LavenderEvent[]>([]);
+  const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [details, setDetails] = useState<InboxDetail[]>([]);
   const [read, setRead] = useState(readReviewed);
@@ -53,6 +56,10 @@ export function useWorkspace() {
       if (disposed) return;
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (/^(task|run|result|approval|card|schedule|feedback)/.test(event.kind)) scheduleRefresh();
+    });
+    stream.onActivity(frame => {
+      if (disposed) return;
+      setActivities(current => reduceActivity(current, frame));
     });
     stream.onConnection(value => {
       if (disposed) return;
@@ -98,6 +105,6 @@ export function useWorkspace() {
     await refresh();
   }, [refresh]);
 
-  return { events, tasks, details, cards, pending, conversation, loading, connected, error,
+  return { events, activities, tasks, details, cards, pending, conversation, loading, connected, error,
     refresh, ingest, markRead, decide, act };
 }

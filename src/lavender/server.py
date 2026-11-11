@@ -206,6 +206,14 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         events = app.state.repo.events(after, limit=limit)
         return EventsResponse(events=events, last_event_id=events[-1].id if events else after)
 
+    @app.get("/activity")
+    async def get_activity(after: Annotated[int, Query(ge=0)] = 0,
+                           limit: Annotated[int, Query(ge=1, le=1000)] = 500) -> dict:
+        """Transient live-activity frames from the in-memory ring buffer (TASK-20)."""
+        bus = app.state.router.activity.bus
+        activities = bus.snapshot(after, limit)
+        return {"activities": activities, "last_seq": bus.last_seq}
+
     @app.get("/tasks", response_model=TasksResponse)
     async def get_tasks() -> TasksResponse:
         repo = app.state.repo
@@ -330,7 +338,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         return InboxActionResponse(task_id=task.id, action=request.action, result=result)
 
     @app.websocket("/ws")
-    async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0) -> None:
+    async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0,
+                               activity_after: Annotated[int, Query(ge=0)] = 0) -> None:
         # CORS does not cover WebSocket handshakes; browsers always send Origin, so check it here.
         origin = websocket.headers.get("origin")
         if origin is not None and origin not in _cors_origins():
@@ -338,17 +347,32 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             return
         await websocket.accept()
         repo = app.state.repo
+        activity = app.state.router.activity.bus
         listener = repo.subscribe()
+        activity_listener = activity.subscribe()
         receive = asyncio.create_task(websocket.receive())
         changed: asyncio.Task | None = None
+        activity_changed: asyncio.Task | None = None
         try:
+            # Only a reconnecting client has a cursor; a fresh client wants live only.
+            if activity_after > 0:
+                for frame in activity.snapshot(activity_after):
+                    await websocket.send_json({"type": "activity", "activity": frame})
+                    activity_after = frame["seq"]
+            else:
+                activity_after = activity.last_seq
             while True:
                 listener.clear()
+                activity_listener.clear()
                 events = repo.events(after, limit=1000)
                 for event in events:
                     await websocket.send_json(WebSocketEvent(event=event).model_dump(mode="json"))
                     after = event.id
-                if events:
+                frames = activity.snapshot(activity_after)
+                for frame in frames:
+                    await websocket.send_json({"type": "activity", "activity": frame})
+                    activity_after = frame["seq"]
+                if events or frames:
                     if receive.done():
                         incoming = receive.result()
                         if incoming["type"] == "websocket.disconnect":
@@ -356,21 +380,26 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                         receive = asyncio.create_task(websocket.receive())
                     continue
                 changed = asyncio.create_task(listener.wait())
-                done, _ = await asyncio.wait({receive, changed}, return_when=asyncio.FIRST_COMPLETED)
+                activity_changed = asyncio.create_task(activity_listener.wait())
+                done, _ = await asyncio.wait({receive, changed, activity_changed},
+                                             return_when=asyncio.FIRST_COMPLETED)
                 if receive in done:
                     incoming = receive.result()
                     if incoming["type"] == "websocket.disconnect":
                         return
                     receive = asyncio.create_task(websocket.receive())
-                changed.cancel()
-                with suppress(asyncio.CancelledError):
-                    await changed
+                for pending in (changed, activity_changed):
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await pending
                 changed = None
+                activity_changed = None
         except WebSocketDisconnect:
             pass
         finally:
             repo.unsubscribe(listener)
-            for pending in (receive, changed):
+            activity.unsubscribe(activity_listener)
+            for pending in (receive, changed, activity_changed):
                 if pending is not None:
                     pending.cancel()
                     with suppress(asyncio.CancelledError, WebSocketDisconnect):

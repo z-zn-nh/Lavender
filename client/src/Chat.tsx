@@ -3,6 +3,9 @@ import type { KeyboardEvent } from "react";
 import type { LavenderEvent } from "./api";
 import { postMessage } from "./api";
 import { errorText, record, text } from "./workspaceModel";
+import { finishedActivities } from "./activity";
+import type { ActivityItem } from "./activity";
+import { ActivityStrip, FinishedActivities } from "./activityView";
 import { Avatar, Icon } from "./ui";
 import { Markdown } from "./markdown";
 
@@ -12,8 +15,9 @@ type ConfirmMode = "auto" | "confirm";
 
 const userPill = "max-w-[70%] whitespace-pre-wrap break-words rounded-[18px] bg-primary px-3.5 py-2 text-sm leading-relaxed text-ink";
 
-export default function Chat({ events, thinking, draftRequest, onSending, onEvent }: {
+export default function Chat({ events, activities, thinking, draftRequest, onSending, onEvent }: {
 	events: LavenderEvent[];
+	activities: ActivityItem[];
 	thinking: boolean;
 	draftRequest: DraftRequest | null;
 	onSending: (sending: boolean) => void;
@@ -25,6 +29,7 @@ export default function Chat({ events, thinking, draftRequest, onSending, onEven
 				: event.kind === "reply.created" ? text(event.payload.text) : "";
 			return content ? [{ id: event.id, text: content, user: event.kind === "message.received" }] : [];
 		}), [events]);
+	const finished = useMemo(() => finishedActivities(activities), [activities]);
 	const [draft, setDraft] = useState("");
 	const [mode, setMode] = useState<ConfirmMode>("auto");
 	const [sending, setSending] = useState(false);
@@ -98,12 +103,14 @@ export default function Chat({ events, thinking, draftRequest, onSending, onEven
 							<span className="mt-0.5 shrink-0"><Avatar state="thinking" size={24} /></span>
 							<span className="flex items-center gap-1 py-1"><i className="thinking-dot" /><i className="thinking-dot" /><i className="thinking-dot" /><span className="ml-1.5 text-xs text-dim">想一想…</span></span>
 						</div>}
+						<FinishedActivities items={finished} />
 					</div>}
 			</div>
 		</div>
 
 		<div className="shrink-0 pb-4 pt-2">
 			<div className="mx-auto w-full max-w-[680px] px-6">
+				<ActivityStrip items={activities} />
 				{error && <div className="mb-2 rounded-md bg-white/[0.04] px-3 py-2 text-xs text-ink" role="alert">{error}</div>}
 				<form className="rounded-[14px] border border-white/[0.08] bg-white/[0.04] p-3 transition-colors focus-within:border-white/[0.20]"
 					onSubmit={event => { event.preventDefault(); void send(); }}>

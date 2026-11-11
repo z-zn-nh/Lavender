@@ -12,3 +12,5 @@ core.db-shm
 .lavender-cli-tmp/
 /memory/
 /tasks/
+router-workspace/
+.tmp-*/

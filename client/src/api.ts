@@ -184,6 +184,11 @@ export interface EventsResponse {
   last_event_id: number;
 }
 
+export interface ActivityResponse {
+  activities: unknown[];
+  last_seq: number;
+}
+
 export interface InboxItem {
   task_id: string;
   name: string;
@@ -255,6 +260,11 @@ export function getEvents(after: number): Promise<EventsResponse> {
   return request<EventsResponse>(`/events?after=${after}`);
 }
 
+/** Transient live-activity frames from the in-memory ring buffer (TASK-20). */
+export function getActivity(after: number): Promise<ActivityResponse> {
+  return request<ActivityResponse>(`/activity?after=${after}`);
+}
+
 export function getInbox(): Promise<InboxResponse> {
   return request<InboxResponse>("/inbox");
 }
@@ -272,8 +282,8 @@ export function postInboxAction(taskId: string,
   });
 }
 
-export function websocketUrl(after: number): string {
-  return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}`;
+export function websocketUrl(after: number, activityAfter = 0): string {
+  return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}&activity_after=${activityAfter}`;
 }
 
 export function postConversationApproval(conversationId: string, approvalId: string,
