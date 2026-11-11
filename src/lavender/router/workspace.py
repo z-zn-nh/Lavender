@@ -25,12 +25,18 @@ from html.parser import HTMLParser
 
 from lavender import constants
 from lavender.router.tools import Tool, ToolContext
-from lavender.tasks.processes import spawn_process
+from lavender.tasks.processes import (
+    SANDBOX_EXIT_CODE, SANDBOX_SETUP_FAILED, spawn_process,
+)
 from lavender.tasks.runner import ScriptRunner
 from lavender.worker.external import sandbox_enabled
 
 # The bootstrap prints this before the sandboxed child runs; it is not command output.
 SANDBOX_READY = "LAVENDER_SANDBOX_READY"
+
+# A fake-ip TUN proxy answers DNS from this RFC 2544 benchmark range. Python
+# treats it as private, so web_fetch allowlists it by default.
+DEFAULT_FAKE_IP_RANGES = ("198.18.0.0/15",)
 
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
@@ -44,8 +50,14 @@ def router_workspace(core_workspace: str | Path, env=None) -> Path:
 
 
 def ensure_workspace(workspace: Path) -> Path:
-    Path(workspace).mkdir(parents=True, exist_ok=True)
-    return Path(workspace)
+    workspace = Path(workspace)
+    workspace.mkdir(parents=True, exist_ok=True)
+    if sandbox_enabled():
+        # The Low-integrity sandbox labels this directory; setting an integrity
+        # label needs WRITE_OWNER, which an inherited Modify-only ACE lacks.
+        from lavender.tasks.sandbox import prepare_workspace
+        prepare_workspace(workspace)
+    return workspace
 
 
 def _norm(value: str, casefold: bool) -> str:
@@ -302,6 +314,12 @@ async def _run_command(context: ToolContext, arguments: dict):
         stdout, stderr = _strip_ready(stdout or b""), _strip_ready(stderr or b"")
     out, out_clipped = _clip_bytes(stdout or b"")
     err, err_clipped = _clip_bytes(stderr or b"")
+    if (options.get("sandbox_workspace") is not None
+            and process.returncode == SANDBOX_EXIT_CODE
+            and SANDBOX_SETUP_FAILED in (err or out)):
+        # The trusted bootstrap never started the child. Surface the concrete
+        # exception type and message instead of a bare exit code.
+        raise RuntimeError((err or out).strip())
     return {"argv": command, "exit_code": process.returncode, "timeout": timed_out,
             "stdout": out, "stderr": err, "truncated": out_clipped or err_clipped}
 
@@ -332,6 +350,34 @@ def strip_html(text: str) -> str:
     return " ".join(" ".join(parser.parts).split())
 
 
+def fake_ip_ranges(env=None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Configured ``web_fetch.fake_ip_ranges``: non-global nets that are still fetched.
+
+    A TUN proxy in fake-ip mode resolves every public host to 198.18.0.0/15
+    (RFC 2544), which Python reports as private. Loopback, RFC 1918, link-local
+    and other real private ranges are not on the default list, so they stay
+    rejected. Set ``LAVENDER_WEB_FETCH_FAKE_IP_RANGES`` to a JSON list of CIDRs.
+    """
+    values = os.environ if env is None else env
+    raw = values.get("LAVENDER_WEB_FETCH_FAKE_IP_RANGES")
+    items: list[str] = list(DEFAULT_FAKE_IP_RANGES)
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("LAVENDER_WEB_FETCH_FAKE_IP_RANGES must be a JSON list of CIDR strings") from None
+        if not isinstance(data, list) or any(not isinstance(item, str) or not item for item in data):
+            raise ValueError("LAVENDER_WEB_FETCH_FAKE_IP_RANGES must be a JSON list of CIDR strings")
+        items = data
+    ranges = []
+    for item in items:
+        try:
+            ranges.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            raise ValueError(f"invalid CIDR in LAVENDER_WEB_FETCH_FAKE_IP_RANGES: {item!r}") from None
+    return ranges
+
+
 def check_public_url(url) -> urllib.parse.SplitResult:
     if not isinstance(url, str) or not url:
         raise ValueError("url must be a non-empty string")
@@ -340,9 +386,13 @@ def check_public_url(url) -> urllib.parse.SplitResult:
         raise ValueError("url must use http or https")
     if not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("url must name a host without credentials")
+    fake = fake_ip_ranges()
     for address in resolve_addresses(parsed.hostname, parsed.port):
-        if not address.is_global:
-            raise ValueError("refusing to fetch a private or local address")
+        if address.is_global:
+            continue
+        if any(address.version == network.version and address in network for network in fake):
+            continue
+        raise ValueError("refusing to fetch a private or local address")
     return parsed
 
 

@@ -93,6 +93,16 @@ class DirectoryEntry(c.Structure):
                 ("file_id", c.c_int64), ("name", w.WCHAR * 1)]
 
 
+class Trustee(c.Structure):
+    _fields_ = [("multiple", c.c_void_p), ("multiple_op", c.c_int),
+                ("form", c.c_int), ("type", c.c_int), ("name", c.c_void_p)]
+
+
+class ExplicitAccess(c.Structure):
+    _fields_ = [("permissions", w.DWORD), ("mode", c.c_int),
+                ("inheritance", w.DWORD), ("trustee", Trustee)]
+
+
 class WindowsAPI:
     def __init__(self):
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -134,6 +144,9 @@ class WindowsAPI:
                 "ConvertStringSecurityDescriptorToSecurityDescriptorW": ([w.LPCWSTR, w.DWORD, p, p], w.BOOL),
                 "CreateProcessAsUserW": ([w.HANDLE, w.LPCWSTR, w.LPWSTR, p, p, w.BOOL,
                                           w.DWORD, p, w.LPCWSTR, p, p], w.BOOL),
+                "GetSecurityInfo": ([w.HANDLE, c.c_int, w.DWORD, p, p, p, p, p], w.DWORD),
+                "SetSecurityInfo": ([w.HANDLE, c.c_int, w.DWORD, p, p, p, p], w.DWORD),
+                "SetEntriesInAclW": ([w.ULONG, p, p, p], w.DWORD),
             }),
         ]:
             for name, (args, result) in signatures.items():
@@ -363,6 +376,70 @@ class WindowsAPI:
                   f"creation_flags=0x{CHILD_FLAGS:X}; "
                   "Low IL; cwd/temp/executable access checks passed", file=sys.stderr, flush=True)
         return code.value
+
+
+OWNER_RIGHTS_SID = "S-1-3-4"
+GENERIC_ALL = 0x001F01FF
+GRANT_ACCESS = 1
+SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x3
+TRUSTEE_IS_SID = 0
+SE_FILE_OBJECT = 1
+DACL_SECURITY_INFORMATION = 0x4
+WRITE_DAC = 0x00040000
+WRITE_OWNER = 0x00080000
+READ_CONTROL = 0x00020000
+FILE_READ_ATTRIBUTES = 0x80
+
+
+def prepare_workspace(workspace) -> None:
+    """Make one workspace directory labelable by the Low-integrity sandbox.
+
+    Setting an object's mandatory integrity label requires WRITE_OWNER (WRITE_DAC
+    is not enough; verified on Windows 11). A directory that only inherits a
+    Modify ACE -- as ``<core>/router-workspace`` does under many real parents --
+    has no WRITE_OWNER, so the sandbox's label pass dies with WinError 5 before
+    the command ever starts. Add one inheritable OWNER RIGHTS full-control ACE to
+    this workspace only; its children inherit it, and no other directory's DACL
+    is read or written. A workspace that already grants the owner WRITE_OWNER is
+    left untouched.
+    """
+    if os.name != "nt":
+        return
+    workspace = Path(workspace)
+    api = WindowsAPI()
+    handle = api.kernel.CreateFileW(str(workspace), WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                                    1, None, 3, 0x02200000, None)
+    if handle != w.HANDLE(-1).value:
+        api.kernel.CloseHandle(handle)
+        return
+    # Taking WRITE_DAC on our own directory is allowed implicitly for the owner.
+    handle = api.kernel.CreateFileW(str(workspace), WRITE_DAC | READ_CONTROL,
+                                    1, None, 3, 0x02200000, None)
+    if handle == w.HANDLE(-1).value:
+        raise OSError(f"prepare workspace {workspace}: cannot open for WRITE_DAC: "
+                      f"{c.WinError(c.get_last_error())}")
+    with ExitStack() as stack:
+        stack.callback(api.kernel.CloseHandle, handle)
+        dacl, descriptor = c.c_void_p(), c.c_void_p()
+        api.check(api.security.GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                               None, None, c.byref(dacl), None,
+                                               c.byref(descriptor)) == 0, "GetSecurityInfo")
+        stack.callback(api.kernel.LocalFree, descriptor)
+        entry = ExplicitAccess()
+        entry.permissions = GENERIC_ALL
+        entry.mode = GRANT_ACCESS
+        entry.inheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        entry.trustee.multiple = None
+        entry.trustee.multiple_op = 0
+        entry.trustee.form = TRUSTEE_IS_SID
+        entry.trustee.type = 0  # TRUSTEE_IS_UNKNOWN
+        entry.trustee.name = api.sid(OWNER_RIGHTS_SID, stack)
+        merged = c.c_void_p()
+        api.check(api.security.SetEntriesInAclW(1, c.byref(entry), dacl,
+                                                c.byref(merged)) == 0, "SetEntriesInAclW")
+        stack.callback(api.kernel.LocalFree, merged)
+        api.check(api.security.SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                               None, None, merged, None) == 0, "SetSecurityInfo")
 
 
 def run_windows_sandbox(argv: list[str], workspace: Path, *, tasks_root: Path,

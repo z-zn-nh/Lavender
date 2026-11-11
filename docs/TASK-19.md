@@ -182,3 +182,153 @@ No blocker remains.
 - `src/lavender/constants.py`, `model/openai_compat.py`
 - `docs/schema.md` (regenerated), `docs/TASK-19.md` (this file)
 - `tests/test_task19.py` (new), `tests/test_db.py` (schema version 9)
+
+## 5. TASK-19b — live-test fixes (2026-11-11, based on 7a6a206)
+
+Two bugs found in live testing (core running, conversation `default`, events
+199–227). `ws_write`/`ws_read` worked; `web_fetch` rejected every public site and
+`run_command` reported "沙箱环境本身没起来".
+
+### 5.1 `web_fetch` rejected every public site (fake-ip DNS)
+
+**Reproduction** — this machine runs a TUN proxy in fake-ip mode, so every public
+name resolves into the RFC 2544 benchmark range, which Python calls private:
+
+```
+example.com -> ['198.18.0.45'] is_global= False
+check_public_url("http://example.com/")  ->  ValueError: refusing to fetch a private or local address
+```
+
+**Root cause** — `check_public_url()` rejected every address where
+`ipaddress.is_global` is false. A fake-ip proxy answers DNS with `198.18.0.0/15`
+addresses, and Python marks that range `is_private`, so no public site could pass.
+The redirect hop check (`_CheckedRedirect.redirect_request` -> `check_public_url`)
+was already present but inherited the same false rejection.
+
+**Fix** — new `web_fetch.fake_ip_ranges` option, environment key
+`LAVENDER_WEB_FETCH_FAKE_IP_RANGES` (JSON list of CIDRs), default
+`["198.18.0.0/15"]`. An address is accepted when it is global *or* inside a
+configured fake-ip net; loopback, `10/8`, `172.16/12`, `192.168/16`,
+`169.254/16`, `::1`, `fc00::/7` and every other non-global range stay rejected.
+Redirects re-check the destination on every hop with the same allowlist.
+
+```
+check_public_url(example.com) -> example.com          (accepted via fake-ip range)
+check_public_url(127.0.0.1)   -> rejected: refusing to fetch a private or local address
+check_public_url(10.1.2.3)    -> rejected: refusing to fetch a private or local address
+check_public_url(192.168.1.5)-> rejected: refusing to fetch a private or local address
+fetch(example.com)            -> 200 text/html, "Example Domain …"
+```
+
+### 5.2 `run_command` failed on the live `router-workspace`
+
+**Reproduction** (direct tool call against the real `D:\Lavender\router-workspace`,
+no core, no `core.db`):
+
+```
+RESULT: {'argv': ['…\\python.exe', '-I', '-c', "print('hello')"],
+         'exit_code': 125, 'timeout': False, 'stdout': '',
+         'stderr': 'External CLI sandbox setup failed: open sandbox component '
+                   '(no reparse) router-workspace: [WinError 5] Access is denied.'}
+```
+
+The same call against a fresh directory reproduces it
+(`ws-repro19b: [WinError 5]`), while pytest's basetemp directories work.
+
+**Root cause** — the Low-integrity sandbox sets an object's mandatory integrity
+label with `SetKernelObjectSecurity(handle, LABEL_SECURITY_INFORMATION, …)`.
+Setting an integrity label requires **`WRITE_OWNER` on the object** (`WRITE_DAC`
+is not enough; verified directly), and the bootstrap opens the workspace root
+with `0x80080` (`WRITE_OWNER | FILE_READ_ATTRIBUTES`) for exactly that reason.
+
+`D:\Lavender\router-workspace` inherits only `Authenticated Users:(M)` (Modify,
+no `WRITE_OWNER`) from `D:\Lavender`, so the open is denied and the bootstrap
+exits `125` before the child starts. pytest's `tmp_path_factory` basetemp carries
+an explicit `OWNER RIGHTS:(OI)(CI)(F)` ACE, which happens to include
+`WRITE_OWNER`, so the native pytest test passed while the live core failed. The
+fixture never labeled the workspace; the ACL difference was the real cause.
+
+**Fix** — new `lavender.tasks.sandbox.prepare_workspace()`: on Windows it probes
+the workspace with `WRITE_OWNER`; if that is denied it opens with `WRITE_DAC`
+(implicit for the owner), merges one inheritable `OWNER RIGHTS:(OI)(CI)(F)` ACE
+with `SetEntriesInAclW`/`SetSecurityInfo`, and leaves the existing (inherited)
+ACEs intact. Only the one workspace directory is touched — never the system, its
+ancestors, or other directories' ACLs. `ensure_workspace()` calls it when the
+sandbox is enabled, so `create_app` startup prepares the workspace and every
+`run_command` re-checks it. On POSIX it is a no-op. Existing DACLs elsewhere are
+unchanged (`test_native_workspace_label_preserves_dacl` still passes).
+
+`run_command` now also hands the model the concrete failure instead of a bare
+exit code: the standalone bootstrap prints
+`External CLI sandbox setup failed: <ExceptionType>: <message>`, and
+`_run_command` raises that line as a `RuntimeError` when the bootstrap exits
+`125` with the marker. Before/after on a Modify-only workspace:
+
+```
+WRITE_OWNER before ensure_workspace: False
+run_command (unprepared) -> RuntimeError: External CLI sandbox setup failed:
+    OSError: open sandbox component (no reparse) ws-repro19b: [WinError 5] Access is denied.
+WRITE_OWNER after  ensure_workspace: True
+run_command (prepared)   -> {'exit_code': 0, 'stdout': 'hello\r\n', …}
+```
+
+And on the real workspace:
+
+```
+run_command(D:\Lavender\router-workspace) -> {'exit_code': 0, 'stdout': 'hello\r\n', …}
+```
+
+### 5.3 Regression tests
+
+`tests/test_task19.py`:
+
+- `test_web_fetch_allows_configured_fake_ip_ranges` — `198.18.0.45` accepted,
+  `127.0.0.1`/`10.1.2.3`/`172.16.5.5`/`192.168.1.5`/`169.254.1.1`/`::1` rejected,
+  custom JSON range honoured, malformed JSON rejected.
+- `test_web_fetch_redirect_rechecks_every_hop` — a redirect to `127.0.0.1` is
+  rejected, a redirect into the fake-ip range is followed.
+- `test_workspace_preparation_enables_the_sandbox` — sets a Modify-only ACL
+  (`icacls /inheritance:r /grant *S-1-5-11:(M)`, the live shape), asserts
+  `WRITE_OWNER` is denied, then `ensure_workspace` repairs it and a real
+  sandboxed `run_command` returns exit code 0.
+- `test_run_command_reports_sandbox_setup_failure` — an unprepared workspace
+  raises `RuntimeError` containing `External CLI sandbox setup failed`,
+  `OSError` and `WinError 5`.
+
+### 5.4 How the suite was run
+
+```
+.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=D:\Lavender\.tmp-bt19b <files>
+```
+
+`--basetemp` uses a fresh directory because the repository's `.pytest-tmp` is
+owned by an old sandboxed run and cannot even be listed.
+
+### 5.5 Results
+
+| Chunk | Result |
+|---|---|
+| `tests/test_task19.py` | **21 passed** |
+| `tests/test_sandbox.py` | **71 passed, 1 failed** (env: 8.3 short names) |
+| task19 + sandbox together | **92 passed, 1 failed** in 26.9 s |
+| db, memory, tasks, multistep, inbox | **56 passed** |
+| task09/10/12/13/14/15, openai_compat | **160 passed** |
+| server, router, external | **37 passed** |
+| llm_worker, responses, models, cors, dreaming, fix06*, g4, review_fixes | **112 passed** |
+| rv7–rv11 | **81 passed** |
+| worker | **18 passed** |
+
+The single failure,
+`test_sandbox.py::test_native_workspace_accepts_mixed_short_and_long_paths`, needs
+8.3 short names that this volume has disabled; it is the same pre-existing
+environment failure recorded in section 3 and is unrelated to these fixes.
+
+### 5.6 Files touched
+
+- `src/lavender/router/workspace.py` — fake-ip allowlist, `run_command` failure
+  detail, `ensure_workspace` preparation.
+- `src/lavender/tasks/sandbox.py` — `prepare_workspace()` + DACL helpers.
+- `src/lavender/tasks/processes.py` — setup-failure marker/exit code, exception
+  type in the bootstrap diagnostic.
+- `tests/test_task19.py` — four new regression tests (plus a shared skip guard).
+- `docs/TASK-19.md` — this section.

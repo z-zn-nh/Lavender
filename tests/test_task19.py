@@ -7,6 +7,8 @@ from contextlib import ExitStack
 import ipaddress
 import os
 from pathlib import Path
+import shutil
+import subprocess
 from types import SimpleNamespace
 import sys
 import textwrap
@@ -218,8 +220,10 @@ async def test_run_command_output_is_clipped(tmp_path):
     assert len(result["stdout"]) < 60000
 
 
-@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
-async def test_run_command_sandbox_denies_outside_writes(tmp_path, monkeypatch):
+def _native_sandbox_ready():
+    """Skip guard for tests that exercise the real restricted-token sandbox."""
+    if os.name != "nt":
+        pytest.skip("native Windows sandbox")
     from lavender.tasks.sandbox import WindowsAPI, c, w
     api = WindowsAPI()
     with ExitStack() as stack:
@@ -229,6 +233,69 @@ async def test_run_command_sandbox_denies_outside_writes(tmp_path, monkeypatch):
         stack.callback(api.kernel.CloseHandle, token)
         if w.DWORD.from_buffer(api.token_info(token, 11)).value:
             pytest.skip("test host already has restricting SIDs")
+
+
+def _owner_can_write_owner(path: Path) -> bool:
+    from lavender.tasks.sandbox import FILE_READ_ATTRIBUTES, WRITE_OWNER, WindowsAPI, w
+    api = WindowsAPI()
+    handle = api.kernel.CreateFileW(str(path), WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                                    1, None, 3, 0x02200000, None)
+    if handle == w.HANDLE(-1).value:
+        return False
+    api.kernel.CloseHandle(handle)
+    return True
+
+
+def _strip_owner_full_control(workspace: Path) -> None:
+    """Reproduce a real parent ACL: Authenticated Users get Modify, no WRITE_OWNER."""
+    icacls = shutil.which("icacls")
+    assert icacls, "icacls is required for this Windows test"
+    result = subprocess.run([icacls, str(workspace), "/inheritance:r",
+                             "/grant", "*S-1-5-11:(M)"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
+async def test_workspace_preparation_enables_the_sandbox(tmp_path, monkeypatch):
+    """TASK-19b: a Modify-only workspace ACL must not stop run_command."""
+    _native_sandbox_ready()
+    monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
+    workspace = tmp_path / "home"
+    workspace.mkdir()
+    _strip_owner_full_control(workspace)
+    assert not _owner_can_write_owner(workspace)
+
+    ws.ensure_workspace(workspace)
+    assert _owner_can_write_owner(workspace)
+    result = await tools()["run_command"].execute(
+        context(workspace), {"argv": ["python", "-c", "print('sandboxed')"]})
+    assert result["exit_code"] == 0
+    assert "sandboxed" in result["stdout"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
+async def test_run_command_reports_sandbox_setup_failure(tmp_path, monkeypatch):
+    """TASK-19b: the model gets the concrete exception type and message."""
+    _native_sandbox_ready()
+    monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
+    workspace = tmp_path / "home"
+    workspace.mkdir()
+    _strip_owner_full_control(workspace)
+    # Simulate a workspace that startup never prepared: no OWNER RIGHTS repair.
+    monkeypatch.setattr(ws, "ensure_workspace",
+                        lambda path: Path(path).mkdir(parents=True, exist_ok=True) or Path(path))
+    with pytest.raises(RuntimeError) as failure:
+        await tools()["run_command"].execute(
+            context(workspace), {"argv": ["python", "-c", "print('never runs')"]})
+    message = str(failure.value)
+    assert "External CLI sandbox setup failed" in message
+    assert "OSError" in message
+    assert "WinError 5" in message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows sandbox")
+async def test_run_command_sandbox_denies_outside_writes(tmp_path, monkeypatch):
+    _native_sandbox_ready()
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
     workspace = tmp_path / "home"
     workspace.mkdir()
@@ -250,6 +317,40 @@ def test_web_fetch_rejects_private_and_bad_schemes(monkeypatch):
         check_public_url("ftp://example.test/file")
     with pytest.raises(ValueError, match="host"):
         check_public_url("http:///no-host")
+
+
+def test_web_fetch_allows_configured_fake_ip_ranges(monkeypatch):
+    """TASK-19b: a fake-ip TUN proxy must not make every public site private."""
+    assert ws.fake_ip_ranges() == [ipaddress.ip_network("198.18.0.0/15")]
+    assert check_public_url("http://198.18.0.45/").hostname == "198.18.0.45"
+    for private in ["127.0.0.1", "10.1.2.3", "172.16.5.5", "192.168.1.5", "169.254.1.1"]:
+        with pytest.raises(ValueError, match="private or local"):
+            check_public_url(f"http://{private}/")
+    with pytest.raises(ValueError, match="private or local"):
+        check_public_url("http://[::1]/")
+    # A public name that the local fake-ip DNS answers with an allowlisted range.
+    real_resolve = ws.resolve_addresses
+    monkeypatch.setattr(ws, "resolve_addresses",
+                        lambda host, port: [ipaddress.ip_address("198.18.0.45")])
+    assert check_public_url("https://example.test/page").hostname == "example.test"
+    monkeypatch.setattr(ws, "resolve_addresses", real_resolve)
+
+    monkeypatch.setenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", '["203.0.113.0/24"]')
+    assert check_public_url("http://203.0.113.5/").hostname == "203.0.113.5"
+    with pytest.raises(ValueError, match="private or local"):
+        check_public_url("http://198.18.0.45/")
+    with pytest.raises(ValueError, match="JSON list"):
+        ws.fake_ip_ranges({"LAVENDER_WEB_FETCH_FAKE_IP_RANGES": "not json"})
+
+
+def test_web_fetch_redirect_rechecks_every_hop():
+    import urllib.request
+    handler = ws._CheckedRedirect()
+    with pytest.raises(ValueError, match="private or local"):
+        handler.redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/secret")
+    request = urllib.request.Request("http://example.test/start")
+    redirected = handler.redirect_request(request, None, 302, "Found", {}, "https://198.18.0.45/ok")
+    assert redirected.full_url == "https://198.18.0.45/ok"
 
 
 def test_web_fetch_wraps_truncates_and_strips_html(monkeypatch):

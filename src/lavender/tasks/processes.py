@@ -9,6 +9,11 @@ import subprocess
 import sys
 import uuid
 
+# The standalone bootstrap reports sandbox preparation failures on stderr and
+# exits with this code; the job never started.
+SANDBOX_SETUP_FAILED = "External CLI sandbox setup failed"
+SANDBOX_EXIT_CODE = 125
+
 
 def _windows_api():
     import ctypes
@@ -167,6 +172,6 @@ if __name__ == "__main__":
         _bootstrap()
     except Exception as exc:
         if len(sys.argv) > 2 and sys.argv[2].startswith("sandbox-"):
-            print(f"External CLI sandbox setup failed: {exc}", file=sys.stderr, flush=True)
-            raise SystemExit(125)
+            print(f"{SANDBOX_SETUP_FAILED}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(SANDBOX_EXIT_CODE)
         raise
