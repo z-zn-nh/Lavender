@@ -49,6 +49,7 @@ from lavender.router.workspace import (
     router_workspace as resolve_router_workspace, workspace_tools,
 )
 from lavender.tasks import Scheduler
+from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
     _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
@@ -644,6 +645,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                     approval_id, "approved" if request.action == "approve" else "denied",
                     trust="user_typed",
                 )
+                if approval.status == "approved" and pi_brief(repo.current_brief(task.id)):
+                    await router.apply_approval(approval)
                 result = approval.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task or approval not found") from exc

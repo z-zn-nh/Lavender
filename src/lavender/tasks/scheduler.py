@@ -11,7 +11,8 @@ from typing import Literal
 from pydantic import ValidationError
 
 from lavender.db import Repository
-from lavender.models import Brief, Run, Schedule, Task
+from lavender.models import Approval, Brief, Run, Schedule, Task
+from lavender.redaction import redact
 from lavender.models.common import Model, Trust, utcnow
 from lavender.models.script import ScheduleSpec, ScriptBrief
 
@@ -19,6 +20,7 @@ from .multistep import MultiStepRunner
 from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
+from .pi_lifecycle import pi_brief
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
 
 LOG = logging.getLogger(__name__)
@@ -118,7 +120,7 @@ class Scheduler:
                 self.repo.append_event(task.conversation_id, "schedule.skipped",
                                        {"task_id": task.id, "reason": "still_running"})
             else:
-                self._spawn(self._queue(task))
+                self._spawn(self._queue(task, scheduled_for=schedule.next_fire_at))
             self._advance(schedule, config, current)
         fire_due(self.repo, current)
         archive_due(self.repo, current)
@@ -132,7 +134,11 @@ class Scheduler:
                 continue
             task = self.repo.get(Task, run.task_id)
             if task.kind in {"single_step", "background"}:
-                self.worker_runner.expire(run, task, "lease expired")
+                if self.worker_runner.is_pi_run(run):
+                    self.worker_runner.expire(run, task, "lease expired; Pi process ownership unconfirmed",
+                                              owner_gone=False)
+                else:
+                    self.worker_runner.expire(run, task, "lease expired")
                 continue
             if task.kind == "multi_step":
                 self.multistep._fail(run, task, "lease expired", retryable=True)
@@ -179,8 +185,38 @@ class Scheduler:
         return self.worker_runner.active_pi_run_id(task_id)
 
     def steer_run(self, task_id: str, text: str) -> bool:
-        """Queue text for an active Pi RPC turn. Other workers are not steerable."""
-        return task_id in self._running and self.worker_runner.steer(task_id, text)
+        """Queue live Pi steer, or wake a normally paused Pi Run with that fact."""
+        if task_id in self._running:
+            return self.worker_runner.steer(task_id, text)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("steer text must not be empty")
+        try:
+            task = self.repo.get(Task, task_id)
+        except KeyError:
+            return False
+        brief = self.repo.current_brief(task_id)
+        return bool(pi_brief(brief) and self.repo.wake_stuck_run(
+            task, brief, fact_kind="pi.steer", fact={"text": redact(text)}))
+
+    def wake_pi_approval(self, approval: Approval) -> bool:
+        if approval.task_id is None or approval.status != "approved":
+            return False
+        stored = self.repo.get(Approval, approval.id)
+        if stored != approval:
+            return False
+        task = self.repo.get(Task, approval.task_id)
+        brief = self.repo.current_brief(task.id)
+        if not pi_brief(brief) or task.conversation_id != approval.conversation_id:
+            return False
+        runs = self.repo.list(Run, task_id=task.id)
+        if not runs or approval.created_at < runs[-1].created_at:
+            return False
+        if any(e.kind == "pi.approval_applied" and e.payload.get("approval_id") == approval.id
+               for e in self.repo.events(conversation_id=task.conversation_id)):
+            return False
+        return self.repo.wake_stuck_run(task, brief, fact_kind="pi.approval_applied", fact={
+            "approval_id": approval.id, "outcome": "applied",
+        }) is not None
 
     async def _stop_running(self, task_id: str) -> bool:
         running = self._running.get(task_id)
@@ -248,6 +284,12 @@ class Scheduler:
     def _spawn(self, run: Run) -> None:
         if run.task_id in self._running:
             return
+        task = self.repo.get(Task, run.task_id)
+        if self.worker_runner.pi_owner_unconfirmed(task):
+            return
+        if (pi_brief(self.repo.current_brief(task.id)) and
+                self.repo.list(Run, task_id=task.id, status="running")):
+            return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(run), name=f"run:{run.id}")
 
@@ -302,7 +344,7 @@ class Scheduler:
                 continue
             if schedule.next_fire_at is not None and schedule.next_fire_at <= now:
                 if config.misfire_policy == "run_once":
-                    self._queue(task)
+                    self._queue(task, scheduled_for=schedule.next_fire_at)
                 else:
                     self.repo.append_event(task.conversation_id, "schedule.skipped",
                                            {"task_id": task.id, "reason": "misfire"})
@@ -310,11 +352,16 @@ class Scheduler:
             else:
                 self._save(schedule, next_at=next_fire(config.schedule, now))
 
-    def _queue(self, task: Task) -> Run:
+    def _queue(self, task: Task, *, scheduled_for: datetime | None = None) -> Run:
         brief = self.repo.current_brief(task.id)
         if brief is None:
             raise ValueError(f"Task {task.id} has no Brief")
-        return self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+        run = self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+        if scheduled_for is not None and pi_brief(brief):
+            self.repo.append_event(task.conversation_id, "pi.subscription_update", {
+                "task_id": task.id, "run_id": run.id, "scheduled_for": scheduled_for.isoformat(),
+            })
+        return run
 
     def _config(self, task_id: str) -> ScriptBrief | _SubscriptionConfig | None:
         brief = self.repo.current_brief(task_id)

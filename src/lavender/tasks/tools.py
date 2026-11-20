@@ -13,6 +13,7 @@ from lavender.router.tools import Tool
 from lavender.worker.external import registry
 
 from .schedule import next_fire
+from .pi_lifecycle import pi_brief
 
 PI_STOP_RUN_ARG = "_pi_stop_run_id"
 
@@ -406,17 +407,23 @@ async def _answer_task(context, arguments, trust: Trust = "untrusted"):
             question = event.payload.get("question")
             break
 
-    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-    # The answer is model-supplied for Router calls and user-typed for Inbox
-    # actions. The handoff question always comes from Worker output.
-    repo.append_event(task.conversation_id, "task.answer", {
-        "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
-    }, trust)
+    if pi_brief(brief):
+        run = repo.wake_stuck_run(task, brief, fact_kind="task.answer", fact={
+            "answer": answer.strip(),
+        }, trust=trust)
+        if run is None:
+            raise ValueError("Task is not stuck")
+    else:
+        run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+        repo.append_event(task.conversation_id, "task.answer", {
+            "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
+        }, trust)
+        repo.update_task(task.id, status="open")
+    # The handoff question remains untrusted since it came from Worker output.
     if isinstance(question, str) and question:
         repo.append_event(task.conversation_id, "task.handoff", {
             "task_id": task.id, "run_id": run.id, "handoff_note": question,
         }, "untrusted")
-    repo.update_task(task.id, status="open")
     return {"task_id": task.id, "run_id": run.id}
 
 
@@ -554,6 +561,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         goal=fields.get("goal"), verify=fields.get("verify"), budget=fields.get("budget"),
     ))
     run = None
+    if mode == "next_run" and pi_brief(brief):
+        run = repo.wake_stuck_run(task, brief)
     if mode == "immediate":
         if pi_run_id is None:
             await scheduler.cancel_run(task.id)

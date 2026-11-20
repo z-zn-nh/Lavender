@@ -13,6 +13,7 @@ from pathlib import Path
 import stat
 import sys
 import time
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -35,6 +36,7 @@ from lavender.worker import pi_rpc
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
+from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief
 from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
@@ -62,6 +64,8 @@ def _plain_file(info: os.stat_result) -> bool:
 class _PiControl:
     def __init__(self, workdir: Path, *, run_id: str | None = None):
         self.run_id = run_id
+        self.steers: dict[str, str] = {}
+        self.policy_kill: str | None = None
         self.path = workdir / pi_rpc.CONTROL_PATH
         self.path.parent.mkdir(exist_ok=True)
         folder = self.path.parent.lstat()
@@ -149,6 +153,7 @@ class _Outcome:
     stderr: bytes = b""
     exit_code: int | None = None
     stopped: bool = False
+    finish_options: dict = field(default_factory=dict)
 
 
 def _add_usage(current: Usage, delta: Usage) -> Usage:
@@ -191,7 +196,26 @@ class WorkerRunner(ScriptRunner):
             return False
         if not isinstance(text, str) or not text.strip():
             raise ValueError("steer text must not be empty")
-        return control.try_append({"cmd": "steer", "text": text})
+        steer_id = uuid4().hex
+        if not control.try_append({"cmd": "steer", "text": text, "steer_id": steer_id}):
+            return False
+        control.steers[steer_id] = text
+        task = self.repo.get(Task, task_id)
+        self.repo.append_event(task.conversation_id, "pi.steer", {
+            "task_id": task.id, "steer_id": steer_id, "text": redact(text),
+        }, "core")
+        return True
+
+    async def kill_pi_for_policy(self, run_id: str, *, out_of_bounds: bool) -> bool:
+        """Called only by trusted policy code, never from worker output."""
+        run = self.repo.get(Run, run_id)
+        control = self._pi_controls.get(run.task_id)
+        process = self._processes.get(run_id)
+        if control is None or control.run_id != run_id or process is None:
+            return False
+        control.policy_kill = "out_of_bounds" if out_of_bounds else "watchdog"
+        await self._kill_tree(process)
+        return True
 
     async def run(self, run: Run) -> Run:
         task = self.repo.get(Task, run.task_id)
@@ -204,9 +228,9 @@ class WorkerRunner(ScriptRunner):
             outcome = await self._attempt(current, task, brief)
             report = outcome.report
             if outcome.error is None and isinstance(report, DeliveredReport):
-                return self._deliver(current, task, report)
+                return self._deliver(current, task, report, **outcome.finish_options)
             if outcome.error is None and isinstance(report, StuckReport):
-                return self._stuck(current, task, report)
+                return self._stuck(current, task, report, **outcome.finish_options)
             reason = outcome.error
             if reason is None:
                 reason = report.reason if isinstance(report, FailedReport) else "worker failed"
@@ -239,7 +263,8 @@ class WorkerRunner(ScriptRunner):
         workdir = self._workdir(task, brief)
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
-        snapshot_directory(workdir, snapshot)
+        is_pi = self._worker_argv_override is None and pi_brief(brief)
+        snapshot_directory(workdir, snapshot, pi_session=is_pi)
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
@@ -252,14 +277,21 @@ class WorkerRunner(ScriptRunner):
         outcome = _Outcome()
         process = None
         control = None
+        dispatch = None
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
+            context = self._context(task, run, brief)
+            if is_pi:
+                dispatch = PiDispatch(self.repo, task, run, brief, workdir, context)
+                context = dispatch.context
+            elif self._worker_argv_override is None:
+                context = handoff_from_pi(self.repo, task, run, workdir, context)
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
                 permissions=brief.permissions, budget=brief.budget,
-                context=self._context(task, run, brief),
+                context=context,
             )
             (run_dir / "ticket.json").write_text(
                 ticket.model_dump_json(indent=2), encoding="utf-8")
@@ -275,7 +307,8 @@ class WorkerRunner(ScriptRunner):
                 stderr=asyncio.subprocess.PIPE, **options,
             )
             self._processes[run.id] = process
-            self.repo.consume_feedback(task.id, run.id)
+            if not is_pi:
+                self.repo.consume_feedback(task.id, run.id)
             outcome = await self._read_process(
                 process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
         except asyncio.CancelledError:
@@ -303,6 +336,9 @@ class WorkerRunner(ScriptRunner):
                     and outcome.error is None):
                 outcome.error = ("aborted by core: Pi RPC stop grace expired"
                                  if outcome.timed_out else "aborted by core")
+        if control is not None and control.policy_kill is not None:
+            outcome.error = control.policy_kill
+            outcome.retryable = control.policy_kill == "watchdog" and not outcome.stopped
         self._write_outputs(run_dir, outcome)
         if outcome.error is None:
             if outcome.report is None:
@@ -327,6 +363,14 @@ class WorkerRunner(ScriptRunner):
                     if not passed:
                         outcome.error = error
                         outcome.retryable = True
+        if dispatch is not None and control is not None and outcome.error is None and isinstance(
+                outcome.report, (DeliveredReport, StuckReport)):
+            try:
+                outcome.finish_options = {"pi_checkpoint": dispatch.checkpoint(control, self._now()),
+                                          "feedback_ids": dispatch.feedback_ids}
+            except (ValueError, OSError) as exc:
+                outcome.error = f"unsafe Pi session checkpoint: {exc}"
+                outcome.retryable = False
         return outcome
 
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
@@ -362,7 +406,7 @@ class WorkerRunner(ScriptRunner):
                     else:
                         outcome.error = f"heartbeat timeout after {heartbeat_s:g}s"
                     outcome.timed_out = True
-                    outcome.retryable = False
+                    outcome.retryable = control is not None and outcome.error.startswith("heartbeat timeout")
                     await self._kill_tree(process)
                     break
                 if not line:
@@ -522,7 +566,7 @@ class WorkerRunner(ScriptRunner):
             raise ValueError("verify script must stay inside the workspace")
         return [sys.executable, str(script), *command[1:]]
 
-    def _deliver(self, run: Run, task: Task, report: DeliveredReport) -> Run:
+    def _deliver(self, run: Run, task: Task, report: DeliveredReport, **finish_options) -> Run:
         summary = redact(report.summary)[:RESULT_SUMMARY_LIMIT]
         artifacts = public_artifacts(report.artifacts)
         if task.kind == "background":
@@ -530,7 +574,7 @@ class WorkerRunner(ScriptRunner):
         result = Result(task_id=task.id, run_id=run.id, summary=summary,
                         artifacts=artifacts)
         if task.kind == "background":
-            return self._deliver_background(run, task, result)
+            return self._deliver_background(run, task, result, **finish_options)
         waiting = self._waiting(task)
         self.repo.record_result(result, "result.created", {
             "result": result.model_dump(mode="json"),
@@ -542,7 +586,7 @@ class WorkerRunner(ScriptRunner):
             },
         }, "untrusted")
         try:
-            finished = self.repo.finish_run(run.id, "delivered")
+            finished = self.repo.finish_run(run.id, "delivered", **finish_options)
         except ValueError:
             finished = self.repo.get(Run, run.id)
         # A recurring subscription (TASK-23) stays open so its Schedule keeps
@@ -566,24 +610,24 @@ class WorkerRunner(ScriptRunner):
             mapped.append(f"{prefix.rstrip('/')}/{clean}" if clean else prefix.rstrip("/"))
         return mapped
 
-    def _deliver_background(self, run: Run, task: Task, result: Result) -> Run:
+    def _deliver_background(self, run: Run, task: Task, result: Result, **finish_options) -> Run:
         self.repo.record_result(result, "background.completed", {
             "task_id": task.id, "run_id": run.id,
             "summary": result.summary, "artifacts": result.artifacts,
         }, "untrusted")
         try:
-            finished = self.repo.finish_run(run.id, "delivered")
+            finished = self.repo.finish_run(run.id, "delivered", **finish_options)
         except ValueError:
             finished = self.repo.get(Run, run.id)
         self.repo.update_task(task.id, status="completed")
         return finished
 
-    def _stuck(self, run: Run, task: Task, report: StuckReport) -> Run:
+    def _stuck(self, run: Run, task: Task, report: StuckReport, **finish_options) -> Run:
         if task.kind == "background":
             return self._fail(run, task, f"needs input: {report.question}",
                               _Outcome(), False, False)
         try:
-            finished = self.repo.finish_run(run.id, "stuck")
+            finished = self.repo.finish_run(run.id, "stuck", **finish_options)
         except ValueError:
             finished = self.repo.get(Run, run.id)
         self.repo.update_task(task.id, status="waiting_user")
@@ -643,8 +687,34 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_task(task.id, status="failed")
         return failed
 
-    def expire(self, run: Run, task: Task, reason: str) -> Run:
-        """Fail a Run whose lease expired; the Task still gets a user-facing card."""
+    def is_pi_run(self, run: Run) -> bool:
+        return self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))
+
+    def pi_owner_unconfirmed(self, task: Task) -> bool:
+        return any(e.kind == "pi.owner_unconfirmed" and e.payload.get("task_id") == task.id
+                   for e in self.repo.events(conversation_id=task.conversation_id))
+
+    def expire(self, run: Run, task: Task, reason: str, *, owner_gone: bool = False) -> Run:
+        """Fail an expired Run without touching a draft whose owner is unknown."""
+        if self.is_pi_run(run):
+            if not owner_gone:
+                self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
+                    "task_id": task.id, "run_id": run.id,
+                })
+                failed = self.repo.finish_run(run.id, "failed")
+                self.repo.append_event(task.conversation_id, "run.failed", {
+                    "task_id": task.id, "run_id": run.id, "reason": reason,
+                    "retryable": False, "will_retry": False,
+                })
+                self.repo.update_task(task.id, status="waiting_user")
+                self._failed_card(task, failed, reason)
+                return failed
+            outcome = _Outcome()
+            retry = task.kind != "background" and run.retry_count < MAX_RETRIES
+            failed = self._fail(run, task, reason, outcome, True, retry)
+            if retry and outcome.retryable:
+                self._next_run(run, task)
+            return failed
         if task.kind == "background":
             return self._fail(run, task, reason, _Outcome(), False, False)
         if not self.rollback(run):
@@ -719,7 +789,8 @@ class WorkerRunner(ScriptRunner):
         brief = self.repo.get(Brief, run.brief_id)
         workdir = self._workdir(task, brief)
         failed = workdir / ".failed_runs" / run.id
-        return rollback_directory(workdir, snapshot, failed)
+        return rollback_directory(workdir, snapshot, failed,
+                                  pi_session=self._worker_argv_override is None and pi_brief(brief))
 
     def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)

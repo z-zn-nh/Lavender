@@ -377,10 +377,14 @@ class Router:
         if approval.status != "approved":
             return False
         if approval.tool_name == EDIT_TOOL:
-            return await self._apply_soul_edit(approval)
-        if isinstance(approval.arguments, dict) and isinstance(approval.arguments.get("security"), dict):
-            return await self._apply_security(approval)
-        return False
+            applied = await self._apply_soul_edit(approval)
+        elif isinstance(approval.arguments, dict) and isinstance(approval.arguments.get("security"), dict):
+            applied = await self._apply_security(approval)
+        else:
+            return False
+        if applied and self.scheduler is not None:
+            self.scheduler.wake_pi_approval(approval)
+        return applied
 
     async def _apply_soul_edit(self, approval: Approval) -> bool:
         content = approval.arguments.get("new_content")

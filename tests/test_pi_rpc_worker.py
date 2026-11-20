@@ -70,6 +70,8 @@ def response(command, data=None, *, error=None):
 def user(text):
     message = dict(role="user", content=[dict(type="text", text=text)], timestamp=1795143673818)
     messages.append(message)
+    with session.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "message", "message": message}) + "\n")
     emit("message_end", message=message)
 
 
@@ -137,6 +139,16 @@ for line in sys.stdin:
                  args={"command": "update should be throttled"})
             emit("tool_execution_end", toolCallId="call_abc123", toolName="bash", isError=False,
                  result={"content": [{"type": "text", "text": "private tool output"}]}, durationMs=0)
+        if mode == "crash-on-resume" and "--session" in args:
+            Path("dirty.txt").write_text("failed attempt", encoding="utf-8")
+            break
+        if mode == "crash-on-resume" or mode == "pause":
+            if mode == "pause" and "--session" in args:
+                assert Path("saved.txt").read_text(encoding="utf-8") == "keep"
+            Path("saved.txt").write_text("keep", encoding="utf-8")
+            turn('LAVENDER_REPORT {"status":"stuck","question":"Continue?"}')
+            end()
+            continue
         if mode == "restart" and "new goal" not in req["message"]:
             Path("dirty.txt").write_text("only the old run", encoding="utf-8")
             continue

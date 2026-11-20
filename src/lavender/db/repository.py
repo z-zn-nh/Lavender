@@ -193,6 +193,22 @@ class Repository:
         self._notify()
         return updated
 
+    def wake_stuck_run(self, task: Task, brief: Brief, *, fact_kind: str | None = None,
+                       fact: dict | None = None, trust: Trust = "core") -> Run | None:
+        runs = self.list(Run, task_id=task.id)
+        task = self.get(Task, task.id)
+        if task.status != "waiting_user" or not runs or runs[-1].status != "stuck":
+            return None
+        run = Run(task_id=task.id, brief_id=brief.id)
+        with self.connection:
+            self._insert(run)
+            self._update(task.model_copy(update={"status": "open"}))
+            if fact_kind is not None:
+                self._event(task.conversation_id, fact_kind, {**(fact or {}), "task_id": task.id,
+                            "run_id": run.id}, trust)
+        self._notify()
+        return run
+
     def unconsumed_feedback(self, task_id: str) -> list[Feedback]:
         return self.list(Feedback, task_id=task_id, consumed_by_run_id=None)
 
@@ -410,7 +426,8 @@ class Repository:
         self._notify()
         return updated
 
-    def finish_run(self, run_id: str, status: str) -> Run:
+    def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
+                   feedback_ids: tuple[str, ...] | list[str] = ()) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -419,6 +436,12 @@ class Repository:
         finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
         with self.connection:
             self._update(finished)
+            if pi_checkpoint is not None:
+                task = self.get(Task, run.task_id)
+                for feedback in self.unconsumed_feedback(task.id):
+                    if feedback.id in feedback_ids:
+                        self._update(feedback.model_copy(update={"consumed_by_run_id": run.id}))
+                self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
         self._notify()
         return finished
 

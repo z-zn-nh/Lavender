@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from datetime import timedelta
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -12,10 +13,14 @@ import pytest
 from conftest import until
 from test_pi_rpc_worker import FAKE_PI, pid_is_running, records
 from lavender.constants import MAX_RETRIES
-from lavender.models import Brief, Budget, Result, Run, Task, Usage
+from lavender.models import Approval, Brief, Budget, Feedback, Result, Run, Schedule, SideEffect, Task, Usage
+from lavender.models.common import utcnow
+from lavender.router import Router, Tool
+from lavender.model import FakeModelClient
 from lavender.tasks import Scheduler, worker_capabilities
 from lavender.tasks import scheduler as scheduler_module, worker_runner
-from lavender.tasks.tools import WORKER_PARAMETERS, create_worker_task, give_feedback
+from lavender.tasks.tools import WORKER_PARAMETERS, _answer_task, create_worker_task, give_feedback
+from lavender.tasks.snapshots import rollback_directory, snapshot_directory
 from lavender.worker import pi_rpc
 
 
@@ -112,6 +117,167 @@ async def test_provider_failure_retries_only_for_rate_limit(repo, tmp_path, monk
     assert warnings == [attempt.id for attempt in runs]
 
 
+async def _applied_fixture(context, arguments):
+    return {"applied": True}
+
+
+def _ticket(tmp_path, run):
+    return json.loads((tmp_path / ".lavender" / "runs" / run.id / "ticket.json").read_bytes())
+
+
+@pytest.mark.parametrize("wake", ["answer", "approval", "steer", "subscription", "feedback"])
+async def test_resume_checkpoint_only_sends_unread_task_facts(repo, tmp_path, monkeypatch, wake):
+    configure(tmp_path, monkeypatch, "pause")
+    task, first, workdir = make_run(repo, tmp_path, goal="ORIGINAL-GOAL")
+    if wake == "subscription":
+        original = repo.get(Brief, first.brief_id)
+        repo.add(Brief(task_id=task.id, version=2, goal=original.goal, context={**original.context,
+                       "subscription": {"schedule": {"kind": "interval", "seconds": 600}}}))
+    repo.append_event("chat", "task.answer", {"task_id": task.id, "answer": "ALREADY-READ"})
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 12)
+    assert repo.get(Run, first.id).status == "stuck"
+    first_cp, = [e.payload for e in repo.events() if e.kind == "pi.session_checkpoint"]
+    assert first_cp["session_ref"] and first_cp["last_active_at"]
+    repo.append_event("chat", "task.answer", {"task_id": "other-task", "answer": "NOT-YOURS"})
+    context = SimpleNamespace(router=SimpleNamespace(repo=repo, workspace=tmp_path, scheduler=scheduler),
+                              conversation_id="chat", message_ids=[])
+    if wake == "answer":
+        await _answer_task(context, {"task_id": task.id, "answer": "NEW-FACT"})
+        expected = "task.answer"
+    elif wake == "approval":
+        approval = repo.add(Approval(task_id=task.id, conversation_id="chat", tool_name="fixture",
+                                     action_tiers=[], arguments={"security": {}}))
+        approval = repo.decide_approval(approval.id, "approved")
+        router = Router(repo, FakeModelClient([]), [Tool("fixture", _applied_fixture)], tmp_path, scheduler)
+        try:
+            assert await router.apply_approval(approval)
+            assert not scheduler.wake_pi_approval(approval)
+        finally:
+            await router.close()
+        expected = "pi.approval_applied"
+    elif wake == "steer":
+        assert scheduler.steer_run(task.id, "NEW-FACT")
+        expected = "pi.steer"
+    elif wake == "feedback":
+        result = await give_feedback(context, {"task_id": task.id, "text": "NEW-FACT"})
+        assert result["run_id"]
+        expected = "feedback"
+    else:
+        repo.add_schedule(Schedule(task_id=task.id, enabled=True, next_fire_at=utcnow() - timedelta(seconds=1)))
+        expected = "pi.subscription_update"
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 12)
+    same, resumed = records(workdir, "session-launches.jsonl")
+    assert not same["resumed"] and resumed["resumed"] and same["path"] == resumed["path"]
+    prompt = records(workdir)[-1]["message"]
+    assert expected in prompt
+    assert all(old not in prompt for old in ("ALREADY-READ", "NOT-YOURS", "ORIGINAL-GOAL", "Last result"))
+    second = repo.list(Run, task_id=task.id)[-1]
+    assert repo.get(Run, second.id).status == "stuck"
+    if wake == "approval":
+        assert not scheduler.wake_pi_approval(approval)
+    if wake == "feedback":
+        feedback, = repo.list(Feedback, task_id=task.id)
+        assert feedback.consumed_by_run_id == second.id
+
+
+async def test_crash_after_resume_retries_without_old_session(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "crash-on-resume")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 12)
+    assert repo.get(Run, first.id).status == "stuck"
+    repo.add(SideEffect(run_id=first.id, conversation_id="chat", action="write", resource_key="test-effect"))
+    assert scheduler.steer_run(task.id, "UNREAD-ON-CRASH")
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    original, crashed, retried = repo.list(Run, task_id=task.id)
+    assert crashed.status == "failed" and retried.status == "stuck" and retried.retry_count == 1
+    archived = workdir / ".failed_runs" / crashed.id
+    assert (archived / "dirty.txt").exists() and not (workdir / "dirty.txt").exists()
+    assert list((archived / ".lavender" / "pi-session").glob("*.jsonl"))
+    assert not (tmp_path / crashed.snapshot_ref / ".lavender" / "pi-session").exists()
+    assert records(archived, "session-launches.jsonl")[-1]["resumed"]
+    assert not records(workdir, "session-launches.jsonl")[-1]["resumed"]
+    context = _ticket(tmp_path, retried)["context"]
+    assert context["pi_replay_possible"] and context["pi_session_ref"] == ""
+    assert "UNREAD-ON-CRASH" in json.dumps(context["pi_facts"])
+    assert "test-effect" in json.dumps(context["epitaph"]["side_effects"])
+    assert context["epitaph"]["dead_ends"]
+
+
+async def test_missing_session_falls_back_to_handoff_without_dirty_rollback(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "pause")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 12)
+    assert repo.get(Run, first.id).status == "stuck"
+    session, = (workdir / ".lavender" / "pi-session").glob("*.jsonl")
+    session.unlink()
+    (workdir / "shared").mkdir()
+    assert scheduler.steer_run(task.id, "STILL-UNREAD")
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 12)
+    assert not records(workdir, "session-launches.jsonl")[-1]["resumed"]
+    prompt = records(workdir)[-1]["message"]
+    assert "Continue?" in prompt and "Read-only reference files: shared/" in prompt and "STILL-UNREAD" in prompt
+    assert (workdir / "saved.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_expired_pi_run_with_unknown_owner_blocks_new_attempt(repo, tmp_path):
+    task, run, workdir = make_run(repo, tmp_path)
+    repo.start_run(run.id, utcnow() - timedelta(seconds=1))
+    repo.update_task(task.id, status="running")
+    workdir.mkdir(parents=True)
+    draft = workdir / "untouched.txt"
+    draft.write_text("unconfirmed owner", encoding="utf-8")
+    replacement = repo.add(Run(task_id=task.id, brief_id=run.brief_id))
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    assert repo.get(Run, run.id).status == "failed"
+    assert repo.get(Task, task.id).status == "waiting_user"
+    assert repo.get(Run, replacement.id).status == "pending" and task.id not in scheduler._running
+    assert draft.read_text(encoding="utf-8") == "unconfirmed owner"
+
+
+def test_legacy_snapshot_session_is_never_restored(tmp_path):
+    workdir = tmp_path / "work"
+    session = workdir / ".lavender" / "pi-session"
+    session.mkdir(parents=True)
+    (session / "old.jsonl").write_text("old", encoding="utf-8")
+    (session.parent / "other-state").touch()
+    legacy = tmp_path / "legacy"
+    snapshot_directory(workdir, legacy)
+    (session / "old.jsonl").write_text("dirty", encoding="utf-8")
+    archive = workdir / ".failed_runs" / "failed"
+    assert rollback_directory(workdir, legacy, archive, pi_session=True)
+    assert not session.exists()
+    assert (archive / ".lavender" / "pi-session" / "old.jsonl").read_text(encoding="utf-8") == "dirty"
+    assert (session.parent / "other-state").exists()
+
+
+@pytest.mark.parametrize("out_of_bounds", [True, False])
+async def test_trusted_policy_kill_has_correct_retry_disposition(repo, tmp_path, monkeypatch, out_of_bounds):
+    configure(tmp_path, monkeypatch, "stop")
+    task, run, _ = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    try:
+        await _started(repo)
+        assert await scheduler.worker_runner.kill_pi_for_policy(run.id, out_of_bounds=out_of_bounds)
+        await until(repo, lambda: any(e.kind == "run.failed" for e in repo.events()))
+        failure = next(e.payload for e in repo.events() if e.kind == "run.failed")
+        assert failure["reason"] == ("out_of_bounds" if out_of_bounds else "watchdog")
+        assert failure["will_retry"] is not out_of_bounds
+        assert len(repo.list(Run, task_id=task.id)) == (1 if out_of_bounds else 2)
+    finally:
+        await scheduler.close()
+
+
 async def _started(repo):
     await until(repo, lambda: any(event.kind == "worker.progress" and event.payload["message"] == "working"
                                   for event in repo.events()))
@@ -194,9 +360,13 @@ async def test_steer_live_turn(repo, tmp_path, monkeypatch):
         assert repo.get(Run, run.id).status == "delivered"
         prompt, steer = records(workdir)
         assert prompt["type"] == "prompt"
-        assert steer["type"] == "steer" and steer["message"] == text
+        assert steer["type"] == "steer"
         stale, forwarded = [json.loads(line) for line in control.read_bytes().splitlines()]
-        assert stale == {"cmd": "stop"} and forwarded == {"cmd": "steer", "text": text}
+        assert stale == {"cmd": "stop"} and forwarded["cmd"] == "steer" and forwarded["text"] == text
+        steer_id = forwarded["steer_id"]
+        assert steer["message"] == f"[Lavender steer {steer_id}]\n{text}"
+        checkpoint, = [e.payload for e in repo.events() if e.kind == "pi.session_checkpoint"]
+        assert checkpoint["steer_acks"] == [steer_id]
         assert len([e for e in repo.events() if e.kind == "worker.progress"
                     and e.payload["message"] == "Pi steer queued for a later turn"]) == 1
     finally:
