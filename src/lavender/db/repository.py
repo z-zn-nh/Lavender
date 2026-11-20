@@ -94,6 +94,39 @@ class Repository:
         return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
                 for row in self.connection.execute(sql, params)]
 
+    def queue_subscription_wait(self, state, run: Run) -> None:
+        with self.connection:
+            self._insert(run)
+            self._event(state["conversation_id"], "subscription.wait", {
+                "identity": state["identity"], "episode": state["episode"], "key": state["episode"],
+                "task_id": run.task_id, "run_id": run.id, "wait_run_id": run.id,
+            })
+        self._notify()
+
+    def queue_cooldown_handoff(self, task, brief, episode, choice, worker, *, approval=None):
+        context = {**brief.context, "worker": worker, "cooldown_handoff": episode}
+        updated = brief.model_copy(update={"id": new_id(), "version": brief.version + 1,
+                    "created_at": utcnow(), "parent_version": brief.version, "created_by": "user_typed",
+                    "reason": "adapter cooldown handoff", "context": context})
+        run = Run(task_id=task.id, brief_id=updated.id)
+        with self.connection:
+            if approval is not None:
+                approved = approval.model_copy(update={"status": "approved"})
+                self._update(approved)
+                self._event(task.conversation_id, "approval.decided", approved.model_dump(mode="json"), "user_typed")
+                # Approval covers one budgeted Run, not recurring API spend.
+                self.connection.execute("UPDATE schedules SET enabled = 0, next_fire_at = NULL WHERE task_id = ?", (task.id,))
+            self._insert(updated)
+            self._event(task.conversation_id, "brief.versioned", updated.model_dump(mode="json"), "user_typed")
+            self._insert(run)
+            self._update(task.model_copy(update={"status": "open"}))
+            self._event(task.conversation_id, "adapter.cooldown_chosen", {
+                "episode": episode, "task_id": task.id, "run_id": run.id, "brief_id": updated.id,
+                "choice": choice, "approval_id": approval.id if approval else None,
+            }, "user_typed")
+        self._notify()
+        return run
+
     def subscription_events(self, *, run_id=None, identity=None) -> list[Event]:
         sql = "SELECT * FROM events WHERE kind GLOB 'subscription.*' AND trust = 'core'"
         params = []

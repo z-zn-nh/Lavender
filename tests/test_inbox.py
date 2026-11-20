@@ -12,8 +12,11 @@ from fastapi.testclient import TestClient
 from lavender.db import Repository
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import (
-    Approval, Brief, Feedback, Result, Run, SideEffect, Task,
+    Approval, Brief, Budget, DeliveredReport, Feedback, Result, Run, SideEffect, Task,
 )
+from lavender.tasks.worker_runner import _Outcome
+from lavender.tasks.cooldown_actions import choose
+from lavender.router.approvals import _approve_on_behalf
 from lavender.router import Router
 from lavender.router.tools import ToolContext, TurnState
 from lavender.server import create_app
@@ -288,6 +291,91 @@ def test_inbox_actions_success_and_user_typed_trust(tmp_path):
         assert client.post(f"/inbox/{reject_task.id}/actions",
                            json={"action": "reject", "approval_id": reject.id}).status_code == 200
         assert repo.get(Approval, reject.id).status == "denied"
+
+
+@pytest.mark.parametrize("choice", ["wait", "switch", "api", "disabled"])
+def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
+    from test_pi_subscription import use_subscription
+    use_subscription(monkeypatch)
+    monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "fixture-credential-never-used")
+    cli = tmp_path / "fallback.py"
+    cli.write_text("import sys\nsys.stdin.read()\nprint('handoff complete')\n", encoding="utf-8")
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fallback": [sys.executable, str(cli)]}))
+    calls = []
+
+    async def offline_attempt(self, run, task, brief):
+        calls.append((run.id, brief.context["worker"], brief.budget.max_cost_usd))
+        self.repo.start_run(run.id, self._now() + timedelta(seconds=60))
+        return _Outcome(report=DeliveredReport(summary="offline"))
+
+    monkeypatch.setattr(WorkerRunner, "_attempt", offline_attempt)
+    db = tmp_path / "core.db"
+    repo = Repository(db)
+    task = repo.add(Task(conversation_id="default", goal="draft", status="waiting_user"))
+    brief = repo.add(Brief(task_id=task.id, goal=task.goal, version=1, budget=Budget(max_cost_usd=0.25),
+                           context={"worker": {"kind": "pi_rpc"}}))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="failed"))
+    identity = ["pi_rpc", "fixture-provider", "fixture"]
+    repo.subscription_event_once(task.conversation_id, "subscription.cooldown", run.id, {
+        "identity": identity, "task_id": task.id, "run_id": run.id, "episode": run.id,
+        "reason": "403" if choice == "disabled" else "429", "requires_config_fix": choice == "disabled",
+        "reset_at": None if choice == "disabled" else (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        "conversation_id": task.conversation_id,
+    })
+    repo.append_event(task.conversation_id, "adapter.draft_ready", {"task_id": task.id, "run_id": run.id})
+    url = f"/inbox/{task.id}/actions"
+    app = create_app(db, FakeModelClient([]), [], tmp_path)
+    try:
+        with TestClient(app) as client:
+            detail = client.get(f"/inbox/{task.id}").json()
+            card, = detail["cards"]
+            assert card["kind"] == "adapter.cooldown" and card["trust"] == "core"
+            assert card["payload"]["choices"] == {"wait": choice != "disabled", "switch": ["fallback"], "api": True}
+            assert len([e for e in repo.events() if e.kind == "adapter.cooldown"]) == 1
+            assert client.post(url, json={"action": "cooldown_switch", "episode": run.id, "adapter": "unlisted"}).status_code == 409
+            if choice == "disabled":
+                assert client.post(url, json={"action": "cooldown_wait", "episode": run.id}).status_code == 409
+                assert len(repo.list(Run, task_id=task.id)) == 1
+                return
+            request = {"action": f"cooldown_{choice}", "episode": run.id, "adapter": "fallback"}
+            response = client.post(url, json=request)
+            assert response.status_code == 200, response.text
+            result = response.json()["result"]
+            assert client.post(url, json=request).status_code == 409
+            if choice == "api":
+                assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
+                approval = repo.get(Approval, result["approval_id"])
+                assert approval.action_tiers == ["spend"] and approval.status == "pending"
+                router = Router(repo, FakeModelClient([]), [], tmp_path)
+                denied = asyncio.run(_approve_on_behalf(type("Context", (), {"router": router})(), {"approval_id": approval.id}))
+                assert denied["refused"] and not calls
+                response = client.post(url, json={"action": "approve", "approval_id": approval.id})
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                assert client.post(url, json={"action": "approve", "approval_id": approval.id}).status_code == 409
+                approved = repo.get(Run, result["run_id"])
+                approved_brief = repo.get(Brief, approved.brief_id)
+                assert approved_brief.context["worker"] == {"kind": "builtin_api"}
+                assert approved_brief.budget == brief.budget
+            elif choice == "switch":
+                switched = repo.get(Run, result["run_id"])
+                assert repo.get(Brief, switched.brief_id).context["worker"] == {"kind": "external", "cli": "fallback"}
+            else:
+                assert repo.get(Run, result["run_id"]).status == "pending" and not calls
+                assert repo.get(Task, task.id).status == "waiting_user"
+            assert len(repo.list(Run, task_id=task.id)) == 2
+            assert not client.get(f"/inbox/{task.id}").json()["cards"]
+    finally:
+        repo.close()
+
+
+def test_model_cannot_choose_cooldown_action(repo, tmp_path):
+    scheduler = Scheduler(repo, tmp_path)
+    task = repo.add(Task(conversation_id="default", goal="draft"))
+    with pytest.raises(ValueError, match="direct user action"):
+        choose(scheduler, task, "episode", "api", trust="untrusted")
+    router = Router(repo, FakeModelClient([]), [*script_task_tools(), *worker_task_tools()], tmp_path)
+    assert not {"cooldown_wait", "cooldown_switch", "cooldown_api", "subscription_api_spend"}.intersection(router.tools)
 
 
 async def test_give_feedback_tool_is_untrusted_and_revises_brief(repo, tmp_path):

@@ -2,7 +2,27 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createDemoFixture } from "../src/demoTasks.ts";
-import { buildTaskStream } from "../src/taskDetailModel.ts";
+import { buildTaskStream, cooldownCards } from "../src/taskDetailModel.ts";
+
+test("cooldown cards require core trust, deduplicate by episode and close only on trusted decisions", () => {
+	const event = (id, kind, trust, payload) => ({ id, kind, trust, payload, created_at: "2030-01-01", conversation_id: "default" });
+	const payload = { episode: "epoch", task_id: "task", reason: "403", requires_config_fix: true,
+		choices: { wait: false, switch: ["configured"], api: true }, max_cost_usd: 0.25 };
+	const records = [event(1, "adapter.cooldown", "untrusted", payload), event(2, "adapter.cooldown", "core", payload),
+		event(3, "adapter.cooldown", "core", payload), event(4, "adapter.cooldown_chosen", "untrusted", { episode: "epoch" })];
+	const [card] = [...cooldownCards(records).values()];
+	assert.equal(cooldownCards(records).size, 1);
+	assert.equal(card.closed, false);
+	assert.equal(card.wait, false);
+	assert.deepEqual(card.adapters, ["configured"]);
+	assert.equal(card.budget, 0.25);
+	records.push(event(5, "approvals.created", "core", { id: "approval", tool_name: "subscription_api_spend", arguments: { episode: "epoch" } }));
+	assert.equal(cooldownCards(records).get(2).awaitingApproval, true);
+	records.push(event(6, "approval.decided", "user_typed", { id: "approval", status: "approved" }));
+	records.push(event(7, "adapter.cooldown_chosen", "user_typed", { episode: "epoch" }));
+	assert.equal(cooldownCards(records).get(2).awaitingApproval, false);
+	assert.equal(cooldownCards(records).get(2).closed, true);
+});
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const app = read("../src/App.tsx");

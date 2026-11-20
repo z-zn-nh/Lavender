@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import type { Approval, Brief, InboxDetail, LavenderEvent, TaskView } from "./api";
-import { ActionApprovalCard, AttachmentPill, userPill } from "./Chat";
+import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, userPill } from "./Chat";
 import { taskBallColor } from "./demoTasks";
 import { Markdown } from "./markdown";
 import { buildTaskStream } from "./taskDetailModel";
@@ -171,6 +171,7 @@ export default function TaskDetail({
 												<Avatar state="idle" size={18} />
 											</div>
 											<div className="max-w-[78%] rounded-[18px] border border-border bg-secondary px-4 py-2.5 text-ink">
+												{item.cooldown && <AdapterCooldownCard card={item.cooldown} />}
 												{item.text && <Markdown text={item.text} />}
 												{item.artifacts && item.artifacts.length > 0 && <div className="mt-2.5 flex flex-wrap gap-2">
 													{item.artifacts.map(path => <AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />)}

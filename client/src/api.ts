@@ -334,10 +334,13 @@ export function workspaceRawUrl(path: string): string {
   return `${API_BASE}/workspace/raw?path=${encodeURIComponent(path)}`;
 }
 
-export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject";
+export type CooldownAction = "cooldown_wait" | "cooldown_switch" | "cooldown_api";
+export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject" | CooldownAction;
 
 export interface InboxActionRequest {
   action: InboxAction;
+  episode?: string;
+  adapter?: string;
   answer?: string | null;
   text?: string | null;
   mode?: FeedbackMode;

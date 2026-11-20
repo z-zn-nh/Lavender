@@ -17,7 +17,7 @@ class SubscriptionLedger:
                 state = {**p, "wait": False, "probe_run_id": None}
             elif state and p.get("episode") == state["episode"]:
                 if event.kind == "subscription.wait":
-                    state["wait"] = True
+                    state.update(wait=True, wait_run_id=p.get("wait_run_id"))
                 elif event.kind == "subscription.started" and p.get("probe"):
                     state["probe_run_id"] = p["run_id"]
                 elif event.kind == "subscription.reinforced" and state["probe_run_id"] is not None:
@@ -26,25 +26,30 @@ class SubscriptionLedger:
                     state = None
         return state
 
-    def can_start(self, subscription, *, scheduler=False):
+    def can_start(self, subscription, *, scheduler=False, run_id=None):
         state = self.state(subscription.identity)
         if state is None:
             return True
         reset = utc_time(state["reset_at"])
         return bool(scheduler and state["wait"] and state["probe_run_id"] is None
-                    and reset is not None and self.now() >= reset)
+                    and state.get("wait_run_id") in (None, run_id) and reset is not None and self.now() >= reset)
 
-    def request_wait(self, identity):
-        """Trusted backend hook; W3d-2 will bind this to the user's choice."""
+    def request_wait(self, identity, *, queue: Run | None = None):
+        """Record a trusted wait decision, optionally reserving one particular Run."""
         state = self.state(identity)
         if not state or state["reset_at"] is None or state["probe_run_id"] is not None:
             return False
-        self.repo.subscription_event_once(state["conversation_id"], "subscription.wait", state["episode"],
-                                          {"identity": identity, "episode": state["episode"]})
+        if queue is not None:
+            if state["wait"] or queue.task_id != state["task_id"]:
+                return False
+            self.repo.queue_subscription_wait(state, queue)
+        else:
+            self.repo.subscription_event_once(state["conversation_id"], "subscription.wait", state["episode"],
+                                              {"identity": identity, "episode": state["episode"]})
         return True
 
     def begin(self, subscription, task, run, *, scheduler=False):
-        if not self.can_start(subscription, scheduler=scheduler):
+        if not self.can_start(subscription, scheduler=scheduler, run_id=run.id):
             return None
         state = self.state(subscription.identity)
         started_at, started_mono = self.now(), self.monotonic()
@@ -76,7 +81,8 @@ class SubscriptionLedger:
         else:
             # Keep the last known reset, but require a new wait decision for this episode.
             self.repo.subscription_event_once(started.conversation_id, "subscription.cooldown", p["run_id"], {
-                **payload, "episode": p["run_id"], "reason": state["reason"], "reset_at": state["reset_at"],
+                **payload, "episode": p["run_id"], "previous_episode": state["episode"],
+                "reason": state["reason"], "reset_at": state["reset_at"],
                 "requires_config_fix": state["requires_config_fix"], "conversation_id": started.conversation_id,
             })
 
@@ -163,6 +169,7 @@ class SubscriptionRun:
         if reset is None and not config_fix and self.subscription.cooldown_s is not None:
             reset = now + timedelta(seconds=self.subscription.cooldown_s)
         self._event("cooldown", p["run_id"], episode=p["run_id"], reason=reason,
+                    previous_episode=state["episode"] if state else None,
                     reset_at=reset.isoformat() if reset is not None else None,
                     requires_config_fix=config_fix, conversation_id=self.started.conversation_id)
 

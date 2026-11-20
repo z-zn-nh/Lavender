@@ -137,7 +137,7 @@ def handoff_from_pi(repo, task, run, brief, workdir, original_context):
     # A failed fallback attempt does not consume the Pi handoff on its retry.
     clean = [item for item in repo.list(Run, task_id=task.id)
              if item.id != run.id and item.status in {"stuck", "delivered"}]
-    if not clean or not pi_brief(repo.get(Brief, clean[-1].brief_id)):
+    if not brief.context.get("cooldown_handoff") and (not clean or not pi_brief(repo.get(Brief, clean[-1].brief_id))):
         return None
     return PiDispatch(repo, task, run, brief, workdir, original_context, resume_supported=False)
 

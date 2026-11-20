@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from filecmp import cmp
 import shutil
 import stat
 
@@ -30,6 +31,40 @@ def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False) 
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session))
+
+
+def draft_matches_snapshot(source: Path, snapshot: Path) -> bool:
+    """Compare draft bytes, never follow task-created links or count Pi runtime files."""
+    if not snapshot.is_dir():
+        return False
+
+    def walk(folder, prefix=Path()):
+        for path in folder.iterdir():
+            relative = prefix / path.name
+            if internal_path(path.name) or relative.as_posix().casefold() in {
+                PI_SESSION_DIR, ".lavender/pi-control.jsonl",
+            }:
+                continue
+            info = path.lstat()
+            if getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("draft reparse point")
+            if stat.S_ISDIR(info.st_mode):
+                if relative.as_posix() != ".lavender":
+                    yield relative, None
+                yield from walk(path, relative)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                yield relative, path
+            else:
+                raise ValueError("draft contains a linked or special file")
+
+    try:
+        before, after = dict(walk(snapshot)), dict(walk(source))
+        return before.keys() == after.keys() and all(
+            (path is None and after[key] is None) or
+            (path is not None and after[key] is not None and cmp(path, after[key], shallow=False))
+            for key, path in before.items())
+    except (OSError, ValueError):
+        return False
 
 
 def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session: bool = False) -> bool:

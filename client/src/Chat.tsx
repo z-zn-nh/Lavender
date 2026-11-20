@@ -1,9 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import type { Approval, LavenderEvent } from "./api";
+import type { Approval, CooldownAction, LavenderEvent } from "./api";
 import { chatWallpaperSrc, errorText, record, text } from "./workspaceModel";
 import type { ChatBgPreset } from "./workspaceModel";
-import { postMessage, workspaceRawUrl } from "./api";
+import { postInboxAction, postMessage, workspaceRawUrl } from "./api";
+import { cooldownCards } from "./taskDetailModel";
+import type { CooldownCard } from "./taskDetailModel";
 import type { ActivityItem } from "./activity";
 import { LiveActivityCard } from "./activityView";
 import { ApprovalBody } from "./Attention";
@@ -35,11 +37,15 @@ interface Entry {
 	user: boolean;
 	messageIds: string[];
 	artifacts: string[];
+	cooldown?: CooldownCard;
 }
 
 /** One chat entry: a user message, a Lavender reply or a Task result. */
 function buildEntries(events: LavenderEvent[]): Entry[] {
+	const cooldowns = cooldownCards(events);
 	return events.filter(event => event.conversation_id === "default").flatMap((event): Entry[] => {
+		const cooldown = cooldowns.get(event.id);
+		if (cooldown) return [{ id: event.id, text: "", user: false, messageIds: [], artifacts: [], cooldown }];
 		if (event.kind === "message.received") {
 			const message = record(event.payload.message);
 			const content = text(message.content);
@@ -123,6 +129,43 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 	</div>;
 }
 
+export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
+	const [adapter, setAdapter] = useState(card.adapters[0] ?? "");
+	const [busy, setBusy] = useState(false);
+	const [chosen, setChosen] = useState<CooldownAction | null>(null);
+	const [error, setError] = useState<string | null>(null);
+	async function choose(action: CooldownAction) {
+		setBusy(true);
+		setError(null);
+		try {
+			await postInboxAction(card.taskId, { action, episode: card.episode,
+				...(action === "cooldown_switch" ? { adapter } : {}) });
+			setChosen(action);
+		} catch (err) {
+			setError(errorText(err));
+		} finally {
+			setBusy(false);
+		}
+	}
+	const disabled = busy || card.closed || card.awaitingApproval || Boolean(chosen && chosen !== "cooldown_api");
+	return <section data-adapter-cooldown className="min-w-0 rounded-lg border border-border bg-secondary px-3 py-2.5">
+		<p className="text-sm font-medium">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
+		{card.configFix ? <p className="text-xs text-dim">请先修正订阅配置</p> : card.resetAt &&
+			<p className="text-xs text-dim">重置时间：{new Date(card.resetAt).toLocaleString()}</p>}
+		<div className="mt-2 flex flex-wrap items-center gap-2">
+			<Button size="sm" variant="outline" disabled={disabled || !card.wait} onClick={() => void choose("cooldown_wait")}>等待重置</Button>
+			{card.adapters.length > 1 && <select aria-label="外部适配器" value={adapter} disabled={disabled}
+				onChange={event => setAdapter(event.target.value)} className="min-w-0 max-w-full rounded-md border border-border bg-background px-2 py-1 text-xs">
+				{card.adapters.map(value => <option key={value} value={value}>{value}</option>)}
+			</select>}
+			<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>切换适配器</Button>
+			<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}</Button>
+		</div>
+		{card.awaitingApproval && !card.closed && <p className="mt-1 text-xs text-dim">已提交费用审批</p>}
+		{error && <p role="alert" className="mt-1 break-words text-xs text-dim">{error}</p>}
+	</section>;
+}
+
 export function AttachmentPill({ path, onOpen }: { path: string; onOpen: (path: string) => void }) {
 	const name = artifactName(path);
 	if (artifactKind(path) === "image") {
@@ -171,7 +214,7 @@ const MessageList = memo(function MessageList({ entries, approvalByEntry, leftov
 				{entry.user
 					? <div className={userPill}>{entry.text}</div>
 					: <div className="chat-reply-card min-w-0 flex-1 py-0.5 transition-[background-color,border-color,padding] duration-200">
-						<Markdown text={entry.text} />
+						{entry.cooldown ? <AdapterCooldownCard card={entry.cooldown} /> : <Markdown text={entry.text} />}
 						{entry.artifacts.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">
 							{entry.artifacts.map(path => <AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />)}
 						</div>}

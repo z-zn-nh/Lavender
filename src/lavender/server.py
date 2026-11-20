@@ -49,6 +49,7 @@ from lavender.router.workspace import (
     router_workspace as resolve_router_workspace, workspace_tools,
 )
 from lavender.tasks import Scheduler
+from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
 from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
@@ -141,11 +142,18 @@ def _needs_user(repo: Repository, task: Task) -> bool:
 
 def _unhandled_cards(repo: Repository, task: Task) -> list:
     events = _task_events(repo, task)
+    decisions = {e.payload.get("episode") for e in events
+                 if (e.kind == CHOSEN and e.trust == "user_typed")
+                 or (e.kind in {"subscription.wait", "subscription.reset"} and e.trust == "core")}
+    decisions.update(e.payload.get("previous_episode") for e in repo.subscription_events()
+                     if e.kind == "subscription.cooldown")
     cards = [event for event in events if event.kind == "card.inserted"
              and event.payload.get("kind") != "task_result"]
     return [card for card in cards
-            if not any(event.id > card.id and event.kind in HANDLED_CARD_EVENTS
-                       for event in events)]
+            if not any(event.id > card.id and event.kind in HANDLED_CARD_EVENTS for event in events)] + [
+        e for e in events if e.kind == CARD and e.trust == "core" and e.payload.get("episode") not in decisions
+        and task.status != "cancelled"
+    ]
 
 
 def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None,
@@ -547,11 +555,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = app.state.repo
         items = []
         for task in repo.list(Task):
-            if task.kind == "background":
-                # Tier 2: the conclusion is relayed into chat, never the Inbox.
-                continue
             events = _task_events(repo, task)
-            needs_user = _needs_user(repo, task)
+            cooldown = any(event.kind == CARD and event.trust == "core" for event in events)
+            if task.kind == "background" and not cooldown:
+                continue
+            needs_user = _needs_user(repo, task) or (cooldown and bool(_unhandled_cards(repo, task)))
             if not all and not needs_user and not any(event.kind == "result.created" for event in events):
                 continue
             items.append(InboxItem(
@@ -608,7 +616,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task not found") from exc
         try:
-            if request.action == "retry":
+            if request.action in {"cooldown_wait", "cooldown_switch", "cooldown_api"}:
+                result = choose(router.scheduler, task, request.episode, request.action.removeprefix("cooldown_"),
+                                request.adapter, trust="user_typed")
+            elif request.action == "retry":
                 tool = router.tools["retry_task"]
                 context = ToolContext(router, task.conversation_id, tool, {}, [], TurnState())
                 result = await _retry_task(context, {"task_id": task.id}, "user_typed")
@@ -641,6 +652,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 approval = repo.get(Approval, approval_id)
                 if approval.task_id != task.id or approval.conversation_id != task.conversation_id:
                     raise ValueError("Approval belongs to another Task")
+                if request.action == "approve" and approval.tool_name == SPEND_TOOL:
+                    result = approve_spend(router.scheduler, task, approval, trust="user_typed")
+                    return InboxActionResponse(task_id=task.id, action=request.action, result=result)
                 approval = repo.decide_approval(
                     approval_id, "approved" if request.action == "approve" else "denied",
                     trust="user_typed",

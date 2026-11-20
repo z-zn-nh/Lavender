@@ -38,7 +38,8 @@ from lavender.worker.pi_subscription import subscription_from_env
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
-from .snapshots import rollback_directory, snapshot_directory
+from .snapshots import draft_matches_snapshot, rollback_directory, snapshot_directory
+from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
@@ -231,12 +232,12 @@ class WorkerRunner(ScriptRunner):
             return subscription_from_env(os.environ)
         return None
 
-    def subscription_allows(self, brief, *, scheduler=False):
+    def subscription_allows(self, brief, *, scheduler=False, run_id=None):
         try:
             subscription = self.subscription(brief)
         except ValueError:
             return True  # Let run() report invalid configuration without launching.
-        return subscription is None or self.subscriptions.can_start(subscription, scheduler=scheduler)
+        return subscription is None or self.subscriptions.can_start(subscription, scheduler=scheduler, run_id=run_id)
 
     async def run(self, run: Run, *, scheduler=False) -> Run:
         task = self.repo.get(Task, run.task_id)
@@ -248,13 +249,18 @@ class WorkerRunner(ScriptRunner):
         while True:
             meter = outcome = None
             try:
+                if is_paid(brief) and not paid_run_authorized(self.repo, current, brief):
+                    outcome = _Outcome(error="User spend approval is required for this Run", retryable=False)
+                else:
+                    outcome = None
                 subscription = self.subscription(brief)
                 if subscription is not None:
                     meter = self.subscriptions.begin(subscription, task, current, scheduler=scheduler)
                     if meter is None:
                         return self.repo.get(Run, current.id)
                     self._subscription_runs[current.id] = meter
-                outcome = await self._attempt(current, task, brief)
+                if outcome is None:
+                    outcome = await self._attempt(current, task, brief)
             except Exception as exc:
                 if not self.is_pi_run(current):
                     raise
@@ -274,7 +280,9 @@ class WorkerRunner(ScriptRunner):
             reason = outcome.error
             if reason is None:
                 reason = report.reason if isinstance(report, FailedReport) else "worker failed"
-            retryable = outcome.retryable and not (meter and (meter.failure_seen or meter.started.payload["probe"]))
+            retryable = outcome.retryable and not is_paid(brief) and not (
+                meter and (meter.failure_seen or meter.started.payload["probe"])
+            )
             will_retry = retryable and current.retry_count < MAX_RETRIES
             if task.kind == "background":
                 # A one-off background run is not steerable; tell chat once instead of retrying.
@@ -304,6 +312,14 @@ class WorkerRunner(ScriptRunner):
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         is_pi = self._worker_argv_override is None and pi_brief(brief)
+        if not is_pi and brief.context.get("cooldown_handoff"):
+            old = session_dir(workdir)
+            if old.exists():
+                archive = self.workspace / ".lavender" / "runs" / run.id / "previous-pi-session"
+                if archive.resolve() != archive or archive.exists():
+                    raise ValueError("Unsafe Pi handoff archive")
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(archive)
         snapshot_directory(workdir, snapshot, pi_session=is_pi)
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
@@ -795,9 +811,14 @@ class WorkerRunner(ScriptRunner):
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
               retryable: bool, will_retry: bool) -> Run:
         reason = redact(reason)
-        if task.kind == "background":
+        provider_pause = isinstance(outcome.report, FailedReport) and outcome.report.provider_failure is not None
+        if task.kind == "background" and not provider_pause:
             return self._fail_background(run, task, reason)
-        if not self.rollback(run):
+        stored = self.repo.get(Run, run.id)
+        clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
+            self._workdir(task, self.repo.get(Brief, run.brief_id)), self._path(stored.snapshot_ref))
+        restored = clean or (stored.snapshot_ref is not None and self.rollback(run))
+        if not restored and (provider_pause or stored.snapshot_ref is not None):
             reason += "; rollback incomplete"
             retryable = will_retry = outcome.retryable = False
         try:
@@ -817,8 +838,12 @@ class WorkerRunner(ScriptRunner):
             self.repo.update_task(task.id, status="open")
             return failed
         self.repo.update_task(task.id, status="waiting_user")
-        if isinstance(outcome.report, FailedReport) and outcome.report.provider_failure:
-            return failed  # W3d-2 owns the subscription choice card.
+        if provider_pause:
+            if restored:
+                self.repo.append_event(task.conversation_id, "adapter.draft_ready", {
+                    "task_id": task.id, "run_id": run.id, "rolled_back": not clean,
+                })
+            return failed
         if retryable:
             self._paused_card(task, failed, reason)
         else:
@@ -1038,7 +1063,15 @@ class WorkerRunner(ScriptRunner):
                   if key.upper() != "LAVENDER_MODEL" and not key.upper().startswith("LAVENDER_MODEL_")
                   and (kind != "pi_rpc" or key.upper() not in {"PYTHONPATH", "PYTHONHOME"})}
         builtin = self._worker_argv_override is None and kind not in {"external", "pi_rpc"}
+        if brief.context.get("cooldown_handoff"):
+            runtime = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                       "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "LANG", "LC_ALL"}
+            cli = {"LAVENDER_EXTERNAL_CLIS", "LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"}
+            values = {key: value for key, value in values.items()
+                      if key.upper() in runtime or (not builtin and key.upper() in cli)}
         if builtin and not values.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
+            if is_paid(brief) and "LAVENDER_WORKER_MODEL" in os.environ:
+                values["LAVENDER_WORKER_MODEL"] = os.environ["LAVENDER_WORKER_MODEL"]
             values.update({key: os.environ[key] for key in MODEL_ENV_VARS if key in os.environ})
         return values
 
@@ -1050,6 +1083,8 @@ class WorkerRunner(ScriptRunner):
             value = [sys.executable, "-I", "-m", "lavender.worker.external", str(brief.context["worker"].get("cli"))]
         elif value is None and kind == "pi_rpc":
             value = [sys.executable, "-I", "-m", "lavender.worker.pi_rpc"]
+        elif self._worker_argv_override is None and is_paid(brief):
+            value = [sys.executable, "-I", "-m", "lavender.worker"]
         if value is None:
             value = list(DEFAULT_WORKER_ARGV)
         if (not isinstance(value, list) or not value

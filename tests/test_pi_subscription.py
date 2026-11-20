@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from lavender.models import Brief, Run, Schedule, Task, Usage
+from lavender.models import Brief, FailedReport, Run, Schedule, Task, Usage
+from lavender.models.worker import PiProviderFailure
+from lavender.tasks.worker_runner import _Outcome
 from lavender.tasks import Scheduler
 from lavender.tasks.worker_runner import WorkerRunner
 from lavender.worker.pi_subscription import provider_failure, subscription_from_env
@@ -69,6 +71,10 @@ async def test_subscription_provider_failures_do_not_retry(repo, tmp_path, monke
     assert state["reason"] == reason and state["requires_config_fix"] is config_fix
     assert state["reset_at"] == (None if config_fix else (now + timedelta(seconds=60)).isoformat())
     assert not any(e.kind == "card.inserted" for e in repo.events())
+    scheduler.tick()
+    card, = [e for e in repo.events() if e.kind == "adapter.cooldown"]
+    assert card.trust == "core" and card.payload["episode"] == run.id
+    assert card.payload["choices"]["wait"] is not config_fix
 
 
 @pytest.mark.parametrize("success", [False, True], ids=["failed-probe", "successful-probe"])
@@ -161,6 +167,30 @@ def test_restart_recovery_reports_unknown_not_zero_and_is_idempotent(repo, tmp_p
     assert row["duration_s"] == 50 and row["duration_estimated"]
     assert row["launch_count"] == 1 and row["launch_count_estimated"]
     assert row["model_attempt_count"] is None and row["attempt_count_quality"] == "unknown"
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_provider_pause_preserves_only_clean_draft(repo, tmp_path, dirty):
+    task, run, workdir = make_run(repo, tmp_path)
+    runner = WorkerRunner(repo, tmp_path)
+    workdir.mkdir(parents=True)
+    draft = workdir / "draft.txt"
+    draft.write_text("original", encoding="utf-8")
+    snapshot = tmp_path / "snapshot"
+    from lavender.tasks.snapshots import snapshot_directory
+    snapshot_directory(workdir, snapshot, pi_session=True)
+    repo.update_run(run.id, snapshot_ref="snapshot")
+    if dirty:
+        draft.write_text("modified", encoding="utf-8")
+    identity = draft.stat().st_ino
+    report = FailedReport(reason="429", retryable=False, provider_failure=PiProviderFailure(reason="429"))
+    runner._fail(run, task, "429", _Outcome(report=report), False, False)
+    assert draft.read_text(encoding="utf-8") == "original"
+    ready, = [e.payload for e in repo.events() if e.kind == "adapter.draft_ready"]
+    assert ready["rolled_back"] is dirty
+    assert (workdir / ".failed_runs" / run.id).exists() is dirty
+    if not dirty:
+        assert draft.stat().st_ino == identity
 
 
 @pytest.mark.parametrize("configured,hint,expected", [
@@ -276,8 +306,7 @@ async def test_rotation_rechecks_cooldown_before_second_launch(repo, tmp_path, m
     await asyncio.wait_for(scheduler.drain(), 20)
     assert repo.get(Run, resumed.id).status == "failed"
     assert usage(repo, resumed)["launch_count"] == 1
-    archived = workdir / ".failed_runs" / resumed.id
-    assert [c["type"] for c in records(archived)[before:]] == ["set_auto_retry", "get_session_stats", "compact"]
+    assert [c["type"] for c in records(workdir / ".failed_runs" / resumed.id)[before:]] == ["set_auto_retry", "get_session_stats", "compact"]
     assert runner.subscriptions.state(plan.identity)["episode"] == inflight.id
 
 

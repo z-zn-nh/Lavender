@@ -20,6 +20,7 @@ from .multistep import MultiStepRunner
 from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
+from .cooldown_actions import is_paid, publish_cards
 from .pi_lifecycle import pi_brief
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
 
@@ -79,6 +80,7 @@ class Scheduler:
                 self.repo.update_task(task.id, status="open")
         self._expire_leases(self._now())
         self.worker_runner.subscriptions.recover(self._running)
+        publish_cards(self)
         self._catch_up()
         self._loop = asyncio.create_task(self._serve(), name="scheduler")
 
@@ -100,6 +102,7 @@ class Scheduler:
         current = now or self._now()
         self._expire_leases(current)
         self.worker_runner.subscriptions.recover(self._running)
+        publish_cards(self)
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
             if task.status == "cancelled" or (task.parent_task_id and
@@ -116,6 +119,9 @@ class Scheduler:
             task = self.repo.get(Task, schedule.task_id)
             config = self._config(task.id)
             if task.status in {"cancelled", "completed", "failed"} or config is None or config.schedule is None:
+                self._save(schedule, next_at=None)
+                continue
+            if is_paid(self.repo.current_brief(task.id)):
                 self._save(schedule, next_at=None)
                 continue
             blocked = self.worker_runner.pi_owner_unconfirmed(task)
@@ -177,8 +183,10 @@ class Scheduler:
         unknown_owners = {run.task_id for run in self.repo.list(Run, status="running")
                           if run.task_id not in owned_tasks and self.worker_runner.is_pi_run(run)}
         # Shutdown is resumable, unlike explicit user cancellation.
+        parked = {e.payload["wait_run_id"] for e in self.repo.subscription_events()
+                  if e.kind == "subscription.wait" and e.payload.get("wait_run_id")}
         for run in self.repo.list(Run):
-            if run.task_id in unknown_owners:
+            if run.task_id in unknown_owners or (run.id in parked and run.status == "pending"):
                 continue
             if run.status in {"pending", "running"}:
                 try:
@@ -304,7 +312,8 @@ class Scheduler:
         if self.repo.list(Run, task_id=task.id, status="running"):
             return
         brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
-        if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(brief, scheduler=True):
+        if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
+                brief, scheduler=True, run_id=run.id):
             return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(run), name=f"run:{run.id}")
@@ -352,14 +361,15 @@ class Scheduler:
         finally:
             if self._running.get(run.task_id) is asyncio.current_task():
                 self._running.pop(run.task_id)
+                publish_cards(self)
 
     def _catch_up(self) -> None:
         now = self._now()
         for schedule in self.repo.schedules():
             task = self.repo.get(Task, schedule.task_id)
             config = self._config(task.id)
-            if (config is None or config.schedule is None
-                    or task.status in {"cancelled", "completed", "failed"}):
+            if is_paid(self.repo.current_brief(task.id)) or config is None or config.schedule is None or (
+                    task.status in {"cancelled", "completed", "failed"}):
                 self._save(schedule, next_at=None)
                 continue
             if not schedule.enabled:

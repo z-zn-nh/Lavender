@@ -11,9 +11,61 @@ export interface TaskCollaborationItem {
 	text: string;
 	artifacts?: string[];
 	approval?: Approval;
+	cooldown?: CooldownCard;
 	workerIndex?: number;
 	workerKey?: string;
 	workerActive?: boolean;
+}
+
+export interface CooldownCard {
+	taskId: string;
+	episode: string;
+	reason: string;
+	resetAt: string;
+	configFix: boolean;
+	wait: boolean;
+	adapters: string[];
+	api: boolean;
+	budget: number | null;
+	closed: boolean;
+	awaitingApproval: boolean;
+}
+
+export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard> {
+	const cards = new Map<number, CooldownCard>();
+	const seen = new Set<string>();
+	const closed = new Set<string>();
+	const pendingSpend = new Map<string, string>();
+	const decidedSpend = new Set<string>();
+	for (const ev of events) {
+		if (ev.kind === "approvals.created" && ev.payload.tool_name === "subscription_api_spend" && ev.trust === "core") {
+			pendingSpend.set(text(record(ev.payload.arguments).episode), text(ev.payload.id));
+		}
+		if (ev.kind === "approval.decided" && ev.trust === "user_typed") decidedSpend.add(text(ev.payload.id));
+		if ((ev.kind === "subscription.wait" || ev.kind === "subscription.reset" || ev.kind === "subscription.cooldown") && ev.trust === "core") {
+			const previous = ev.kind === "subscription.cooldown" ? ev.payload.previous_episode : ev.payload.episode;
+			if (typeof previous === "string") closed.add(previous);
+		}
+		if (ev.kind === "adapter.cooldown_chosen" && ev.trust === "user_typed" && typeof ev.payload.episode === "string") {
+			closed.add(ev.payload.episode);
+		}
+	}
+	for (const ev of events) {
+		if (ev.kind !== "adapter.cooldown" || ev.trust !== "core") continue;
+		const p = ev.payload;
+		const episode = text(p.episode), taskId = text(p.task_id);
+		if (!episode || !taskId || seen.has(episode)) continue;
+		seen.add(episode);
+		const available = record(p.choices);
+		const spendId = pendingSpend.get(episode);
+		cards.set(ev.id, { episode, taskId, reason: text(p.reason), resetAt: text(p.reset_at), configFix: p.requires_config_fix === true,
+			awaitingApproval: Boolean(spendId && !decidedSpend.has(spendId)),
+			wait: available.wait === true, api: available.api === true, closed: closed.has(episode),
+			budget: typeof p.max_cost_usd === "number" ? p.max_cost_usd : null,
+			adapters: Array.isArray(available.switch) ? available.switch.filter((value): value is string => typeof value === "string") : [],
+		});
+	}
+	return cards;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -84,7 +136,7 @@ export function buildTaskStream(
 		: (taskView?.brief ? [taskView.brief] : []);
 
 	const eventMap = new Map<number, LavenderEvent>();
-	for (const ev of detail?.events ?? []) eventMap.set(ev.id, ev);
+	for (const ev of [...(detail?.events ?? []), ...(detail?.cards ?? [])]) eventMap.set(ev.id, ev);
 	for (const ev of liveEvents) {
 		const p = ev.payload;
 		const evTaskId = text(p.task_id) || text(record(p.result).task_id) || text(record(p.approval).task_id);
@@ -112,6 +164,7 @@ export function buildTaskStream(
 		});
 	}
 
+	const cooldowns = cooldownCards(mergedEvents);
 	const runsWithContent = new Set<string>();
 	const approvalRecords = new Map<string, Approval>();
 	for (const app of detail?.approvals ?? []) {
@@ -119,6 +172,12 @@ export function buildTaskStream(
 	}
 	for (const ev of mergedEvents) {
 		const p = ev.payload;
+		const cooldown = cooldowns.get(ev.id);
+		if (cooldown) {
+			items.push({ id: `cooldown:${cooldown.episode}`, sender: "router", senderLabel: "Router",
+				createdAt: ev.created_at, sortOrder: seq++, text: "", cooldown });
+			continue;
+		}
 		if (ev.kind === "approvals.created") {
 			const parsed = extractApprovalFromEvent(ev);
 			if (parsed) approvalRecords.set(parsed.id, { ...parsed, task_id: parsed.task_id ?? taskId });
