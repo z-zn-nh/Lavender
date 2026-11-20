@@ -69,7 +69,8 @@ def subscription_from_env(env):
 
 _STATUS = re.compile(
     r'''\b(?:http(?:\s+(?:error|status))?|status(?:\s+code)?)["']?[:=\s]+["']?(401|402|403|429)\b'''
-    r"|\(\s*(401|402|403|429)\s*\)|^\s*(401|402|403|429)(?=\b)", re.I)
+    r"|\(\s*(401|402|403|429)\s*\)"
+    r"|\b(401|402|403|429)\b(?=\s*(?:[:({-]|unauthorized\b|payment required\b|forbidden\b|$))", re.I)
 _RATE_LIMIT = re.compile(r"\brate[\s_-]*limit|too many requests|requests.per.minute limit", re.I)
 
 

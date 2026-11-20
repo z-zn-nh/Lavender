@@ -188,6 +188,113 @@ def test_reset_precedence_and_reinforcement(repo, tmp_path, configured, hint, ex
     assert [e.kind for e in repo.subscription_events(identity=plan.identity)].count("subscription.reinforced") == 1
 
 
+@pytest.mark.parametrize("failure", ["recovered-crash", "non-provider", "reinforced-clean"])
+async def test_inconclusive_probe_requires_a_new_wait(repo, tmp_path, monkeypatch, failure):
+    configure(tmp_path, monkeypatch, "subscription-reject")
+    use_subscription(monkeypatch)
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    scheduler = Scheduler(repo, tmp_path, now=lambda: now)
+    runner = scheduler.worker_runner
+    ledger = runner.subscriptions
+    task, original, _ = make_run(repo, tmp_path)
+    plan = runner.subscription(repo.get(Brief, original.brief_id))
+    source = ledger.begin(plan, task, original)
+    concurrent = None
+    if failure == "reinforced-clean":
+        other, inflight, _ = make_run(repo, tmp_path)
+        concurrent = ledger.begin(plan, other, inflight)
+        repo.start_run(inflight.id, now + timedelta(minutes=2))
+    reset_at = (now + timedelta(seconds=30)).isoformat()
+    source.failed("429", reset_at)
+    repo.finish_run(original.id, "failed")
+    source.finish()
+    now += timedelta(seconds=35)
+    assert ledger.request_wait(plan.identity)
+    probe_task, probe_run, workdir = make_run(repo, tmp_path)
+    if failure == "non-provider":
+        scheduler.tick()
+        await asyncio.wait_for(scheduler.drain(), 15)
+        assert repo.get(Run, probe_run.id).status == "failed"
+        assert [c["type"] for c in records(workdir / ".failed_runs" / probe_run.id)] == ["set_auto_retry"]
+    else:
+        probe = ledger.begin(plan, probe_task, probe_run, scheduler=True)
+        repo.start_run(probe_run.id, now + timedelta(seconds=1))
+        if failure == "recovered-crash":
+            probe.launched()
+            now += timedelta(seconds=2)
+            scheduler = Scheduler(repo, tmp_path, now=lambda: now)
+            ledger = scheduler.worker_runner.subscriptions
+            scheduler.tick()
+            assert usage(repo, probe_run)["duration_estimated"]
+        else:
+            concurrent.failed("429", None)
+            repo.finish_run(inflight.id, "failed")
+            concurrent.finish()
+            repo.finish_run(probe_run.id, "delivered")
+            probe.finish(clean=True)
+    state = ledger.state(plan.identity)
+    assert state["episode"] == probe_run.id and state["reset_at"] == reset_at
+    assert not state["wait"] and state["probe_run_id"] is None and not state["requires_config_fix"]
+    assert not ledger.can_start(plan, scheduler=True)
+    _, next_run, _ = make_run(repo, tmp_path)
+    scheduler.tick()
+    assert not scheduler._running and repo.get(Run, next_run.id).status == "pending"
+    assert ledger.request_wait(plan.identity)
+    assert ledger.can_start(plan, scheduler=True) and not ledger.can_start(plan)
+    ledger.recover()
+    assert ledger.state(plan.identity)["wait"]
+    assert len([e for e in repo.subscription_events(run_id=probe_run.id) if e.kind == "subscription.cooldown"]) == 1
+
+
+async def test_rotation_rechecks_cooldown_before_second_launch(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "rotate-reject")
+    use_subscription(monkeypatch)
+    monkeypatch.setenv("LAVENDER_PI_SESSION_SOFT_TOKENS", "100")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    runner = scheduler.worker_runner
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, first.id).status == "stuck"
+    before = len(records(workdir))
+    assert scheduler.steer_run(task.id, "resume")
+    resumed = repo.list(Run, task_id=task.id)[-1]
+    other, inflight, _ = make_run(repo, tmp_path)
+    plan = runner.subscription(repo.get(Brief, inflight.brief_id))
+    concurrent = runner.subscriptions.begin(plan, other, inflight)
+    repo.start_run(inflight.id, scheduler._now() + timedelta(minutes=2))
+    rotate = runner._rotate_session
+
+    def open_cooldown(*args):
+        rotate(*args)
+        concurrent.failed("429", None)
+        repo.finish_run(inflight.id, "failed")
+        concurrent.finish()
+
+    monkeypatch.setattr(runner, "_rotate_session", open_cooldown)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 20)
+    assert repo.get(Run, resumed.id).status == "failed"
+    assert usage(repo, resumed)["launch_count"] == 1
+    archived = workdir / ".failed_runs" / resumed.id
+    assert [c["type"] for c in records(archived)[before:]] == ["set_auto_retry", "get_session_stats", "compact"]
+    assert runner.subscriptions.state(plan.identity)["episode"] == inflight.id
+
+
+@pytest.mark.parametrize("message,reason", [
+    ("Provider error: 429", "429"),
+    ("Error 401: Unauthorized", "401"),
+    ("API error 403 Forbidden", "403"),
+    ("API error 402: Payment required", "402"),
+    ("HTTP status 429 Too Many Requests", "429"),
+    ("retry in 429 seconds", None),
+    ("429 seconds until reset", None),
+    ("retry in 429.5 seconds", None),
+])
+def test_provider_status_in_context(message, reason):
+    assert provider_failure(message) == ((reason, None) if reason is not None else None)
+
+
 def test_identity_uses_effective_flags_and_rejects_implicit_provider():
     env = {"LAVENDER_PI_SUBSCRIPTION_PROFILE": "a", "LAVENDER_PI_PROVIDER": "ignored",
            "LAVENDER_PI_RPC_ARGV": '["pi", "--provider", "fixture", "--model=fixture/model"]'}

@@ -54,7 +54,34 @@ class SubscriptionLedger:
         event = self.repo.subscription_event_once(task.conversation_id, "subscription.started", run.id, payload)
         return SubscriptionRun(self, subscription, event, started_mono) if event else None
 
-    def finish(self, started, *, duration_s, quality, duration_estimated=False):
+    def can_continue(self, started):
+        """A replacement process may use the same still-valid probe admission."""
+        p = started.payload
+        state = self.state(p["identity"])
+        return state is None or (state["episode"] == p["episode"]
+                                 and state["probe_run_id"] == p["run_id"]
+                                 and not state.get("reinforced_after_probe"))
+
+    def _finish_probe(self, started, *, clean):
+        p = started.payload
+        if not p["probe"]:
+            return
+        state = self.state(p["identity"])
+        if not state or state["episode"] != p["episode"] or state["probe_run_id"] != p["run_id"]:
+            return  # The probe already opened a new cooldown or was finalized.
+        payload = {"identity": p["identity"], "task_id": p["task_id"], "run_id": p["run_id"]}
+        if clean and not state.get("reinforced_after_probe"):
+            self.repo.subscription_event_once(started.conversation_id, "subscription.reset", p["episode"],
+                                              {**payload, "episode": p["episode"]})
+        else:
+            # Keep the last known reset, but require a new wait decision for this episode.
+            self.repo.subscription_event_once(started.conversation_id, "subscription.cooldown", p["run_id"], {
+                **payload, "episode": p["run_id"], "reason": state["reason"], "reset_at": state["reset_at"],
+                "requires_config_fix": state["requires_config_fix"], "conversation_id": started.conversation_id,
+            })
+
+    def finish(self, started, *, duration_s, quality, duration_estimated=False, clean=False):
+        self._finish_probe(started, clean=clean)
         p = started.payload
         observations = self.repo.subscription_events(run_id=p["run_id"])
         launches = sum(e.kind == "subscription.launch" for e in observations)
@@ -73,18 +100,23 @@ class SubscriptionLedger:
     def recover(self, live_tasks=()):
         events = self.repo.subscription_events()
         finished = {e.payload["run_id"] for e in events if e.kind == "subscription.usage"}
+        resolved = {e.payload["run_id"] for e in events if e.kind in {"subscription.cooldown", "subscription.reset"}}
         for event in events:
             p = event.payload
-            if (event.kind == "subscription.started" and p["run_id"] not in finished
-                    and p["task_id"] not in live_tasks):
+            if (event.kind == "subscription.started" and p["task_id"] not in live_tasks
+                    and (p["run_id"] not in finished or (p["probe"] and p["run_id"] not in resolved))):
                 run = self.repo.get(Run, p["run_id"])
-                if run.status == "pending":
+                if run.status == "pending" and p["run_id"] not in finished:
                     self.repo.finish_run(run.id, "failed")
                     self.repo.update_task(run.task_id, status="waiting_user")
                 if run.status != "running":
-                    start = utc_time(p["started_at"])
-                    self.finish(event, duration_s=max(0, (self.now() - start).total_seconds()),
-                                quality="unknown", duration_estimated=True)
+                    if p["run_id"] in finished:
+                        # Also repair a terminal probe recorded before this recovery rule existed.
+                        self._finish_probe(event, clean=False)
+                    else:
+                        start = utc_time(p["started_at"])
+                        self.finish(event, duration_s=max(0, (self.now() - start).total_seconds()),
+                                    quality="unknown", duration_estimated=True)
 
 
 class SubscriptionRun:
@@ -137,13 +169,11 @@ class SubscriptionRun:
     def drained(self):
         self.drained_at = self.ledger.monotonic()
 
+    def can_continue(self):
+        return self.ledger.can_continue(self.started)
+
     def finish(self, *, clean=False, owner_gone=True):
-        p = self.started.payload
-        state = self.ledger.state(self.subscription.identity) if p["probe"] else None
-        if (clean and not self.failure_seen and state and state["episode"] == p["episode"]
-                and not state.get("reinforced_after_probe") and state["probe_run_id"] == p["run_id"]):
-            self._event("reset", p["episode"], episode=p["episode"])
         end = self.drained_at if self.drained_at is not None else self.ledger.monotonic()
         quality = "observed" if owner_gone and (self.stream_complete or not self.launches) else "unknown"
         self.ledger.finish(self.started, duration_s=max(0, end - self.started_mono) if owner_gone else None,
-                           quality=quality)
+                           quality=quality, clean=clean and owner_gone and not self.failure_seen)

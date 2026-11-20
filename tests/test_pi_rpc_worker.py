@@ -141,8 +141,8 @@ for line in sys.stdin:
             response(req, error="summary unavailable")
             continue
         failure = {"rotate-reject": "summary unavailable", "rotate-quota": "402 insufficient_quota",
-                   "rotate-401": "HTTP 401: unauthorized", "rotate-403": "HTTP 403: forbidden",
-                   "rotate-429": "HTTP 429: rate limit exceeded"}.get(mode)
+                   "rotate-401": "Error 401: Unauthorized", "rotate-403": "API error 403 Forbidden",
+                   "rotate-429": "Provider error: 429"}.get(mode)
         if failure:
             response(req, error=failure)
             continue
@@ -207,7 +207,7 @@ for line in sys.stdin:
         if mode.startswith("subscription-"):
             assert requests[0]["type"] == "set_auto_retry"
         if mode == "subscription-hint":
-            turn("", "error", zero, errorMessage="HTTP 429", resetAt="2030-01-01T00:00:30Z")
+            turn("", "error", zero, errorMessage="Provider error: 429", resetAt="2030-01-01T00:00:30Z")
         elif mode == "rate-limit":
             turn("", "error", zero, errorMessage='fake API error (429): {"type":"rate_limit_exceeded"}')
         elif mode == "text-rate-limit":

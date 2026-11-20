@@ -345,6 +345,9 @@ class WorkerRunner(ScriptRunner):
             if meter is not None:
                 ticket.context["pi_subscription"] = True
             for phase in range(2):
+                if phase and meter is not None and not meter.can_continue():
+                    outcome.error, outcome.retryable = "Pi subscription in cooldown before rotation launch", False
+                    break
                 if "pi_rotation" in ticket.context and deadline is not None:
                     ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic())
                 (run_dir / "ticket.json").write_text(ticket.model_dump_json(indent=2), encoding="utf-8")
