@@ -38,7 +38,7 @@ from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
-from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, session_dir
+from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
@@ -293,17 +293,15 @@ class WorkerRunner(ScriptRunner):
         deadline = began + max_seconds if max_seconds is not None else None
         try:
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
-            context = self._context(task, run, brief)
+            original_context = self._context(task, run, brief)
             if is_pi:
-                dispatch = PiDispatch(self.repo, task, run, brief, workdir, context)
+                dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context)
             elif self._worker_argv_override is None:
-                dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, context)
-            if dispatch is not None:
-                context = dispatch.context
+                dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
                 permissions=brief.permissions, budget=brief.budget,
-                context=context,
+                context=dispatch.context if dispatch is not None else original_context,
             )
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief)
@@ -313,8 +311,10 @@ class WorkerRunner(ScriptRunner):
             if kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
                 if rotation_policy(options["env"]).enabled:
-                    ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch, deadline)
+                    ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch)
             for phase in range(2):
+                if "pi_rotation" in ticket.context and deadline is not None:
+                    ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic())
                 (run_dir / "ticket.json").write_text(ticket.model_dump_json(indent=2), encoding="utf-8")
                 process = await spawn_process(
                     *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
@@ -343,7 +343,7 @@ class WorkerRunner(ScriptRunner):
                 if deadline is not None and deadline <= time.monotonic():
                     outcome.error, outcome.retryable, outcome.timed_out = "wall-clock budget exceeded", False, True
                     break
-                self._rotate_session(task, run, brief, dispatch, ticket, run_dir, outcome.rotation, context)
+                self._rotate_session(task, run, brief, dispatch, ticket, run_dir, outcome.rotation, original_context)
                 # W1 ignores pre-launch control lines. Requeue steers after the
                 # replacement announces readiness; keep the same W3a owner.
                 control.ready = False
@@ -353,7 +353,7 @@ class WorkerRunner(ScriptRunner):
             await self._cancel_run(started, task, process)
             raise
         except Exception as exc:
-            outcome.error = str(exc)
+            outcome.error = str(exc) or type(exc).__name__
             outcome.retryable = False
             if process is not None and not is_pi:
                 await self._kill_tree(process)
@@ -413,7 +413,7 @@ class WorkerRunner(ScriptRunner):
                 outcome.retryable = False
         return outcome
 
-    def _rotation_settings(self, task, dispatch, deadline):
+    def _rotation_settings(self, task, dispatch):
         cp = next((e.payload for e in reversed(self.repo.events(conversation_id=task.conversation_id))
                    if e.kind == "pi.session_checkpoint" and e.trust == "core"
                    and e.payload.get("task_id") == task.id), {})
@@ -421,7 +421,7 @@ class WorkerRunner(ScriptRunner):
         if dispatch.session_ref and cp.get("last_active_at"):
             idle_s = max(0, (self._now() - datetime.fromisoformat(cp["last_active_at"])).total_seconds())
         return {"resume": bool(dispatch.session_ref), "idle_s": idle_s,
-                "context_tokens": token_estimate(cp.get("context_tokens")), "deadline": deadline}
+                "context_tokens": token_estimate(cp.get("context_tokens"))}
 
     def _rotate_session(self, task, run, brief, dispatch, ticket, run_dir, reason, context):
         folder = session_dir(dispatch.workdir)
@@ -431,12 +431,19 @@ class WorkerRunner(ScriptRunner):
         folder.rename(archive)
         result = context.get("last_result") or {}
         effects = context.get("side_effects", [])[-8:]
+        blocker = context.get("handoff_note")
+        prior = prior_run(self.repo, run)
+        if not blocker and prior is not None:
+            blocker = next((e.payload.get("question") for e in reversed(self.repo.events(
+                conversation_id=task.conversation_id)) if e.kind == "card.inserted"
+                and e.payload.get("run_id") == prior.id and e.payload.get("question")), None)
+
         def short(value):
             return redact(str(value or ""))[:300]
         handoff = {
             "goal": short(brief.goal), "progress": short(result.get("summary")),
             "result_id": result.get("id"), "artifacts": [short(path) for path in result.get("artifacts", [])[:8]],
-            "blocker": short(context.get("handoff_note")),
+            "blocker": short(blocker),
             "unread_fact_ids": [fact["id"] for fact in ticket.context["pi_facts"][:32]],
             "side_effects": [{"action": short(e["action"]), "resource_key": short(e["resource_key"])} for e in effects],
             "reference": "Read-only shared/ (when present). Do not replay side effects.",

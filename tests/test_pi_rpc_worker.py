@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,6 +103,7 @@ if mode in {"warning", "early-warning"}:
 
 requests = []
 steering = []
+late_stats = None
 for line in sys.stdin:
     req = json.loads(line)
     assert isinstance(req["id"], str)
@@ -110,6 +112,9 @@ for line in sys.stdin:
     with Path("rpc-commands.jsonl").open("a", encoding="utf-8") as file:
         file.write(line)
     if kind == "get_session_stats" and mode.startswith("rotate-"):
+        if mode == "rotate-late-stats" and "--session" in args and req["id"] == "1":
+            late_stats = req
+            continue
         if mode == "rotate-missing":
             response(req, {"contextUsage": {"tokens": None}})
         elif any(item.get("type") == "compact" for item in requests):
@@ -119,8 +124,20 @@ for line in sys.stdin:
     elif kind == "compact" and mode.startswith("rotate-"):
         if mode == "rotate-timeout":
             continue
-        if mode in {"rotate-reject", "rotate-quota"}:
-            response(req, error="402 insufficient_quota" if mode == "rotate-quota" else "summary unavailable")
+        if late_stats is not None:
+            response(late_stats, error="HTTP 403: stale stats response")
+            late_stats = None
+        if mode == "rotate-steer":
+            end_at = time.monotonic() + 8
+            while not Path("release-compact").exists() and time.monotonic() < end_at:
+                time.sleep(0.02)
+            response(req, error="summary unavailable")
+            continue
+        failure = {"rotate-reject": "summary unavailable", "rotate-quota": "402 insufficient_quota",
+                   "rotate-401": "HTTP 401: unauthorized", "rotate-403": "HTTP 403: forbidden",
+                   "rotate-429": "HTTP 429: rate limit exceeded"}.get(mode)
+        if failure:
+            response(req, error=failure)
             continue
         result = dict(estimatedTokensAfter=20, usage=dict(input=30, output=4, cacheRead=0, cacheWrite=0))
         emit("compaction_end", reason="manual", result=result, aborted=False, willRetry=False)
@@ -166,6 +183,8 @@ for line in sys.stdin:
         if mode == "crash-on-resume" and "--session" in args:
             Path("dirty.txt").write_text("failed attempt", encoding="utf-8")
             break
+        if mode == "rotate-steer" and Path("release-compact").exists():
+            continue  # The replacement waits for the replayed live steer.
         if mode == "crash-on-resume" or mode == "pause" or mode.startswith("rotate-"):
             if mode == "pause" and "--session" in args:
                 assert Path("saved.txt").read_text(encoding="utf-8") == "keep"
@@ -254,8 +273,8 @@ for line in sys.stdin:
             user(steering.pop())
             turn("STEERED", counts=no_hits)
             end()
-        elif mode.startswith("steer-pause-"):
-            if mode == "steer-pause-delivered":
+        elif mode == "rotate-steer" or mode.startswith("steer-pause-"):
+            if mode in {"steer-pause-delivered", "rotate-steer"}:
                 emit("turn_start")
                 user(steering.pop())
             turn('LAVENDER_REPORT {"status":"stuck","question":"Continue?"}')
@@ -375,6 +394,36 @@ async def progress_until(process, message):
             if seen[-1].get("message") == message:
                 return seen
     pytest.fail(f"Missing progress {message!r}: {seen}")
+
+
+@pytest.mark.parametrize("blocked_write", [False, True], ids=["stats-read", "stats-write"])
+async def test_before_prompt_budget_expiry_is_terminal(workspace, monkeypatch, blocked_write):
+    ticket_path = workspace / "ticket.json"
+    ticket = Ticket.model_validate_json(ticket_path.read_bytes())
+    ticket.context["pi_rotation"] = {"resume": True, "context_tokens": 300, "remaining_s": 0.05}
+    ticket_path.write_text(ticket.model_dump_json(), encoding="utf-8")
+    env = {**fake_env(workspace, "delivered"), "LAVENDER_PI_SESSION_SOFT_TOKENS": "100"}
+    requests = []
+
+    async def drain():
+        if blocked_write:
+            await asyncio.Future()
+
+    process = SimpleNamespace(
+        stdin=SimpleNamespace(write=lambda raw: requests.append(json.loads(raw)), drain=drain),
+        stdout=asyncio.StreamReader(), returncode=None,
+    )
+
+    async def exchange_only(argv, workdir, control, prompt, prices, write, options, values, rotation):
+        _, report = await pi_rpc._exchange(process, control, prompt, prices, write, lambda _: None, rotation)
+        return report
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(pi_rpc, "_sandbox_options", lambda *_: {})
+    monkeypatch.setattr(pi_rpc, "_run", exchange_only)
+    report = await asyncio.wait_for(pi_rpc.pi_rpc_main([str(ticket_path)], write=lambda _: None, env=env), 3)
+    assert report.reason == "wall-clock budget exceeded" and not report.retryable
+    assert [request["type"] for request in requests] == ["get_session_stats"]
 
 
 async def test_delivered_and_exact_prompt(workspace):

@@ -186,13 +186,19 @@ async def test_resume_checkpoint_only_sends_unread_task_facts(repo, tmp_path, mo
 @pytest.mark.parametrize("mode,limits,idle,expected", [
     ("rotate-low", {}, 0, None),
     ("rotate-low", {"SESSION_SOFT_TOKENS": "100"}, 0, None),
+    ("rotate-success", {"SESSION_LONG_HISTORY_TOKENS": "100"}, 100, None),
+    ("rotate-success", {"SESSION_IDLE_S": "60"}, 100, None),
     ("rotate-success", {"SESSION_SOFT_TOKENS": "100"}, 0, "keep"),
     ("rotate-success", {"SESSION_LONG_HISTORY_TOKENS": "100", "SESSION_IDLE_S": "60"}, 100, "keep"),
     ("rotate-missing", {"SESSION_SOFT_TOKENS": "100"}, 0, None),
     ("rotate-reject", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_rejected"),
     ("rotate-timeout", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_timeout"),
     ("rotate-ineffective", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_ineffective"),
-    ("rotate-quota", {"SESSION_SOFT_TOKENS": "100"}, 0, "quota"),
+    ("rotate-quota", {"SESSION_SOFT_TOKENS": "100"}, 0, "402"),
+    ("rotate-401", {"SESSION_SOFT_TOKENS": "100"}, 0, "401"),
+    ("rotate-403", {"SESSION_SOFT_TOKENS": "100"}, 0, "403"),
+    ("rotate-429", {"SESSION_SOFT_TOKENS": "100"}, 0, "429"),
+    ("rotate-late-stats", {"SESSION_SOFT_TOKENS": "100"}, 0, "keep"),
 ])
 async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limits, idle, expected):
     configure(tmp_path, monkeypatch, mode)
@@ -200,7 +206,7 @@ async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limit
         monkeypatch.delenv(f"LAVENDER_PI_{key}", raising=False)
     for key, value in limits.items():
         monkeypatch.setenv(f"LAVENDER_PI_{key}", value)
-    monkeypatch.setenv("LAVENDER_PI_COMPACT_TIMEOUT_S", "0.5" if mode == "rotate-timeout" else "4")
+    monkeypatch.setenv("LAVENDER_PI_COMPACT_TIMEOUT_S", "0.75" if mode in {"rotate-timeout", "rotate-late-stats"} else "4")
     now = utcnow()
     runner = worker_runner.WorkerRunner(repo, tmp_path, now=lambda: now)
     scheduler = Scheduler(repo, tmp_path, worker_runner=runner)
@@ -209,6 +215,8 @@ async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limit
     assert repo.get(Run, first.id).status == "stuck"
     old = records(workdir, "session-launches.jsonl")[0]
     before = len(records(workdir))
+    result = repo.add(Result(task_id=task.id, run_id=first.id, summary="Recorded progress", artifacts=["saved.txt"]))
+    repo.add(SideEffect(run_id=first.id, conversation_id="chat", action="write", resource_key="saved.txt"))
     now += timedelta(seconds=idle)
     assert scheduler.steer_run(task.id, "ROTATION-UNREAD")
     second = repo.list(Run, task_id=task.id)[-1]
@@ -216,11 +224,12 @@ async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limit
     await asyncio.wait_for(scheduler.drain(), 20)
     finished = repo.get(Run, second.id)
     events = [e.payload for e in repo.events() if e.kind == "pi.session_rotated"]
-    commands = records(workdir if expected != "quota" else workdir / ".failed_runs" / second.id)[before:]
+    provider_failure = expected in {"401", "402", "403", "429"}
+    records_dir = workdir / ".failed_runs" / second.id if provider_failure else workdir
+    commands = records(records_dir)[before:]
     names = [c["type"] for c in commands]
-    launches = records(workdir if expected != "quota" else workdir / ".failed_runs" / second.id,
-                       "session-launches.jsonl")
-    if expected in (None, "keep", "quota"):
+    launches = records(records_dir, "session-launches.jsonl")
+    if expected in (None, "keep") or provider_failure:
         assert not events and len(launches) == 2 and launches[-1]["resumed"]
     else:
         rotation, = events
@@ -229,10 +238,18 @@ async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limit
         assert len(launches) == 3 and launches[1]["resumed"] and not launches[-1]["resumed"]
         handoff = json.loads((tmp_path / rotation["handoff"]).read_bytes())
         assert handoff["goal"] == task.goal and handoff["unread_fact_ids"]
+        assert (handoff["progress"], handoff["result_id"], handoff["artifacts"]) == (
+            result.summary, result.id, result.artifacts,
+        )
+        assert handoff["blocker"] == "Continue?"
+        assert handoff["side_effects"] == [{"action": "write", "resource_key": "saved.txt"}]
+        assert "Recorded progress" in next(c["message"] for c in commands if c["type"] == "prompt")
     assert names.count("compact") == (expected is not None)
-    if expected == "quota":
+    if provider_failure:
         assert finished.status == "failed" and "prompt" not in names
         assert len(repo.list(Run, task_id=task.id)) == 2
+        failure, = [e.payload for e in repo.events() if e.kind == "run.failed"]
+        assert expected in failure["reason"] and not failure["retryable"] and not failure["will_retry"]
     else:
         assert finished.status == "stuck" and (workdir / "saved.txt").is_file()
         assert names.count("prompt") == 1
@@ -241,6 +258,40 @@ async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limit
         assert "ROTATION-UNREAD" in next(c["message"] for c in commands if c["type"] == "prompt")
         assert finished.usage.input_tokens == 7475 + (30 if expected in {"keep", "compact_ineffective"} else 0)
         assert finished.usage.output_tokens == 6 + (4 if expected in {"keep", "compact_ineffective"} else 0)
+
+
+async def test_live_steer_survives_compaction_rotation(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "rotate-steer")
+    monkeypatch.setenv("LAVENDER_PI_SESSION_SOFT_TOKENS", "100")
+    monkeypatch.setenv("LAVENDER_PI_COMPACT_TIMEOUT_S", "10")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, first.id).status == "stuck"
+    assert scheduler.steer_run(task.id, "Wake the paused Run")
+    second = repo.list(Run, task_id=task.id)[-1]
+    scheduler.tick()
+    gate = workdir / "release-compact"
+    try:
+        async with asyncio.timeout(12):
+            while not any(c["type"] == "compact" for c in records(workdir)):
+                await asyncio.sleep(0.02)
+        assert scheduler.steer_run(task.id, "Live steer during compact")
+        steer, = [e.payload for e in repo.events() if e.kind == "pi.steer" and "steer_id" in e.payload]
+        gate.touch()
+        await asyncio.wait_for(scheduler.drain(), 20)
+        assert repo.get(Run, second.id).status == "stuck"
+        compact_index = next(i for i, c in enumerate(records(workdir)) if c["type"] == "compact")
+        commands = records(workdir)[compact_index:]
+        assert [c["type"] for c in commands][:3] == ["compact", "prompt", "steer"]
+        assert commands[2]["message"].endswith("\nLive steer during compact")
+        assert sum(e.kind == "pi.session_rotated" for e in repo.events()) == 1
+        checkpoint = [e.payload for e in repo.events() if e.kind == "pi.session_checkpoint"][-1]
+        assert checkpoint["steer_acks"] == [steer["steer_id"]]
+    finally:
+        gate.touch(exist_ok=True)
+        await scheduler.close()
 
 
 async def test_crash_after_resume_retries_without_old_session(repo, tmp_path, monkeypatch):

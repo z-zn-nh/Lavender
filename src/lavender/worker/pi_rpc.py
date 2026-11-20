@@ -314,11 +314,13 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     sequence = 0
     reqs: dict[str, str] = {}
     abort_deadline = None
+    budget_deadline = rotation[1].get("budget_deadline") if rotation is not None else None
     last: dict = {}
     pending_usage = False
     read = None
     stage = "prompt"
     stage_deadline = None
+    stage_request_id = None
     settled_report = None
     before = None
     estimate = None
@@ -329,20 +331,28 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         sequence += 1
         request_id = str(sequence)
         reqs[request_id] = command
+        send_deadline = abort_deadline
+        if send_deadline is None:
+            send_deadline = stage_deadline if stage_deadline is not None else budget_deadline
+        if send_deadline is not None and loop.time() >= send_deadline:
+            raise TimeoutError
         process.stdin.write(json.dumps({"id": request_id, "type": command, **fields}).encode() + b"\n")
-        async with asyncio.timeout_at(abort_deadline or stage_deadline):
+        async with asyncio.timeout_at(send_deadline):
             await process.stdin.drain()
+        return request_id
 
     async def inspect_session(next_stage):
-        nonlocal stage, stage_deadline
+        nonlocal stage, stage_deadline, stage_request_id
         stage = next_stage
-        policy, settings = rotation
-        stage_deadline = min(loop.time() + policy.timeout_s, settings.get("deadline") or math.inf)
-        await send("compact" if stage == "compact" else "get_session_stats")
+        policy, _ = rotation
+        stage_deadline = loop.time() + policy.timeout_s
+        if budget_deadline is not None:
+            stage_deadline = min(stage_deadline, budget_deadline)
+        stage_request_id = await send("compact" if stage == "compact" else "get_session_stats")
 
     async def start_prompt():
-        nonlocal stage, stage_deadline
-        stage, stage_deadline = "prompt", None
+        nonlocal stage, stage_deadline, stage_request_id
+        stage, stage_deadline, stage_request_id = "prompt", None, None
         await send("prompt", message=prompt)
         for text in deferred_steers:
             await send("steer", message=text)
@@ -360,6 +370,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     async def stage_timeout():
         if stage == "post_turn":
             return True, settled_report
+        if budget_deadline is not None and loop.time() >= budget_deadline:
+            raise TimeoutError
         if stage == "before_prompt":
             await consider_compaction(None)
             return None
@@ -449,7 +461,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                         flush_usage(True)
                         return True, _report(last, True)
                     elif command in {"compact", "get_session_stats"}:
-                        if abort_deadline is not None:
+                        if abort_deadline is not None or request_id != stage_request_id:
                             continue
                         success = event.get("success") is True
                         if not success and NON_RETRYABLE_PROVIDER_ERROR.search(error):
@@ -567,6 +579,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         if abort_deadline is None:
             if stage == "post_turn" and settled_report is not None:
                 return True, settled_report
+            if stage == "before_prompt" or (budget_deadline is not None and loop.time() >= budget_deadline):
+                return False, FailedReport(reason="wall-clock budget exceeded", retryable=False)
             if stage in {"compact", "after_compact"}:
                 return False, PiSessionEvent(rotate="compact_timeout")
             raise
@@ -747,6 +761,11 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
         preparing_sandbox = False
         try:
             ticket = Ticket.model_validate_json(Path(args[0]).read_text(encoding="utf-8"))
+            raw_rotation = _fields(ticket.context.get("pi_rotation"))
+            remaining_s = raw_rotation.get("remaining_s")
+            if remaining_s is not None:
+                # The core passes a duration; only compare times on this event loop.
+                raw_rotation = {**raw_rotation, "budget_deadline": loop.time() + remaining_s}
             values = os.environ if env is None else env
             workspace = Path.cwd().resolve()
             preparing_sandbox = True
@@ -756,7 +775,6 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             prices = _prices(values)
             argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options, write=write,
                          session_ref=ticket.context.get("pi_session_ref"))
-            raw_rotation = _fields(ticket.context.get("pi_rotation"))
             policy = rotation_policy(values) if raw_rotation else None
             rotation = (policy, raw_rotation) if policy is not None and policy.enabled else None
             report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation)
