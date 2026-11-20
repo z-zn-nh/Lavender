@@ -218,6 +218,28 @@ operator configuration and fail closed for uncertain routing/spend. Avoid
 exposing provider response bodies, argv or credentials in cards. This slice
 records observed subscription usage, not an upstream invoice or reset SLA.
 
+### Backend configuration (W3d-1)
+
+This ledger is opt-in. Set `LAVENDER_PI_SUBSCRIPTION_PROFILE` to a stable,
+non-secret operator profile name and pin the provider and model with the W2
+flags/environment. The effective provider and profile identify the bucket;
+changing the profile selects a different bucket. Without a profile, Pi RPC
+continues to use its W2 usage and retry behavior.
+
+Set `LAVENDER_PI_SUBSCRIPTION_RESET_AT` to an ISO-8601 time with a timezone,
+or `LAVENDER_PI_SUBSCRIPTION_COOLDOWN_S` to a fallback interval. A future
+configured reset takes precedence over a validated provider reset hint and the
+interval. Without a reset, 401/403 require a configuration fix; other failures
+stay blocked unless an interval applies. `SubscriptionLedger.request_wait()`
+is a trusted backend hook; only a scheduler Run can claim that episode's one
+probe after reset. The hook does not itself create a Run or expose an action.
+
+`subscription.usage` records confirmed adapter launches, observable or inferred
+model attempts, and elapsed time through tree drain. On recovery elapsed time
+can be estimated from the UTC start; missing attempts are unknown, not zero.
+Counts describe Pi RPC observations, not provider invoices. No subscriber
+tokens/cost are posted to the API usage ledger. Cards and actions are W3d-2.
+
 ## Order and verification
 
 W3a can land first; W3b supplies the continuation contract for W3c and W3d.

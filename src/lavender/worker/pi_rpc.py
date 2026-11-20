@@ -25,7 +25,7 @@ from types import MappingProxyType
 from lavender.artifacts import internal_path, public_artifacts
 from lavender.constants import HEARTBEAT_S
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket, Usage, UsageEvent
-from lavender.models.worker import PiSessionEvent
+from lavender.models.worker import PiProviderEvent, PiProviderFailure, PiSessionEvent, PiSubscriptionEvent
 from lavender.redaction import redact, redact_line
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import KILL_TIMEOUT_S, ScriptRunner
@@ -35,6 +35,7 @@ from lavender.tasks.sandbox import READY, prepare_workspace, validate_workspace
 from . import external
 from .loop import emit_event
 from .pi_rotation import context_tokens, rotation_policy, token_estimate
+from .pi_subscription import provider_failure
 from .pi_state import AGENT_SUBDIR, SEED_FAILED
 
 CAPABILITIES = MappingProxyType({
@@ -302,7 +303,8 @@ def _tool_preview(args) -> str:
     return redact(redact_line(json.dumps(limited, ensure_ascii=False)))[:TOOL_PREVIEW_LIMIT]
 
 
-async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise, rotation=None):
+async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise,
+                    rotation=None, subscription=False):
     loop = asyncio.get_running_loop()
     next_poll = loop.time() + CONTROL_POLL_S
     heartbeat_s = max(1.0, HEARTBEAT_S / 3)
@@ -325,6 +327,22 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     before = None
     estimate = None
     deferred_steers = []
+    assistant_started = compaction_started = manual_compaction = False
+    retry_request_id = None
+
+    def provider_report(error, detail=None):
+        classification = provider_failure(error, detail) if subscription else None
+        if classification is None:
+            return None
+        reason, reset_at = classification
+        failure = PiProviderFailure(reason=reason, reset_at=reset_at)
+        write(PiProviderEvent(failure=failure))
+        return FailedReport(reason=f"Pi subscription provider failure: {reason}", retryable=False,
+                            provider_failure=failure)
+
+    def attempt(kind, observable=True):
+        if subscription:
+            write(PiSubscriptionEvent(attempt=kind, observable=observable))
 
     async def send(command, **fields):
         nonlocal sequence
@@ -342,12 +360,14 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         return request_id
 
     async def inspect_session(next_stage):
-        nonlocal stage, stage_deadline, stage_request_id
+        nonlocal stage, stage_deadline, stage_request_id, manual_compaction
         stage = next_stage
         policy, _ = rotation
         stage_deadline = loop.time() + policy.timeout_s
         if budget_deadline is not None:
             stage_deadline = min(stage_deadline, budget_deadline)
+        if stage == "compact":
+            manual_compaction = True
         stage_request_id = await send("compact" if stage == "compact" else "get_session_stats")
 
     async def start_prompt():
@@ -368,6 +388,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             await start_prompt()
 
     async def stage_timeout():
+        if stage == "retry_setup":
+            raise TimeoutError
         if stage == "post_turn":
             return True, settled_report
         if budget_deadline is not None and loop.time() >= budget_deadline:
@@ -422,11 +444,19 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             write(UsageEvent(usage=Usage() if aborted else _usage(last, prices)))
             pending_usage = False
 
-    try:
+    async def begin_provider_work():
         if rotation is not None and rotation[1].get("resume"):
             await inspect_session("before_prompt")
         else:
             await start_prompt()
+
+    try:
+        if subscription:
+            stage = "retry_setup"
+            stage_deadline = min(loop.time() + 10, budget_deadline if budget_deadline is not None else math.inf)
+            retry_request_id = await send("set_auto_retry", enabled=False)
+        else:
+            await begin_provider_work()
         while True:
             if read is None:
                 read = asyncio.create_task(process.stdout.readline())
@@ -453,7 +483,13 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     data = _fields(event.get("data"))
                     error = event.get("error")
                     error = error if isinstance(error, str) and error else "request rejected"
-                    if command == "clear_queue":
+                    if command == "set_auto_retry" and request_id == retry_request_id and stage == "retry_setup":
+                        if abort_deadline is not None:
+                            continue
+                        if event.get("success") is not True or event.get("command") != "set_auto_retry":
+                            return False, FailedReport(reason="Pi did not disable automatic retries", retryable=False)
+                        await begin_provider_work()
+                    elif command == "clear_queue":
                         if event.get("success") is not True:
                             write(ProgressEvent(message=f"Pi clear_queue rejected: {redact(error)[:240]}"))
                         await send("abort")
@@ -464,6 +500,11 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                         if abort_deadline is not None or request_id != stage_request_id:
                             continue
                         success = event.get("success") is True
+                        if command == "compact" and manual_compaction:
+                            attempt("compaction", observable=False)
+                            manual_compaction = False
+                        if not success and (failure := provider_report(event.get("error"), data)) is not None:
+                            return False, failure
                         if not success and NON_RETRYABLE_PROVIDER_ERROR.search(error):
                             return False, _error(f"{command}: {error}")
                         if stage == "before_prompt":
@@ -496,7 +537,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                             return False, FailedReport(reason=f"abort rejected by Pi: {redact(error)[:1500]}",
                                                        retryable=False)
                         else:
-                            return False, _error(f"{command}: {error}")
+                            return False, provider_report(event.get("error"), data) or _error(f"{command}: {error}")
                     elif command == "steer" and data.get("disposition") == "queued":
                         write(ProgressEvent(message="Pi steer queued for a later turn"))
                 elif kind == "tool_execution_end" or (
@@ -522,21 +563,46 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     delta = update.get("delta")
                     if update.get("type") == "text_delta" and isinstance(delta, str):
                         stream_text(delta)
+                elif kind == "message_start" and _fields(event.get("message")).get("role") == "assistant":
+                    if not assistant_started:
+                        attempt("assistant")
+                    assistant_started = True
                 elif kind == "message_end":
                     message = _fields(event.get("message"))
                     if message.get("role") == "assistant":
+                        if not assistant_started:
+                            attempt("assistant")
+                        assistant_started = False
                         flush_usage()
                         last = message
                         pending_usage = True
+                        if message.get("stopReason") == "error":
+                            failure = provider_report(message.get("errorMessage"), message)
+                            if failure is not None:
+                                return False, failure
                         progress(pending_text)
                         pending_text = ""
                         drop_line = False
                 elif kind == "turn_start":
                     flush_usage()
-                elif kind == "compaction_end" and event.get("aborted") is not True:
+                elif kind == "compaction_start":
+                    if not compaction_started:
+                        attempt("compaction")
+                    compaction_started = True
+                    manual_compaction = False
+                elif kind == "compaction_end":
+                    if not compaction_started and (manual_compaction or event.get("result") or event.get("errorMessage")):
+                        attempt("compaction")
+                    compaction_started = manual_compaction = False
                     result = _fields(event.get("result"))
-                    if isinstance(result.get("usage"), dict):
+                    if event.get("aborted") is not True and isinstance(result.get("usage"), dict):
                         write(UsageEvent(usage=_usage(result, prices)))
+                    failure = provider_report(event.get("errorMessage"), event)
+                    if failure is not None:
+                        return False, failure
+                elif subscription and kind in {"auto_retry_start", "summarization_retry_scheduled"}:
+                    failure = provider_report(event.get("errorMessage"), event)
+                    return False, failure or FailedReport(reason="Pi attempted automatic retry", retryable=False)
                 elif kind == "agent_settled" and (stage == "prompt" or abort_deadline is not None):
                     settled = event.get("aborted") is True
                     flush_usage(settled)
@@ -577,6 +643,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 next_beat = now + heartbeat_s
     except TimeoutError:
         if abort_deadline is None:
+            if stage == "retry_setup":
+                return False, FailedReport(reason="Pi retry-disable acknowledgment timed out", retryable=False)
             if stage == "post_turn" and settled_report is not None:
                 return True, settled_report
             if stage == "before_prompt" or (budget_deadline is not None and loop.time() >= budget_deadline):
@@ -592,7 +660,11 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         if read is not None:
             read.cancel()
             await asyncio.gather(read, return_exceptions=True)
+        if manual_compaction:
+            attempt("compaction", observable=False)
         flush_usage()
+    if stage == "retry_setup":
+        return False, FailedReport(reason="Pi exited before disabling automatic retries", retryable=False)
     if settled_report is not None and abort_deadline is None:
         return True, settled_report
     error = last.get("errorMessage")
@@ -617,7 +689,8 @@ def _public_report(report):
     return report
 
 
-async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env, rotation=None):
+async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env,
+               rotation=None, subscription=False):
     sandboxed = "sandbox_workspace" in options
     if os.name == "nt":
         # Also exclude cwd from commands run by the native Pi batch shim.
@@ -667,7 +740,10 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             # Tell core to flush controls only after all those handles are closed.
             write(ProgressEvent(message=CONTROL_READY))
             args = (process, control, prompt, prices, write, note_stdout_noise)
-            settled, report = await (_exchange(*args) if rotation is None else _exchange(*args, rotation))
+            if subscription:
+                settled, report = await _exchange(*args, rotation=rotation, subscription=True)
+            else:
+                settled, report = await (_exchange(*args) if rotation is None else _exchange(*args, rotation))
         stdout_reader = asyncio.create_task(drain(process.stdout))
         if settled:
             process.stdin.close()
@@ -724,6 +800,11 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
         stderr = external.decode_stderr(bytes(tail))
         details = (external.failure_details(code, stderr) if code is not None else
                    f"Pi did not exit cleanly; stderr: {redact(stderr.strip()) or '(empty)'}")
+        classification = provider_failure(stderr) if ready and subscription else None
+        if classification is not None:
+            reason, reset_at = classification
+            return FailedReport(reason=f"Pi subscription provider failure: {reason}", retryable=False,
+                                provider_failure=PiProviderFailure(reason=reason, reset_at=reset_at))
         retryable = ready and NON_RETRYABLE_PROVIDER_ERROR.search(stderr) is None
         report = FailedReport(reason=f"{reason}; {details}", retryable=retryable)
     if stdout_noise and isinstance(report, FailedReport):
@@ -777,7 +858,8 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
                          session_ref=ticket.context.get("pi_session_ref"))
             policy = rotation_policy(values) if raw_rotation else None
             rotation = (policy, raw_rotation) if policy is not None and policy.enabled else None
-            report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation)
+            kwargs = {"subscription": True} if ticket.context.get("pi_subscription") is True else {}
+            report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation, **kwargs)
         except Exception as exc:
             report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"), retryable=not preparing_sandbox)
         finally:

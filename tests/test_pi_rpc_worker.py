@@ -87,6 +87,8 @@ def turn(text, reason="stop", counts=usage, *, blocks=None, **fields):
                    api="openai-responses", provider="fake", model="fake", usage=counts,
                    stopReason=reason, timestamp=1795143673898, durationMs=4340, thinkingLevel="low", **fields)
     messages.append(message)
+    if any(item["type"] == "set_auto_retry" for item in requests):
+        emit("message_start", message=message)
     emit("message_end", message=message)
     emit("turn_end", message=message, toolResults=[])
 
@@ -111,7 +113,12 @@ for line in sys.stdin:
     requests.append(req)
     with Path("rpc-commands.jsonl").open("a", encoding="utf-8") as file:
         file.write(line)
-    if kind == "get_session_stats" and mode.startswith("rotate-"):
+    if kind == "set_auto_retry":
+        assert req.get("enabled") is False
+        if mode == "subscription-no-ack":
+            break
+        response(req, error="fixture refused retry-disable" if mode == "subscription-reject" else None)
+    elif kind == "get_session_stats" and mode.startswith("rotate-"):
         if mode == "rotate-late-stats" and "--session" in args and req["id"] == "1":
             late_stats = req
             continue
@@ -197,7 +204,11 @@ for line in sys.stdin:
             continue
         if mode in {"stop", "steer", "hang-abort"} or mode.startswith("reject-"):
             continue
-        if mode == "rate-limit":
+        if mode.startswith("subscription-"):
+            assert requests[0]["type"] == "set_auto_retry"
+        if mode == "subscription-hint":
+            turn("", "error", zero, errorMessage="HTTP 429", resetAt="2030-01-01T00:00:30Z")
+        elif mode == "rate-limit":
             turn("", "error", zero, errorMessage='fake API error (429): {"type":"rate_limit_exceeded"}')
         elif mode == "text-rate-limit":
             turn("", "error", zero, errorMessage="rate limit exceeded; retry in 402 seconds")

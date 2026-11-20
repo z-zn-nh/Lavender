@@ -31,15 +31,17 @@ from lavender.models import (
     worker_event_adapter,
 )
 from lavender.models.common import utcnow
-from lavender.models.worker import PiSessionEvent
+from lavender.models.worker import PiProviderEvent, PiSessionEvent, PiSubscriptionEvent
 from lavender.worker import pi_rpc
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
+from lavender.worker.pi_subscription import subscription_from_env
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
 from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
+from .subscriptions import SubscriptionLedger
 
 # How long a Worker may keep running after it closed stdout before we kill it.
 EOF_GRACE_S = 1.0
@@ -175,12 +177,14 @@ class WorkerRunner(ScriptRunner):
     def __init__(self, repo: Repository, workspace: str | Path = ".",
                  *, heartbeat_s: float | None = None,
                  verify_timeout_s: float | None = None,
-                 worker_argv: list[str] | None = None, now=utcnow) -> None:
+                 worker_argv: list[str] | None = None, now=utcnow, monotonic=time.monotonic) -> None:
         super().__init__(repo, workspace)
         self._heartbeat_override = heartbeat_s
         self._verify_timeout_override = verify_timeout_s
         self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
         self._now = now
+        self.subscriptions = SubscriptionLedger(repo, now, monotonic)
+        self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
         self._pi_owners: set[str] = set()  # Retained until tree drain succeeds.
 
@@ -222,7 +226,19 @@ class WorkerRunner(ScriptRunner):
         await self._kill_tree(process)
         return True
 
-    async def run(self, run: Run) -> Run:
+    def subscription(self, brief):
+        if self._worker_argv_override is None and pi_brief(brief):
+            return subscription_from_env(os.environ)
+        return None
+
+    def subscription_allows(self, brief, *, scheduler=False):
+        try:
+            subscription = self.subscription(brief)
+        except ValueError:
+            return True  # Let run() report invalid configuration without launching.
+        return subscription is None or self.subscriptions.can_start(subscription, scheduler=scheduler)
+
+    async def run(self, run: Run, *, scheduler=False) -> Run:
         task = self.repo.get(Task, run.task_id)
         current = self.repo.current_brief(task.id)
         if current is not None and current.id != run.brief_id:
@@ -230,13 +246,26 @@ class WorkerRunner(ScriptRunner):
         brief = self.repo.get(Brief, run.brief_id)
         current = run
         while True:
+            meter = outcome = None
             try:
+                subscription = self.subscription(brief)
+                if subscription is not None:
+                    meter = self.subscriptions.begin(subscription, task, current, scheduler=scheduler)
+                    if meter is None:
+                        return self.repo.get(Run, current.id)
+                    self._subscription_runs[current.id] = meter
                 outcome = await self._attempt(current, task, brief)
             except Exception as exc:
                 if not self.is_pi_run(current):
                     raise
                 # Retries have their own Run IDs, not the scheduler's original ID.
                 return self.expire(current, task, str(exc), owner_gone=self.local_pi_owner_gone(current.id))
+            finally:
+                if meter is not None:
+                    self._subscription_runs.pop(current.id, None)
+                    meter.finish(clean=outcome is not None and outcome.error is None and not outcome.stopped
+                                 and isinstance(outcome.report, (DeliveredReport, StuckReport)),
+                                 owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
             if outcome.error is None and isinstance(report, DeliveredReport):
                 return self._deliver(current, task, report, **outcome.finish_options)
@@ -245,7 +274,7 @@ class WorkerRunner(ScriptRunner):
             reason = outcome.error
             if reason is None:
                 reason = report.reason if isinstance(report, FailedReport) else "worker failed"
-            retryable = outcome.retryable
+            retryable = outcome.retryable and not (meter and (meter.failure_seen or meter.started.payload["probe"]))
             will_retry = retryable and current.retry_count < MAX_RETRIES
             if task.kind == "background":
                 # A one-off background run is not steerable; tell chat once instead of retrying.
@@ -289,6 +318,7 @@ class WorkerRunner(ScriptRunner):
         process = None
         control = None
         dispatch = None
+        meter = self._subscription_runs.get(run.id)
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
@@ -312,6 +342,8 @@ class WorkerRunner(ScriptRunner):
                 control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
                 if rotation_policy(options["env"]).enabled:
                     ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch)
+            if meter is not None:
+                ticket.context["pi_subscription"] = True
             for phase in range(2):
                 if "pi_rotation" in ticket.context and deadline is not None:
                     ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic())
@@ -323,6 +355,8 @@ class WorkerRunner(ScriptRunner):
                 if is_pi:
                     self._pi_owners.add(run.id)
                 self._processes[run.id] = process
+                if meter is not None:
+                    meter.launched()
                 if dispatch is None:
                     self.repo.consume_feedback(task.id, run.id)
                 current = await self._read_process(
@@ -466,7 +500,8 @@ class WorkerRunner(ScriptRunner):
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
-        usage = self.repo.get(Run, run.id).usage
+        meter = self._subscription_runs.get(run.id)
+        usage = (meter.usage or Usage()) if meter is not None else self.repo.get(Run, run.id).usage
         outcome.usage = usage
         report: DeliveredReport | StuckReport | FailedReport | None = None
         try:
@@ -538,11 +573,14 @@ class WorkerRunner(ScriptRunner):
                 elif isinstance(event, UsageEvent):
                     usage = _add_usage(usage, event.usage)
                     outcome.usage = usage
-                    self.repo.update_run(run.id, usage=usage)
-                    self.repo.append_event(task.conversation_id, "worker.usage", {
-                        "usage": event.usage.model_dump(mode="json"),
-                        "total": usage.model_dump(mode="json"),
-                    }, "untrusted")
+                    if meter is not None:
+                        meter.usage = usage
+                    else:
+                        self.repo.update_run(run.id, usage=usage)
+                        self.repo.append_event(task.conversation_id, "worker.usage", {
+                            "usage": event.usage.model_dump(mode="json"),
+                            "total": usage.model_dump(mode="json"),
+                        }, "untrusted")
                     if control is not None and control.stop_deadline is not None:
                         continue  # Keep accounting during stop without cutting its grace short.
                     tokens = usage.input_tokens + usage.output_tokens
@@ -558,6 +596,15 @@ class WorkerRunner(ScriptRunner):
                         outcome.retryable = False
                         await self._kill_tree(process)
                         break
+                elif isinstance(event, (PiProviderEvent, PiSubscriptionEvent)):
+                    if meter is None:
+                        outcome.error, outcome.retryable = "Unexpected Pi subscription event", False
+                        await self._kill_tree(process)
+                        break
+                    if isinstance(event, PiProviderEvent):
+                        meter.failed(event.failure.reason, event.failure.reset_at)
+                    else:
+                        meter.attempt(event.attempt, event.observable)
                 elif isinstance(event, PiSessionEvent):
                     if control is None:
                         outcome.error, outcome.retryable = "Unexpected Pi session event", False
@@ -576,6 +623,9 @@ class WorkerRunner(ScriptRunner):
                     }, "untrusted")
                 else:
                     report = event
+                    if meter is not None and isinstance(report, FailedReport) and report.provider_failure:
+                        failure = report.provider_failure
+                        meter.failed(failure.reason, failure.reset_at)
                     self.repo.append_event(task.conversation_id, "worker.report",
                                            event.model_dump(mode="json"), "untrusted")
         except asyncio.CancelledError:
@@ -606,6 +656,8 @@ class WorkerRunner(ScriptRunner):
                 raise
         outcome.exit_code = process.returncode
         outcome.report = report
+        if meter is not None and outcome.error is None and (outcome.rotation is not None or report is not None):
+            meter.stream_complete = True
         if outcome.error is None and isinstance(report, FailedReport):
             outcome.retryable = report.retryable
         if report is None and outcome.rotation is None and outcome.error is None:
@@ -762,6 +814,8 @@ class WorkerRunner(ScriptRunner):
             self.repo.update_task(task.id, status="open")
             return failed
         self.repo.update_task(task.id, status="waiting_user")
+        if isinstance(outcome.report, FailedReport) and outcome.report.provider_failure:
+            return failed  # W3d-2 owns the subscription choice card.
         if retryable:
             self._paused_card(task, failed, reason)
         else:
@@ -795,6 +849,9 @@ class WorkerRunner(ScriptRunner):
             if process.returncode is None:
                 raise RuntimeError("Pi process exit is unconfirmed")
             self._pi_owners.discard(run_id)
+        meter = self._subscription_runs.get(run_id)
+        if meter is not None:
+            meter.drained()
 
     def local_pi_owner_gone(self, run_id: str) -> bool:
         """Use only for Runs dispatched by this process, never for cold leases."""

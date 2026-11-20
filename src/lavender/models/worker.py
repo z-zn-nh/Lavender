@@ -63,16 +63,33 @@ class StuckReport(Model):
     handoff_ref: str | None = None
 
 
+class PiSubscriptionEvent(Model):
+    type: Literal["pi_subscription"] = "pi_subscription"
+    attempt: Literal["assistant", "compaction"]
+    observable: bool = True
+
+
+class PiProviderFailure(Model):
+    reason: Literal["401", "402", "403", "429", "insufficient_quota"]
+    reset_at: str | None = None
+
+
+class PiProviderEvent(Model):
+    type: Literal["pi_provider_failure"] = "pi_provider_failure"
+    failure: PiProviderFailure
+
+
 class FailedReport(Model):
     type: Literal["report"] = "report"
     status: Literal["failed"] = "failed"
     reason: str = Field(min_length=1)
     retryable: bool = True
     handoff_ref: str | None = None
+    provider_failure: PiProviderFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 ReportEvent = Annotated[DeliveredReport | StuckReport | FailedReport, Field(discriminator="status")]
 WorkerEvent = Annotated[
-    ProgressEvent | UsageEvent | SideEffectEvent | PiSessionEvent | ReportEvent, Field(discriminator="type")
+    ProgressEvent | UsageEvent | SideEffectEvent | PiSessionEvent | PiSubscriptionEvent | PiProviderEvent | ReportEvent, Field(discriminator="type")
 ]
 worker_event_adapter = TypeAdapter(WorkerEvent)

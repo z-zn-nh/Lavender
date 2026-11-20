@@ -94,6 +94,32 @@ class Repository:
         return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
                 for row in self.connection.execute(sql, params)]
 
+    def subscription_events(self, *, run_id=None, identity=None) -> list[Event]:
+        sql = "SELECT * FROM events WHERE kind GLOB 'subscription.*' AND trust = 'core'"
+        params = []
+        if run_id is not None:
+            sql += " AND json_extract(payload, '$.run_id') = ?"
+            params.append(run_id)
+        if identity is not None:
+            sql += " AND json_extract(payload, '$.identity') = ?"
+            params.append(json.dumps(identity, separators=(",", ":")))
+        return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+                for row in self.connection.execute(sql + " ORDER BY id", params)]
+
+    def subscription_event_once(self, conversation_id, kind, key, payload) -> Event | None:
+        with self.connection:
+            cursor = self.connection.execute("""
+                INSERT INTO events(conversation_id, kind, trust, payload, created_at)
+                SELECT ?, ?, 'core', ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM events WHERE kind = ? AND trust = 'core'
+                    AND json_extract(payload, '$.key') = ?)
+                """, (conversation_id, kind, json.dumps({**payload, "key": key}), utcnow().isoformat(), kind, key))
+            if cursor.rowcount == 0:
+                return None
+            row = self.connection.execute("SELECT * FROM events WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        self._notify()
+        return Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+
     def _values(self, row: Row) -> dict:
         return {key: json.dumps(value) if key in JSON_FIELDS else value
                 for key, value in row.model_dump(mode="json").items()}

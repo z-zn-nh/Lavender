@@ -56,7 +56,7 @@ class Scheduler:
         self.repo = repo
         self.workspace = Path(workspace)
         self.runner = runner or ScriptRunner(repo, workspace)
-        self.worker_runner = worker_runner or WorkerRunner(repo, workspace)
+        self.worker_runner = worker_runner or WorkerRunner(repo, workspace, now=now)
         self.multistep = MultiStepRunner(repo, workspace, self.worker_runner)
         self._now = now
         self._sleep = sleep
@@ -78,6 +78,7 @@ class Scheduler:
                 self._queue(task)
                 self.repo.update_task(task.id, status="open")
         self._expire_leases(self._now())
+        self.worker_runner.subscriptions.recover(self._running)
         self._catch_up()
         self._loop = asyncio.create_task(self._serve(), name="scheduler")
 
@@ -98,6 +99,7 @@ class Scheduler:
 
         current = now or self._now()
         self._expire_leases(current)
+        self.worker_runner.subscriptions.recover(self._running)
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
             if task.status == "cancelled" or (task.parent_task_id and
@@ -117,9 +119,11 @@ class Scheduler:
                 self._save(schedule, next_at=None)
                 continue
             blocked = self.worker_runner.pi_owner_unconfirmed(task)
-            if blocked or self._busy(task.id):
+            cooldown = not self.worker_runner.subscription_allows(self.repo.current_brief(task.id), scheduler=True)
+            if blocked or cooldown or self._busy(task.id):
                 self.repo.append_event(task.conversation_id, "schedule.skipped", {
-                    "task_id": task.id, "reason": "pi_owner_unconfirmed" if blocked else "still_running",
+                    "task_id": task.id, "reason": ("pi_owner_unconfirmed" if blocked else
+                                                  "subscription_cooldown" if cooldown else "still_running"),
                 })
             else:
                 self._spawn(self._queue(task, scheduled_for=schedule.next_fire_at))
@@ -299,6 +303,9 @@ class Scheduler:
             return
         if self.repo.list(Run, task_id=task.id, status="running"):
             return
+        brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
+        if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(brief, scheduler=True):
+            return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(run), name=f"run:{run.id}")
 
@@ -312,7 +319,11 @@ class Scheduler:
                 self.repo.update_task(task.id, status="cancelled")
                 return
             if task.kind in {"single_step", "background"}:
-                await self.worker_runner.run(run)
+                brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
+                if self.worker_runner.subscription(brief) is not None:
+                    await self.worker_runner.run(run, scheduler=True)
+                else:
+                    await self.worker_runner.run(run)
             elif task.kind == "multi_step":
                 await self.multistep.run(run)
             else:
@@ -357,6 +368,10 @@ class Scheduler:
                 if self.worker_runner.pi_owner_unconfirmed(task):
                     self.repo.append_event(task.conversation_id, "schedule.skipped", {
                         "task_id": task.id, "reason": "pi_owner_unconfirmed",
+                    })
+                elif not self.worker_runner.subscription_allows(self.repo.current_brief(task.id), scheduler=True):
+                    self.repo.append_event(task.conversation_id, "schedule.skipped", {
+                        "task_id": task.id, "reason": "subscription_cooldown",
                     })
                 elif config.misfire_policy == "run_once":
                     self._queue(task, scheduled_for=schedule.next_fire_at)
