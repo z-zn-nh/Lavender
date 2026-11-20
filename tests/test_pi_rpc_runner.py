@@ -183,6 +183,66 @@ async def test_resume_checkpoint_only_sends_unread_task_facts(repo, tmp_path, mo
         assert feedback.consumed_by_run_id == second.id
 
 
+@pytest.mark.parametrize("mode,limits,idle,expected", [
+    ("rotate-low", {}, 0, None),
+    ("rotate-low", {"SESSION_SOFT_TOKENS": "100"}, 0, None),
+    ("rotate-success", {"SESSION_SOFT_TOKENS": "100"}, 0, "keep"),
+    ("rotate-success", {"SESSION_LONG_HISTORY_TOKENS": "100", "SESSION_IDLE_S": "60"}, 100, "keep"),
+    ("rotate-missing", {"SESSION_SOFT_TOKENS": "100"}, 0, None),
+    ("rotate-reject", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_rejected"),
+    ("rotate-timeout", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_timeout"),
+    ("rotate-ineffective", {"SESSION_SOFT_TOKENS": "100"}, 0, "compact_ineffective"),
+    ("rotate-quota", {"SESSION_SOFT_TOKENS": "100"}, 0, "quota"),
+])
+async def test_experimental_pi_rotation(repo, tmp_path, monkeypatch, mode, limits, idle, expected):
+    configure(tmp_path, monkeypatch, mode)
+    for key in ("SESSION_SOFT_TOKENS", "SESSION_LONG_HISTORY_TOKENS", "SESSION_IDLE_S"):
+        monkeypatch.delenv(f"LAVENDER_PI_{key}", raising=False)
+    for key, value in limits.items():
+        monkeypatch.setenv(f"LAVENDER_PI_{key}", value)
+    monkeypatch.setenv("LAVENDER_PI_COMPACT_TIMEOUT_S", "0.5" if mode == "rotate-timeout" else "4")
+    now = utcnow()
+    runner = worker_runner.WorkerRunner(repo, tmp_path, now=lambda: now)
+    scheduler = Scheduler(repo, tmp_path, worker_runner=runner)
+    task, first, workdir = make_run(repo, tmp_path)
+    await asyncio.wait_for(runner.run(first), 15)
+    assert repo.get(Run, first.id).status == "stuck"
+    old = records(workdir, "session-launches.jsonl")[0]
+    before = len(records(workdir))
+    now += timedelta(seconds=idle)
+    assert scheduler.steer_run(task.id, "ROTATION-UNREAD")
+    second = repo.list(Run, task_id=task.id)[-1]
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 20)
+    finished = repo.get(Run, second.id)
+    events = [e.payload for e in repo.events() if e.kind == "pi.session_rotated"]
+    commands = records(workdir if expected != "quota" else workdir / ".failed_runs" / second.id)[before:]
+    names = [c["type"] for c in commands]
+    launches = records(workdir if expected != "quota" else workdir / ".failed_runs" / second.id,
+                       "session-launches.jsonl")
+    if expected in (None, "keep", "quota"):
+        assert not events and len(launches) == 2 and launches[-1]["resumed"]
+    else:
+        rotation, = events
+        assert rotation["reason"] == expected and rotation["session_ref"] is None
+        assert (tmp_path / rotation["archive"] / Path(old["path"]).name).is_file()
+        assert len(launches) == 3 and launches[1]["resumed"] and not launches[-1]["resumed"]
+        handoff = json.loads((tmp_path / rotation["handoff"]).read_bytes())
+        assert handoff["goal"] == task.goal and handoff["unread_fact_ids"]
+    assert names.count("compact") == (expected is not None)
+    if expected == "quota":
+        assert finished.status == "failed" and "prompt" not in names
+        assert len(repo.list(Run, task_id=task.id)) == 2
+    else:
+        assert finished.status == "stuck" and (workdir / "saved.txt").is_file()
+        assert names.count("prompt") == 1
+        if expected is not None:
+            assert names.index("compact") < names.index("prompt")
+        assert "ROTATION-UNREAD" in next(c["message"] for c in commands if c["type"] == "prompt")
+        assert finished.usage.input_tokens == 7475 + (30 if expected in {"keep", "compact_ineffective"} else 0)
+        assert finished.usage.output_tokens == 6 + (4 if expected in {"keep", "compact_ineffective"} else 0)
+
+
 async def test_crash_after_resume_retries_without_old_session(repo, tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch, "crash-on-resume")
     task, first, workdir = make_run(repo, tmp_path)
@@ -226,6 +286,69 @@ async def test_missing_session_falls_back_to_handoff_without_dirty_rollback(repo
     prompt = records(workdir)[-1]["message"]
     assert "Continue?" in prompt and "Read-only reference files: shared/" in prompt and "STILL-UNREAD" in prompt
     assert (workdir / "saved.txt").read_text(encoding="utf-8") == "keep"
+
+
+async def test_non_resuming_adapter_checkpoints_pi_handoff(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "pause")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, first.id).status == "stuck"
+    (workdir / "shared").mkdir()
+    assert scheduler.steer_run(task.id, "SWITCH-FACT")
+    switched = repo.list(Run, task_id=task.id)[-1]
+    repo.add(Brief(task_id=task.id, version=2, goal=task.goal,
+                   context={"worker": {"kind": "external", "cli": "fixture"}}))
+    cli = tmp_path / "fallback.py"
+    cli.write_text('import sys\nprompt = sys.stdin.read()\n'
+                   'assert "SWITCH-FACT" in prompt and "shared/" in prompt\n'
+                   'print(\'LAVENDER_REPORT {"status":"delivered","summary":"handoff accepted"}\')\n',
+                   encoding="utf-8")
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, "-B", str(cli)]}))
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, switched.id).status == "delivered"
+    assert (workdir / "saved.txt").read_text(encoding="utf-8") == "keep"
+    cp = [e.payload for e in repo.events() if e.kind == "pi.session_checkpoint"][-1]
+    assert cp["run_id"] == switched.id and cp["session_ref"] is None
+    next_brief = repo.add(Brief(task_id=task.id, version=3, goal=task.goal,
+                                context={"worker": {"kind": "pi_rpc"}}))
+    repo.add(Run(task_id=task.id, brief_id=next_brief.id))
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert not records(workdir, "session-launches.jsonl")[-1]["resumed"]
+    assert "SWITCH-FACT" not in records(workdir)[-1]["message"]
+
+
+async def test_failed_pi_rollback_does_not_retry(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "early-exit")
+    task, run, _ = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    monkeypatch.setattr(scheduler.worker_runner, "rollback", lambda run: False)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert len(repo.list(Run, task_id=task.id)) == 1
+    assert repo.get(Run, run.id).status == "failed"
+    failure, = [e.payload for e in repo.events() if e.kind == "run.failed"]
+    assert not failure["retryable"] and not failure["will_retry"]
+    assert "rollback incomplete" in failure["reason"]
+
+
+async def test_unexpired_unowned_pi_run_blocks_switch_and_shutdown(repo, tmp_path):
+    task, run, _ = make_run(repo, tmp_path)
+    repo.start_run(run.id, utcnow() + timedelta(minutes=1))
+    repo.update_task(task.id, status="running")
+    switched_brief = repo.add(Brief(task_id=task.id, version=2, goal=task.goal))
+    replacement = repo.add(Run(task_id=task.id, brief_id=switched_brief.id))
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    assert task.id not in scheduler._running
+    with pytest.raises(ValueError, match="owner is unconfirmed"):
+        await scheduler.cancel_run(task.id)
+    await scheduler.close()
+    assert repo.get(Run, run.id).status == "running"
+    assert repo.get(Run, replacement.id).status == "pending"
 
 
 def test_expired_pi_run_with_unknown_owner_blocks_new_attempt(repo, tmp_path):

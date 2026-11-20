@@ -121,7 +121,9 @@ def _task_action(tool, task_id):
     return [classify(), call(tool, {"task_id": task_id, "text": "Use blue", "mode": "immediate"})]
 
 
-@pytest.mark.parametrize("tool,timeout", [("cancel_task", False), ("give_feedback", False), ("cancel_task", True)])
+@pytest.mark.parametrize("tool,timeout", [
+    ("cancel_task", False), ("give_feedback", False), ("cancel_task", True), ("give_feedback", True),
+])
 async def test_pi_stop_does_not_hold_router_turn_lock(core, repo, tmp_path, monkeypatch, caplog, tool, timeout):
     scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
     if timeout:
@@ -158,6 +160,27 @@ async def test_pi_stop_does_not_hold_router_turn_lock(core, repo, tmp_path, monk
         else:
             assert repo.get(Task, task.id).status == "cancelled"
             assert len(repo.list(Run, task_id=task.id)) == 1
+    finally:
+        release.set()
+        await router.close()
+        await scheduler.close()
+
+
+async def test_blank_pi_feedback_does_not_queue_handle(core, repo, tmp_path, monkeypatch):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
+
+    def respond(request):
+        assert request.tool_results[-1].error == "text is required"
+        return ChatResponse(text="Please provide feedback text.")
+
+    router = core([classify(), call("give_feedback", {"task_id": task.id, "mode": "immediate", "text": " "}),
+                   respond], worker_task_tools())
+    router.scheduler = scheduler
+    try:
+        repo.receive_message("chat", "Change the draft")
+        assert await router.run_turn("chat")
+        assert not repo.list(Handle) and not stop.is_set() and calls == []
+        assert repo.get(Run, run.id).status == "running"
     finally:
         release.set()
         await router.close()

@@ -162,13 +162,19 @@ class Scheduler:
             self._loop.cancel()
             await asyncio.gather(self._loop, return_exceptions=True)
             self._loop = None
+        owned_tasks = set(self._running)
         tasks = list(self._running.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
+        # A cold Pi lease is not proof that its Job has stopped.
+        unknown_owners = {run.task_id for run in self.repo.list(Run, status="running")
+                          if run.task_id not in owned_tasks and self.worker_runner.is_pi_run(run)}
         # Shutdown is resumable, unlike explicit user cancellation.
         for run in self.repo.list(Run):
+            if run.task_id in unknown_owners:
+                continue
             if run.status in {"pending", "running"}:
                 try:
                     self.repo.finish_run(run.id, "cancelled")
@@ -259,6 +265,9 @@ class Scheduler:
 
     async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
         """Stop active Runs without cancelling the Task or changing its schedule."""
+        if task_id not in self._running and any(self.worker_runner.is_pi_run(run)
+                for run in self.repo.list(Run, task_id=task_id, status="running")):
+            raise ValueError("Cannot replace a Pi Run whose process owner is unconfirmed")
         if expected_run_id is not None and self.active_pi_run_id(task_id) != expected_run_id:
             raise ValueError("The targeted Pi Run is no longer active")
         cancelled = await self._stop_running(task_id)
@@ -287,8 +296,9 @@ class Scheduler:
         task = self.repo.get(Task, run.task_id)
         if self.worker_runner.pi_owner_unconfirmed(task):
             return
-        if (pi_brief(self.repo.current_brief(task.id)) and
-                self.repo.list(Run, task_id=task.id, status="running")):
+        running = self.repo.list(Run, task_id=task.id, status="running")
+        if running and (pi_brief(self.repo.current_brief(task.id)) or
+                        any(self.worker_runner.is_pi_run(attempt) for attempt in running)):
             return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(run), name=f"run:{run.id}")

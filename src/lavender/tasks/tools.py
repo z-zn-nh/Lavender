@@ -188,6 +188,8 @@ def pi_stop_target(context) -> str | None:
         raise ValueError("The targeted Pi Task is not running in this conversation")
     if context.tool.execute is cancel_task:
         _authorize_cancel(context, task_id)
+    else:
+        _feedback_fields(context, context.arguments)
     return run_id
 
 
@@ -501,6 +503,23 @@ async def cancel_task(context, arguments):
     return await _cancel_task(context, arguments, "core")
 
 
+def _feedback_fields(context, arguments):
+    text = arguments.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text is required")
+    fields = {}
+    if arguments.get("goal") is not None:
+        goal = arguments["goal"]
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("goal must be a non-empty string")
+        fields["goal"] = goal.strip()
+    if arguments.get("verify") is not None:
+        fields["verify"] = _verify_commands(context.router.workspace, arguments["verify"])
+    if arguments.get("budget") is not None:
+        fields["budget"] = Budget.model_validate(arguments["budget"])
+    return fields
+
+
 async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     repo = context.router.repo
     task_id = arguments.get("task_id")
@@ -520,16 +539,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         raise ValueError("Task is cancelled")
 
     brief = _current_brief(repo, task.id)
-    fields: dict = {}
-    if arguments.get("goal") is not None:
-        goal = arguments.get("goal")
-        if not isinstance(goal, str) or not goal.strip():
-            raise ValueError("goal must be a non-empty string")
-        fields["goal"] = goal.strip()
-    if arguments.get("verify") is not None:
-        fields["verify"] = _verify_commands(context.router.workspace, arguments.get("verify"))
-    if arguments.get("budget") is not None:
-        fields["budget"] = Budget.model_validate(arguments.get("budget") or {})
+    fields = _feedback_fields(context, arguments)
     pi_run_id = None
     if mode == "immediate" and task.kind != "script":
         scheduler = _scheduler(context)
@@ -539,7 +549,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             await scheduler.cancel_run(task.id, expected_run_id=pi_run_id)
             task = repo.get(Task, task.id)
             runs = repo.list(Run, task_id=task.id)
-            if (task.status == "cancelled" or runs[-1].id != pi_run_id
+            if (task.status == "cancelled" or not runs or runs[-1].id != pi_run_id
                     or any(run.status in {"pending", "running"} for run in runs)):
                 raise ValueError("The targeted Pi Run was cancelled or replaced while stopping")
             brief = _current_brief(repo, task.id)

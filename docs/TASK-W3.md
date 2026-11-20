@@ -145,6 +145,23 @@ clock must survive restarts. Bound compaction by the remaining Run budget and
 never start a second Pi owner before the old Job drains. No live threshold or
 cache-hit claims are part of acceptance.
 
+### Experimental settings
+
+Set these in Lavender's environment, not in a Brief. The thresholds are
+**experiment placeholders** and unset by default. `LAVENDER_PI_SESSION_SOFT_TOKENS`
+triggers above the specified context size. `LAVENDER_PI_SESSION_LONG_HISTORY_TOKENS`
+and `LAVENDER_PI_SESSION_IDLE_S` must both be set to enable the idle trigger.
+`LAVENDER_PI_COMPACT_TIMEOUT_S` bounds each maintenance RPC (default 30 seconds,
+also capped by the Run's remaining wall-clock budget). None of these settings
+assumes a cache hit or changes billing rates.
+
+Rotation keeps the draft and Run ID. The old session and `pi-handoff.json` live
+in core's `.lavender/runs/<run_id>/`, not in `.failed_runs/`. The
+`pi.session_rotated` event clears the active session pointer before the fresh
+process starts; clean completion checkpoints the new session. Provider auth,
+quota, and rate-limit errors from `compact` do not trigger rotation or a retry.
+W3d owns cooldown and provider follow-up.
+
 ## W3d: Subscription cooldown, ledger, and user choices (11 min)
 
 **Change:** Keep the token/price ledger unchanged. Add a small event-backed

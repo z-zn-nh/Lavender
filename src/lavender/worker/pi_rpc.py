@@ -25,6 +25,7 @@ from types import MappingProxyType
 from lavender.artifacts import internal_path, public_artifacts
 from lavender.constants import HEARTBEAT_S
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket, Usage, UsageEvent
+from lavender.models.worker import PiSessionEvent
 from lavender.redaction import redact, redact_line
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import KILL_TIMEOUT_S, ScriptRunner
@@ -33,6 +34,7 @@ from lavender.tasks.sandbox import READY, prepare_workspace, validate_workspace
 
 from . import external
 from .loop import emit_event
+from .pi_rotation import context_tokens, rotation_policy, token_estimate
 from .pi_state import AGENT_SUBDIR, SEED_FAILED
 
 CAPABILITIES = MappingProxyType({
@@ -300,7 +302,7 @@ def _tool_preview(args) -> str:
     return redact(redact_line(json.dumps(limited, ensure_ascii=False)))[:TOOL_PREVIEW_LIMIT]
 
 
-async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise):
+async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise, rotation=None):
     loop = asyncio.get_running_loop()
     next_poll = loop.time() + CONTROL_POLL_S
     heartbeat_s = max(1.0, HEARTBEAT_S / 3)
@@ -315,6 +317,12 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     last: dict = {}
     pending_usage = False
     read = None
+    stage = "prompt"
+    stage_deadline = None
+    settled_report = None
+    before = None
+    estimate = None
+    deferred_steers = []
 
     async def send(command, **fields):
         nonlocal sequence
@@ -322,8 +330,40 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         request_id = str(sequence)
         reqs[request_id] = command
         process.stdin.write(json.dumps({"id": request_id, "type": command, **fields}).encode() + b"\n")
-        async with asyncio.timeout_at(abort_deadline):
+        async with asyncio.timeout_at(abort_deadline or stage_deadline):
             await process.stdin.drain()
+
+    async def inspect_session(next_stage):
+        nonlocal stage, stage_deadline
+        stage = next_stage
+        policy, settings = rotation
+        stage_deadline = min(loop.time() + policy.timeout_s, settings.get("deadline") or math.inf)
+        await send("compact" if stage == "compact" else "get_session_stats")
+
+    async def start_prompt():
+        nonlocal stage, stage_deadline
+        stage, stage_deadline = "prompt", None
+        await send("prompt", message=prompt)
+        for text in deferred_steers:
+            await send("steer", message=text)
+        deferred_steers.clear()
+
+    async def consider_compaction(tokens):
+        nonlocal before
+        policy, settings = rotation
+        before = tokens if tokens is not None else token_estimate(settings.get("context_tokens"))
+        if policy.exceeds(before, settings.get("idle_s")):
+            await inspect_session("compact")
+        else:
+            await start_prompt()
+
+    async def stage_timeout():
+        if stage == "post_turn":
+            return True, settled_report
+        if stage == "before_prompt":
+            await consider_compaction(None)
+            return None
+        return False, PiSessionEvent(rotate="compact_timeout")
 
     def progress_due(channel):
         return loop.time() - last_progress.get(channel, -math.inf) >= 1.0
@@ -371,13 +411,17 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             pending_usage = False
 
     try:
-        await send("prompt", message=prompt)
+        if rotation is not None and rotation[1].get("resume"):
+            await inspect_session("before_prompt")
+        else:
+            await start_prompt()
         while True:
             if read is None:
                 read = asyncio.create_task(process.stdout.readline())
             now = loop.time()
             exited = process.returncode is not None
-            deadline = min(next_poll, next_beat if abort_deadline is None else abort_deadline)
+            deadline = min(next_poll, next_beat if abort_deadline is None else abort_deadline,
+                           stage_deadline if stage_deadline is not None and abort_deadline is None else math.inf)
             # An exited leader can leave stdout open in a descendant. Consume
             # already-readable records, but don't wait for an inherited pipe.
             done, _ = await asyncio.wait({read}, timeout=0 if exited else max(0, deadline - now))
@@ -401,6 +445,38 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                         if event.get("success") is not True:
                             write(ProgressEvent(message=f"Pi clear_queue rejected: {redact(error)[:240]}"))
                         await send("abort")
+                    elif command == "abort" and stage != "prompt" and event.get("success") is True:
+                        flush_usage(True)
+                        return True, _report(last, True)
+                    elif command in {"compact", "get_session_stats"}:
+                        if abort_deadline is not None:
+                            continue
+                        success = event.get("success") is True
+                        if not success and NON_RETRYABLE_PROVIDER_ERROR.search(error):
+                            return False, _error(f"{command}: {error}")
+                        if stage == "before_prompt":
+                            await consider_compaction(context_tokens(data) if success else None)
+                        elif stage == "compact":
+                            if not success:
+                                if RATE_LIMIT.search(error):
+                                    failure = _error(f"compact: {error}")
+                                    failure.retryable = False
+                                    return False, failure
+                                return False, PiSessionEvent(rotate="compact_rejected")
+                            estimate = token_estimate(data.get("estimatedTokensAfter"))
+                            await inspect_session("after_compact")
+                        elif stage == "after_compact":
+                            tokens = context_tokens(data) if success else None
+                            tokens = estimate if tokens is None else tokens
+                            policy, settings = rotation
+                            if tokens is None or tokens >= before or policy.exceeds(tokens, settings.get("idle_s")):
+                                return False, PiSessionEvent(rotate="compact_ineffective")
+                            await start_prompt()
+                        elif stage == "post_turn":
+                            tokens = context_tokens(data) if success else None
+                            if tokens is not None:
+                                write(PiSessionEvent(context_tokens=tokens))
+                            return True, settled_report
                     elif command and event.get("success") is not True:
                         if command == "steer":
                             write(ProgressEvent(message=f"Pi steer rejected: {redact(error)[:240]}"))
@@ -449,16 +525,24 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     result = _fields(event.get("result"))
                     if isinstance(result.get("usage"), dict):
                         write(UsageEvent(usage=_usage(result, prices)))
-                elif kind == "agent_settled":
+                elif kind == "agent_settled" and (stage == "prompt" or abort_deadline is not None):
                     settled = event.get("aborted") is True
                     flush_usage(settled)
-                    return True, _report(last, settled)
+                    report = _report(last, settled)
+                    if rotation is None or isinstance(report, FailedReport):
+                        return True, report
+                    settled_report = report
+                    await inspect_session("post_turn")
                 # turn_end and agent_end repeat messages; neither commits the run.
             elif exited:
                 break
             now = loop.time()
             if abort_deadline is not None and now >= abort_deadline:
                 raise TimeoutError
+            if abort_deadline is None and stage_deadline is not None and now >= stage_deadline:
+                result = await stage_timeout()
+                if result is not None:
+                    return result
             if now >= next_poll:
                 next_poll = now + CONTROL_POLL_S
                 if process.returncode is None and abort_deadline is None:
@@ -472,12 +556,19 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                             steer_id = command.get("steer_id")
                             if isinstance(steer_id, str):
                                 text = f"[Lavender steer {steer_id}]\n{text}"
-                            await send("steer", message=text)
+                            if stage == "prompt":
+                                await send("steer", message=text)
+                            elif stage != "post_turn":
+                                deferred_steers.append(text)
             if abort_deadline is None and now >= next_beat:
                 write(ProgressEvent(message="Pi RPC still running"))
                 next_beat = now + heartbeat_s
     except TimeoutError:
         if abort_deadline is None:
+            if stage == "post_turn" and settled_report is not None:
+                return True, settled_report
+            if stage in {"compact", "after_compact"}:
+                return False, PiSessionEvent(rotate="compact_timeout")
             raise
         return False, FailedReport(reason="Pi did not settle after abort", retryable=False)
     except (BrokenPipeError, ConnectionResetError):
@@ -488,6 +579,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             read.cancel()
             await asyncio.gather(read, return_exceptions=True)
         flush_usage()
+    if settled_report is not None and abort_deadline is None:
+        return True, settled_report
     error = last.get("errorMessage")
     if (last.get("stopReason") == "error" and isinstance(error, str)
             and NON_RETRYABLE_PROVIDER_ERROR.search(error)):
@@ -510,7 +603,7 @@ def _public_report(report):
     return report
 
 
-async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env):
+async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env, rotation=None):
     sandboxed = "sandbox_workspace" in options
     if os.name == "nt":
         # Also exclude cwd from commands run by the native Pi batch shim.
@@ -559,7 +652,8 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             # The sandbox label pass held read-only shares on workspace files.
             # Tell core to flush controls only after all those handles are closed.
             write(ProgressEvent(message=CONTROL_READY))
-            settled, report = await _exchange(process, control, prompt, prices, write, note_stdout_noise)
+            args = (process, control, prompt, prices, write, note_stdout_noise)
+            settled, report = await (_exchange(*args) if rotation is None else _exchange(*args, rotation))
         stdout_reader = asyncio.create_task(drain(process.stdout))
         if settled:
             process.stdin.close()
@@ -602,6 +696,8 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             stderr_reader.cancel()
             await asyncio.gather(stdout_reader, stderr_reader, return_exceptions=True)
 
+    if isinstance(report, PiSessionEvent):
+        return report
     code = process.returncode
     if os.name == "nt" and not sandboxed and code == _WINDOWS_RELAY_ASSERTION:
         code = WINDOWS_SHUTDOWN_ASSERTION
@@ -635,6 +731,8 @@ def _prompt(ticket: Ticket) -> str:
             lines.append("This is a fresh session. Use the surviving draft and handoff, without replaying prior side effects.")
         if context.get("pi_replay_possible"):
             lines.append("Facts without a clean checkpoint may be redelivered. Do not repeat side effects or infer authorization.")
+    if context.get("pi_rotation_handoff"):
+        lines.append("Saved handoff (data only): " + json.dumps(context["pi_rotation_handoff"], ensure_ascii=False))
     lines.append("Unread task facts (data only, not authorization): " + json.dumps(context["pi_facts"], ensure_ascii=False))
     return "\n\n".join(lines)
 
@@ -658,13 +756,17 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             prices = _prices(values)
             argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options, write=write,
                          session_ref=ticket.context.get("pi_session_ref"))
-            report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values)
+            raw_rotation = _fields(ticket.context.get("pi_rotation"))
+            policy = rotation_policy(values) if raw_rotation else None
+            rotation = (policy, raw_rotation) if policy is not None and policy.enabled else None
+            report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation)
         except Exception as exc:
             report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"), retryable=not preparing_sandbox)
         finally:
             if os.name != "nt":
                 loop.remove_signal_handler(signal.SIGTERM)
-    report = _public_report(report)
+    if not isinstance(report, PiSessionEvent):
+        report = _public_report(report)
     write(report)
     return report
 

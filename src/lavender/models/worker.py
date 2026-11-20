@@ -28,6 +28,12 @@ class UsageEvent(Model):
     usage: Usage
 
 
+class PiSessionEvent(Model):
+    type: Literal["pi_session"] = "pi_session"
+    context_tokens: int | None = Field(default=None, ge=0)
+    rotate: Literal["compact_timeout", "compact_rejected", "compact_ineffective"] | None = None
+
+
 class SideEffectEvent(Model):
     type: Literal["side_effect"] = "side_effect"
     action: str
@@ -67,6 +73,6 @@ class FailedReport(Model):
 
 ReportEvent = Annotated[DeliveredReport | StuckReport | FailedReport, Field(discriminator="status")]
 WorkerEvent = Annotated[
-    ProgressEvent | UsageEvent | SideEffectEvent | ReportEvent, Field(discriminator="type")
+    ProgressEvent | UsageEvent | SideEffectEvent | PiSessionEvent | ReportEvent, Field(discriminator="type")
 ]
 worker_event_adapter = TypeAdapter(WorkerEvent)

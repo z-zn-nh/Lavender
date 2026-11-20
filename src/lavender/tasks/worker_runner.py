@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
 import os
@@ -31,12 +31,14 @@ from lavender.models import (
     worker_event_adapter,
 )
 from lavender.models.common import utcnow
+from lavender.models.worker import PiSessionEvent
 from lavender.worker import pi_rpc
+from lavender.worker.pi_rotation import rotation_policy, token_estimate
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
-from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief
+from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, session_dir
 from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
@@ -154,6 +156,8 @@ class _Outcome:
     exit_code: int | None = None
     stopped: bool = False
     finish_options: dict = field(default_factory=dict)
+    rotation: str | None = None
+    context_tokens: int | None = None
 
 
 def _add_usage(current: Usage, delta: Usage) -> Usage:
@@ -285,16 +289,15 @@ class WorkerRunner(ScriptRunner):
             context = self._context(task, run, brief)
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, workdir, context)
-                context = dispatch.context
             elif self._worker_argv_override is None:
-                context = handoff_from_pi(self.repo, task, run, workdir, context)
+                dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, context)
+            if dispatch is not None:
+                context = dispatch.context
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
                 permissions=brief.permissions, budget=brief.budget,
                 context=context,
             )
-            (run_dir / "ticket.json").write_text(
-                ticket.model_dump_json(indent=2), encoding="utf-8")
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief)
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
@@ -302,15 +305,41 @@ class WorkerRunner(ScriptRunner):
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
             if kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
-            process = await spawn_process(
-                *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, **options,
-            )
-            self._processes[run.id] = process
-            if not is_pi:
-                self.repo.consume_feedback(task.id, run.id)
-            outcome = await self._read_process(
-                process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
+                if rotation_policy(options["env"]).enabled:
+                    ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch, deadline)
+            for phase in range(2):
+                (run_dir / "ticket.json").write_text(ticket.model_dump_json(indent=2), encoding="utf-8")
+                process = await spawn_process(
+                    *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, **options,
+                )
+                self._processes[run.id] = process
+                if dispatch is None:
+                    self.repo.consume_feedback(task.id, run.id)
+                current = await self._read_process(
+                    process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
+                current.stdout = outcome.stdout + current.stdout
+                current.stderr = outcome.stderr + current.stderr
+                outcome = current
+                if outcome.rotation is None or outcome.error is not None:
+                    break
+                await self._kill_tree(process)
+                process = None
+                if not cleanup_cli_state(workdir):
+                    raise ValueError("Pi rotation cleanup incomplete")
+                if control.stop_deadline is not None or control.policy_kill is not None:
+                    break
+                if phase or not dispatch.session_ref or "pi_rotation" not in ticket.context:
+                    raise ValueError("Unexpected Pi rotation request")
+                if deadline is not None and deadline <= time.monotonic():
+                    outcome.error, outcome.retryable, outcome.timed_out = "wall-clock budget exceeded", False, True
+                    break
+                self._rotate_session(task, run, brief, dispatch, ticket, run_dir, outcome.rotation, context)
+                # W1 ignores pre-launch control lines. Requeue steers after the
+                # replacement announces readiness; keep the same W3a owner.
+                control.ready = False
+                control.pending = [{"cmd": "steer", "steer_id": key, "text": text}
+                                   for key, text in control.steers.items()]
         except asyncio.CancelledError:
             await self._cancel_run(started, task, process)
             raise
@@ -363,15 +392,56 @@ class WorkerRunner(ScriptRunner):
                     if not passed:
                         outcome.error = error
                         outcome.retryable = True
-        if dispatch is not None and control is not None and outcome.error is None and isinstance(
+        if dispatch is not None and outcome.error is None and isinstance(
                 outcome.report, (DeliveredReport, StuckReport)):
             try:
-                outcome.finish_options = {"pi_checkpoint": dispatch.checkpoint(control, self._now()),
-                                          "feedback_ids": dispatch.feedback_ids}
+                checkpoint = dispatch.checkpoint(control, self._now())
+                if outcome.context_tokens is not None:
+                    checkpoint["context_tokens"] = outcome.context_tokens
+                outcome.finish_options = {"pi_checkpoint": checkpoint, "feedback_ids": dispatch.feedback_ids}
             except (ValueError, OSError) as exc:
                 outcome.error = f"unsafe Pi session checkpoint: {exc}"
                 outcome.retryable = False
         return outcome
+
+    def _rotation_settings(self, task, dispatch, deadline):
+        cp = next((e.payload for e in reversed(self.repo.events(conversation_id=task.conversation_id))
+                   if e.kind == "pi.session_checkpoint" and e.trust == "core"
+                   and e.payload.get("task_id") == task.id), {})
+        idle_s = None
+        if dispatch.session_ref and cp.get("last_active_at"):
+            idle_s = max(0, (self._now() - datetime.fromisoformat(cp["last_active_at"])).total_seconds())
+        return {"resume": bool(dispatch.session_ref), "idle_s": idle_s,
+                "context_tokens": token_estimate(cp.get("context_tokens")), "deadline": deadline}
+
+    def _rotate_session(self, task, run, brief, dispatch, ticket, run_dir, reason, context):
+        folder = session_dir(dispatch.workdir)
+        archive = run_dir / "rotated-pi-session"
+        if archive.exists() or archive.resolve() != archive:
+            raise ValueError("Unsafe Pi rotation archive")
+        folder.rename(archive)
+        result = context.get("last_result") or {}
+        effects = context.get("side_effects", [])[-8:]
+        def short(value):
+            return redact(str(value or ""))[:300]
+        handoff = {
+            "goal": short(brief.goal), "progress": short(result.get("summary")),
+            "result_id": result.get("id"), "artifacts": [short(path) for path in result.get("artifacts", [])[:8]],
+            "blocker": short(context.get("handoff_note")),
+            "unread_fact_ids": [fact["id"] for fact in ticket.context["pi_facts"][:32]],
+            "side_effects": [{"action": short(e["action"]), "resource_key": short(e["resource_key"])} for e in effects],
+            "reference": "Read-only shared/ (when present). Do not replay side effects.",
+        }
+        (run_dir / "pi-handoff.json").write_text(json.dumps(handoff, indent=2), encoding="utf-8")
+        self.repo.append_event(task.conversation_id, "pi.session_rotated", {
+            "task_id": task.id, "run_id": run.id, "reason": reason, "session_ref": None,
+            "archive": archive.relative_to(self.workspace).as_posix(),
+            "handoff": (run_dir / "pi-handoff.json").relative_to(self.workspace).as_posix(),
+        })
+        dispatch.session_ref, dispatch.offset = "", 0
+        ticket.context.update(pi_session_ref="", pi_rotation_handoff=handoff)
+        ticket.context.pop("pi_revised_goal", None)
+        ticket.context["pi_rotation"].update(resume=False, context_tokens=None)
 
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
                             task: Task, brief: Brief, heartbeat_s: float,
@@ -380,7 +450,8 @@ class WorkerRunner(ScriptRunner):
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
-        usage = Usage()
+        usage = self.repo.get(Run, run.id).usage
+        outcome.usage = usage
         report: DeliveredReport | StuckReport | FailedReport | None = None
         try:
             while True:
@@ -428,7 +499,7 @@ class WorkerRunner(ScriptRunner):
                 text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
                 outcome.stdout += (text + "\n").encode("utf-8")
                 self._renew(run.id, lease_s)
-                if report is not None:
+                if report is not None or outcome.rotation is not None:
                     outcome.error = "output after report"
                     outcome.retryable = True
                     await self._kill_tree(process)
@@ -471,6 +542,13 @@ class WorkerRunner(ScriptRunner):
                         outcome.retryable = False
                         await self._kill_tree(process)
                         break
+                elif isinstance(event, PiSessionEvent):
+                    if control is None:
+                        outcome.error, outcome.retryable = "Unexpected Pi session event", False
+                        await self._kill_tree(process)
+                        break
+                    outcome.context_tokens = event.context_tokens
+                    outcome.rotation = event.rotate
                 elif isinstance(event, SideEffectEvent):
                     effect = self.repo.add(SideEffect(
                         conversation_id=task.conversation_id, run_id=run.id,
@@ -514,7 +592,7 @@ class WorkerRunner(ScriptRunner):
         outcome.report = report
         if outcome.error is None and isinstance(report, FailedReport):
             outcome.retryable = report.retryable
-        if report is None and outcome.error is None:
+        if report is None and outcome.rotation is None and outcome.error is None:
             outcome.error = "worker exited without report"
             outcome.retryable = True
         return outcome

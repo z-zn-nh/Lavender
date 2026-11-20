@@ -100,14 +100,32 @@ if mode in {"warning", "early-warning"}:
     print("startup warning API_KEY=stdout-secret", flush=True)
     print('["startup diagnostic", {"password":"json-secret"}]', flush=True)
 
+requests = []
 steering = []
 for line in sys.stdin:
     req = json.loads(line)
     assert isinstance(req["id"], str)
     kind = req["type"]
+    requests.append(req)
     with Path("rpc-commands.jsonl").open("a", encoding="utf-8") as file:
         file.write(line)
-    if kind == "prompt":
+    if kind == "get_session_stats" and mode.startswith("rotate-"):
+        if mode == "rotate-missing":
+            response(req, {"contextUsage": {"tokens": None}})
+        elif any(item.get("type") == "compact" for item in requests):
+            response(req, {"contextUsage": {"tokens": 300 if mode == "rotate-ineffective" else None}})
+        else:
+            response(req, {"contextUsage": {"tokens": 70 if mode == "rotate-low" else 300}})
+    elif kind == "compact" and mode.startswith("rotate-"):
+        if mode == "rotate-timeout":
+            continue
+        if mode in {"rotate-reject", "rotate-quota"}:
+            response(req, error="402 insufficient_quota" if mode == "rotate-quota" else "summary unavailable")
+            continue
+        result = dict(estimatedTokensAfter=20, usage=dict(input=30, output=4, cacheRead=0, cacheWrite=0))
+        emit("compaction_end", reason="manual", result=result, aborted=False, willRetry=False)
+        response(req, result)
+    elif kind == "prompt":
         if mode.startswith("reject-prompt"):
             error = "402: payment required" if mode == "reject-prompt-quota" else "prompt fixture denied"
             response(req, error=error)
@@ -142,7 +160,7 @@ for line in sys.stdin:
         if mode == "crash-on-resume" and "--session" in args:
             Path("dirty.txt").write_text("failed attempt", encoding="utf-8")
             break
-        if mode == "crash-on-resume" or mode == "pause":
+        if mode == "crash-on-resume" or mode == "pause" or mode.startswith("rotate-"):
             if mode == "pause" and "--session" in args:
                 assert Path("saved.txt").read_text(encoding="utf-8") == "keep"
             Path("saved.txt").write_text("keep", encoding="utf-8")
