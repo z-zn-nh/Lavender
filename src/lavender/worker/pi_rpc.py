@@ -1,0 +1,523 @@
+"""Pi RPC Worker: ``python -I -m lavender.worker.pi_rpc <ticket.json>``.
+
+See ``experiments/pi-rpc-poc/REPORT.md``: Resume proves cross-process session
+reuse; Steer only proves queuing between turns, not mid-call interruption;
+Usage/Cache prove token reporting, not provider billing or guaranteed hits.
+RPC does not provide this adapter a pre-tool interception hook.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from itertools import islice
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+
+from lavender.constants import HEARTBEAT_S
+from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket, Usage, UsageEvent
+from lavender.redaction import redact, redact_line
+from lavender.tasks.processes import spawn_process
+from lavender.tasks.runner import KILL_TIMEOUT_S, ScriptRunner
+
+from . import external
+from .loop import emit_event
+
+CAPABILITIES = {
+    "supports_resume": True,
+    "supports_steer": "queue_only",
+    "supports_usage": True,
+    "supports_pre_tool_hook": False,
+}
+# Pi 1.5.2 --help: --no-tools would "Disable all tools by default (built-in
+# and extension)", so omit it and leave the built-in coding tools enabled.
+DEFAULT_PI_ARGV = [
+    "pi", "--thinking", "high",  # --help lists high as a supported level.
+    "--no-extensions",  # "Disable extension discovery and built-in extensions"
+    "--no-mcp",  # "no servers connect and no MCP tools"
+    "--no-skills",  # "Disable skills discovery and loading"
+    "--no-prompt-templates",  # "Disable prompt template discovery and loading"
+    "--no-themes",  # "Disable theme discovery and loading"
+    "--no-context-files",  # "Disable AGENTS.md and CLAUDE.md discovery and loading"
+    "--no-approve",  # "Ignore project-local files for this run"; no trust prompt.
+    "--offline",  # "Disable startup network operations" only; not tool execution.
+]
+CONTROL_POLL_S = 0.5
+ABORT_TIMEOUT_S = 10.0
+SHUTDOWN_GRACE_S = 3.0
+# Windows may spend one timeout draining the Job and another waiting for pipes.
+TREE_CLEANUP_TIMEOUT_S = 2 * KILL_TIMEOUT_S + 2.0
+TEXT_BUFFER_LIMIT = 4096
+TOOL_ARG_SCAN_LIMIT = 512
+TOOL_PREVIEW_LIMIT = 160
+RESERVED_PI_FLAGS = frozenset({
+    "--session", "--session-dir", "--session-id", "--no-session", "--continue", "-c",
+    "--resume", "-r", "--fork", "--mode", "--print", "-p", "--",
+})
+WINDOWS_SHUTDOWN_ASSERTION = 3221226505
+UV_ASSERTION = b"UV_HANDLE_CLOSING"
+PRICE_KEYS = ("input", "output", "cacheRead")
+RATE_LIMIT = re.compile(r"\b429\b|\brate[\s_-]*limit|too many requests|requests.per.minute limit", re.I)
+
+# The shared Windows Job bootstrap's sys.exit(child_code) loses high DWORDs.
+# Reserve a small relay status for this exact DWORD, with no collision if Pi
+# itself exits with that small number. Leave the shared launcher unchanged.
+_WINDOWS_RELAY_ASSERTION = 86
+_WINDOWS_EXIT_RELAY = (
+    "import subprocess, sys; shell = sys.argv[1] == 'shell'; "
+    "code = subprocess.call(sys.argv[2] if shell else sys.argv[2:], shell=shell); "
+    f"sys.exit({_WINDOWS_RELAY_ASSERTION} if code == {WINDOWS_SHUTDOWN_ASSERTION} "
+    f"else 1 if code == {_WINDOWS_RELAY_ASSERTION} else code)"
+)
+
+
+def _workspace_path(root: Path, relative: str) -> Path:
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"Pi state path escapes the workspace: {relative}")
+    return path
+
+
+def _argv(workspace: Path, env) -> list[str]:
+    raw = env.get("LAVENDER_PI_RPC_ARGV")
+    base = json.loads(raw) if raw is not None else DEFAULT_PI_ARGV
+    if not isinstance(base, list) or not base or not all(isinstance(arg, str) and arg for arg in base):
+        raise ValueError("LAVENDER_PI_RPC_ARGV must be a non-empty JSON argv list")
+    if any(arg.partition("=")[0] in RESERVED_PI_FLAGS for arg in base[1:]):
+        raise ValueError("Pi session and RPC mode flags are managed by the adapter")
+    session_dir = _workspace_path(workspace, ".lavender/pi-session")
+    session_dir.mkdir(parents=True, exist_ok=True)
+    saved = [path.resolve() for path in session_dir.glob("*.jsonl") if path.is_file()]
+    if len(saved) > 1 or any(not path.is_relative_to(session_dir) for path in saved):
+        raise ValueError("Pi session directory must contain at most one in-workspace session file")
+    # The dedicated directory contains Pi's sessionFile from get_state (see PoC
+    # Resume); pass that exact absolute file rather than Pi's global --continue.
+    argv = [*base, "--mode", "rpc", "--session-dir", str(session_dir)]
+    if saved:
+        argv += ["--session", str(saved[0])]
+    argv = external.resolve(argv)
+    if os.name == "nt":
+        if argv[0].lower().endswith((".cmd", ".bat")):
+            # resolve() rejects cmd metacharacters and embedded quotes. Keep spaces
+            # inside quotes and double trailing slashes so the child sees a literal
+            # backslash followed by the end quote, rather than an escaped quote.
+            command = " ".join('"' + arg + arg[len(arg.rstrip("\\")):] + '"' for arg in argv)
+            return [sys.executable, "-I", "-c", _WINDOWS_EXIT_RELAY, "shell", command]
+        return [sys.executable, "-I", "-c", _WINDOWS_EXIT_RELAY, "exec", *argv]
+    return argv
+
+
+def _prices(env) -> dict[str, float]:
+    data = json.loads(env.get("LAVENDER_PI_PRICES") or "{}")
+    if not isinstance(data, dict) or any(
+        key not in PRICE_KEYS or type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for key, value in data.items()
+    ):
+        raise ValueError("LAVENDER_PI_PRICES must map input, output, cacheRead to non-negative rates")
+    return data
+
+
+def _fields(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _usage(message: dict, prices: dict[str, float]) -> Usage:
+    raw = _fields(message.get("usage"))
+    counts = {key: value if type(value := raw.get(key)) is int and value >= 0 else 0
+              for key in (*PRICE_KEYS, "cacheWrite")}
+    # Pi reports disjoint input buckets. Lavender counts all prompt tokens as
+    # input and tracks read hits as a subset; it has no cache-write field/rate.
+    return Usage(
+        input_tokens=counts["input"] + counts["cacheRead"] + counts["cacheWrite"],
+        output_tokens=counts["output"], cached_tokens=counts["cacheRead"],
+        cost_usd=sum(counts[key] / 1_000_000 * prices.get(key, 0) for key in PRICE_KEYS),
+    )
+
+
+def _error(detail: str) -> FailedReport:
+    label = "Pi rate limit" if RATE_LIMIT.search(detail) else "Pi error"
+    return FailedReport(reason=f"{label}: {redact(detail)[-external.SUMMARY_TAIL:]}")
+
+
+def _report(last: dict, aborted: bool):
+    reason = last.get("stopReason")
+    if aborted or reason == "aborted":
+        return FailedReport(reason="aborted by core", retryable=False)
+    content = last.get("content")
+    text = "".join(value for block in content if isinstance(block, dict) and block.get("type") == "text"
+                   and isinstance(value := block.get("text"), str)) if isinstance(content, list) else ""
+    for line in reversed(text.splitlines()):
+        if line.startswith(external.REPORT_PREFIX):
+            try:
+                return external.parse_report(redact_line(line))
+            except (ValueError, TypeError, AttributeError):
+                return FailedReport(reason="unreadable LAVENDER_REPORT line from Pi")
+    if reason == "stop":
+        return DeliveredReport(summary=redact(text).strip()[-external.SUMMARY_TAIL:] or "Pi finished without output")
+    error = last.get("errorMessage")
+    return _error(error if isinstance(error, str) and error else
+                  f"assistant stopReason={reason}" if reason else
+                  "agent_settled without a final assistant message_end")
+
+
+class _ControlFile:
+    def __init__(self, workspace: Path):
+        self.workspace = workspace
+        with suppress(FileNotFoundError):
+            self.offset = self.path.stat().st_size
+            return
+        self.offset = 0
+
+    @property
+    def path(self):
+        return _workspace_path(self.workspace, ".lavender/pi-control.jsonl")
+
+    def commands(self):
+        try:
+            stream = self.path.open("rb")
+        except FileNotFoundError:
+            return
+        with stream:
+            stream.seek(self.offset)
+            while (line := stream.readline()).endswith(b"\n"):
+                self.offset = stream.tell()
+                try:
+                    command = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(command, dict):
+                    yield command
+
+
+def _rpc_record(raw: bytes):
+    try:
+        record = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _tool_preview(args) -> str:
+    # Limit what gets serialized, with lookahead beyond the emitted preview so
+    # credentials crossing the visible boundary can still be redacted.
+    def small(value):
+        if isinstance(value, str):
+            return value[:TOOL_ARG_SCAN_LIMIT]
+        return "..." if isinstance(value, (dict, list)) else value
+
+    if args is None:
+        return ""
+    if isinstance(args, dict):
+        limited = {key[:64]: small(value) for key, value in islice(args.items(), 4)}
+    else:
+        limited = small(args)
+    return redact(redact_line(json.dumps(limited, ensure_ascii=False)))[:TOOL_PREVIEW_LIMIT]
+
+
+async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise):
+    loop = asyncio.get_running_loop()
+    next_poll = loop.time() + CONTROL_POLL_S
+    heartbeat_s = max(1.0, HEARTBEAT_S / 3)
+    next_beat = loop.time() + heartbeat_s
+    last_progress: dict[str, float] = {}
+    tool_previews: dict[str, str] = {}
+    pending_text = ""
+    drop_line = False
+    sequence = 0
+    reqs: dict[str, str] = {}
+    abort_deadline = None
+    last: dict = {}
+    pending_usage = False
+    read = None
+
+    async def send(command, **fields):
+        nonlocal sequence
+        sequence += 1
+        request_id = str(sequence)
+        reqs[request_id] = command
+        process.stdin.write(json.dumps({"id": request_id, "type": command, **fields}).encode() + b"\n")
+        async with asyncio.timeout_at(abort_deadline):
+            await process.stdin.drain()
+
+    def progress_due(channel):
+        return loop.time() - last_progress.get(channel, -math.inf) >= 1.0
+
+    def progress(text, *, channel="text"):
+        if text.strip() and progress_due(channel):
+            write(ProgressEvent(message=redact(text)[:300]))
+            last_progress[channel] = loop.time()
+
+    def stream_text(delta):
+        nonlocal pending_text, drop_line
+        offset = 0
+        while offset < len(delta):
+            if drop_line:
+                newline = delta.find("\n", offset)
+                if newline == -1:
+                    return
+                drop_line = False
+                offset = newline + 1
+                continue
+            end = offset + TEXT_BUFFER_LIMIT - len(pending_text)
+            newline = delta.find("\n", offset, end + 1)
+            if newline != -1:
+                progress((pending_text + delta[offset:newline]).rstrip("\r"))
+                pending_text = ""
+                offset = newline + 1
+            elif end <= len(delta):
+                progress(pending_text + delta[offset:end])
+                pending_text = ""
+                # Don't emit the rest of this line as a new preview: it might
+                # begin inside a credential which we just redacted.
+                drop_line = True
+                offset = end
+            else:
+                pending_text += delta[offset:]
+                return
+
+    def flush_usage(aborted=False):
+        nonlocal pending_usage
+        if pending_usage or aborted:
+            aborted = aborted or last.get("stopReason") == "aborted"
+            if aborted:
+                write(ProgressEvent(message="Pi turn was aborted"))
+            write(UsageEvent(usage=Usage() if aborted else _usage(last, prices)))
+            pending_usage = False
+
+    try:
+        await send("prompt", message=prompt)
+        while True:
+            if read is None:
+                read = asyncio.create_task(process.stdout.readline())
+            now = loop.time()
+            exited = process.returncode is not None
+            deadline = min(next_poll, next_beat if abort_deadline is None else abort_deadline)
+            # An exited leader can leave stdout open in a descendant. Consume
+            # already-readable records, but don't wait for an inherited pipe.
+            done, _ = await asyncio.wait({read}, timeout=0 if exited else max(0, deadline - now))
+            if done:
+                raw = read.result()
+                read = None
+                if not raw:
+                    break
+                event = _rpc_record(raw)
+                if event is None:
+                    note_stdout_noise(raw)
+                    event = {}  # Keep polling controls even when stdout is noisy.
+                kind = event.get("type")
+                if kind == "response":
+                    request_id = event.get("id")
+                    command = reqs.pop(request_id, None) if isinstance(request_id, str) else None
+                    data = _fields(event.get("data"))
+                    error = event.get("error")
+                    error = error if isinstance(error, str) and error else "request rejected"
+                    if command == "clear_queue":
+                        if event.get("success") is not True:
+                            write(ProgressEvent(message=f"Pi clear_queue rejected: {redact(error)[:240]}"))
+                        await send("abort")
+                    elif command and event.get("success") is not True:
+                        if command == "steer":
+                            write(ProgressEvent(message=f"Pi steer rejected: {redact(error)[:240]}"))
+                        elif command == "abort":
+                            return False, FailedReport(reason=f"abort rejected by Pi: {redact(error)[:1500]}",
+                                                       retryable=False)
+                        else:
+                            return False, _error(f"{command}: {error}")
+                    elif command == "steer" and data.get("disposition") == "queued":
+                        write(ProgressEvent(message="Pi steer queued for a later turn"))
+                elif kind == "tool_execution_end" or (
+                    kind in ("tool_execution_start", "tool_execution_update") and progress_due("tool")
+                ):
+                    # Pi's JSON event docs include args on start/update, but not on end.
+                    # Never relay tool results; even a short result can contain file data.
+                    tool_id = event.get("toolCallId")
+                    tool_id = tool_id if isinstance(tool_id, str) else None
+                    if kind == "tool_execution_end":
+                        preview = tool_previews.pop(tool_id, "") if tool_id is not None else ""
+                        phase = "failed" if event.get("isError") else "finished"
+                    else:
+                        preview = _tool_preview(event.get("args"))
+                        if tool_id is not None and preview:
+                            tool_previews[tool_id] = preview
+                        phase = "started" if kind == "tool_execution_start" else "running"
+                    name = event.get("toolName")
+                    name = name[:80] if isinstance(name, str) and name else "unknown"
+                    progress(f"Pi tool {name} {phase}{': ' + preview if preview else ''}", channel="tool")
+                elif kind == "message_update":
+                    update = _fields(event.get("assistantMessageEvent"))
+                    delta = update.get("delta")
+                    if update.get("type") == "text_delta" and isinstance(delta, str):
+                        stream_text(delta)
+                elif kind == "message_end":
+                    message = _fields(event.get("message"))
+                    if message.get("role") == "assistant":
+                        flush_usage()
+                        last = message
+                        pending_usage = True
+                        progress(pending_text)
+                        pending_text = ""
+                        drop_line = False
+                elif kind == "turn_start":
+                    flush_usage()
+                elif kind == "agent_settled":
+                    settled = event.get("aborted") is True
+                    flush_usage(settled)
+                    return True, _report(last, settled)
+                # turn_end and agent_end repeat messages; neither commits the run.
+            elif exited:
+                break
+            now = loop.time()
+            if abort_deadline is not None and now >= abort_deadline:
+                raise TimeoutError
+            if now >= next_poll:
+                next_poll = now + CONTROL_POLL_S
+                if process.returncode is None and abort_deadline is None:
+                    for command in control.commands():
+                        if command.get("cmd") == "stop":
+                            abort_deadline = loop.time() + ABORT_TIMEOUT_S
+                            await send("clear_queue")
+                            break
+                        text = command.get("text")
+                        if command.get("cmd") == "steer" and isinstance(text, str) and text.strip():
+                            await send("steer", message=text)
+            if abort_deadline is None and now >= next_beat:
+                write(ProgressEvent(message="Pi RPC still running"))
+                next_beat = now + heartbeat_s
+    except TimeoutError:
+        if abort_deadline is None:
+            raise
+        return False, FailedReport(reason="Pi did not settle after abort", retryable=False)
+    except (BrokenPipeError, ConnectionResetError):
+        # Most commonly a startup failure; the caller retains stderr and the code.
+        pass
+    finally:
+        if read is not None:
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+        flush_usage()
+    return False, None
+
+
+async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write):
+    process = await spawn_process(
+        *argv, cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
+        **({} if os.name == "nt" else {"start_new_session": True}),
+    )
+    tail = bytearray()
+    stdout_noise = ""
+    saw_assertion = False
+
+    def note_stdout_noise(raw):
+        nonlocal stdout_noise
+        line = raw.decode("utf-8", "replace").strip()
+        if line:
+            stdout_noise = (stdout_noise + "\n" + redact(redact_line(line)))[-800:].lstrip()
+
+    async def drain(stream, *, stderr=False):
+        nonlocal saw_assertion
+        while chunk := await stream.read(8192):
+            if stderr:
+                saw_assertion |= UV_ASSERTION in (tail[-len(UV_ASSERTION):] + chunk)
+                tail.extend(chunk)
+                del tail[:-external.STDERR_TAIL]
+
+    stderr_reader = asyncio.create_task(drain(process.stderr, stderr=True))
+    stdout_reader = None
+    try:
+        settled, report = await _exchange(process, control, prompt, prices, write, note_stdout_noise)
+        stdout_reader = asyncio.create_task(drain(process.stdout))
+        if settled:
+            process.stdin.close()
+            # Wait for the leader, not EOF: descendants can inherit its pipes.
+            # Keep this outside shielded cleanup so cancellation ends the grace.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(SHUTDOWN_GRACE_S):
+                    while process.returncode is None:
+                        await asyncio.sleep(0.02)
+    finally:
+        process.stdin.close()
+        if stdout_reader is None:
+            stdout_reader = asyncio.create_task(drain(process.stdout))
+
+        async def cleanup():
+            try:
+                async with asyncio.timeout(TREE_CLEANUP_TIMEOUT_S):
+                    await ScriptRunner._kill_tree(None, process, graceful=False)
+                    await asyncio.gather(stdout_reader, stderr_reader)
+            except TimeoutError as exc:
+                raise RuntimeError("Pi process-tree cleanup timed out; completion is unconfirmed") from exc
+
+        # Core SIGTERM cancels the exchange on POSIX; never leave the separate
+        # process group (or the Windows Job) alive when the adapter returns.
+        cleanup_task = asyncio.create_task(cleanup())
+        cancelled = False
+        try:
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup_task.result()
+            if cancelled:
+                raise asyncio.CancelledError
+        finally:
+            stdout_reader.cancel()
+            stderr_reader.cancel()
+            await asyncio.gather(stdout_reader, stderr_reader, return_exceptions=True)
+
+    code = process.returncode
+    if os.name == "nt" and code == _WINDOWS_RELAY_ASSERTION:
+        code = WINDOWS_SHUTDOWN_ASSERTION
+    assertion_exit = code == WINDOWS_SHUTDOWN_ASSERTION
+    if report is None or (settled and assertion_exit and not saw_assertion):
+        reason = "Pi exited before agent_settled" if not settled else "Unexpected Pi shutdown assertion"
+        stderr = external.decode_stderr(bytes(tail))
+        details = (external.failure_details(code, stderr) if code is not None else
+                   f"Pi did not exit cleanly; stderr: {redact(stderr.strip()) or '(empty)'}")
+        report = FailedReport(reason=f"{reason}; {details}")
+    if stdout_noise and isinstance(report, FailedReport):
+        report.reason += f"; Pi stdout diagnostics: {stdout_noise}"
+    return report
+
+
+async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
+    if len(args) != 1:
+        report = FailedReport(reason="usage: python -I -m lavender.worker.pi_rpc <ticket.json>")
+    else:
+        loop = asyncio.get_running_loop()
+        if os.name != "nt":
+            loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+        try:
+            ticket = Ticket.model_validate_json(Path(args[0]).read_text(encoding="utf-8"))
+            values = os.environ if env is None else env
+            workspace = Path.cwd().resolve()
+            control = _ControlFile(workspace)
+            prices = _prices(values)
+            argv = _argv(workspace, values)
+            write(ProgressEvent(message="starting Pi RPC"))
+            report = await _run(argv, workspace, control, external.build_prompt(ticket), prices, write)
+        except Exception as exc:
+            report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"))
+        finally:
+            if os.name != "nt":
+                loop.remove_signal_handler(signal.SIGTERM)
+    write(report)
+    return report
+
+
+def main() -> None:
+    with suppress(AttributeError, OSError):
+        sys.stdout.reconfigure(encoding="utf-8")
+    report = asyncio.run(pi_rpc_main(sys.argv[1:]))
+    if isinstance(report, FailedReport):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
