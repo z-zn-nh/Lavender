@@ -346,6 +346,10 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
                 assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
                 approval = repo.get(Approval, result["approval_id"])
                 assert approval.action_tiers == ["spend"] and approval.status == "pending"
+                created, = [event for event in repo.events() if event.kind == "approvals.created"
+                            and event.payload["id"] == approval.id]
+                assert created.trust == "untrusted"
+                assert created.payload == approval.model_dump(mode="json")
                 router = Router(repo, FakeModelClient([]), [], tmp_path)
                 denied = asyncio.run(_approve_on_behalf(type("Context", (), {"router": router})(), {"approval_id": approval.id}))
                 assert denied["refused"] and not calls
@@ -362,7 +366,9 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
                 assert repo.get(Brief, switched.brief_id).context["worker"] == {"kind": "external", "cli": "fallback"}
             else:
                 assert repo.get(Run, result["run_id"]).status == "pending" and not calls
-                assert repo.get(Task, task.id).status == "waiting_user"
+                assert repo.get(Task, task.id).status == "open"
+                assert all(item["task_id"] != task.id or not item["needs_user"]
+                           for item in client.get("/inbox?all=1").json()["tasks"])
             assert len(repo.list(Run, task_id=task.id)) == 2
             assert not client.get(f"/inbox/{task.id}").json()["cards"]
     finally:

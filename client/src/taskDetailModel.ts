@@ -29,6 +29,7 @@ export interface CooldownCard {
 	budget: number | null;
 	closed: boolean;
 	awaitingApproval: boolean;
+	approvalId: string | null;
 }
 
 export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard> {
@@ -38,8 +39,13 @@ export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard
 	const pendingSpend = new Map<string, string>();
 	const decidedSpend = new Set<string>();
 	for (const ev of events) {
-		if (ev.kind === "approvals.created" && ev.payload.tool_name === "subscription_api_spend" && ev.trust === "core") {
-			pendingSpend.set(text(record(ev.payload.arguments).episode), text(ev.payload.id));
+		const p = ev.payload;
+		// Approval rows intentionally use untrusted creation events, even for the
+		// user-only spend flow. Match the reserved tool and the exact card owner.
+		if (ev.kind === "approvals.created" && ev.trust === "untrusted" && p.tool_name === "subscription_api_spend"
+			&& p.status === "pending" && Array.isArray(p.action_tiers) && p.action_tiers.length === 1
+			&& p.action_tiers[0] === "spend" && text(p.id) && text(p.task_id) && text(record(p.arguments).episode)) {
+			pendingSpend.set(JSON.stringify([ev.conversation_id, p.task_id, record(p.arguments).episode]), text(p.id));
 		}
 		if (ev.kind === "approval.decided" && ev.trust === "user_typed") decidedSpend.add(text(ev.payload.id));
 		if ((ev.kind === "subscription.wait" || ev.kind === "subscription.reset" || ev.kind === "subscription.cooldown") && ev.trust === "core") {
@@ -57,9 +63,9 @@ export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard
 		if (!episode || !taskId || seen.has(episode)) continue;
 		seen.add(episode);
 		const available = record(p.choices);
-		const spendId = pendingSpend.get(episode);
+		const spendId = pendingSpend.get(JSON.stringify([ev.conversation_id, taskId, episode]));
 		cards.set(ev.id, { episode, taskId, reason: text(p.reason), resetAt: text(p.reset_at), configFix: p.requires_config_fix === true,
-			awaitingApproval: Boolean(spendId && !decidedSpend.has(spendId)),
+			approvalId: spendId ?? null, awaitingApproval: Boolean(spendId && !decidedSpend.has(spendId)),
 			wait: available.wait === true, api: available.api === true, closed: closed.has(episode),
 			budget: typeof p.max_cost_usd === "number" ? p.max_cost_usd : null,
 			adapters: Array.isArray(available.switch) ? available.switch.filter((value): value is string => typeof value === "string") : [],

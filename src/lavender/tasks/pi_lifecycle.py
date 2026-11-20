@@ -7,7 +7,7 @@ import stat
 from lavender.models import Brief, Run
 from lavender.redaction import redact, redact_line
 
-from .snapshots import PI_SESSION_DIR
+from .snapshots import PI_SESSION_DIR, archive_pi_sessions
 
 CHECKPOINT = "pi.session_checkpoint"
 FACT_FIELDS = {
@@ -143,7 +143,8 @@ def handoff_from_pi(repo, task, run, brief, workdir, original_context):
 
 
 class PiDispatch:
-    def __init__(self, repo, task, run, brief, workdir, original_context, *, resume_supported=True):
+    def __init__(self, repo, task, run, brief, workdir, original_context, *, resume_supported=True,
+                 archive: Path | None = None):
         self.task, self.run, self.workdir = task, run, workdir
         self.resume_supported = resume_supported
         checkpoint, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
@@ -167,14 +168,10 @@ class PiDispatch:
                   and path.relative_to(workdir).as_posix() == checkpoint.get("session_ref"))
         self.session_ref = checkpoint["session_ref"] if resume else ""
         self.offset = path.stat().st_size if resume else 0
-        if not resume:
-            old = session_dir(workdir)
-            if old.exists():
-                archive = workdir / ".failed_runs" / run.id / "previous-pi-session"
-                if archive.resolve() != archive or archive.exists():
-                    raise ValueError("unsafe Pi session archive path")
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                old.rename(archive)
+        if not resume and session_dir(workdir).exists():
+            if archive is None:
+                raise ValueError("Missing private Pi session archive")
+            archive_pi_sessions(workdir, archive)
         self.context = {"pi_session_ref": self.session_ref, "pi_facts": facts}
         if resume:
             if repo.get(Brief, checkpoint["brief_id"]).goal != brief.goal:

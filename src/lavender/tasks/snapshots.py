@@ -67,7 +67,44 @@ def draft_matches_snapshot(source: Path, snapshot: Path) -> bool:
         return False
 
 
-def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session: bool = False) -> bool:
+def _plain_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError("Pi state path is not a plain directory")
+    return True
+
+
+def archive_pi_sessions(source: Path, archive: Path, *, legacy: bool = False) -> None:
+    """Move active and known legacy session directories outside the task tree."""
+    if archive.resolve() != archive or archive.is_relative_to(source.resolve()):
+        raise ValueError("Unsafe Pi session archive")
+
+    def move(path: Path, destination: Path):
+        if not _plain_directory(path):
+            return
+        if destination.resolve() != destination or destination.exists():
+            raise ValueError("Unsafe Pi session archive destination")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        path.rename(destination)
+
+    if _plain_directory(source / ".lavender"):
+        move(source / PI_SESSION_DIR, archive / "active")
+    failed = source / ".failed_runs"
+    if legacy and _plain_directory(failed):
+        for run in failed.iterdir():
+            if not _plain_directory(run):
+                continue
+            destination = archive / "legacy" / run.name
+            if _plain_directory(run / ".lavender"):
+                move(run / PI_SESSION_DIR, destination / "session")
+            move(run / "previous-pi-session", destination / "previous")
+
+
+def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session: bool = False,
+                       pi_archive: Path | None = None) -> bool:
     """Move the dirty tree aside, then restore the snapshot in place."""
     try:
         source.mkdir(parents=True, exist_ok=True)
@@ -87,6 +124,10 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
             if (stat.S_IFMT(current.st_mode) != stat.S_IFMT(entry.lstat().st_mode)
                     or getattr(current, "st_file_attributes", 0) & 0x400):
                 return False
+        if pi_session:
+            if pi_archive is None:
+                return False
+            archive_pi_sessions(source, pi_archive)
         # TASK-08 rollback: move whole entries, never recurse through dirty paths.
         failed.mkdir(parents=True, exist_ok=True)
         for entry in list(source.iterdir()):
@@ -106,6 +147,6 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
                 shutil.copytree(entry, destination, ignore=_ignore(snapshot, pi_session=pi_session))
             else:
                 shutil.copy2(entry, destination)
-    except (OSError, shutil.Error):
+    except (OSError, shutil.Error, ValueError):
         return False
     return True

@@ -38,7 +38,7 @@ from lavender.worker.pi_subscription import subscription_from_env
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
-from .snapshots import draft_matches_snapshot, rollback_directory, snapshot_directory
+from .snapshots import archive_pi_sessions, draft_matches_snapshot, rollback_directory, snapshot_directory
 from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
@@ -311,15 +311,10 @@ class WorkerRunner(ScriptRunner):
         workdir = self._workdir(task, brief)
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
+        run_dir = self.workspace / ".lavender" / "runs" / run.id
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         if not is_pi and brief.context.get("cooldown_handoff"):
-            old = session_dir(workdir)
-            if old.exists():
-                archive = self.workspace / ".lavender" / "runs" / run.id / "previous-pi-session"
-                if archive.resolve() != archive or archive.exists():
-                    raise ValueError("Unsafe Pi handoff archive")
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                old.rename(archive)
+            archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
         snapshot_directory(workdir, snapshot, pi_session=is_pi)
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
@@ -328,7 +323,6 @@ class WorkerRunner(ScriptRunner):
         started = self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
 
-        run_dir = self.workspace / ".lavender" / "runs" / run.id
         run_dir.mkdir(parents=True, exist_ok=True)
         outcome = _Outcome()
         process = None
@@ -341,7 +335,8 @@ class WorkerRunner(ScriptRunner):
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
             original_context = self._context(task, run, brief)
             if is_pi:
-                dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context)
+                dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context,
+                                      archive=run_dir / "previous-pi-session")
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             ticket = Ticket(
@@ -991,8 +986,9 @@ class WorkerRunner(ScriptRunner):
         brief = self.repo.get(Brief, run.brief_id)
         workdir = self._workdir(task, brief)
         failed = workdir / ".failed_runs" / run.id
-        return rollback_directory(workdir, snapshot, failed,
-                                  pi_session=self._worker_argv_override is None and pi_brief(brief))
+        is_pi = self._worker_argv_override is None and pi_brief(brief)
+        archive = self.workspace / ".lavender" / "runs" / run.id / "failed-pi-session"
+        return rollback_directory(workdir, snapshot, failed, pi_session=is_pi, pi_archive=archive if is_pi else None)
 
     def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)

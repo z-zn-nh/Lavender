@@ -95,8 +95,13 @@ class Repository:
                 for row in self.connection.execute(sql, params)]
 
     def queue_subscription_wait(self, state, run: Run) -> None:
+        task = self.get(Task, run.task_id)
+        parked = task.model_copy(update={"status": "open"})
         with self.connection:
             self._insert(run)
+            # The reserved pending Run is gated by the reset, not a user reply.
+            self._update(parked)
+            self._event(task.conversation_id, "task.updated", parked.model_dump(mode="json"))
             self._event(state["conversation_id"], "subscription.wait", {
                 "identity": state["identity"], "episode": state["episode"], "key": state["episode"],
                 "task_id": run.task_id, "run_id": run.id, "wait_run_id": run.id,

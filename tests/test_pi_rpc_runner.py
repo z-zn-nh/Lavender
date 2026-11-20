@@ -309,7 +309,9 @@ async def test_crash_after_resume_retries_without_old_session(repo, tmp_path, mo
     assert crashed.status == "failed" and retried.status == "stuck" and retried.retry_count == 1
     archived = workdir / ".failed_runs" / crashed.id
     assert (archived / "dirty.txt").exists() and not (workdir / "dirty.txt").exists()
-    assert list((archived / ".lavender" / "pi-session").glob("*.jsonl"))
+    private = tmp_path / ".lavender" / "runs" / crashed.id / "failed-pi-session" / "active"
+    assert list(private.glob("*.jsonl"))
+    assert not (archived / ".lavender" / "pi-session").exists()
     assert not (tmp_path / crashed.snapshot_ref / ".lavender" / "pi-session").exists()
     assert records(archived, "session-launches.jsonl")[-1]["resumed"]
     assert not records(workdir, "session-launches.jsonl")[-1]["resumed"]
@@ -516,9 +518,11 @@ def test_legacy_snapshot_session_is_never_restored(tmp_path):
     snapshot_directory(workdir, legacy)
     (session / "old.jsonl").write_text("dirty", encoding="utf-8")
     archive = workdir / ".failed_runs" / "failed"
-    assert rollback_directory(workdir, legacy, archive, pi_session=True)
+    private = tmp_path / "private-pi-session"
+    assert rollback_directory(workdir, legacy, archive, pi_session=True, pi_archive=private)
     assert not session.exists()
-    assert (archive / ".lavender" / "pi-session" / "old.jsonl").read_text(encoding="utf-8") == "dirty"
+    assert not list(archive.rglob("*.jsonl"))
+    assert (private / "active" / "old.jsonl").read_text(encoding="utf-8") == "dirty"
     assert (session.parent / "other-state").exists()
 
 

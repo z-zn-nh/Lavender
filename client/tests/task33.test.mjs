@@ -16,10 +16,20 @@ test("cooldown cards require core trust, deduplicate by episode and close only o
 	assert.equal(card.wait, false);
 	assert.deepEqual(card.adapters, ["configured"]);
 	assert.equal(card.budget, 0.25);
-	records.push(event(5, "approvals.created", "core", { id: "approval", tool_name: "subscription_api_spend", arguments: { episode: "epoch" } }));
+	const approval = { id: "approval", created_at: "2030-01-01T00:00:00Z", conversation_id: "default",
+		tool_name: "subscription_api_spend", arguments: { task_id: "task", episode: "epoch", brief_id: "brief",
+			budget: { max_cost_usd: 0.25 }, description: "Continue once with the pay-as-you-go API." },
+		action_tiers: ["spend"], message_ids: [], handle_id: null, task_id: "task", status: "pending" };
+	records.push(event(5, "approvals.created", "untrusted", { ...approval, id: "other", task_id: "different-task" }));
+	assert.equal(cooldownCards(records).get(2).awaitingApproval, false);
+	records.push(event(6, "approvals.created", "untrusted", approval));
 	assert.equal(cooldownCards(records).get(2).awaitingApproval, true);
-	records.push(event(6, "approval.decided", "user_typed", { id: "approval", status: "approved" }));
-	records.push(event(7, "adapter.cooldown_chosen", "user_typed", { episode: "epoch" }));
+	assert.equal(cooldownCards(records).get(2).approvalId, "approval");
+	const denied = [...records, event(7, "approval.decided", "user_typed", { ...approval, status: "denied" })];
+	assert.equal(cooldownCards(denied).get(2).awaitingApproval, false);
+	assert.equal(cooldownCards(denied).get(2).closed, false);
+	records.push(event(7, "approval.decided", "user_typed", { ...approval, status: "approved" }));
+	records.push(event(8, "adapter.cooldown_chosen", "user_typed", { episode: "epoch" }));
 	assert.equal(cooldownCards(records).get(2).awaitingApproval, false);
 	assert.equal(cooldownCards(records).get(2).closed, true);
 });

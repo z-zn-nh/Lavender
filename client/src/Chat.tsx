@@ -133,21 +133,24 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 	const [adapter, setAdapter] = useState(card.adapters[0] ?? "");
 	const [busy, setBusy] = useState(false);
 	const [chosen, setChosen] = useState<CooldownAction | null>(null);
+	const [submittedApprovalId, setSubmittedApprovalId] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	async function choose(action: CooldownAction) {
 		setBusy(true);
 		setError(null);
 		try {
-			await postInboxAction(card.taskId, { action, episode: card.episode,
+			const { result } = await postInboxAction(card.taskId, { action, episode: card.episode,
 				...(action === "cooldown_switch" ? { adapter } : {}) });
-			setChosen(action);
+			if (action === "cooldown_api") setSubmittedApprovalId(text(result.approval_id) || null);
+			else setChosen(action);
 		} catch (err) {
 			setError(errorText(err));
 		} finally {
 			setBusy(false);
 		}
 	}
-	const disabled = busy || card.closed || card.awaitingApproval || Boolean(chosen && chosen !== "cooldown_api");
+	const awaitingApproval = card.awaitingApproval || Boolean(submittedApprovalId && submittedApprovalId !== card.approvalId);
+	const disabled = busy || card.closed || awaitingApproval || chosen !== null;
 	return <section data-adapter-cooldown className="min-w-0 rounded-lg border border-border bg-secondary px-3 py-2.5">
 		<p className="text-sm font-medium">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
 		{card.configFix ? <p className="text-xs text-dim">请先修正订阅配置</p> : card.resetAt &&
@@ -161,7 +164,7 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 			<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>切换适配器</Button>
 			<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}</Button>
 		</div>
-		{card.awaitingApproval && !card.closed && <p className="mt-1 text-xs text-dim">已提交费用审批</p>}
+		{awaitingApproval && !card.closed && <p className="mt-1 text-xs text-dim">已提交费用审批</p>}
 		{error && <p role="alert" className="mt-1 break-words text-xs text-dim">{error}</p>}
 	</section>;
 }

@@ -1,11 +1,13 @@
 """Offline tests of subscription admission and the Pi RPC ledger."""
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from lavender.models import Brief, FailedReport, Run, Schedule, Task, Usage
+from lavender.models import Approval, Brief, FailedReport, Run, Schedule, Task, Usage
 from lavender.models.worker import PiProviderFailure
+from lavender.tasks.cooldown_actions import approve_spend, choose
 from lavender.tasks.worker_runner import _Outcome
 from lavender.tasks import Scheduler
 from lavender.tasks.worker_runner import WorkerRunner
@@ -191,6 +193,53 @@ def test_provider_pause_preserves_only_clean_draft(repo, tmp_path, dirty):
     assert (workdir / ".failed_runs" / run.id).exists() is dirty
     if not dirty:
         assert draft.stat().st_ino == identity
+
+
+@pytest.mark.parametrize("choice", ["switch", "api"])
+async def test_cooldown_handoff_evacuates_pi_sessions_before_launch(repo, tmp_path, monkeypatch, choice):
+    configure(tmp_path, monkeypatch, "rate-limit")
+    use_subscription(monkeypatch)
+    monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "fixture-unused")
+    stub = tmp_path / "check_workspace.py"
+    stub.write_text(
+        "from pathlib import Path\n"
+        "assert not list(Path.cwd().rglob('*-private.jsonl'))\n"
+        "assert not any(p.name in {'pi-session', 'previous-pi-session'} for p in Path.cwd().rglob('*'))\n"
+        "assert Path('draft.txt').read_text() == 'saved draft'\n"
+        "print('{\"type\":\"report\",\"status\":\"delivered\",\"summary\":\"checked workspace\"}', flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", '{"fallback":["' + sys.executable.replace('\\', '/') + '"]}')
+    task, first, workdir = make_run(repo, tmp_path)
+    initial = repo.get(Brief, first.brief_id)
+    repo.version_brief(initial, budget=initial.budget.model_copy(update={"max_cost_usd": 0.25}))
+    workdir.mkdir(parents=True)
+    (workdir / "draft.txt").write_text("saved draft", encoding="utf-8")
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, first.id).status == "failed"
+    run_archive = tmp_path / ".lavender" / "runs"
+    assert list((run_archive / first.id / "failed-pi-session").rglob("*.jsonl"))
+    for relative in (".lavender/pi-session/active-private.jsonl",
+                     ".failed_runs/old/.lavender/pi-session/failed-private.jsonl",
+                     ".failed_runs/older/previous-pi-session/previous-private.jsonl"):
+        file = workdir / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(relative, encoding="utf-8")
+    task = repo.get(Task, task.id)
+    result = choose(scheduler, task, first.id, choice, "fallback", trust="user_typed")
+    if choice == "api":
+        result = approve_spend(scheduler, task, repo.get(Approval, result["approval_id"]), trust="user_typed")
+    # Run the real workspace preparation and launch a local program instead of any provider.
+    monkeypatch.setattr(scheduler.worker_runner, "_worker_argv", lambda brief: [sys.executable, "-B", str(stub)])
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, result["run_id"]).status == "delivered"
+    assert not list(workdir.rglob("*-private.jsonl"))
+    assert {p.name for p in (run_archive / result["run_id"] / "handoff-pi-sessions").rglob("*.jsonl")} == {
+        "active-private.jsonl", "failed-private.jsonl", "previous-private.jsonl",
+    }
 
 
 @pytest.mark.parametrize("configured,hint,expected", [
