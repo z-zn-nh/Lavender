@@ -173,6 +173,11 @@ class Scheduler:
                 except Exception:
                     pass
 
+    def active_pi_run_id(self, task_id: str) -> str | None:
+        if task_id not in self._running:
+            return None
+        return self.worker_runner.active_pi_run_id(task_id)
+
     def steer_run(self, task_id: str, text: str) -> bool:
         """Queue text for an active Pi RPC turn. Other workers are not steerable."""
         return task_id in self._running and self.worker_runner.steer(task_id, text)
@@ -216,12 +221,18 @@ class Scheduler:
                                {"task_id": task.id}, trust)
         return task
 
-    async def cancel_run(self, task_id: str) -> bool:
+    async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
         """Stop active Runs without cancelling the Task or changing its schedule."""
+        if expected_run_id is not None and self.active_pi_run_id(task_id) != expected_run_id:
+            raise ValueError("The targeted Pi Run is no longer active")
         cancelled = await self._stop_running(task_id)
-        if cancelled and self.repo.get(Task, task_id).status == "running":
+        runs = self.repo.list(Run, task_id=task_id)
+        if (cancelled and self.repo.get(Task, task_id).status == "running"
+                and (expected_run_id is None or (runs and runs[-1].id == expected_run_id))):
             self.repo.update_task(task_id, status="open")
-        for run in self.repo.list(Run, task_id=task_id):
+        for run in runs:
+            if expected_run_id is not None and run.id != expected_run_id:
+                continue
             if run.status not in {"pending", "running"}:
                 continue
             try:

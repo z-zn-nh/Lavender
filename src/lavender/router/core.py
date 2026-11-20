@@ -15,6 +15,7 @@ from lavender.models import Approval, Handle, Message, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.tasks import Scheduler
+from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
 
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
@@ -431,13 +432,17 @@ class Router:
         return await self.apply_approval(approval)
 
     async def execute_fast(self, context: ToolContext):
+        return await self._execute_fast(context)
+
+    async def _execute_fast(self, context: ToolContext, *, gated: bool = False):
         summary = summarize(context.tool.name, context.arguments)
         activity = self.activity.start(
             conversation_id=context.conversation_id, tool=context.tool.name,
             summary=summary, message_ids=list(context.message_ids), arguments=context.arguments)
         context.activity = activity
         try:
-            await self.gate(context)
+            if not gated:
+                await self.gate(context)
             raw = await context.tool.execute(context, context.arguments)
             result = self._tool_output(raw, context)
             self.security.after(context, raw)
@@ -582,11 +587,22 @@ class Router:
                     continue
                 context = ToolContext(self, conversation_id, tool, call.arguments, ids, turn)
                 try:
-                    if tool.slow:
+                    stop_tool = can_wait_for_pi_stop(context)
+                    target_run_id = pi_stop_target(context) if stop_tool else None
+                    gated = tool.slow or stop_tool
+                    if gated:
                         await self.gate(context)
+                    # Scheduler may start a Pi attempt while the gate yields.
+                    if stop_tool and target_run_id is None:
+                        target_run_id = pi_stop_target(context)
+                    if tool.slow or target_run_id is not None:
+                        arguments = dict(call.arguments)
+                        arguments.pop(PI_STOP_RUN_ARG, None)
+                        if target_run_id is not None:
+                            arguments[PI_STOP_RUN_ARG] = target_run_id
                         self.handles.submit(Handle(
                             conversation_id=conversation_id, tool_name=tool.name,
-                            arguments=call.arguments, message_ids=ids,
+                            arguments=arguments, message_ids=ids,
                             resource_keys=self.resource_keys(tool, call.arguments),
                         ))
                         text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
@@ -594,7 +610,7 @@ class Router:
                         self.repo.reply(conversation_id, text,
                                         ids, preserve_wait=True)
                         return
-                    value = await self.execute_fast(context)
+                    value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
                     results.append(ToolResult(name=call.name, value=value))
                 except (PermissionRevoked, ApprovalRequired) as exc:
                     if isinstance(exc, ApprovalRequired) and exc.notice:

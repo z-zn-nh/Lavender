@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from lavender.models import Brief, Budget, Feedback, Message, Run, Schedule, Task
+from lavender.models import Brief, Budget, Feedback, Handle, Message, Run, Schedule, Task
 from lavender.models.common import Trust, utcnow
 from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
@@ -13,6 +13,8 @@ from lavender.router.tools import Tool
 from lavender.worker.external import registry
 
 from .schedule import next_fire
+
+PI_STOP_RUN_ARG = "_pi_stop_run_id"
 
 CREATE_PARAMETERS = {
     "type": "object",
@@ -118,7 +120,7 @@ def script_task_tools() -> list[Tool]:
              description="Cancel only a Task the user explicitly asked to cancel. Never cancel old, paused, "
                          "failed, or duplicate Tasks as cleanup; mention them instead. "
                          "Disables its schedule and kills its running process.",
-             parameters=CANCEL_PARAMETERS, resources=_cancel_resources),
+             parameters=CANCEL_PARAMETERS, resources=_task_resources),
     ]
 
 
@@ -142,7 +144,7 @@ def worker_task_tools() -> list[Tool]:
              parameters=RETRY_PARAMETERS),
         Tool("give_feedback", give_feedback,
              description="Record feedback for a Task, optionally revising its goal, verify, or budget.",
-             parameters=FEEDBACK_PARAMETERS),
+             parameters=FEEDBACK_PARAMETERS, resources=_feedback_resources),
     ]
 
 
@@ -157,9 +159,51 @@ def background_task_tools() -> list[Tool]:
     ]
 
 
-def _cancel_resources(arguments: dict) -> list[str]:
+def _task_resources(arguments: dict) -> list[str]:
     task_id = arguments.get("task_id")
     return [f"task:{task_id}"] if isinstance(task_id, str) else []
+
+
+def _feedback_resources(arguments: dict) -> list[str]:
+    return _task_resources(arguments) if arguments.get("mode") == "immediate" else []
+
+
+def can_wait_for_pi_stop(context) -> bool:
+    action = context.tool.execute
+    return action is cancel_task or (action is give_feedback and context.arguments.get("mode") == "immediate")
+
+
+def pi_stop_target(context) -> str | None:
+    """Pick the actual live attempt, independent of the task's current Brief."""
+    task_id = context.arguments.get("task_id")
+    scheduler = context.router.scheduler
+    if scheduler is None or not isinstance(task_id, str):
+        return None
+    run_id = scheduler.active_pi_run_id(task_id)
+    if run_id is None:
+        return None
+    task = context.router.repo.get(Task, task_id)
+    if task.conversation_id != context.conversation_id or task.status != "running":
+        raise ValueError("The targeted Pi Task is not running in this conversation")
+    if context.tool.execute is cancel_task:
+        _authorize_cancel(context, task_id)
+    return run_id
+
+
+def _bound_pi_stop(context, task_id: str) -> str | None:
+    if getattr(context, "handle_id", None) is None:
+        return None
+    handle = context.router.repo.get(Handle, context.handle_id)
+    if (handle.tool_name != context.tool.name or handle.conversation_id != context.conversation_id
+            or handle.arguments.get("task_id") != task_id):
+        return None
+    return handle.arguments.get(PI_STOP_RUN_ARG)
+
+
+def _check_pi_stop(context, task: Task, run_id: str) -> None:
+    if (task.conversation_id != context.conversation_id or task.status != "running"
+            or _scheduler(context).active_pi_run_id(task.id) != run_id):
+        raise ValueError("The targeted Pi Run is no longer active")
 
 
 def _script_path(workspace: Path, value: str) -> Path:
@@ -420,16 +464,16 @@ async def _cancel_task(context, arguments, trust: Trust = "core"):
     return {"task_id": task.id, "status": task.status}
 
 
-async def cancel_task(context, arguments):
-    # The classification pass interprets the user's request independently of the
-    # action model. A task in history, or a new similar task, is not permission.
+def _authorize_cancel(context, task_id) -> None:
+    # Only actionable messages, including those assigned to this very handle,
+    # can carry the independent classifier's authorization to cancel a Task.
     repo = context.router.repo
-    _scheduler(context)
-    task_id = arguments.get("task_id")
+    handle_id = getattr(context, "handle_id", None)
     actionable = {
         message.id for message in repo.list(Message, conversation_id=context.conversation_id)
-        if message.id in context.message_ids and message.state in {"open", "waiting_user"}
-        and message.classification in {"new_work", "question"}
+        if message.id in context.message_ids and message.classification in {"new_work", "question"}
+        and (message.state in {"open", "waiting_user"} or
+             (handle_id is not None and message.waiting_handle_id == handle_id))
     }
     authorized = any(
         event.kind == "task.cancel_requested"
@@ -439,6 +483,14 @@ async def cancel_task(context, arguments):
     )
     if not authorized:
         raise ValueError("The user did not request cancellation of this Task. Leave it unchanged and mention it instead.")
+
+
+async def cancel_task(context, arguments):
+    _scheduler(context)
+    task_id = arguments.get("task_id")
+    _authorize_cancel(context, task_id)
+    if isinstance(task_id, str) and (run_id := _bound_pi_stop(context, task_id)) is not None:
+        _check_pi_stop(context, context.router.repo.get(Task, task_id), run_id)
     return await _cancel_task(context, arguments, "core")
 
 
@@ -471,6 +523,20 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         fields["verify"] = _verify_commands(context.router.workspace, arguments.get("verify"))
     if arguments.get("budget") is not None:
         fields["budget"] = Budget.model_validate(arguments.get("budget") or {})
+    pi_run_id = None
+    if mode == "immediate" and task.kind != "script":
+        scheduler = _scheduler(context)
+        pi_run_id = _bound_pi_stop(context, task.id) or scheduler.active_pi_run_id(task.id)
+        if pi_run_id is not None:
+            _check_pi_stop(context, task, pi_run_id)
+            await scheduler.cancel_run(task.id, expected_run_id=pi_run_id)
+            task = repo.get(Task, task.id)
+            runs = repo.list(Run, task_id=task.id)
+            if (task.status == "cancelled" or runs[-1].id != pi_run_id
+                    or any(run.status in {"pending", "running"} for run in runs)):
+                raise ValueError("The targeted Pi Run was cancelled or replaced while stopping")
+            brief = _current_brief(repo, task.id)
+
     if fields:
         brief = repo.version_brief(
             brief, goal=fields.get("goal"), verify=fields.get("verify"),
@@ -489,8 +555,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     ))
     run = None
     if mode == "immediate":
-        scheduler = _scheduler(context)
-        await scheduler.cancel_run(task.id)
+        if pi_run_id is None:
+            await scheduler.cancel_run(task.id)
         brief = _current_brief(repo, task.id)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         repo.update_task(task.id, status="open")

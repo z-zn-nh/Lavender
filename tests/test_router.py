@@ -1,11 +1,14 @@
 import asyncio
+from dataclasses import replace
 
 import pytest
 
 from lavender.db import Repository, replay_messages
 from lavender.model import ChatResponse, Classification, FakeModelClient, ToolCall
-from lavender.models import Approval, Handle, Message, Usage
+from lavender.models import Approval, Brief, Feedback, Handle, Message, Run, Task, Usage
 from lavender.router import Router, Tool
+from lavender.tasks import Scheduler, scheduler as scheduler_module, worker_runner
+from lavender.tasks.tools import script_task_tools, worker_task_tools
 
 from conftest import classify, until
 
@@ -68,6 +71,213 @@ async def test_handle_completion_wakes_router_without_another_user_message(core,
     assert len(router.model.requests) == 3
     assert not repo.pending_completions("chat")
     assert replay_messages(repo.events()) == {m.id: m for m in repo.list(Message)}
+
+
+async def _fake_pi_run(repo, tmp_path, monkeypatch, *, start=True):
+    scheduler = Scheduler(repo, tmp_path)
+    task = repo.add(Task(conversation_id="chat", goal="draft"))
+    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal,
+                           context={"worker": {"kind": "pi_rpc"}}))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id))
+    entered = asyncio.Event()
+    stop = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def worker(attempt):
+        repo.start_run(attempt.id, None)
+        repo.update_task(task.id, status="running")
+        runner = scheduler.worker_runner
+        runner._pi_controls[task.id] = worker_runner._PiControl(tmp_path, run_id=attempt.id)
+        entered.set()
+        try:
+            if attempt.id == run.id:
+                await release.wait()
+                repo.finish_run(attempt.id, "failed")
+            else:
+                await asyncio.Future()
+        except asyncio.CancelledError:
+            repo.finish_run(attempt.id, "cancelled")
+            raise
+        finally:
+            runner._pi_controls.pop(task.id)
+
+    def request_stop(task_id):
+        calls.append(scheduler.active_pi_run_id(task_id))
+        stop.set()
+        return True
+
+    monkeypatch.setattr(scheduler.worker_runner, "run", worker)
+    monkeypatch.setattr(scheduler.worker_runner, "request_stop", request_stop)
+    if start:
+        scheduler.tick()
+        await asyncio.wait_for(entered.wait(), 2)
+    return scheduler, task, run, stop, release, calls
+
+
+def _task_action(tool, task_id):
+    if tool == "cancel_task":
+        return [classify(cancel_task_ids=[task_id]), call(tool, {"task_id": task_id})]
+    return [classify(), call(tool, {"task_id": task_id, "text": "Use blue", "mode": "immediate"})]
+
+
+@pytest.mark.parametrize("tool,timeout", [("cancel_task", False), ("give_feedback", False), ("cancel_task", True)])
+async def test_pi_stop_does_not_hold_router_turn_lock(core, repo, tmp_path, monkeypatch, caplog, tool, timeout):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
+    if timeout:
+        monkeypatch.setattr(scheduler_module, "PI_STOP_GRACE_S", 0)
+        monkeypatch.setattr(scheduler_module, "KILL_TIMEOUT_S", 0)
+    # Change the current Brief while the real attempt is still Pi.
+    repo.add(Brief(task_id=task.id, version=2, goal="revised without Pi"))
+    router = core([*_task_action(tool, task.id), classify("question"), ChatResponse(text="Still here.")],
+                  [*script_task_tools(), *worker_task_tools()])
+    router.scheduler = scheduler
+    try:
+        first, _ = repo.receive_message("chat", "Stop or change the draft")
+        assert await asyncio.wait_for(router.run_turn("chat"), 2)
+        await asyncio.wait_for(stop.wait(), 2)
+        handle, = repo.list(Handle)
+        assert handle.status == "running" and handle.resource_keys == [f"task:{task.id}"]
+        assert repo.get(Message, first.id).waiting_handle_id == handle.id
+        question, _ = repo.receive_message("chat", "Are you there?")
+        assert await asyncio.wait_for(router.run_turn("chat"), 2)
+        assert repo.get(Message, question.id).state == "answered"
+        assert repo.get(Run, run.id).status == "running" and not release.is_set()
+        if not timeout:
+            release.set()
+        await until(repo, lambda: repo.get(Handle, handle.id).status == "completed")
+        assert calls == [run.id]
+        assert len([e for e in repo.events() if e.kind == "handle.completed"]) == 1
+        assert repo.get(Run, run.id).status == ("cancelled" if timeout else "failed")
+        if timeout:
+            assert "timed out; cancelling the runner" in caplog.text
+        if tool == "give_feedback":
+            replacement, = repo.list(Run, task_id=task.id, status="pending")
+            assert repo.get(Handle, handle.id).result["run_id"] == replacement.id
+            assert repo.get(Task, task.id).status == "open"
+        else:
+            assert repo.get(Task, task.id).status == "cancelled"
+            assert len(repo.list(Run, task_id=task.id)) == 1
+    finally:
+        release.set()
+        await router.close()
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("second", ["cancel_task", "give_feedback"])
+async def test_queued_pi_stop_cannot_stop_replacement(core, repo, tmp_path, monkeypatch, second):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
+    router = core([*_task_action("give_feedback", task.id), *_task_action(second, task.id)],
+                  [*script_task_tools(), *worker_task_tools()])
+    router.scheduler = scheduler
+    gate = router.gate
+
+    async def gate_after_replacement(context):
+        if context.handle_id is not None and context.handle_id != first.id:
+            scheduler.tick()
+            await asyncio.sleep(0)
+        await gate(context)
+
+    try:
+        repo.receive_message("chat", "Change it now")
+        await asyncio.wait_for(router.run_turn("chat"), 2)
+        first, = repo.list(Handle)
+        monkeypatch.setattr(router, "gate", gate_after_replacement)
+        await asyncio.wait_for(stop.wait(), 2)
+        repo.receive_message("chat", "Another request for the old Run")
+        await asyncio.wait_for(router.run_turn("chat"), 2)
+        _, stale = repo.list(Handle)
+        assert stale.status == "queued" and stale.resource_keys == first.resource_keys
+        release.set()
+        await until(repo, lambda: repo.get(Handle, stale.id).status == "failed")
+        replacement, = [attempt for attempt in repo.list(Run, task_id=task.id) if attempt.id != run.id]
+        assert scheduler.active_pi_run_id(task.id) == replacement.id
+        assert repo.get(Task, task.id).status == "running"
+        assert len(repo.list(Feedback, task_id=task.id)) == 1
+        assert calls == [run.id]
+        assert "targeted Pi Run is no longer active" in repo.get(Handle, stale.id).error
+    finally:
+        release.set()
+        await router.close()
+        await scheduler.close()
+
+
+async def test_pi_stop_rechecks_queued_revocation(core, repo, tmp_path, monkeypatch):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
+    unblock = asyncio.Event()
+
+    async def blocker(context, arguments):
+        await unblock.wait()
+
+    router = core([classify(), call("blocker"), *_task_action("cancel_task", task.id),
+                   classify("revoke", revoke_scope=f"task:{task.id}")],
+                  [*script_task_tools(), Tool("blocker", blocker, slow=True, resources=lambda _: [f"task:{task.id}"])])
+    router.scheduler = scheduler
+    try:
+        repo.receive_message("chat", "Hold the task resource")
+        await router.run_turn("chat")
+        repo.receive_message("chat", "Cancel the task")
+        await router.run_turn("chat")
+        _, queued = repo.list(Handle)
+        assert queued.status == "queued"
+        repo.receive_message("chat", "Withdraw permission")
+        unblock.set()
+        await until(repo, lambda: repo.get(Handle, queued.id).status == "cancelled")
+        assert calls == [] and not stop.is_set()
+        assert repo.get(Run, run.id).status == "running"
+    finally:
+        unblock.set()
+        release.set()
+        await router.close()
+        await scheduler.close()
+
+
+async def test_router_queues_stop_if_pi_starts_during_gate(core, repo, tmp_path, monkeypatch):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch, start=False)
+    router = core(_task_action("cancel_task", task.id), script_task_tools())
+    router.scheduler = scheduler
+    gate = router.gate
+
+    async def start_during_gate(context):
+        await gate(context)
+        if context.handle_id is None:
+            assert scheduler.active_pi_run_id(task.id) is None
+            scheduler.tick()
+            await asyncio.sleep(0)
+            assert scheduler.active_pi_run_id(task.id) == run.id
+
+    monkeypatch.setattr(router, "gate", start_during_gate)
+    try:
+        repo.receive_message("chat", "Cancel the task")
+        assert await asyncio.wait_for(router.run_turn("chat"), 2)
+        await asyncio.wait_for(stop.wait(), 2)
+        handle, = repo.list(Handle)
+        assert handle.status == "running" and calls == [run.id]
+        release.set()
+        await until(repo, lambda: repo.get(Handle, handle.id).status == "completed")
+    finally:
+        release.set()
+        await router.close()
+        await scheduler.close()
+
+
+async def test_pi_stop_still_requires_approval_before_queueing(core, repo, tmp_path, monkeypatch):
+    scheduler, task, run, stop, release, calls = await _fake_pi_run(repo, tmp_path, monkeypatch)
+    cancel = next(tool for tool in script_task_tools() if tool.name == "cancel_task")
+    router = core(_task_action("cancel_task", task.id), [replace(cancel, action_tiers=frozenset({"delete"}))])
+    router.scheduler = scheduler
+    try:
+        message, _ = repo.receive_message("chat", "Cancel the task")
+        await asyncio.wait_for(router.run_turn("chat"), 2)
+        approval, = repo.list(Approval)
+        assert approval.status == "pending" and approval.task_id == task.id
+        assert repo.get(Message, message.id).state == "waiting_user"
+        assert not repo.list(Handle) and not stop.is_set() and calls == []
+        assert repo.get(Run, run.id).status == "running"
+    finally:
+        release.set()
+        await router.close()
+        await scheduler.close()
 
 
 @pytest.mark.parametrize("kind", ["correction", "ambiguous"])

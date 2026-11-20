@@ -60,7 +60,8 @@ def _plain_file(info: os.stat_result) -> bool:
 
 
 class _PiControl:
-    def __init__(self, workdir: Path):
+    def __init__(self, workdir: Path, *, run_id: str | None = None):
+        self.run_id = run_id
         self.path = workdir / pi_rpc.CONTROL_PATH
         self.path.parent.mkdir(exist_ok=True)
         folder = self.path.parent.lstat()
@@ -173,6 +174,10 @@ class WorkerRunner(ScriptRunner):
         self._now = now
         self._pi_controls: dict[str, _PiControl] = {}
 
+    def active_pi_run_id(self, task_id: str) -> str | None:
+        control = self._pi_controls.get(task_id)
+        return control.run_id if control is not None else None
+
     def request_stop(self, task_id: str) -> bool:
         control = self._pi_controls.get(task_id)
         if control is None:
@@ -264,7 +269,7 @@ class WorkerRunner(ScriptRunner):
             if kind in {"external", "pi_rpc"}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
             if kind == "pi_rpc":
-                control = self._pi_controls[task.id] = _PiControl(workdir)
+                control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
             process = await spawn_process(
                 *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
@@ -283,11 +288,13 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
-            if control is not None:
-                self._pi_controls.pop(task.id, None)
-            if process is not None:
-                await self._kill_tree(process)
-                cleanup_cli_state(workdir)
+            try:
+                if process is not None:
+                    await self._kill_tree(process)
+                    cleanup_cli_state(workdir)
+            finally:
+                if control is not None and self._pi_controls.get(task.id) is control:
+                    self._pi_controls.pop(task.id)
 
         if control is not None and control.stop_deadline is not None:
             outcome.stopped = True
