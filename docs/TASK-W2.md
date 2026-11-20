@@ -183,6 +183,32 @@ suites plus `test_task10.py` for credential-staging regressions.
      -k 'not (native_windows_workspace_writes_and_network or test_real_worker_subprocess_inherits_and_overrides or test_configuration_failure_has_one_run_and_no_http or test_worker_auth_failure_does_not_retry_or_leak or test_real_memory_git_revert_commits_only_profile or test_native_workspace_accepts_mixed_short_and_long_paths or test_migrated_approval_card_visible_and_actionable)'
    ```
 
+## Live smoke
+
+Run on native Windows with the Lavender venv, real Pi 1.5.2, a configured
+provider, and built-in tools enabled. The harness forces the Windows sandbox
+on and uses a fresh `D:\Lavender\.smoke-pi\<UTC timestamp>\tasks` root per
+invocation. Use the W2 environment settings above to select the real Pi CLI
+and seed directory if needed. Do not put credentials in the command line.
+**Run one case at a time, and wait until no other client is using the provider
+slot** (chatflowsai permits only one concurrent call).
+
+```powershell
+& 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case deliver
+& 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case resume
+& 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case stop
+& 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case steer
+```
+
+`resume` does its own delivery first, then starts a second Run in that same
+workspace. `stop` cancels at three complete lines and records Job membership
+and exit codes; prior completed turns can have nonzero usage even though the
+aborted turn must have zero. `steer` is report-only: lack of queueing or later
+application is not an assertion failure. Each case prints one JSON summary and
+keeps the full core event stream (with Lavender's usual redaction) in
+`events.jsonl`. Treat the evidence directory as private and remove it after
+inspection; it also includes the local database, transcripts, and Run logs.
+
 ## Verification (Initial W2)
 
 Exact Windows-Python commands as run from WSL (`\` is a shell continuation).
