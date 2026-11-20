@@ -41,6 +41,8 @@ WORKER_PARAMETERS = {
         "budget": {"type": ["object", "null"]},
         "handoff_note": {"type": "string"},
         "worker_cli": {"type": "string", "description": "Run an external coding CLI (e.g. codex, claude, pi) instead of the built-in Worker."},
+        "worker_kind": {"type": "string", "enum": ["pi_rpc"],
+                        "description": "Select the Pi RPC Worker instead of the built-in Worker. Do not combine with worker_cli."},
         "heartbeat_s": {"type": "number"},
         "verify_timeout_s": {"type": "number"},
     },
@@ -254,7 +256,12 @@ async def create_worker_task(context, arguments):
             context_fields[name] = arguments[name]
 
     cli = arguments.get("worker_cli")
-    if cli is not None:
+    kind = arguments.get("worker_kind")
+    if kind is not None:
+        if kind != "pi_rpc" or cli is not None:
+            raise ValueError("worker_kind must be pi_rpc and cannot be combined with worker_cli")
+        context_fields["worker"] = {"kind": "pi_rpc"}
+    elif cli is not None:
         known = registry()
         if not isinstance(cli, str) or cli not in known:
             raise ValueError(f"unknown worker_cli {cli!r}; known: {sorted(known)}")

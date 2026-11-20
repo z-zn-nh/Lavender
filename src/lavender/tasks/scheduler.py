@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import logging
 from pathlib import Path
 from typing import Literal
 
@@ -15,10 +16,12 @@ from lavender.models.common import Model, Trust, utcnow
 from lavender.models.script import ScheduleSpec, ScriptBrief
 
 from .multistep import MultiStepRunner
-from .runner import ScriptRunner
+from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
-from .worker_runner import WorkerRunner
+from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
+
+LOG = logging.getLogger(__name__)
 
 
 class _SubscriptionConfig(Model):
@@ -170,13 +173,33 @@ class Scheduler:
                 except Exception:
                     pass
 
+    def steer_run(self, task_id: str, text: str) -> bool:
+        """Queue text for an active Pi RPC turn. Other workers are not steerable."""
+        return task_id in self._running and self.worker_runner.steer(task_id, text)
+
+    async def _stop_running(self, task_id: str) -> bool:
+        running = self._running.get(task_id)
+        if running is None:
+            return False
+        pi_stop = self.worker_runner.request_stop(task_id)
+        done = asyncio.gather(running, return_exceptions=True)
+        if pi_stop:
+            try:
+                await asyncio.wait_for(asyncio.shield(done), PI_STOP_GRACE_S + 2 * KILL_TIMEOUT_S + 5)
+            except TimeoutError:
+                LOG.warning("Pi RPC stop for task %s timed out; cancelling the runner", task_id)
+            else:
+                return True
+        if self._running.get(task_id) is running:
+            self._running.pop(task_id)
+        running.cancel()
+        await done
+        return pi_stop
+
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
         task = self.repo.get(Task, task_id)
         self.repo.update_task(task_id, status="cancelled")
-        running = self._running.pop(task_id, None)
-        if running is not None:
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
+        await self._stop_running(task_id)
         for child in self.repo.list(Task, parent_task_id=task_id):
             if child.status not in {"completed", "cancelled"}:
                 await self.cancel_task(child.id, trust=trust)
@@ -194,12 +217,10 @@ class Scheduler:
         return task
 
     async def cancel_run(self, task_id: str) -> bool:
-        """Cancel active Runs without changing Task status or its schedule."""
-        running = self._running.pop(task_id, None)
-        if running is not None:
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
-        cancelled = False
+        """Stop active Runs without cancelling the Task or changing its schedule."""
+        cancelled = await self._stop_running(task_id)
+        if cancelled and self.repo.get(Task, task_id).status == "running":
+            self.repo.update_task(task_id, status="open")
         for run in self.repo.list(Run, task_id=task_id):
             if run.status not in {"pending", "running"}:
                 continue
@@ -254,7 +275,8 @@ class Scheduler:
             except Exception:
                 pass
         finally:
-            self._running.pop(run.task_id, None)
+            if self._running.get(run.task_id) is asyncio.current_task():
+                self._running.pop(run.task_id)
 
     def _catch_up(self) -> None:
         now = self._now()

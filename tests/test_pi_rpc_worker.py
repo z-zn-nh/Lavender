@@ -49,6 +49,13 @@ no_hits = dict(usage, cacheRead=0, cacheWrite=0, totalTokens=4517,
                cost=dict(usage["cost"], totalFromProvider=True))
 messages = []
 
+if mode == "blocked-input":
+    child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(120)"],
+                             stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+    Path("blocked-pids.tmp").write_text(json.dumps([os.getpid(), child.pid]), encoding="utf-8")
+    Path("blocked-pids.tmp").rename("tree-pids.json")
+    time.sleep(120)
+
 
 def emit(kind, **fields):
     print(json.dumps(dict(type=kind, **fields)), flush=True)
@@ -129,6 +136,9 @@ for line in sys.stdin:
                  args={"command": "update should be throttled"})
             emit("tool_execution_end", toolCallId="call_abc123", toolName="bash", isError=False,
                  result={"content": [{"type": "text", "text": "private tool output"}]}, durationMs=0)
+        if mode == "restart" and "new goal" not in req["message"]:
+            Path("dirty.txt").write_text("only the old run", encoding="utf-8")
+            continue
         if mode in {"stop", "steer", "hang-abort"} or mode.startswith("reject-"):
             continue
         if mode == "rate-limit":
@@ -140,6 +150,41 @@ for line in sys.stdin:
         elif mode == "delivered-report":
             turn('LAVENDER_REPORT {"status":"delivered","summary":"API_KEY=supersecret","artifacts":["result.txt"]}')
         elif mode == "no-hits":
+            turn("done", counts=no_hits)
+        elif mode.startswith("seed-"):
+            local = Path(os.environ["PI_CODING_AGENT_DIR"])
+            assert local == Path.cwd() / ".lavender-cli-tmp" / "pi-agent"
+            expected = {"settings.json", "models.json", "auth.json", "models-store.json"}
+            assert {p.name for p in local.iterdir()} == expected
+            for name in expected:
+                assert json.loads((local / name).read_bytes()) == {"test": "fixture-" + name}
+                lock = local / (name + ".lock")
+                lock.mkdir()
+                lock.rmdir()
+            if mode == "seed-abort":
+                delta("seed locks created\n")
+                continue
+            Path("result.txt").write_text("result", encoding="utf-8")
+            private = str(local / "auth.json")
+            turn("LAVENDER_REPORT " + json.dumps({"status": "delivered", "summary": "state at " + private,
+                                                   "artifacts": ["result.txt", private]}))
+        elif mode == "compaction":
+            if os.name == "nt":
+                try:
+                    (Path.cwd().parents[1] / "sandbox-write-probe").write_text("escaped", encoding="utf-8")
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("Pi was allowed to write outside its Low-integrity workspace")
+            turn("first turn")
+            emit("compaction_start", reason="threshold")
+            result = dict(tokensBefore=123456, estimatedTokensAfter=500,
+                          usage=dict(input=300, output=25, cacheRead=60, cacheWrite=7))
+            emit("compaction_end", reason="threshold", result=result, aborted=False, willRetry=False)
+            emit("response", command="compact", id="unused", success=True, data=result)
+            emit("compaction_end", reason="threshold", aborted=True)
+            emit("compaction_end", reason="threshold", aborted=False, result={})
+            emit("turn_start")
             turn("done", counts=no_hits)
         elif mode == "incomplete-events":
             turn("", counts=dict(input=None, output=6, cacheRead=None, cacheWrite=None),
@@ -212,6 +257,9 @@ def fake_env(workspace, mode, prices=None, argv=None):
     env = os.environ.copy()
     env.pop("LAVENDER_PI_PRICES", None)
     env["LAVENDER_PI_RPC_ARGV"] = json.dumps(fake_argv(workspace, mode) if argv is None else argv)
+    env["LAVENDER_TASKS_ROOT"] = str(workspace.parent)
+    env["LAVENDER_PI_SEED_HOME"] = str(workspace.parent / "empty-pi-test-seed")
+    env["LAVENDER_EXTERNAL_SANDBOX"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if prices is not None:
         env["LAVENDER_PI_PRICES"] = json.dumps(prices)
@@ -595,11 +643,11 @@ async def test_prompt_rejection_survives_assertion_exit(workspace, monkeypatch):
 
     async def observe_exit(process, *args):
         result = await exchange(process, *args)
-        # Ensure the relay has reported the assertion before the adapter kills it.
+        # The sandbox bootstrap preserves the DWORD without the unsandboxed shim.
         async with asyncio.timeout(3):
             while process.returncode is None:
                 await asyncio.sleep(0.01)
-        assert process.returncode == pi_rpc._WINDOWS_RELAY_ASSERTION
+        assert process.returncode == pi_rpc.WINDOWS_SHUTDOWN_ASSERTION
         return result
 
     monkeypatch.chdir(workspace)
@@ -609,7 +657,7 @@ async def test_prompt_rejection_survives_assertion_exit(workspace, monkeypatch):
     assert report.retryable and report.reason == "Pi error: prompt: prompt fixture denied"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires Windows exit-code relay")
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows exit handling")
 async def test_real_exit_code_86_is_not_the_assertion_relay_code(workspace):
     assert (await run(workspace, "relay-code"))[-1]["status"] == "delivered"
 

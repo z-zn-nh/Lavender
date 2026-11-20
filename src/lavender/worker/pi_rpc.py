@@ -12,28 +12,38 @@ import asyncio
 from contextlib import suppress
 from itertools import islice
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
+from types import MappingProxyType
 
+from lavender.artifacts import internal_path, public_artifacts
 from lavender.constants import HEARTBEAT_S
-from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket, Usage, UsageEvent
+from lavender.models import DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket, Usage, UsageEvent
 from lavender.redaction import redact, redact_line
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import KILL_TIMEOUT_S, ScriptRunner
+from lavender.tasks.runtime_state import cleanup_cli_state
+from lavender.tasks.sandbox import READY, prepare_workspace, validate_workspace
 
 from . import external
 from .loop import emit_event
+from .pi_state import AGENT_SUBDIR, SEED_FAILED
 
-CAPABILITIES = {
+CAPABILITIES = MappingProxyType({
     "supports_resume": True,
     "supports_steer": "queue_only",
     "supports_usage": True,
     "supports_pre_tool_hook": False,
-}
+})
+CONTROL_PATH = ".lavender/pi-control.jsonl"
+CONTROL_READY = "starting Pi RPC"
+UNSANDBOXED_WARNING = "Pi RPC is running without the Windows Low-integrity sandbox"
 # Pi 1.5.2 --help: --no-tools would "Disable all tools by default (built-in
 # and extension)", so omit it and leave the built-in coding tools enabled.
 DEFAULT_PI_ARGV = [
@@ -83,7 +93,31 @@ def _workspace_path(root: Path, relative: str) -> Path:
     return path
 
 
-def _argv(workspace: Path, env) -> list[str]:
+def _batch_command(argv: list[str]) -> str:
+    # resolve() rejects cmd metacharacters and embedded quotes. Double trailing
+    # slashes to preserve them before each closing quote in the eventual argv.
+    return " ".join('"' + arg + arg[len(arg.rstrip("\\")):] + '"' for arg in argv)
+
+
+def _resolve_pi(argv: list[str], workspace: Path, env) -> list[str]:
+    executable = Path(argv[0])
+    if executable.is_absolute():
+        return external.resolve(argv)
+    if executable.name != argv[0]:
+        raise ValueError("Pi executable must be an absolute path or a name on PATH")
+    # Windows bare-name lookup can check cwd ahead of PATH. Search only absolute
+    # PATH entries and use fully qualified candidates, even on Windows.
+    for entry in env.get("PATH", os.defpath).split(os.pathsep):
+        directory = Path(entry.strip('"'))
+        if not directory.is_absolute() or directory.resolve().is_relative_to(workspace):
+            continue
+        found = shutil.which(str(directory / executable))
+        if found and not Path(found).resolve().is_relative_to(workspace):
+            return external.resolve([found, *argv[1:]])
+    raise FileNotFoundError(f"Pi executable not found on trusted PATH: {executable}")
+
+
+def _argv(workspace: Path, env, *, sandboxed=False) -> list[str]:
     raw = env.get("LAVENDER_PI_RPC_ARGV")
     base = json.loads(raw) if raw is not None else DEFAULT_PI_ARGV
     if not isinstance(base, list) or not base or not all(isinstance(arg, str) and arg for arg in base):
@@ -100,16 +134,28 @@ def _argv(workspace: Path, env) -> list[str]:
     argv = [*base, "--mode", "rpc", "--session-dir", str(session_dir)]
     if saved:
         argv += ["--session", str(saved[0])]
-    argv = external.resolve(argv)
-    if os.name == "nt":
+    argv = _resolve_pi(argv, workspace, env)
+    if os.name == "nt" and not sandboxed:
         if argv[0].lower().endswith((".cmd", ".bat")):
-            # resolve() rejects cmd metacharacters and embedded quotes. Keep spaces
-            # inside quotes and double trailing slashes so the child sees a literal
-            # backslash followed by the end quote, rather than an escaped quote.
-            command = " ".join('"' + arg + arg[len(arg.rstrip("\\")):] + '"' for arg in argv)
-            return [sys.executable, "-I", "-c", _WINDOWS_EXIT_RELAY, "shell", command]
+            return [sys.executable, "-I", "-c", _WINDOWS_EXIT_RELAY, "shell", _batch_command(argv)]
         return [sys.executable, "-I", "-c", _WINDOWS_EXIT_RELAY, "exec", *argv]
     return argv
+
+
+def _sandbox_options(workspace: Path, env) -> dict:
+    if os.name != "nt":
+        return {"start_new_session": True}
+    if not external.sandbox_enabled(env):
+        if env.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
+            raise ValueError("Windows Pi RPC requires the external sandbox; set "
+                             "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED=1 to explicitly opt out")
+        logging.getLogger(__name__).warning(UNSANDBOXED_WARNING)
+        return {}
+    root = env.get("LAVENDER_TASKS_ROOT")
+    tasks_root = Path(root) if root else None
+    workspace = validate_workspace(workspace, tasks_root)
+    prepare_workspace(workspace)
+    return {"sandbox_workspace": workspace, "sandbox_tasks_root": tasks_root}
 
 
 def _prices(env) -> dict[str, float]:
@@ -154,7 +200,10 @@ def _report(last: dict, aborted: bool):
     for line in reversed(text.splitlines()):
         if line.startswith(external.REPORT_PREFIX):
             try:
-                return external.parse_report(redact_line(line))
+                raw = json.loads(redact_line(line)[len(external.REPORT_PREFIX):])
+                if raw.get("status") == "delivered":
+                    raw["artifacts"] = public_artifacts([str(path) for path in raw.get("artifacts") or []])
+                return external.parse_report(external.REPORT_PREFIX + json.dumps(raw))
             except (ValueError, TypeError, AttributeError):
                 return FailedReport(reason="unreadable LAVENDER_REPORT line from Pi")
     if reason == "stop":
@@ -175,7 +224,7 @@ class _ControlFile:
 
     @property
     def path(self):
-        return _workspace_path(self.workspace, ".lavender/pi-control.jsonl")
+        return _workspace_path(self.workspace, CONTROL_PATH)
 
     def commands(self):
         try:
@@ -364,6 +413,10 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                         drop_line = False
                 elif kind == "turn_start":
                     flush_usage()
+                elif kind == "compaction_end" and event.get("aborted") is not True:
+                    result = _fields(event.get("result"))
+                    if isinstance(result.get("usage"), dict):
+                        write(UsageEvent(usage=_usage(result, prices)))
                 elif kind == "agent_settled":
                     settled = event.get("aborted") is True
                     flush_usage(settled)
@@ -403,11 +456,38 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     return False, None
 
 
-async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write):
+def _public_report(report):
+    if report.handoff_ref is not None and internal_path(report.handoff_ref):
+        report.handoff_ref = None
+    # A CLI may include local state paths in an exception or summary. Omit
+    # lines identifying the private agent dir, including escaped Windows paths.
+    field = {DeliveredReport: "summary", StuckReport: "question", FailedReport: "reason"}[type(report)]
+    lines = getattr(report, field).split("\n")
+    for i, line in enumerate(lines):
+        normalized = re.sub(r"[/\\]+", "/", line).casefold()
+        if AGENT_SUBDIR.as_posix() in normalized:
+            lines[i] = "[Pi agent state omitted]"
+    setattr(report, field, "\n".join(lines))
+    return report
+
+
+async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env):
+    sandboxed = "sandbox_workspace" in options
+    if os.name == "nt":
+        # Also exclude cwd from commands run by the native Pi batch shim.
+        child_env = {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+        if sandboxed:
+            for key in ("LAVENDER_PI_SEED_HOME", "PI_CODING_AGENT_DIR"):
+                child_env.pop(key, None)
+                if key in env:
+                    child_env[key] = env[key]
+            batch = argv[0].lower().endswith((".cmd", ".bat"))
+            argv = [sys.executable, "-I", str(Path(__file__).with_name("pi_state.py")),
+                    "shell" if batch else "exec", *([_batch_command(argv)] if batch else argv)]
+        options = {**options, "env": child_env}
     process = await spawn_process(
         *argv, cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
-        **({} if os.name == "nt" else {"start_new_session": True}),
+        stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, **options,
     )
     tail = bytearray()
     stdout_noise = ""
@@ -429,8 +509,18 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
 
     stderr_reader = asyncio.create_task(drain(process.stderr, stderr=True))
     stdout_reader = None
+    ready = not sandboxed
+    settled, report = False, None
     try:
-        settled, report = await _exchange(process, control, prompt, prices, write, note_stdout_noise)
+        if sandboxed:
+            ready = (await process.stdout.readline()).rstrip(b"\r\n") == READY.encode("ascii")
+        if ready:
+            if os.name == "nt" and not sandboxed:
+                write(ProgressEvent(message=UNSANDBOXED_WARNING))
+            # The sandbox label pass held read-only shares on workspace files.
+            # Tell core to flush controls only after all those handles are closed.
+            write(ProgressEvent(message=CONTROL_READY))
+            settled, report = await _exchange(process, control, prompt, prices, write, note_stdout_noise)
         stdout_reader = asyncio.create_task(drain(process.stdout))
         if settled:
             process.stdin.close()
@@ -450,6 +540,8 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
                 async with asyncio.timeout(TREE_CLEANUP_TIMEOUT_S):
                     await ScriptRunner._kill_tree(None, process, graceful=False)
                     await asyncio.gather(stdout_reader, stderr_reader)
+                    if sandboxed and not cleanup_cli_state(workspace):
+                        raise RuntimeError("Pi RPC temporary state cleanup incomplete")
             except TimeoutError as exc:
                 raise RuntimeError("Pi process-tree cleanup timed out; completion is unconfirmed") from exc
 
@@ -472,15 +564,18 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             await asyncio.gather(stdout_reader, stderr_reader, return_exceptions=True)
 
     code = process.returncode
-    if os.name == "nt" and code == _WINDOWS_RELAY_ASSERTION:
+    if os.name == "nt" and not sandboxed and code == _WINDOWS_RELAY_ASSERTION:
         code = WINDOWS_SHUTDOWN_ASSERTION
+    if report is None and sandboxed and SEED_FAILED.encode() in tail:
+        return FailedReport(reason=SEED_FAILED, retryable=False)
     assertion_exit = code == WINDOWS_SHUTDOWN_ASSERTION
     if report is None or (settled and assertion_exit and not saw_assertion):
-        reason = "Pi exited before agent_settled" if not settled else "Unexpected Pi shutdown assertion"
+        reason = ("Pi sandbox did not acknowledge startup" if not ready else
+                  "Pi exited before agent_settled" if not settled else "Unexpected Pi shutdown assertion")
         stderr = external.decode_stderr(bytes(tail))
         details = (external.failure_details(code, stderr) if code is not None else
                    f"Pi did not exit cleanly; stderr: {redact(stderr.strip()) or '(empty)'}")
-        report = FailedReport(reason=f"{reason}; {details}")
+        report = FailedReport(reason=f"{reason}; {details}", retryable=ready)
     if stdout_noise and isinstance(report, FailedReport):
         report.reason += f"; Pi stdout diagnostics: {stdout_noise}"
     return report
@@ -493,20 +588,24 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
         loop = asyncio.get_running_loop()
         if os.name != "nt":
             loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+        preparing_sandbox = False
         try:
             ticket = Ticket.model_validate_json(Path(args[0]).read_text(encoding="utf-8"))
             values = os.environ if env is None else env
             workspace = Path.cwd().resolve()
+            preparing_sandbox = True
+            options = _sandbox_options(workspace, values)
+            preparing_sandbox = False
             control = _ControlFile(workspace)
             prices = _prices(values)
-            argv = _argv(workspace, values)
-            write(ProgressEvent(message="starting Pi RPC"))
-            report = await _run(argv, workspace, control, external.build_prompt(ticket), prices, write)
+            argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options)
+            report = await _run(argv, workspace, control, external.build_prompt(ticket), prices, write, options, values)
         except Exception as exc:
-            report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"))
+            report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"), retryable=not preparing_sandbox)
         finally:
             if os.name != "nt":
                 loop.remove_signal_handler(signal.SIGTERM)
+    report = _public_report(report)
     write(report)
     return report
 

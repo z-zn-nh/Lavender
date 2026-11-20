@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+import json
+import logging
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 
@@ -27,6 +30,7 @@ from lavender.models import (
     worker_event_adapter,
 )
 from lavender.models.common import utcnow
+from lavender.worker import pi_rpc
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
@@ -35,6 +39,102 @@ from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
 EOF_GRACE_S = 1.0
+PI_STOP_GRACE_S = pi_rpc.ABORT_TIMEOUT_S + 5.0
+LOG = logging.getLogger(__name__)
+
+
+def _worker_kind(brief: Brief | None) -> str | None:
+    worker = brief.context.get("worker") if brief is not None else None
+    kind = worker.get("kind") if isinstance(worker, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def worker_capabilities(kind: str):
+    """Return immutable advertised capabilities, or None if unadvertised."""
+    return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
+
+
+def _plain_file(info: os.stat_result) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+class _PiControl:
+    def __init__(self, workdir: Path):
+        self.path = workdir / pi_rpc.CONTROL_PATH
+        self.path.parent.mkdir(exist_ok=True)
+        folder = self.path.parent.lstat()
+        if not stat.S_ISDIR(folder.st_mode) or getattr(folder, "st_file_attributes", 0) & 0x400:
+            raise ValueError("Pi control directory must not be a link or reparse point")
+        try:
+            with self.path.open("xb"):
+                pass
+        except FileExistsError:
+            pass
+        self.identity = self.path.lstat()
+        if not _plain_file(self.identity):
+            raise ValueError("Pi control file must be a regular, unlinked file")
+        self.ready = False
+        self.pending: list[dict] = []
+        self.stop_deadline: float | None = None
+        self.clock: asyncio.Timeout | None = None
+        self.clock_limit: float | None = None
+
+    def append(self, command: dict) -> None:
+        if not self.ready:
+            self.pending.append(command)
+            return
+        data = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+        # Do not create a file after worker launch or write to a replaced target.
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            info = os.fstat(fd)
+            if not _plain_file(info) or not os.path.samestat(self.identity, info):
+                raise OSError("Pi control file was replaced")
+            if os.write(fd, data) != len(data):
+                raise OSError("short append to Pi control file")
+        finally:
+            os.close(fd)
+
+    def try_append(self, command: dict) -> bool:
+        try:
+            self.append(command)
+        except OSError as exc:
+            LOG.warning("Could not append Pi %s control: %s", command["cmd"], redact(str(exc)))
+            return False
+        return True
+
+    def mark_ready(self) -> None:
+        self.ready = True
+        pending, self.pending = self.pending, []
+        for command in pending:
+            self.try_append(command)
+
+    def stop(self) -> None:
+        if self.stop_deadline is not None:
+            return
+        self.stop_deadline = asyncio.get_running_loop().time() + PI_STOP_GRACE_S
+        if self.clock is not None:
+            self.clock.reschedule(self._stop_wait_deadline(self.clock_limit))
+        self.pending.clear()  # A stop supersedes all not-yet-forwarded steer commands.
+        self.try_append({"cmd": "stop"})
+
+    def _stop_wait_deadline(self, limit: float | None) -> float:
+        assert self.stop_deadline is not None
+        return self.stop_deadline if limit is None else min(self.stop_deadline, limit)
+
+    @asynccontextmanager
+    async def timeout(self, seconds: float, *, extend_for_stop: bool = True):
+        deadline = asyncio.get_running_loop().time() + seconds
+        limit = None if extend_for_stop else deadline
+        clock = asyncio.timeout_at(deadline if self.stop_deadline is None else self._stop_wait_deadline(limit))
+        async with clock:
+            self.clock, self.clock_limit = clock, limit
+            try:
+                yield
+            finally:
+                self.clock = self.clock_limit = None
 
 
 @dataclass
@@ -47,6 +147,7 @@ class _Outcome:
     stdout: bytes = b""
     stderr: bytes = b""
     exit_code: int | None = None
+    stopped: bool = False
 
 
 def _add_usage(current: Usage, delta: Usage) -> Usage:
@@ -70,6 +171,22 @@ class WorkerRunner(ScriptRunner):
         self._verify_timeout_override = verify_timeout_s
         self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
         self._now = now
+        self._pi_controls: dict[str, _PiControl] = {}
+
+    def request_stop(self, task_id: str) -> bool:
+        control = self._pi_controls.get(task_id)
+        if control is None:
+            return False
+        control.stop()
+        return True
+
+    def steer(self, task_id: str, text: str) -> bool:
+        control = self._pi_controls.get(task_id)
+        if control is None or control.stop_deadline is not None:
+            return False
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("steer text must not be empty")
+        return control.try_append({"cmd": "steer", "text": text})
 
     async def run(self, run: Run) -> Run:
         task = self.repo.get(Task, run.task_id)
@@ -129,6 +246,7 @@ class WorkerRunner(ScriptRunner):
         run_dir.mkdir(parents=True, exist_ok=True)
         outcome = _Outcome()
         process = None
+        control = None
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
@@ -142,9 +260,11 @@ class WorkerRunner(ScriptRunner):
                 ticket.model_dump_json(indent=2), encoding="utf-8")
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief)
-            worker = brief.context.get("worker")
-            if self._worker_argv_override is None and isinstance(worker, dict) and worker.get("kind") == "external":
+            kind = _worker_kind(brief) if self._worker_argv_override is None else None
+            if kind in {"external", "pi_rpc"}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
+            if kind == "pi_rpc":
+                control = self._pi_controls[task.id] = _PiControl(workdir)
             process = await spawn_process(
                 *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, **options,
@@ -152,7 +272,7 @@ class WorkerRunner(ScriptRunner):
             self._processes[run.id] = process
             self.repo.consume_feedback(task.id, run.id)
             outcome = await self._read_process(
-                process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s)
+                process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
         except asyncio.CancelledError:
             await self._cancel_run(started, task, process)
             raise
@@ -163,10 +283,19 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
+            if control is not None:
+                self._pi_controls.pop(task.id, None)
             if process is not None:
                 await self._kill_tree(process)
                 cleanup_cli_state(workdir)
 
+        if control is not None and control.stop_deadline is not None:
+            outcome.stopped = True
+            outcome.retryable = False
+            if not (isinstance(outcome.report, FailedReport) and not outcome.report.retryable
+                    and outcome.error is None):
+                outcome.error = ("aborted by core: Pi RPC stop grace expired"
+                                 if outcome.timed_out else "aborted by core")
         self._write_outputs(run_dir, outcome)
         if outcome.error is None:
             if outcome.report is None:
@@ -195,7 +324,8 @@ class WorkerRunner(ScriptRunner):
 
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
                             task: Task, brief: Brief, heartbeat_s: float,
-                            deadline: float | None, lease_s: float) -> _Outcome:
+                            deadline: float | None, lease_s: float,
+                            control: _PiControl | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -204,7 +334,7 @@ class WorkerRunner(ScriptRunner):
         try:
             while True:
                 timeout = heartbeat_s
-                if deadline is not None:
+                if deadline is not None and (control is None or control.stop_deadline is None):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         outcome.error = "wall-clock budget exceeded"
@@ -214,7 +344,11 @@ class WorkerRunner(ScriptRunner):
                         break
                     timeout = min(timeout, remaining)
                 try:
-                    line = await asyncio.wait_for(process.stdout.readline(), timeout)
+                    if control is None:
+                        line = await asyncio.wait_for(process.stdout.readline(), timeout)
+                    else:
+                        async with control.timeout(timeout):
+                            line = await process.stdout.readline()
                 except TimeoutError:
                     if deadline is not None and time.monotonic() >= deadline:
                         outcome.error = "wall-clock budget exceeded"
@@ -229,9 +363,14 @@ class WorkerRunner(ScriptRunner):
                     # to us; give it a grace period and then kill the whole tree.
                     if process.returncode is None:
                         try:
-                            await asyncio.wait_for(process.wait(), EOF_GRACE_S)
+                            if control is None:
+                                await asyncio.wait_for(process.wait(), EOF_GRACE_S)
+                            else:
+                                async with control.timeout(EOF_GRACE_S, extend_for_stop=False):
+                                    await process.wait()
                         except TimeoutError:
                             outcome.error = "worker closed stdout but stayed alive"
+                            outcome.timed_out = control is not None and control.stop_deadline is not None
                             outcome.retryable = True
                             await self._kill_tree(process)
                     break
@@ -253,6 +392,8 @@ class WorkerRunner(ScriptRunner):
                     break
 
                 if isinstance(event, ProgressEvent):
+                    if control is not None and not control.ready and event.message == pi_rpc.CONTROL_READY:
+                        control.mark_ready()
                     self.repo.append_event(task.conversation_id, "worker.progress",
                                            {**event.model_dump(mode="json"),
                                             "task_id": task.id, "run_id": run.id}, "untrusted")
@@ -264,6 +405,8 @@ class WorkerRunner(ScriptRunner):
                         "usage": event.usage.model_dump(mode="json"),
                         "total": usage.model_dump(mode="json"),
                     }, "untrusted")
+                    if control is not None and control.stop_deadline is not None:
+                        continue  # Keep accounting during stop without cutting its grace short.
                     tokens = usage.input_tokens + usage.output_tokens
                     if brief.budget.max_tokens is not None and tokens > brief.budget.max_tokens:
                         outcome.error = f"token budget exceeded: {tokens} > {brief.budget.max_tokens}"
@@ -468,6 +611,8 @@ class WorkerRunner(ScriptRunner):
             "timeout": outcome.timed_out, "exit_code": outcome.exit_code,
             "stderr": stderr,
         }, "untrusted")
+        if outcome.stopped:
+            return failed  # The scheduler owns Task state for an explicit stop.
         if will_retry:
             self.repo.update_task(task.id, status="open")
             return failed
@@ -633,21 +778,23 @@ class WorkerRunner(ScriptRunner):
     def _worker_env(self, brief: Brief) -> dict[str, str]:
         # Only the built-in Worker needs Router credentials. Never persist this
         # environment or forward model settings to custom workers/CLI adapters.
+        kind = _worker_kind(brief) if self._worker_argv_override is None else None
         values = {key: value for key, value in os.environ.items()
-                  if key.upper() != "LAVENDER_MODEL" and not key.upper().startswith("LAVENDER_MODEL_")}
-        worker = brief.context.get("worker")
-        builtin = (self._worker_argv_override is None
-                   and not (isinstance(worker, dict) and worker.get("kind") == "external"))
+                  if key.upper() != "LAVENDER_MODEL" and not key.upper().startswith("LAVENDER_MODEL_")
+                  and (kind != "pi_rpc" or key.upper() not in {"PYTHONPATH", "PYTHONHOME"})}
+        builtin = self._worker_argv_override is None and kind not in {"external", "pi_rpc"}
         if builtin and not values.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
             values.update({key: os.environ[key] for key in MODEL_ENV_VARS if key in os.environ})
         return values
 
     def _worker_argv(self, brief: Brief | None = None) -> list[str]:
         value = self._worker_argv_override
-        worker = brief.context.get("worker") if brief is not None else None
-        if value is None and isinstance(worker, dict) and worker.get("kind") == "external":
-            # Task files and PYTHONPATH must never supply code to the trusted adapter.
-            value = [sys.executable, "-I", "-m", "lavender.worker.external", str(worker.get("cli"))]
+        kind = _worker_kind(brief)
+        # Task files and PYTHONPATH must never supply code to the trusted adapters.
+        if value is None and kind == "external":
+            value = [sys.executable, "-I", "-m", "lavender.worker.external", str(brief.context["worker"].get("cli"))]
+        elif value is None and kind == "pi_rpc":
+            value = [sys.executable, "-I", "-m", "lavender.worker.pi_rpc"]
         if value is None:
             value = list(DEFAULT_WORKER_ARGV)
         if (not isinstance(value, list) or not value
