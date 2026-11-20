@@ -23,6 +23,11 @@ def pi_brief(brief: Brief | None) -> bool:
     return isinstance(worker, dict) and worker.get("kind") == "pi_rpc"
 
 
+def pi_owner_unconfirmed(repo, task) -> bool:
+    return any(e.kind == "pi.owner_unconfirmed" and e.trust == "core" and e.payload.get("task_id") == task.id
+               for e in repo.events(conversation_id=task.conversation_id))
+
+
 def session_dir(workdir: Path) -> Path:
     path = workdir / PI_SESSION_DIR
     for part in (path.parent, path):

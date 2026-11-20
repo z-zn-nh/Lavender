@@ -157,6 +157,12 @@ for line in sys.stdin:
                  args={"command": "update should be throttled"})
             emit("tool_execution_end", toolCallId="call_abc123", toolName="bash", isError=False,
                  result={"content": [{"type": "text", "text": "private tool output"}]}, durationMs=0)
+        if mode.startswith("steer-pause-") and "--session" not in args:
+            continue
+        if mode.startswith("steer-pause-") and "--session" in args:
+            turn('LAVENDER_REPORT {"status":"delivered","summary":"resumed"}')
+            end()
+            continue
         if mode == "crash-on-resume" and "--session" in args:
             Path("dirty.txt").write_text("failed attempt", encoding="utf-8")
             break
@@ -247,6 +253,12 @@ for line in sys.stdin:
             emit("turn_start")
             user(steering.pop())
             turn("STEERED", counts=no_hits)
+            end()
+        elif mode.startswith("steer-pause-"):
+            if mode == "steer-pause-delivered":
+                emit("turn_start")
+                user(steering.pop())
+            turn('LAVENDER_REPORT {"status":"stuck","question":"Continue?"}')
             end()
     elif kind == "clear_queue":
         if mode in {"reject-clear", "reject-both"}:

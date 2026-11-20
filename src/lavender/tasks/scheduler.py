@@ -116,9 +116,11 @@ class Scheduler:
             if task.status in {"cancelled", "completed", "failed"} or config is None or config.schedule is None:
                 self._save(schedule, next_at=None)
                 continue
-            if self._busy(task.id):
-                self.repo.append_event(task.conversation_id, "schedule.skipped",
-                                       {"task_id": task.id, "reason": "still_running"})
+            blocked = self.worker_runner.pi_owner_unconfirmed(task)
+            if blocked or self._busy(task.id):
+                self.repo.append_event(task.conversation_id, "schedule.skipped", {
+                    "task_id": task.id, "reason": "pi_owner_unconfirmed" if blocked else "still_running",
+                })
             else:
                 self._spawn(self._queue(task, scheduled_for=schedule.next_fire_at))
             self._advance(schedule, config, current)
@@ -135,8 +137,7 @@ class Scheduler:
             task = self.repo.get(Task, run.task_id)
             if task.kind in {"single_step", "background"}:
                 if self.worker_runner.is_pi_run(run):
-                    self.worker_runner.expire(run, task, "lease expired; Pi process ownership unconfirmed",
-                                              owner_gone=False)
+                    self.worker_runner.expire(run, task, "lease expired", owner_gone=False)
                 else:
                     self.worker_runner.expire(run, task, "lease expired")
                 continue
@@ -296,9 +297,7 @@ class Scheduler:
         task = self.repo.get(Task, run.task_id)
         if self.worker_runner.pi_owner_unconfirmed(task):
             return
-        running = self.repo.list(Run, task_id=task.id, status="running")
-        if running and (pi_brief(self.repo.current_brief(task.id)) or
-                        any(self.worker_runner.is_pi_run(attempt) for attempt in running)):
+        if self.repo.list(Run, task_id=task.id, status="running"):
             return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(run), name=f"run:{run.id}")
@@ -324,9 +323,11 @@ class Scheduler:
             self.last_error = exc
             try:
                 task = self.repo.get(Task, run.task_id)
-                if self.repo.get(Run, run.id).status in {"pending", "running"}:
+                current = self.repo.get(Run, run.id)
+                if current.status in {"pending", "running"}:
                     if task.kind in {"single_step", "background"}:
-                        self.worker_runner.expire(run, task, str(exc))
+                        self.worker_runner.expire(current, task, str(exc),
+                                                  owner_gone=self.worker_runner.local_pi_owner_gone(current.id))
                     elif task.kind == "multi_step":
                         self.multistep._fail(run, task, str(exc), retryable=True)
                     else:
@@ -353,7 +354,11 @@ class Scheduler:
             if not schedule.enabled:
                 continue
             if schedule.next_fire_at is not None and schedule.next_fire_at <= now:
-                if config.misfire_policy == "run_once":
+                if self.worker_runner.pi_owner_unconfirmed(task):
+                    self.repo.append_event(task.conversation_id, "schedule.skipped", {
+                        "task_id": task.id, "reason": "pi_owner_unconfirmed",
+                    })
+                elif config.misfire_policy == "run_once":
                     self._queue(task, scheduled_for=schedule.next_fire_at)
                 else:
                     self.repo.append_event(task.conversation_id, "schedule.skipped",

@@ -19,7 +19,7 @@ from lavender.router import Router, Tool
 from lavender.model import FakeModelClient
 from lavender.tasks import Scheduler, worker_capabilities
 from lavender.tasks import scheduler as scheduler_module, worker_runner
-from lavender.tasks.tools import WORKER_PARAMETERS, _answer_task, create_worker_task, give_feedback
+from lavender.tasks.tools import WORKER_PARAMETERS, _answer_task, _retry_task, create_worker_task, give_feedback
 from lavender.tasks.snapshots import rollback_directory, snapshot_directory
 from lavender.worker import pi_rpc
 
@@ -335,6 +335,94 @@ async def test_failed_pi_rollback_does_not_retry(repo, tmp_path, monkeypatch):
     assert "rollback incomplete" in failure["reason"]
 
 
+@pytest.mark.parametrize("point", ["dispatch", "snapshot_directory", "PiDispatch"])
+async def test_local_pi_setup_error_leaves_task_retryable_by_user(repo, tmp_path, monkeypatch, point):
+    configure(tmp_path, monkeypatch, "delivered")
+    task, run, _ = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("fixture setup failure")
+
+    async def fail_dispatch(*args):
+        fail()
+
+    with monkeypatch.context() as inject:
+        if point == "dispatch":
+            inject.setattr(scheduler.worker_runner, "run", fail_dispatch)
+        else:
+            inject.setattr(worker_runner, point, fail)
+        scheduler.tick()
+        await asyncio.wait_for(scheduler.drain(), 10)
+    assert repo.get(Run, run.id).status == "failed"
+    assert repo.get(Task, task.id).status == "waiting_user"
+    assert not any(e.kind == "pi.owner_unconfirmed" for e in repo.events())
+    context = SimpleNamespace(router=SimpleNamespace(repo=repo))
+    result = await _retry_task(context, {"task_id": task.id})
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, result["run_id"]).status == "delivered"
+
+
+async def test_local_pi_cleanup_error_preserves_block(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "delivered")
+    task, run, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    kill = scheduler.worker_runner._kill_tree
+
+    async def fail_after_drain(process):
+        await kill(process)  # Leave no actual process behind in the test.
+        raise OSError("fixture: cannot confirm tree drain")
+
+    monkeypatch.setattr(scheduler.worker_runner, "_kill_tree", fail_after_drain)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 15)
+    assert repo.get(Run, run.id).status == "failed"
+    assert scheduler.worker_runner.pi_owner_unconfirmed(task)
+    assert not (workdir / ".failed_runs" / run.id).exists()
+
+
+def test_failed_terminal_transition_does_not_write_owner_block(repo, tmp_path, monkeypatch):
+    task, run, _ = make_run(repo, tmp_path)
+    runner = Scheduler(repo, tmp_path).worker_runner
+    finish = repo.finish_run
+
+    def cancel_first(run_id, status):
+        finish(run_id, "cancelled")
+        return finish(run_id, status)
+
+    monkeypatch.setattr(repo, "finish_run", cancel_first)
+    assert runner.expire(run, task, "lease expired").status == "cancelled"
+    assert not any(e.kind == "pi.owner_unconfirmed" for e in repo.events())
+
+
+@pytest.mark.parametrize("catch_up", [False, True])
+async def test_unconfirmed_owner_blocks_retry_and_schedule(repo, tmp_path, catch_up):
+    task, run, _ = make_run(repo, tmp_path)
+    repo.add(Brief(task_id=task.id, version=2, goal=task.goal, context={
+        "worker": {"kind": "pi_rpc"}, "subscription": {"schedule": {"kind": "interval", "seconds": 600}},
+    }))
+    now = utcnow()
+    repo.start_run(run.id, now - timedelta(seconds=1))
+    scheduler = Scheduler(repo, tmp_path, now=lambda: now)
+    scheduler.tick()
+    card, = [e.payload for e in repo.events() if e.kind == "card.inserted"]
+    assert card["button_actions"] == ["cancel"] and card["buttons"][0]["action"] == "cancel_task"
+    context = SimpleNamespace(router=SimpleNamespace(repo=repo))
+    with pytest.raises(ValueError, match="owner is unconfirmed"):
+        await _retry_task(context, {"task_id": task.id})
+    repo.add_schedule(Schedule(task_id=task.id, enabled=True, next_fire_at=now - timedelta(seconds=1)))
+    if catch_up:
+        scheduler._catch_up()
+    else:
+        scheduler.tick()
+    assert repo.get(Task, task.id).status == "waiting_user"
+    assert len(repo.list(Run, task_id=task.id)) == 1
+    skipped, = [e.payload for e in repo.events() if e.kind == "schedule.skipped"]
+    assert skipped["reason"] == "pi_owner_unconfirmed"
+    assert repo.schedules()[0].next_fire_at > now
+
+
 async def test_unexpired_unowned_pi_run_blocks_switch_and_shutdown(repo, tmp_path):
     task, run, _ = make_run(repo, tmp_path)
     repo.start_run(run.id, utcnow() + timedelta(minutes=1))
@@ -492,6 +580,41 @@ async def test_steer_live_turn(repo, tmp_path, monkeypatch):
         assert checkpoint["steer_acks"] == [steer_id]
         assert len([e for e in repo.events() if e.kind == "worker.progress"
                     and e.payload["message"] == "Pi steer queued for a later turn"]) == 1
+    finally:
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("persisted", [True, False], ids=["delivered", "queued-only"])
+async def test_resume_replays_only_unseen_live_steer(repo, tmp_path, monkeypatch, persisted):
+    configure(tmp_path, monkeypatch, "steer-pause-delivered" if persisted else "steer-pause-queued")
+    task, first, workdir = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    text = "Distinct live steer fact"
+    scheduler.tick()
+    try:
+        await _started(repo)
+        assert scheduler.steer_run(task.id, text)
+        await asyncio.wait_for(scheduler.drain(), 15)
+        assert repo.get(Run, first.id).status == "stuck"
+        steer, = [e for e in repo.events() if e.kind == "pi.steer"]
+        steer_id = steer.payload["steer_id"]
+        assert steer_id in (workdir / pi_rpc.CONTROL_PATH).read_text(encoding="utf-8")
+        assert any(e.kind == "worker.progress" and e.payload.get("message") == "Pi steer queued for a later turn"
+                   for e in repo.events())
+        checkpoint, = [e.payload for e in repo.events() if e.kind == "pi.session_checkpoint"]
+        assert checkpoint["steer_acks"] == ([steer_id] if persisted else [])
+        session = workdir / checkpoint["session_ref"]
+        assert (steer_id in session.read_text(encoding="utf-8")) is persisted
+        assert scheduler.steer_run(task.id, "Wake the paused Run")
+        scheduler.tick()
+        await asyncio.wait_for(scheduler.drain(), 15)
+        resumed = repo.list(Run, task_id=task.id)[-1]
+        assert resumed.status == "delivered"
+        assert records(workdir, "session-launches.jsonl")[-1]["resumed"]
+        prompt = records(workdir)[-1]["message"]
+        assert "Wake the paused Run" in prompt
+        assert (text in prompt) is not persisted
+        assert (steer_id in prompt) is not persisted
     finally:
         await scheduler.close()
 

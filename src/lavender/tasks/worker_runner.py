@@ -38,7 +38,7 @@ from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import rollback_directory, snapshot_directory
-from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, session_dir
+from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, session_dir
 from .runtime_state import cleanup_cli_state
 
 # How long a Worker may keep running after it closed stdout before we kill it.
@@ -182,6 +182,7 @@ class WorkerRunner(ScriptRunner):
         self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
         self._now = now
         self._pi_controls: dict[str, _PiControl] = {}
+        self._pi_owners: set[str] = set()  # Retained until tree drain succeeds.
 
     def active_pi_run_id(self, task_id: str) -> str | None:
         control = self._pi_controls.get(task_id)
@@ -229,7 +230,13 @@ class WorkerRunner(ScriptRunner):
         brief = self.repo.get(Brief, run.brief_id)
         current = run
         while True:
-            outcome = await self._attempt(current, task, brief)
+            try:
+                outcome = await self._attempt(current, task, brief)
+            except Exception as exc:
+                if not self.is_pi_run(current):
+                    raise
+                # Retries have their own Run IDs, not the scheduler's original ID.
+                return self.expire(current, task, str(exc), owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
             if outcome.error is None and isinstance(report, DeliveredReport):
                 return self._deliver(current, task, report, **outcome.finish_options)
@@ -313,6 +320,8 @@ class WorkerRunner(ScriptRunner):
                     *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, **options,
                 )
+                if is_pi:
+                    self._pi_owners.add(run.id)
                 self._processes[run.id] = process
                 if dispatch is None:
                     self.repo.consume_feedback(task.id, run.id)
@@ -323,7 +332,7 @@ class WorkerRunner(ScriptRunner):
                 outcome = current
                 if outcome.rotation is None or outcome.error is not None:
                     break
-                await self._kill_tree(process)
+                await self._drain_owner(run.id, process)
                 process = None
                 if not cleanup_cli_state(workdir):
                     raise ValueError("Pi rotation cleanup incomplete")
@@ -346,13 +355,13 @@ class WorkerRunner(ScriptRunner):
         except Exception as exc:
             outcome.error = str(exc)
             outcome.retryable = False
-            if process is not None:
+            if process is not None and not is_pi:
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
             try:
                 if process is not None:
-                    await self._kill_tree(process)
+                    await self._drain_owner(run.id, process)
                     cleanup_cli_state(workdir)
             finally:
                 if control is not None and self._pi_controls.get(task.id) is control:
@@ -768,24 +777,48 @@ class WorkerRunner(ScriptRunner):
     def is_pi_run(self, run: Run) -> bool:
         return self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))
 
+    async def _drain_owner(self, run_id: str, process) -> None:
+        if run_id in self._pi_owners:
+            job = getattr(process, "_lavender_job", None)
+            # An unsuccessful Win32 drain can close the Job handle in its finally block.
+            if job is not None and not job.handle and not getattr(process, "_lavender_reaped", False):
+                raise RuntimeError("Pi Job drain is unconfirmed")
+        await self._kill_tree(process)
+        if run_id in self._pi_owners:
+            if process.returncode is None:
+                raise RuntimeError("Pi process exit is unconfirmed")
+            self._pi_owners.discard(run_id)
+
+    def local_pi_owner_gone(self, run_id: str) -> bool:
+        """Use only for Runs dispatched by this process, never for cold leases."""
+        return run_id not in self._pi_owners
+
     def pi_owner_unconfirmed(self, task: Task) -> bool:
-        return any(e.kind == "pi.owner_unconfirmed" and e.payload.get("task_id") == task.id
-                   for e in self.repo.events(conversation_id=task.conversation_id))
+        return pi_owner_unconfirmed(self.repo, task)
 
     def expire(self, run: Run, task: Task, reason: str, *, owner_gone: bool = False) -> Run:
         """Fail an expired Run without touching a draft whose owner is unknown."""
         if self.is_pi_run(run):
-            if not owner_gone:
-                self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
-                    "task_id": task.id, "run_id": run.id,
-                })
-                failed = self.repo.finish_run(run.id, "failed")
+            stored = self.repo.get(Run, run.id)
+            if stored.status not in {"pending", "running"}:
+                return stored
+            if not owner_gone or not stored.snapshot_ref:
+                try:
+                    failed = self.repo.finish_run(run.id, "failed")
+                except ValueError:
+                    return self.repo.get(Run, run.id)
+                if not owner_gone:
+                    reason += "; Pi process ownership unconfirmed"
+                    self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
+                        "task_id": task.id, "run_id": run.id,
+                    })
+                reason = redact(reason)
                 self.repo.append_event(task.conversation_id, "run.failed", {
                     "task_id": task.id, "run_id": run.id, "reason": reason,
                     "retryable": False, "will_retry": False,
                 })
                 self.repo.update_task(task.id, status="waiting_user")
-                self._failed_card(task, failed, reason)
+                self._failed_card(task, failed, reason, show_retry=owner_gone)
                 return failed
             outcome = _Outcome()
             retry = task.kind != "background" and run.retry_count < MAX_RETRIES
@@ -822,15 +855,14 @@ class WorkerRunner(ScriptRunner):
             "button_actions": ["retry", "cancel"],
         }, "untrusted")
 
-    def _failed_card(self, task: Task, run: Run, reason: str) -> None:
+    def _failed_card(self, task: Task, run: Run, reason: str, *, show_retry: bool = True) -> None:
+        actions = ["retry", "cancel"] if show_retry else ["cancel"]
         self.repo.append_event(task.conversation_id, "card.inserted", {
             "kind": "task_failed", "task_id": task.id, "run_id": run.id,
             "reason": reason[:2000], "retryable": False, "waiting_user": True,
-            "buttons": [
-                {"label": "retry", "action": "retry_task", "task_id": task.id},
-                {"label": "cancel", "action": "cancel_task", "task_id": task.id},
-            ],
-            "button_actions": ["retry", "cancel"],
+            "buttons": [{"label": action, "action": f"{action}_task", "task_id": task.id}
+                        for action in actions],
+            "button_actions": actions,
         }, "untrusted")
 
     def _next_run(self, run: Run, task: Task) -> Run:
@@ -843,7 +875,7 @@ class WorkerRunner(ScriptRunner):
     async def _cancel_run(self, run: Run, task: Task,
                           process: asyncio.subprocess.Process | None = None) -> None:
         if process is not None:
-            await self._kill_tree(process)
+            await self._drain_owner(run.id, process)
         self._processes.pop(run.id, None)
         restored = self.rollback(run)
         try:

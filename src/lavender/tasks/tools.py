@@ -13,7 +13,7 @@ from lavender.router.tools import Tool
 from lavender.worker.external import registry
 
 from .schedule import next_fire
-from .pi_lifecycle import pi_brief
+from .pi_lifecycle import pi_brief, pi_owner_unconfirmed
 
 PI_STOP_RUN_ARG = "_pi_stop_run_id"
 
@@ -442,6 +442,8 @@ async def _retry_task(context, arguments, trust: Trust = "core"):
         task = repo.get(Task, task_id)
     except KeyError as exc:
         raise ValueError(f"Unknown task {task_id}") from exc
+    if pi_owner_unconfirmed(repo, task):
+        raise ValueError("Cannot retry a Pi Run whose process owner is unconfirmed")
     if task.status != "waiting_user":
         raise ValueError("Task is not paused")
     runs = repo.list(Run, task_id=task.id)
@@ -542,6 +544,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     fields = _feedback_fields(context, arguments)
     pi_run_id = None
     if mode == "immediate" and task.kind != "script":
+        if pi_owner_unconfirmed(repo, task):
+            raise ValueError("Cannot replace a Pi Run whose process owner is unconfirmed")
         scheduler = _scheduler(context)
         pi_run_id = _bound_pi_stop(context, task.id) or scheduler.active_pi_run_id(task.id)
         if pi_run_id is not None:
