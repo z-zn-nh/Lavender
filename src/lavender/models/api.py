@@ -1,16 +1,55 @@
 from typing import Literal
 
-from pydantic import Field, JsonValue
+from pydantic import AwareDatetime, Field, JsonValue
 
 from .common import Budget, Model
 from .rows import (
     Approval, Brief, Event, Feedback, Message, Result, Run, Schedule, SideEffect, Task,
 )
+from .script import ScheduleSpec
 
 
 class PostMessageRequest(Model):
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
     content: str = Field(min_length=1, max_length=100_000)
+
+
+class CreateTaskRequest(Model):
+    """Hand Lavender an explicit task from the client (TASK-23 "创建订阅")."""
+
+    conversation_id: str = Field(default="default", min_length=1, max_length=200)
+    goal: str = Field(min_length=1, max_length=4_000)
+    instructions: str | None = Field(default=None, max_length=20_000)
+    schedule: ScheduleSpec | None = None
+    # TASK-28 E: opt in a Coordinator as long-lived owner of event threads.
+    coordinator: bool = False
+
+
+class AutomationRequest(Model):
+    """Create a named automation (TASK-28 C).
+
+    ``trigger`` is a ScheduleSpec document (time) or {source, include, exclude,
+    from} (event); ``action`` is {text} (remind) or {prompt} (router_work). The
+    kinds are derived from the documents unless given explicitly.
+    """
+
+    name: str = Field(min_length=1, max_length=200)
+    enabled: bool = True
+    trigger: dict[str, JsonValue]
+    action: dict[str, JsonValue]
+    output: Literal["line", "result"] = "line"
+    trigger_kind: Literal["time", "event"] | None = None
+    action_kind: Literal["remind", "router_work"] | None = None
+
+
+class AutomationPatch(Model):
+    """Partial update of an automation (TASK-28 C); all fields optional."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    enabled: bool | None = None
+    trigger: dict[str, JsonValue] | None = None
+    action: dict[str, JsonValue] | None = None
+    output: Literal["line", "result"] | None = None
 
 
 class PostMessageResponse(Model):
@@ -34,6 +73,9 @@ class TaskView(Model):
     schedule: Schedule | None = None
     runs: list[Run] = Field(default_factory=list)
     results: list[Result] = Field(default_factory=list)
+    archived_at: AwareDatetime | None = None
+    viewed_at: AwareDatetime | None = None
+    unarchived_at: AwareDatetime | None = None
 
 
 class TasksResponse(Model):

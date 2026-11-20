@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+// Regression guards for TASK-23 fix-3:
+//   1. the top bar is one shared `--titlebar-h` row, so the left expand/search/
+//      create icons and the right window controls share a vertical centre;
+//   2. the right panel is reserved for workers/documents/mail/browser, while
+//      r's fast tools live in the chat's live status card.
+// TASK-26 step 3 removed the Inbox: the collapsed top bar is now expand,
+// search and create plus up to three running-Task avatars.
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const css = read("../src/index.css");
+const app = read("../src/App.tsx");
+const sidebar = read("../src/Sidebar.tsx");
+const panel = read("../src/RightPanel.tsx");
+const chat = read("../src/Chat.tsx");
+const activityView = read("../src/activityView.tsx");
+const controls = read("../src/WindowControls.tsx");
+const taskBallMenu = read("../src/TaskBallMenu.tsx");
+
+test("window controls and the top-left icons share the same titlebar row", () => {
+  assert.match(css, /--titlebar-h:\s*40px\s*;/, "index.css must declare --titlebar-h");
+  assert.match(css, /--titlebar-x:\s*12px\s*;/, "index.css must declare --titlebar-x");
+  // Window controls, top bar, and sidebar top row share the 40px top titlebar band.
+  assert.match(controls, /right-3 top-2 z-\[70\] flex h-8 items-center/,
+    "the window controls must sit on the top-2 h-8 row above main top veils");
+  assert.doesNotMatch(controls, /right-1\.5 top-1\b/, "the old top-1 offset is gone");
+  assert.match(app, /inset-x-0 top-0 z-\[60\] flex h-10 items-center/,
+    "the main top bar shares the top 40px titlebar row");
+  assert.match(sidebar, /flex h-8 shrink-0 items-center justify-between/,
+    "the sidebar top row must align with the top-2 h-8 row");
+  assert.doesNotMatch(sidebar, /h-11 shrink-0 items-center justify-end gap-1 pt-1\.5/,
+    "the sidebar must not use the old 44px + pt-1.5 row");
+});
+
+test("the top bar has expand/search plus TaskBallMenu dropdown (TASK-34)", () => {
+  assert.match(app, /aria-label=\{collapsed \? "展开侧边栏" : "收起侧边栏"\}/, "persistent toggle button owns expand/collapse");
+  assert.match(app, /aria-label="搜索"/, "collapsed bar includes search");
+  assert.match(taskBallMenu, /topTasks = activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\)/, "at most four running-Task balls");
+  assert.match(taskBallMenu, /MAX_TOP_TASK_BALLS = 4/);
+  assert.match(app, /<TaskBallMenu[\s\S]*?onSelectTask=\{openTask\}/, "selecting a task row opens its detail page");
+  // The Inbox UI and state are gone from App; settings stays bottom-left.
+  assert.doesNotMatch(app, /InboxButton|InboxCards|inboxOpen|toggleInbox/, "the Inbox is gone from App");
+  assert.match(app, /aria-label="设置"/);
+});
+
+test("App renders no Inbox; approvals live in the chat, TaskDetail and Router badge", () => {
+  assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the Inbox");
+  assert.doesNotMatch(app, /InboxCards|InboxPanel/, "App mounts no Inbox UI");
+  assert.match(app, /function openTask\(taskId: string\)/);
+  assert.match(app, /switchView\("task"\);/);
+  // The Router avatar badge counts only pending approval cards and uses a single persistent Avatar.
+  assert.match(app, /approvalCount = data\.pending\.filter\(card => card\.kind === "approval"\)\.length/);
+  assert.match(app, /<Avatar state=\{state\} size=\{26\} badge=\{approvalCount\} \/>/);
+  assert.match(app, /<Avatar state=\{state\} size=\{48\} badge=\{approvalCount\} \/>/);
+  assert.doesNotMatch(app, /badge=\{data\.pending\.length\}/);
+});
+
+test("the right panel is reserved for workers, documents, mail and the browser", () => {
+  assert.match(panel, /kind: "mail"; card: AttentionCard/);
+  assert.match(panel, /kind: "browser"/);
+  assert.match(panel, /MailDetail/);
+  assert.match(panel, /浏览器画面会显示在这里/);
+  assert.match(app, /event\.kind\.startsWith\("browser\."\)/, "the browser event entry is wired");
+  // r's fast tools stay out of the panel ...
+  assert.doesNotMatch(panel, /runningActivities|finishedActivities|刚刚/,
+    "the work panel must show worker status only");
+  // ... and live in the chat's status card instead.
+  assert.match(chat, /LiveActivityCard/);
+});
+
+test("the chat shows a live status card with per-step icons and file pills", () => {
+  assert.match(activityView, /export function LiveActivityCard/);
+  assert.match(activityView, /data-live-activity/);
+  assert.match(activityView, /toolIcons/, "every step carries a tool icon");
+  assert.match(activityView, /正在\$\{latest\.summary\}/, "the running header names the current step");
+  assert.match(activityView, /activityArtifact/, "finished writes surface as file pills");
+  assert.match(activityView, /已完成 \{ordered\.length\} 步/, "a finished turn collapses to one summary line");
+  assert.match(chat, /<LiveActivityCard items=\{activities\} thinking=\{busy\}/);
+  assert.doesNotMatch(chat, /ActivityStrip|FinishedActivities/, "the old strip/completed rows are replaced");
+});

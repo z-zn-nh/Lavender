@@ -1,61 +1,300 @@
-import { useRef, useState } from "react";
-import type { Approval } from "./api";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import Chat from "./Chat";
 import type { DraftRequest } from "./Chat";
-import Inbox from "./Inbox";
-import Attention from "./Attention";
-import Sidebar from "./Sidebar";
-import type { SettingsPage } from "./Sidebar";
+import AsciiBackdrop from "./AsciiBackdrop";
+import PageView from "./PageView";
+import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./Sidebar";
+import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
+import RightPanel from "./RightPanel";
+import type { PanelContent } from "./RightPanel";
+import SearchDialog from "./SearchDialog";
+import TaskBallMenu from "./TaskBallMenu";
+import TaskDetail from "./TaskDetail";
 import WindowControls, { desktop } from "./WindowControls";
-import { Avatar, Icon } from "./ui";
-import { approvalPreview, errorText, stateLabels } from "./workspaceModel";
-import type { AttentionCard, BotState } from "./workspaceModel";
+import { Avatar, Icon, TaskBall } from "./ui";
+import { patchAutomation } from "./api";
+import type { AutomationItem } from "./api";
+import { taskBallColor } from "./demoTasks";
+import { AUTOMATION_PROMPT_TEMPLATE, CONNECTOR_PROMPT_TEMPLATE } from "./promptTemplates";
+import {
+	SIDEBAR_WIDTH_KEY,
+	CHAT_BG_OPTIONS,
+	CHAT_WALLPAPERS,
+	applyChatBg,
+	applyChatWallpaper,
+	applyTheme,
+	chatWallpaperSrc,
+	clampSidebarWidth,
+	errorText,
+	readChatBg,
+	readChatWallpaper,
+	readSidebarWidth,
+	readTheme,
+	stateLabels,
+} from "./workspaceModel";
+import type { BotState, ChatBgPreset, ChatWallpaperId, ThemeMode } from "./workspaceModel";
 import { useWorkspace } from "./useWorkspace";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuLabel,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "./components/ui/dropdown-menu";
 
-// Chat-top veil. Opaque black across the whole `--chat-header-h` band, so no
-// message bubble can ever show through behind the avatar, the name or the
-// status line, then a short fade to transparent over the `--chat-fade-h` tail
-// below it, where messages scrolling up dissolve into the black. The message
-// list's top padding is `--chat-content-top` (header + tail), so at scrollTop 0
-// the first message starts exactly where the veil has finished fading out.
-const chatVeil = "linear-gradient(to bottom, #000 0px, #000 var(--chat-header-h), rgba(0, 0, 0, 0) var(--chat-content-top))";
+function ChatBackdrop({ preset, theme, src }: { preset: ChatBgPreset; theme: ThemeMode; src: string }) {
+	if (preset === "none") return null;
+	if (preset === "ascii") return <AsciiBackdrop src={src} theme={theme} />;
+	const isLight = theme === "light";
+
+	const imgClass = preset === "grain"
+		? "h-full w-full scale-105 object-cover object-center blur-[3px] brightness-[0.62] contrast-[1.18] saturate-[1.22]"
+		: preset === "frosted"
+			? `h-full w-full scale-110 object-cover object-center blur-[18px] ${isLight ? "brightness-[1.06] saturate-[1.10]" : "brightness-[0.78] saturate-[1.24]"}`
+			: preset === "vignette"
+				? "h-full w-full object-cover object-bottom brightness-[0.64] contrast-[1.12]"
+				: "h-full w-full object-cover object-center";
+
+	const scrimStyle: CSSProperties = isLight
+		? preset === "vignette"
+			? { background: "radial-gradient(ellipse 75% 68% at 50% 48%, rgb(246 246 250 / 54%) 0%, rgb(246 246 250 / 88%) 88%)" }
+			: preset === "frosted"
+				? { background: "linear-gradient(to bottom, rgb(246 246 250 / 48%) 0%, rgb(246 246 250 / 62%) 100%)" }
+				: { background: "linear-gradient(to bottom, rgb(246 246 250 / 58%) 0%, rgb(246 246 250 / 70%) 52%, rgb(246 246 250 / 82%) 100%)" }
+		: preset === "vignette"
+			? { background: "radial-gradient(ellipse 78% 70% at 50% 52%, rgb(11 11 14 / 18%) 0%, rgb(11 11 14 / 72%) 68%, rgb(11 11 14 / 92%) 100%)" }
+			: preset === "grain"
+				? { background: "linear-gradient(135deg, rgb(8 14 16 / 46%) 0%, rgb(11 11 14 / 52%) 55%, rgb(14 11 20 / 64%) 100%)" }
+				: preset === "frosted"
+					? { background: "linear-gradient(to bottom, rgb(12 12 16 / 26%) 0%, rgb(12 12 16 / 44%) 65%, rgb(12 12 16 / 62%) 100%)" }
+					: { background: "linear-gradient(to bottom, rgb(11 12 16 / 34%) 0%, rgb(11 12 16 / 42%) 55%, rgb(11 12 16 / 68%) 100%)" };
+
+	return <div aria-hidden="true" className="chat-backdrop pointer-events-none absolute inset-0 -z-10 overflow-hidden select-none">
+		<img src={src} alt="" className={imgClass} decoding="async" />
+		<div className="absolute inset-0" style={scrimStyle} />
+		{preset === "grain" && <div className="chat-grain-overlay absolute inset-0" />}
+	</div>;
+}
+
+// Chat-top veil. Opaque window background across `--chat-header-h`,
+// then fades to transparent over `--chat-fade-h`.
+const chatVeil = "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--chat-header-h), var(--veil-transparent) var(--chat-content-top))";
+
+const ACTIVE = new Set(["open", "running", "waiting_user"]);
+type SidebarView = "chat" | NavTarget | "task";
+export type AppRoute =
+	| { kind: "chat" }
+	| { kind: NavTarget }
+	| { kind: "task"; taskId: string };
+const PAGE_TITLES: Record<NavTarget, string> = {
+	library: "Library",
+	automation: "自动化",
+	connectors: "连接器",
+};
 
 export default function App() {
 	const data = useWorkspace();
-	const [view, setView] = useState<"chat" | "inbox">("chat");
 	const [collapsed, setCollapsed] = useState(() => window.matchMedia("(max-width: 760px)").matches);
+	const [mailCardId, setMailCardId] = useState<string | null>(null);
 	const [settings, setSettings] = useState<SettingsPage | null>(null);
-	const [taskId, setTaskId] = useState<string | null>(null);
-	const [cardId, setCardId] = useState<string | null>(null);
-	const [sending, setSending] = useState(false);
+	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
+	const [docPath, setDocPath] = useState<string | null>(null);
+	const [panelMaximized, setPanelMaximized] = useState(false);
 	const [background, setBackground] = useState<string | null>(null);
+	const [browserClosed, setBrowserClosed] = useState(false);
+	const [sending, setSending] = useState(false);
 	const [stopping, setStopping] = useState(false);
+	const [view, setView] = useState<SidebarView>("chat");
+	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+	const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
+		readSidebarWidth(undefined, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
+	const [resizingSidebar, setResizingSidebar] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
-	const expandRef = useRef<HTMLButtonElement>(null);
+	const [theme, setTheme] = useState<ThemeMode>(() => readTheme());
+	const [chatBg, setChatBg] = useState<ChatBgPreset>(() => readChatBg());
+	const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaperId>(() => readChatWallpaper());
+
+	const handleThemeChange = useCallback((next: ThemeMode) => {
+		setTheme(applyTheme(next));
+	}, []);
+
+	const handleChatBgChange = useCallback((next: ChatBgPreset) => {
+		setChatBg(applyChatBg(next));
+	}, []);
+
+	const handleChatWallpaperChange = useCallback((next: ChatWallpaperId) => {
+		setChatWallpaper(applyChatWallpaper(next));
+	}, []);
+
+	const wallpaperSrc = chatWallpaperSrc(chatWallpaper);
+
+	const avatarRef = useRef<HTMLDivElement>(null);
+	const prevAvatarRect = useRef<DOMRect | null>(null);
+
+	const persistSidebarWidth = useCallback((nextWidth: number) => {
+		const clamped = clampSidebarWidth(nextWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH);
+		setSidebarWidth(clamped);
+		try {
+			localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
+		} catch {
+			// Ignore storage quota errors in restricted webviews.
+		}
+	}, []);
+
+	const handleSidebarResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+		if (collapsed || event.button !== 0) return;
+		event.preventDefault();
+		const startX = event.clientX;
+		const startWidth = sidebarWidth;
+		let latestWidth = startWidth;
+		setResizingSidebar(true);
+
+		const onMove = (moveEvent: PointerEvent) => {
+			latestWidth = clampSidebarWidth(startWidth + (moveEvent.clientX - startX), SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH);
+			setSidebarWidth(latestWidth);
+		};
+		const onFinish = () => {
+			window.removeEventListener("pointermove", onMove);
+			window.removeEventListener("pointerup", onFinish);
+			window.removeEventListener("pointercancel", onFinish);
+			setResizingSidebar(false);
+			persistSidebarWidth(latestWidth);
+		};
+		window.addEventListener("pointermove", onMove);
+		window.addEventListener("pointerup", onFinish);
+		window.addEventListener("pointercancel", onFinish);
+	}, [collapsed, persistSidebarWidth, sidebarWidth]);
+
+	const handleSidebarResizeReset = useCallback(() => {
+		persistSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+	}, [persistSidebarWidth]);
+
+	const switchView = useCallback((next: SidebarView) => {
+		if (next === view) return;
+		prevAvatarRect.current = avatarRef.current?.getBoundingClientRect() ?? null;
+		setView(next);
+	}, [view]);
+
+	// FLIP transition for the single persistent Router avatar moving between
+	// chat-top center and main top-right corner (250ms ease-out).
+	useLayoutEffect(() => {
+		const el = avatarRef.current;
+		const prev = prevAvatarRect.current;
+		prevAvatarRect.current = null;
+		if (!el || !prev) return;
+		if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+		const next = el.getBoundingClientRect();
+		const dx = (prev.left + prev.width / 2) - (next.left + next.width / 2);
+		const dy = (prev.top + prev.height / 2) - (next.top + next.height / 2);
+		const scale = prev.width / Math.max(1, next.width);
+		el.style.transition = "none";
+		el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scale})`;
+		void el.offsetWidth;
+		el.style.transition = "transform 250ms cubic-bezier(0.16, 1, 0.3, 1)";
+		el.style.transform = "translate3d(0, 0, 0) scale(1)";
+		const timer = window.setTimeout(() => {
+			if (!avatarRef.current) return;
+			avatarRef.current.style.transition = "";
+			avatarRef.current.style.transform = "";
+		}, 270);
+		return () => window.clearTimeout(timer);
+	}, [view]);
+
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+				event.preventDefault();
+				setSearchOpen(value => !value);
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, []);
+
 	const running = data.tasks.find(item => !["cancelled", "completed", "waiting_user", "failed"].includes(item.task.status)
 		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending")));
 	const thinking = sending || data.conversation.thinking;
 	const state: BotState = thinking ? "thinking" : data.conversation.failed || data.pending.some(card => ["attention", "connection", "error"].includes(card.kind)) ? "stuck"
 		: running || data.conversation.working ? "working" : data.pending.length || data.conversation.waiting ? "waiting" : "idle";
-	const schedules = data.tasks.filter(item => item.schedule !== null && !item.task.one_shot && item.task.status !== "cancelled");
-	const unreadTasks = new Set(data.pending.filter(card => card.kind === "result" && card.taskId).map(card => card.taskId!));
+	const approvalCount = data.pending.filter(card => card.kind === "approval").length;
+	const activeTasks = useMemo(() => data.tasks.filter(item => ACTIVE.has(item.task.status)
+		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending"))), [data.tasks]);
+	const topBallsVisible = collapsed && activeTasks.length > 0;
+	const [renderTopBalls, setRenderTopBalls] = useState(topBallsVisible);
+	useEffect(() => {
+		if (topBallsVisible) {
+			setRenderTopBalls(true);
+			return;
+		}
+		const timer = window.setTimeout(() => setRenderTopBalls(false), 150);
+		return () => window.clearTimeout(timer);
+	}, [topBallsVisible]);
 
-	function openCard(card: AttentionCard) {
-		setTaskId(card.taskId); setCardId(card.id); setView("inbox"); data.markRead(card);
-		if (window.innerWidth <= 760) setCollapsed(true);
+	const browserActive = useMemo(() => {
+		let active = false;
+		for (const event of data.events) {
+			if (event.conversation_id !== "default") continue;
+			if (event.kind === "browser.closed") active = false;
+			else if (event.kind.startsWith("browser.")) active = true;
+		}
+		return active;
+	}, [data.events]);
+	const browserWasActive = useRef(false);
+	useEffect(() => {
+		if (browserActive && !browserWasActive.current) setBrowserClosed(false);
+		browserWasActive.current = browserActive;
+	}, [browserActive]);
+
+	const selectedTaskView = useMemo(
+		() => (selectedTaskId ? data.tasks.find(item => item.task.id === selectedTaskId) ?? null : null),
+		[data.tasks, selectedTaskId],
+	);
+	const selectedTaskDetail = useMemo(
+		() => (selectedTaskId ? data.details.find(item => item.task.id === selectedTaskId) ?? null : null),
+		[data.details, selectedTaskId],
+	);
+	const selectedTask = selectedTaskDetail?.task ?? selectedTaskView?.task ?? null;
+	const route: AppRoute = view === "task" && selectedTaskId
+		? { kind: "task", taskId: selectedTaskId }
+		: { kind: view === "task" ? "chat" : view };
+
+	const mailCard = mailCardId ? data.cards.find(card => card.id === mailCardId) ?? null : null;
+	const panelContent: PanelContent | null = docPath ? { kind: "document", path: docPath }
+		: mailCard ? { kind: "mail", card: mailCard }
+			: browserActive && !browserClosed ? { kind: "browser" }
+				: route.kind === "task" ? { kind: "task", taskId: route.taskId } : null;
+
+	function openTask(taskId: string) {
+		setSelectedTaskId(taskId);
+		switchView("task");
+		void data.loadTaskDetail(taskId);
 	}
-	function openTask(id: string) {
-		setTaskId(id); setCardId(null); setView("inbox");
-		data.cards.filter(card => card.taskId === id && card.kind === "result").forEach(data.markRead);
-		if (window.innerWidth <= 760) setCollapsed(true);
+	const openArtifact = useCallback((path: string) => { setDocPath(path); setPanelMaximized(false); }, []);
+	function closePanel() { setDocPath(null); setMailCardId(null); setBrowserClosed(true); setPanelMaximized(false); }
+
+	function startPrompt(template: string) {
+		setDraftRequest({ key: Date.now(), text: template });
+		switchView("chat");
 	}
-	function revise(approval: Approval) {
-		const preview = approvalPreview(approval);
-		setDraftRequest({ key: Date.now(), text: `请修改刚才的${preview.outbound ? "发送草稿" : "操作"}${preview.recipient ? `（收件人：${preview.recipient}）` : ""}：\n${preview.draft}\n\n修改要求：` });
-		setView("chat");
+
+	function handleCreateFromTopBar() {
+		if (view === "connectors") startPrompt(CONNECTOR_PROMPT_TEMPLATE);
+		else startPrompt(AUTOMATION_PROMPT_TEMPLATE);
+	}
+
+	async function toggleAutomation(item: AutomationItem) {
+		setActionError(null);
+		try {
+			await patchAutomation(item.id, { enabled: !item.enabled });
+			await data.refresh();
+		} catch (exc) {
+			setActionError(errorText(exc));
+		}
 	}
 	async function stop() {
 		if (!running || stopping) return;
@@ -64,90 +303,207 @@ export default function App() {
 		catch (exc) { setActionError(errorText(exc)); }
 		finally { setStopping(false); }
 	}
-	const actions = { onOpen: openCard, onDecide: data.decide, onRevise: revise,
-		onConnect: () => setSettings("connectors"), onRead: data.markRead };
 
-	return <div className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"}`}>
+	// Center x of the chat column within <main> so the single Router avatar
+	// tracks the chat column cleanly even when RightPanel is open.
+	// Center x of the chat column within <main> so the single Router avatar
+	// tracks the chat column cleanly even when a split RightPanel is open.
+	// Single-Task progress floats cleanly on the right without splitting the grid.
+	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task");
+	const chatCenterLeft = splitRightPanel
+		? panelMaximized
+			? "calc(19.2308% - 22px)"
+			: "calc((100% - 320px) / 2 - 22px)"
+		: "calc(50% - 22px)";
+	const cornerRight = desktop ? "calc(12px + 8rem)" : "12px";
+	const avatarStyle: CSSProperties = view === "chat"
+		? { left: chatCenterLeft, top: 14, width: 44, height: 44 }
+		: { left: `calc(100% - ${cornerRight} - 28px)`, top: 10, width: 28, height: 28 };
+	const topCreateVisible = view === "automation" || view === "connectors";
+	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0) + (topCreateVisible ? 36 : 0);
+	const topBarRightReserve = splitRightPanel
+		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
+		: `${rightPanelHeaderReserve}px`;
+	const foregroundTask = running && background !== running.task.id ? running : null;
+	const hasWorkContent = Boolean(running || state !== "idle");
+	const activeBgLabel = CHAT_BG_OPTIONS.find(opt => opt.id === chatBg)?.shortLabel ?? "原图";
+
+	return <div
+		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
+		style={{ "--left-w": `${sidebarWidth}px` } as CSSProperties}>
+		{/* Persistent collapse/expand button (TASK-31 / TASK-32 / TASK-35): stays
+		    mounted at left-3 top-2 above sidebar & docked search rail. */}
+		<button type="button" onClick={() => setCollapsed(value => !value)}
+			aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!collapsed}
+			className="sidebar-toggle absolute left-3 top-2 z-[65] flex size-8 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
+			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
+		</button>
 		<WindowControls />
-		<Sidebar collapsed={collapsed} state={state} count={data.pending.length} view={view} schedules={schedules} unreadTasks={unreadTasks}
-			activeTaskId={view === "inbox" ? taskId : null}
-			onCollapse={() => { setCollapsed(true); requestAnimationFrame(() => expandRef.current?.focus()); }}
-			onChat={() => { setView("chat"); if (window.innerWidth <= 760) setCollapsed(true); }}
-			onInbox={() => { setView("inbox"); setTaskId(null); setCardId(null); if (window.innerWidth <= 760) setCollapsed(true); }}
-			onTask={openTask} onSettings={setSettings} />
-		{!collapsed && <button className="sidebar-scrim" aria-label="收起侧边栏" onClick={() => setCollapsed(true)} />}
-		<main className="relative col-start-2 min-h-0 min-w-0">
-			{desktop && view === "inbox" && <div className="absolute left-0 right-[140px] top-0 z-10 h-9" data-tauri-drag-region aria-hidden="true" />}
-			{collapsed && <div className="absolute left-3 top-3 z-40">
-				<Tooltip>
-					<TooltipTrigger asChild>
-						<button ref={expandRef} aria-label="展开侧边栏" aria-controls="sidebar" aria-expanded={false}
-							className="flex size-8 items-center justify-center rounded-md text-dim transition-colors hover:bg-white/[0.06] hover:text-ink"
-							onClick={() => { setCollapsed(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("#sidebar button")?.focus()); }}>
-							<Icon name="expand" size={16} />
-						</button>
-					</TooltipTrigger>
-					<TooltipContent side="bottom">展开侧边栏</TooltipContent>
-				</Tooltip>
+		<Sidebar view={view} collapsed={collapsed}
+			width={sidebarWidth} resizing={resizingSidebar}
+			activeTasks={activeTasks} selectedTaskId={selectedTaskId}
+			onGoChat={() => switchView("chat")}
+			onNavigate={switchView} onSelectTask={openTask} onOpenSearch={() => setSearchOpen(true)}
+			onResizeStart={handleSidebarResizeStart} onResizeReset={handleSidebarResizeReset} />
+
+		{/* Persistent bottom-left Settings badge: circular badge that stays
+		    mounted in place across sidebar expand/collapse so it never flickers;
+		    collapsed mode shows only Settings at bottom-left. */}
+		<button type="button" onClick={() => setSettings("settings")} aria-label="设置"
+			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 flex size-8 items-center justify-center rounded-full border border-foreground/[0.14] bg-foreground/[0.06] text-ink/85 transition-colors duration-150 hover:bg-foreground/[0.11] hover:text-ink">
+			<Icon name="settings" size={15} />
+		</button>
+
+		{!collapsed && <button type="button" className="sidebar-scrim" aria-label="收起侧边栏" onClick={() => setCollapsed(true)} />}
+		<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">
+			{/* Single unified top bar row (TASK-34 / TASK-35): z-[60] beats chat headers/veils;
+			    when collapsed, pl-12 clears the persistent left-3 collapse toggle (or
+			    clears the open left search rail cleanly). Only the middle flex-1 spacer drags. */}
+			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}
+				style={{ paddingRight: topBarRightReserve }}>
+				<div className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
+					{collapsed && <button type="button" aria-label="搜索" onClick={() => setSearchOpen(true)}
+						className="mr-1.5 flex size-8 shrink-0 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink sidebar-top-search">
+						<Icon name="search" size={16} />
+					</button>}
+					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
+						className="task-title-enter flex min-w-0 max-w-[260px] shrink items-center gap-2">
+						<TaskBall working={selectedTask.status === "running"} color={taskBallColor(selectedTask.id)} size={18} />
+						<h1 className="pageview-title truncate text-[15px] font-semibold leading-none text-ink">{selectedTask.goal}</h1>
+					</div>}
+					{view !== "chat" && view !== "task" && <h1 className="pageview-title shrink-0 text-[15px] font-semibold leading-none text-ink">
+						{PAGE_TITLES[view]}
+					</h1>}
+					{renderTopBalls && <div className={`transition-opacity duration-150 ease-out ${topBallsVisible ? "task-balls-fade-in opacity-100" : "pointer-events-none opacity-0"}`}>
+						<TaskBallMenu activeTasks={activeTasks} details={data.details} events={data.events} onSelectTask={openTask} />
+					</div>}
+				</div>
+				<div className="pointer-events-auto h-full min-w-3 flex-1" data-tauri-drag-region={desktop || undefined} aria-hidden="true" />
+			</div>
+
+			{/* Single persistent Router avatar (TASK-31 / TASK-32): glides smoothly
+			    via FLIP between chat-top center (44px, >=14px halo clearance from
+			    window top) and top-right aligned cleanly with window controls. */}
+			<div ref={avatarRef} style={avatarStyle}
+				className={`router-avatar-slot absolute z-50 flex items-center justify-center ${view === "chat" ? "pointer-events-none" : "pointer-events-auto"}`}>
+				{view === "chat"
+					? <Avatar state={state} size={44} badge={approvalCount} />
+					: <button type="button" className="router-avatar flex size-7 items-center justify-center rounded-full outline-none transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+						aria-label="回到聊天" onClick={() => switchView("chat")}>
+						<Avatar state={state} size={26} badge={approvalCount} />
+					</button>}
+			</div>
+
+			{/* Top-bar "+" create action (TASK-31): placed in the window top bar
+			    on pages that support creation; inserts a prompt template into Chat. */}
+			{topCreateVisible && <div style={{ right: `calc(${cornerRight} + 36px)` }}
+				className="bar-fade-enter absolute top-2 z-50 flex h-8 items-center">
+				<button type="button" aria-label={view === "connectors" ? "新建连接器" : "新建自动化"}
+					onClick={handleCreateFromTopBar}
+					className="flex size-8 items-center justify-center rounded-full text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
+					<Icon name="plus" size={16} />
+				</button>
 			</div>}
-			<div className="grid h-full grid-cols-[minmax(0,1fr)] min-[980px]:grid-cols-[minmax(0,1fr)_300px]" hidden={view !== "chat"}>
-				<section className="conversation relative isolate flex min-h-0 min-w-0 flex-col" aria-label="聊天">
-					{/* The veil is its own stacking layer, and the chat column is `isolate`d so
-					    the stacking order can never escape it: Chat's message layer is pinned to
-					    z-0, the veil sits at z-40 and the header content at z-50, so the veil is
-					    always painted above every bubble. It spans the whole chat column: the
-					    window controls live in a higher layer of the app shell (z-30 inside
-					    `.app`, above this isolated column), so the veil no longer has to dodge
-					    them and a bubble can never peek out beside them. The outer layer carries
-					    the opaque black gradient, the inner layer adds the backdrop blur masked
-					    with the same ramp (progressive blur) so the black is not double faded. It
-					    never captures pointer events, so scrolling over the header keeps
-					    working. */}
-					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
-						style={{ background: chatVeil }}>
-						<div className="absolute inset-0" style={{
-							backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
-							maskImage: chatVeil, WebkitMaskImage: chatVeil,
-						}} />
-					</div>
-					{/* Window drag strip, kept below the header backdrop. */}
-					<div aria-hidden="true" className="absolute inset-x-0 top-0 z-20 h-8" data-tauri-drag-region={desktop || undefined} />
-					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-3">
-						<Avatar state={state} size={72} />
-						<span className="mt-1 text-sm font-semibold leading-tight tracking-[-0.01em] text-ink">Lavender</span>
-						<div className="pointer-events-auto mt-0.5 flex flex-wrap items-center justify-center gap-2 leading-tight">
-							<span className="text-xs text-dim" role="status">{stateLabels[state]}</span>
-							{running && <span className="flex items-center gap-2 text-xs text-dim">
-								{background !== running.task.id
-									? <button className="text-dim transition-colors hover:text-ink" onClick={() => setBackground(running.task.id)}>转后台</button>
-									: <span>后台继续中</span>}
-								<span aria-hidden="true">·</span>
-								<button className="text-dim transition-colors hover:text-ink" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button>
-							</span>}
+
+			<div className={`grid h-full min-h-0 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
+				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
+					archivedTasks={data.archivedTasks} automations={data.automations}
+					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
+					onCreatePrompt={handleCreateFromTopBar} />}
+				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
+					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
+						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />
+					<TaskDetail taskId={selectedTaskId} detail={selectedTaskDetail} taskView={selectedTaskView}
+						liveEvents={data.events} decisions={data.decisions}
+						onDecide={data.decide} onOpenArtifact={openArtifact}
+						onSendInstruction={data.sendTaskInstruction} />
+				</div>}
+				{view === "chat" && <section className="conversation view-enter relative isolate flex min-h-0 min-w-0 flex-col" data-chat-bg={chatBg} aria-label="聊天">
+					<ChatBackdrop preset={chatBg} theme={theme} src={wallpaperSrc} />
+					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
+						style={{ background: chatVeil }} />
+					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
+						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
+						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
+						<div className="chat-status-capsule pointer-events-auto mt-1.5 inline-flex min-h-[30px] max-w-[min(460px,calc(100%-32px))] items-center justify-center gap-2 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 py-1 text-[12.5px] shadow-[var(--capsule-shadow)] transition-all duration-150">
+							{!hasWorkContent ? <>
+								<span className="font-medium leading-tight tracking-[-0.01em] text-ink">Lavender</span>
+								<span className="text-dim/55" aria-hidden="true">·</span>
+								<span className="text-dim" role="status">{stateLabels[state]}</span>
+							</> : <>
+								<span className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
+								{foregroundTask ? <button type="button" onClick={() => openTask(foregroundTask.task.id)}
+									className="min-w-0 max-w-[240px] truncate font-medium leading-tight text-ink transition-colors hover:text-bot">
+									{foregroundTask.task.goal}
+								</button> : running ? <button type="button" onClick={() => openTask(running.task.id)}
+									className="min-w-0 max-w-[200px] truncate font-medium leading-tight text-ink/90 transition-colors hover:text-bot">
+									{running.task.goal}
+								</button> : null}
+								<span className="shrink-0 text-dim" role="status">
+									{running ? (foregroundTask ? `· ${stateLabels[state]}` : "· 后台中") : stateLabels[state]}
+								</span>
+								{running && <>
+									<span aria-hidden="true" className="shrink-0 text-dim/35">|</span>
+									{foregroundTask && <button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" onClick={() => setBackground(running.task.id)}>转后台</button>}
+									<button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button>
+								</>}
+							</>}
 						</div>
 					</header>
-					{((running && background !== running.task.id) || data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-24 z-40 flex flex-col items-center gap-1 px-6">
-						{running && background !== running.task.id && <span className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-dim">
-							<span className="breathe size-1 shrink-0 rounded-full bg-dim" /><span className="truncate">{running.task.goal}</span>
-						</span>}
-						{(data.error || !data.connected) && <span className="pointer-events-auto flex items-center gap-3 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-dim" role="status">
-							<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-							{data.error && <button className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-						</span>}
-						{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full bg-white/[0.06] px-3 py-1 text-xs text-ink">{actionError}</span>}
+					<div style={{ right: !splitRightPanel && desktop ? "calc(12px + 8rem)" : "12px" }}
+						className="pointer-events-auto absolute top-2 z-[62] flex h-8 items-center">
+						<DropdownMenu>
+							<DropdownMenuTrigger asChild>
+								<button type="button" aria-label="切换聊天背景"
+									className="flex h-7 items-center gap-1.5 rounded-full border border-foreground/[0.12] bg-popover/75 px-2.5 text-[11.5px] font-medium text-dim backdrop-blur-md transition-colors duration-150 hover:border-foreground/[0.2] hover:text-ink">
+									<Icon name="image" size={13} />
+									<span className="hidden sm:inline">{activeBgLabel}</span>
+								</button>
+							</DropdownMenuTrigger>
+							<DropdownMenuContent align="end" sideOffset={6} className="w-48 border-border">
+								<DropdownMenuLabel className="text-[11px] font-medium text-dim">背景图片</DropdownMenuLabel>
+								<DropdownMenuRadioGroup value={chatWallpaper} onValueChange={value => handleChatWallpaperChange(value as ChatWallpaperId)}>
+									{CHAT_WALLPAPERS.map(wallpaper => <DropdownMenuRadioItem key={wallpaper.id} value={wallpaper.id} className="text-xs">
+										{wallpaper.label}
+									</DropdownMenuRadioItem>)}
+								</DropdownMenuRadioGroup>
+								<DropdownMenuSeparator />
+								<DropdownMenuLabel className="text-[11px] font-medium text-dim">视觉风格</DropdownMenuLabel>
+								<DropdownMenuRadioGroup value={chatBg} onValueChange={value => handleChatBgChange(value as ChatBgPreset)}>
+									{CHAT_BG_OPTIONS.map(opt => <DropdownMenuRadioItem key={opt.id} value={opt.id} className="text-xs">
+										{opt.label}
+									</DropdownMenuRadioItem>)}
+								</DropdownMenuRadioGroup>
+							</DropdownMenuContent>
+						</DropdownMenu>
+					</div>
+					{(data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-[var(--chat-header-h)] z-50">
+						<div className="chat-column flex flex-col items-center gap-2">
+							{(data.error || !data.connected) && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
+								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+								{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+							</span>}
+							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
+						</div>
 					</div>}
-					<Chat events={data.events} activities={data.activities} thinking={thinking} draftRequest={draftRequest} onSending={setSending} onEvent={data.ingest} />
-					<button className="absolute right-4 top-12 z-50 inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] px-2.5 py-1.5 text-xs text-dim transition-colors hover:text-ink min-[980px]:hidden"
-						onClick={() => { setView("inbox"); setTaskId(null); setCardId(null); }}>
-						<Icon name="inbox" size={14} />等你处理<span className="tabular-nums">{data.pending.length}</span>
-					</button>
-				</section>
-				<Attention cards={data.pending} loading={data.loading} {...actions} />
+					<Chat events={data.events} activities={data.activities} thinking={thinking} draftRequest={draftRequest}
+						decisions={data.decisions} chatBg={chatBg} wallpaperSrc={wallpaperSrc}
+						onDecide={data.decide} onDraftConsumed={() => setDraftRequest(null)}
+						onOpenArtifact={openArtifact} onSending={setSending} onEvent={data.ingest} />
+				</section>}
+				{panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
+					liveEvents={data.events} decisions={data.decisions}
+					headerRightReserve={rightPanelHeaderReserve}
+					onDecide={data.decide} onConnect={() => switchView("connectors")} onOpenArtifact={openArtifact}
+					maximized={panelMaximized} onToggleMaximize={() => setPanelMaximized(value => !value)}
+					onClose={closePanel} />}
 			</div>
-			{view === "inbox" && <Inbox cards={data.cards} taskId={taskId} cardId={cardId} revision={data.events.length}
-				onSelect={openCard} onBack={() => { if (taskId || cardId) { setTaskId(null); setCardId(null); } else setView("chat"); }}
-				onAct={data.act} onDecide={data.decide} onRevise={revise} onConnect={actions.onConnect} onRead={data.markRead} />}
 		</main>
-		{settings && <SettingsDialog page={settings} connected={data.connected} onClose={() => setSettings(null)} />}
+		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
+		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
+			tasks={data.tasks} archivedTasks={data.archivedTasks}
+			automations={data.automations} events={data.events}
+			onSelectTask={openTask} onNavigate={switchView}
+			onGoChat={() => switchView("chat")} onOpenSettings={setSettings} />
 	</div>;
 }

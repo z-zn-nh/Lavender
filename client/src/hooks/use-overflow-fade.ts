@@ -81,7 +81,18 @@ export function useOverflowFade<TElement extends HTMLElement>({
 		const node = ref.current;
 		if (!node) return;
 
-		const resizeObserver = new ResizeObserver(updateOverflow);
+		// Coalesce the resize/scroll storm into one measurement per frame. Without
+		// this, every drag/resize event and every scroll event re-read layout
+		// (scrollWidth/Height + clientWidth/Height) and ran a `setState`; the
+		// equality check stopped the re-render but the synchronous layout read
+		// still forced a reflow.
+		let frame: number | null = null;
+		const schedule = () => {
+			if (frame !== null) return;
+			frame = requestAnimationFrame(() => { frame = null; updateOverflow(); });
+		};
+
+		const resizeObserver = new ResizeObserver(schedule);
 
 		const observeResizeTargets = () => {
 			resizeObserver.disconnect();
@@ -107,14 +118,15 @@ export function useOverflowFade<TElement extends HTMLElement>({
 			: null;
 		mutationObserver?.observe(node, { childList: true });
 
-		node.addEventListener("scroll", updateOverflow, { passive: true });
-		window.addEventListener("resize", updateOverflow);
+		node.addEventListener("scroll", schedule, { passive: true });
+		window.addEventListener("resize", schedule);
 
 		return () => {
+			if (frame !== null) cancelAnimationFrame(frame);
 			resizeObserver.disconnect();
 			mutationObserver?.disconnect();
-			node.removeEventListener("scroll", updateOverflow);
-			window.removeEventListener("resize", updateOverflow);
+			node.removeEventListener("scroll", schedule);
+			window.removeEventListener("resize", schedule);
 		};
 	}, [observeChildren, observeParent, updateOverflow]);
 

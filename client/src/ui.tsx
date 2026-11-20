@@ -1,21 +1,29 @@
 import {
 	ArrowUp,
 	Check,
+	ChevronDown,
 	ChevronLeft,
 	Clock,
 	Copy,
 	Ellipsis,
 	FileText,
+	Globe,
+	Image as ImageIcon,
 	Inbox,
+	MessageSquare,
 	Minus,
 	PanelLeft,
-	PanelLeftClose,
 	PanelLeftOpen,
+	Paperclip,
+	PenLine,
 	Plug,
 	Plus,
+	Search,
 	SendHorizontal,
 	Settings,
+	Sparkles,
 	Square,
+	Terminal,
 	X,
 } from "lucide-react";
 import type { ComponentType, CSSProperties, SVGProps } from "react";
@@ -37,9 +45,18 @@ export type IconName =
 	| "check"
 	| "back"
 	| "file"
+	| "search"
+	| "chevron"
+	| "clip"
 	| "minimize"
 	| "maximize"
-	| "restore";
+	| "restore"
+	| "terminal"
+	| "globe"
+	| "pencil"
+	| "sparkle"
+	| "image"
+	| "chat";
 
 const icons: Record<IconName, ComponentType<SVGProps<SVGSVGElement>>> = {
 	inbox: Inbox,
@@ -47,7 +64,7 @@ const icons: Record<IconName, ComponentType<SVGProps<SVGSVGElement>>> = {
 	plug: Plug,
 	settings: Settings,
 	panel: PanelLeft,
-	collapse: PanelLeftClose,
+	collapse: PanelLeft,
 	expand: PanelLeftOpen,
 	more: Ellipsis,
 	arrow: ArrowUp,
@@ -57,9 +74,18 @@ const icons: Record<IconName, ComponentType<SVGProps<SVGSVGElement>>> = {
 	check: Check,
 	back: ChevronLeft,
 	file: FileText,
+	search: Search,
+	chevron: ChevronDown,
+	clip: Paperclip,
 	minimize: Minus,
 	maximize: Square,
 	restore: Copy,
+	terminal: Terminal,
+	globe: Globe,
+	pencil: PenLine,
+	sparkle: Sparkles,
+	image: ImageIcon,
+	chat: MessageSquare,
 };
 
 export function Icon({ name, size = 16, className, strokeWidth }: {
@@ -72,10 +98,17 @@ export function Icon({ name, size = 16, className, strokeWidth }: {
 	return <Glyph className={className} width={size} height={size} strokeWidth={strokeWidth ?? 1.75} aria-hidden="true" />;
 }
 
-export function Avatar({ state, size = 32, badge = 0 }: { state: BotState; size?: number; badge?: number }) {
-	return <span className={`avatar avatar-${state} ${size >= 40 ? "avatar-glow" : ""}`} style={{
+export function Avatar({ state, size = 32, badge = 0, color, className }: {
+	state: BotState;
+	size?: number;
+	badge?: number;
+	color?: string;
+	className?: string;
+}) {
+	return <span className={`avatar avatar-${state} ${size >= 40 ? "avatar-glow" : ""}${className ? ` ${className}` : ""}`} style={{
 		"--avatar-size": `${size}px`, "--ring-width": `${Math.max(1, size * .016)}px`,
 		"--ring-gap": `${Math.max(2.5, size * .07)}px`, "--badge-size": `${Math.max(16, size * .22)}px`,
+		...(color ? { "--avatar-color": color } : {}),
 	} as CSSProperties} aria-hidden="true">
 		<span className="avatar-ring" />
 		{state === "thinking" && <><span className="avatar-ring avatar-ripple-two" /><span className="avatar-ring avatar-ripple-three" /></>}
@@ -84,5 +117,19 @@ export function Avatar({ state, size = 32, badge = 0 }: { state: BotState; size?
 				: <g className="avatar-eyes"><ellipse cx="36.5" cy="47" rx="5.5" ry="8.5" /><ellipse cx="63.5" cy="47" rx="5.5" ry="8.5" /></g>}</g>
 		</svg>
 		{badge > 0 && <span className="avatar-badge">{badge}</span>}
+	</span>;
+}
+
+/** Running/waiting Task ball (TASK-31): bounces softly when working, stays calm when waiting. */
+export function TaskBall({ working, color, size = 18, index = 0 }: {
+	working: boolean;
+	color: string;
+	size?: number;
+	index?: number;
+}) {
+	return <span
+		className={`inline-flex shrink-0 ${working ? "task-ball-bounce" : ""}`}
+		style={working ? { animationDelay: `${(index % 4) * 180}ms` } : undefined}>
+		<Avatar state={working ? "working" : "waiting"} size={size} color={color} />
 	</span>;
 }

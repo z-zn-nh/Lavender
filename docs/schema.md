@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 9.
+then regenerate this document. Schema version: 14.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -53,6 +53,32 @@ runs (TASK-19). It rewrites the stored CHECK constraint text in `sqlite_master`
 because SQLite cannot alter a CHECK in place and a table rebuild would rewrite
 the child tables' foreign keys. Those Tasks keep the single-step Brief/Worker
 machinery but relay only their conclusion into chat and never appear in the Inbox.
+
+Migration 10 adds `archived_at`/`viewed_at` to Tasks (TASK-28 A): completed or
+cancelled Tasks the user has viewed, or whose last result/event is 24 hours old,
+are archived (never deleted) and hidden from `GET /tasks` unless `?archived=1`.
+
+Migration 11 adds `automations` (TASK-28 C): named rules with a `time` trigger
+(a ScheduleSpec JSON document, fired by the scheduler tick) or an `event`
+trigger (`source`/`include`/`exclude`/`from`, fired by the event pipeline), an
+action (`remind` writes a Router chat line, `router_work` opens a real Task),
+and an output kind. Legacy per-Task `schedules` keep running unchanged and
+surface in `GET /automations` as read-only `legacy` entries.
+
+Migration 12 adds `source_events` (TASK-28 D): the event pipeline stores every
+external source event once (`UNIQUE(source, external_id)` dedupe) with its
+stage (`dropped`/`ignored`/`routed`), verdict reason, and the owner Task or
+automation it was handed to. RSS parses and polls on demand via
+`POST /sources/rss/poll`; GitHub/mail sources are connector-backed stubs.
+
+Migration 13 adds `coordinator_enabled` to Tasks and the `event_owners` registry
+(TASK-28 E): a coordinator-enabled Task can register as the long-lived owner of
+a `(source, thread_key)` thread (one Task per thread), and the event pipeline
+hands matching events to its Coordinator, which may ignore them, note them in
+the Task's ledger, or version that Task's own Brief — never approvals or Tasks.
+
+Migration 14 adds `unarchived_at` to Tasks (TASK-30): manually unarchived Tasks
+skip automatic archiving until their next status change clears `unarchived_at`.
 
 ## Migration 1
 
@@ -326,4 +352,81 @@ SET sql = replace(sql,
     'kind IN (''script'', ''single_step'', ''multi_step'', ''background'')')
 WHERE type = 'table' AND name = 'tasks';
 PRAGMA writable_schema = RESET;
+```
+
+## Migration 10
+
+```sql
+-- TASK-28 A: archive finished Tasks without deleting them.
+ALTER TABLE tasks ADD COLUMN archived_at TEXT;
+ALTER TABLE tasks ADD COLUMN viewed_at TEXT;
+```
+
+## Migration 11
+
+```sql
+-- TASK-28 C: automations merge定时任务与订阅 into one named table. Time
+-- triggers carry a ScheduleSpec JSON document, event triggers carry
+-- {source, include, exclude, from}; the action is a chat reminder line or a
+-- router_work Task. Legacy per-Task schedules keep running unchanged.
+CREATE TABLE automations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('time', 'event')),
+    trigger TEXT NOT NULL CHECK (json_valid(trigger)),
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('remind', 'router_work')),
+    action TEXT NOT NULL CHECK (json_valid(action)),
+    output_kind TEXT NOT NULL CHECK (output_kind IN ('line', 'result')),
+    next_fire_at TEXT,
+    last_fired_at TEXT,
+    archived_at TEXT
+);
+```
+
+## Migration 12
+
+```sql
+-- TASK-28 D: the event pipeline records every external source event exactly
+-- once (dedupe by UNIQUE(source, external_id)) together with its stage
+-- (dropped/ignored/routed), the verdict reason, and the owner Task or
+-- automation it was handed to. Payload keeps the full untrusted event JSON.
+CREATE TABLE source_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    stage TEXT NOT NULL CHECK (stage IN ('dropped', 'ignored', 'routed')),
+    verdict TEXT NOT NULL,
+    owner_task_id TEXT,
+    automation_id TEXT,
+    UNIQUE(source, external_id)
+);
+```
+
+## Migration 13
+
+```sql
+-- TASK-28 E: a Task may opt into a Coordinator (coordinator_enabled), the
+-- long-lived owner for events of a registered (source, thread_key) thread.
+-- event_owners maps exactly one Task per thread; the pipeline hands matching
+-- events to that Task's Coordinator instead of running automations.
+ALTER TABLE tasks ADD COLUMN coordinator_enabled INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE event_owners (
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    source TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (source, thread_key)
+);
+```
+
+## Migration 14
+
+```sql
+-- TASK-30: remember manual unarchive so archive_due leaves the Task alone
+-- until its next status change.
+ALTER TABLE tasks ADD COLUMN unarchived_at TEXT;
 ```

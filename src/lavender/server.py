@@ -3,27 +3,43 @@
 import asyncio
 import sqlite3
 from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
 import os
+import urllib.parse
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import ValidationError
 
+from lavender.automations import (
+    build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
+    parse_time_trigger, validate_action, validate_event_trigger,
+)
+from lavender.coordinator import coordinator_from_env
 from lavender.db import Repository
+from lavender.events.judge import judge_from_env
+from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.openai_compat import OpenAICompatClient
 from lavender.models import (
-    Approval, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
+    Approval, Automation, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
-    Run, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
+    Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
-from lavender.models.api import ProfileRevertRequest, VersionRestoreRequest
+from lavender.models.api import (
+    AutomationPatch, AutomationRequest, CreateTaskRequest, ProfileRevertRequest,
+    VersionRestoreRequest,
+)
+from lavender.models.common import utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
 from lavender.router import Router, Tool
+from lavender.router.approvals import approval_tools
 from lavender.router.security import (
     list_trash, list_versions, load_policy, restore_trash, restore_version,
 )
@@ -33,6 +49,7 @@ from lavender.router.workspace import (
     router_workspace as resolve_router_workspace, workspace_tools,
 )
 from lavender.tasks import Scheduler
+from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
     _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
     script_task_tools, worker_task_tools,
@@ -55,6 +72,23 @@ def _cors_origins() -> list[str]:
     return origins or list(DEFAULT_CORS_ORIGINS)
 
 
+def _attention_minutes() -> float:
+    """Minutes a pending approval must wait before it shows up in /attention.
+
+    Default 30 minutes; provisional — the threshold is to be tuned after the
+    user tries it in real use (TASK-28 B).
+    """
+    raw = os.environ.get("LAVENDER_ATTENTION_MINUTES")
+    if raw is not None:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 30.0
+
+
 class _OfflineModel:
     """Make the API usable without an API key; tool scenarios use FakeModelClient."""
 
@@ -74,7 +108,9 @@ def _task_view(repo: Repository, task: Task) -> TaskView:
         schedule = repo.get_schedule(task.id)
     except KeyError:
         schedule = None
-    return TaskView(task=task, brief=brief, schedule=schedule, runs=runs, results=results)
+    return TaskView(task=task, brief=brief, schedule=schedule, runs=runs, results=results,
+                    archived_at=task.archived_at, viewed_at=task.viewed_at,
+                    unarchived_at=task.unarchived_at)
 
 
 def _belongs(event, task_id: str, run_ids: set[str]) -> bool:
@@ -127,12 +163,16 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         ensure_workspace(router_home)
         router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),
-                         *workspace_tools(), *memory_tools(), *persona_tools()], workspace,
+                         *workspace_tools(), *memory_tools(), *persona_tools(),
+                         *approval_tools()], workspace,
                         scheduler=task_scheduler, memory=memory, router_workspace=router_home)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
         app.state.dreamer = Dreamer(repo, chosen, memory)
+        # TASK-28 E: the Coordinator owns events for enabled Tasks; without a
+        # configured Flash model it ignores everything and costs nothing.
+        app.state.coordinator = coordinator_from_env(repo)
         task_scheduler.start()
         router.start()
         app.state.dreamer.start()
@@ -148,7 +188,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins(),
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["*"],
     )
 
@@ -176,6 +216,29 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=409, detail=str(exc)) from None
         await app.state.router.apply_approval(decided)
         return decided.model_dump(mode="json")
+
+    @app.get("/attention")
+    async def get_attention() -> dict:
+        """Pending approvals waiting past the threshold (Router avatar badge, TASK-28 B)."""
+        repo = app.state.repo
+        minutes = _attention_minutes()
+        now = utcnow()
+        cutoff = now - timedelta(minutes=minutes)
+        waiting = []
+        for approval in repo.list(Approval, status="pending"):
+            if approval.created_at > cutoff:
+                continue
+            waiting.append({
+                "id": approval.id,
+                "conversation_id": approval.conversation_id,
+                "task_id": approval.task_id,
+                "tool_name": approval.tool_name,
+                "action_tiers": list(approval.action_tiers),
+                "created_at": approval.created_at.isoformat(),
+                "waiting_minutes": round((now - approval.created_at).total_seconds() / 60, 3),
+            })
+        waiting.sort(key=lambda item: item["created_at"])
+        return {"threshold_minutes": minutes, "approvals": waiting}
 
     @app.get("/persona")
     async def get_persona() -> dict:
@@ -213,6 +276,18 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             return read_file(app.state.router.router_workspace, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.get("/workspace/raw")
+    async def get_workspace_raw(path: str = "") -> FileResponse:
+        """Serve one workspace file verbatim, for image / PDF previews (TASK-23 D)."""
+        workspace = app.state.router.router_workspace
+        try:
+            target = safe_workspace_path(workspace, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(target)
 
     # -- TASK-22: security policy, trash and versions (read + explicit undo) --
 
@@ -292,9 +367,31 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         return {"activities": activities, "last_seq": bus.last_seq}
 
     @app.get("/tasks", response_model=TasksResponse)
-    async def get_tasks() -> TasksResponse:
+    async def get_tasks(archived: Annotated[bool, Query()] = False) -> TasksResponse:
         repo = app.state.repo
-        return TasksResponse(tasks=[_task_view(repo, task) for task in repo.list(Task)])
+        tasks = [task for task in repo.list(Task)
+                 if (task.archived_at is not None) == archived]
+        return TasksResponse(tasks=[_task_view(repo, task) for task in tasks])
+
+    @app.post("/tasks/{task_id}/viewed", response_model=TaskView)
+    async def mark_task_viewed(task_id: str) -> TaskView:
+        """Record that the user has seen a finished Task (TASK-28 A archive rule)."""
+        repo = app.state.repo
+        try:
+            task = repo.update_task(task_id, viewed_at=utcnow())
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Task not found") from None
+        return _task_view(repo, task)
+
+    @app.post("/tasks/{task_id}/unarchive", response_model=TaskView)
+    async def unarchive_task(task_id: str) -> TaskView:
+        """Bring an archived Task back; archiving never deletes anything."""
+        repo = app.state.repo
+        try:
+            task = repo.update_task(task_id, archived_at=None, unarchived_at=utcnow())
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Task not found") from None
+        return _task_view(repo, task)
 
     @app.get("/tasks/{task_id}", response_model=TaskView)
     async def get_task(task_id: str) -> TaskView:
@@ -303,6 +400,146 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task not found") from exc
         return _task_view(app.state.repo, task)
+
+    @app.post("/tasks", response_model=TaskView, status_code=201)
+    async def create_task(request: CreateTaskRequest) -> TaskView:
+        """Explicitly hand a task to a Worker (TASK-23 \"订阅\").
+
+        Without a schedule the Run is queued immediately; with one a Schedule row
+        is created and the Scheduler fires a fresh Run each time it is due.
+        """
+        repo = app.state.repo
+        goal = request.goal.strip()
+        if not goal:
+            raise HTTPException(status_code=422, detail="goal must not be blank")
+        context: dict = {"source_message_ids": []}
+        if request.instructions and request.instructions.strip():
+            context["instructions"] = request.instructions.strip()
+        one_shot = request.schedule is None
+        if request.schedule is not None:
+            # The Scheduler reads this back through ScriptBrief's fallback.
+            context["subscription"] = {
+                "schedule": request.schedule.model_dump(mode="json"),
+                "misfire_policy": "run_once",
+            }
+        task = repo.add(Task(conversation_id=request.conversation_id, goal=goal,
+                             kind="single_step", one_shot=one_shot,
+                             coordinator_enabled=request.coordinator))
+        brief = repo.add(Brief(task_id=task.id, version=1, goal=goal, context=context))
+        if one_shot:
+            repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+        else:
+            next_at = next_fire(request.schedule, utcnow())
+            repo.add_schedule(Schedule(task_id=task.id, next_fire_at=next_at,
+                                       last_fire_at=None if next_at else utcnow(),
+                                       enabled=next_at is not None))
+        return _task_view(repo, task)
+
+    # -- TASK-28 C: automations (定时任务与订阅 merged) --------------------- #
+
+    @app.get("/automations")
+    async def get_automations(archived: Annotated[bool, Query()] = False) -> dict:
+        repo = app.state.repo
+        items = [{**automation.model_dump(mode="json"), "legacy": False}
+                 for automation in repo.automations()
+                 if (automation.archived_at is not None) == archived]
+        if not archived:
+            # Legacy per-Task schedules keep running unchanged; listed read-only.
+            items.extend(legacy_entries(repo))
+        return {"automations": items}
+
+    @app.post("/automations", status_code=201)
+    async def create_automation(request: AutomationRequest) -> dict:
+        repo = app.state.repo
+        try:
+            automation = build_automation(
+                request.name, request.trigger, request.action,
+                trigger_kind=request.trigger_kind, action_kind=request.action_kind,
+                output_kind=request.output, enabled=request.enabled)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        repo.add_automation(automation)
+        return automation.model_dump(mode="json")
+
+    @app.patch("/automations/{automation_id}")
+    async def patch_automation(automation_id: str, request: AutomationPatch) -> dict:
+        repo = app.state.repo
+        try:
+            automation = repo.get_automation(automation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Automation not found") from None
+        trigger = request.trigger if request.trigger is not None else automation.trigger
+        action = request.action if request.action is not None else automation.action
+        try:
+            spec = None
+            if request.trigger is not None:
+                trigger_kind = derive_trigger_kind(trigger)
+                spec = parse_time_trigger(trigger) if trigger_kind == "time" else None
+                if spec is None:
+                    validate_event_trigger(trigger)
+            else:
+                trigger_kind = automation.trigger_kind
+                spec = parse_time_trigger(trigger) if trigger_kind == "time" else None
+            action_kind = (derive_action_kind(action) if request.action is not None
+                           else automation.action_kind)
+            validate_action(action_kind, action)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        if request.name is not None and not request.name.strip():
+            raise HTTPException(status_code=422, detail="name must not be blank")
+        enabled = automation.enabled if request.enabled is None else request.enabled
+        next_at = automation.next_fire_at
+        if request.trigger is not None or request.enabled is not None:
+            # Re-arm time rules when their trigger or the enabled flag changes.
+            next_at = next_fire(spec, utcnow()) if enabled and spec is not None else None
+        updated = Automation.model_validate({
+            **automation.model_dump(),
+            "name": request.name.strip() if request.name is not None else automation.name,
+            "enabled": enabled,
+            "trigger_kind": trigger_kind,
+            "trigger": trigger,
+            "action_kind": action_kind,
+            "action": action,
+            "output_kind": request.output if request.output is not None else automation.output_kind,
+            "next_fire_at": next_at,
+        })
+        repo.save_automation(updated)
+        return updated.model_dump(mode="json")
+
+    @app.post("/automations/{automation_id}/archive")
+    async def archive_automation(automation_id: str) -> dict:
+        repo = app.state.repo
+        try:
+            automation = repo.get_automation(automation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Automation not found") from None
+        if automation.archived_at is None:
+            automation = repo.save_automation(Automation.model_validate(
+                {**automation.model_dump(), "archived_at": utcnow()}))
+        return automation.model_dump(mode="json")
+
+    # -- TASK-28 D: event pipeline; manual RSS poll only, no background loop -- #
+
+    @app.post("/sources/rss/poll")
+    async def poll_rss_source(url: str) -> dict:
+        """Fetch and ingest an RSS/Atom feed once, on explicit request. Tests
+        (and future connectors) inject the fetch via ``app.state.rss_fetch``."""
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password):
+            raise HTTPException(status_code=422,
+                                detail="url must be a plain http(s) URL without credentials")
+        try:
+            records = await poll_rss_feed(app.state.repo, url,
+                                          fetch=getattr(app.state, "rss_fetch", None),
+                                          judge=judge_from_env(),
+                                          owner_handler=app.state.coordinator.owner_handler)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"fetch failed: {exc}") from None
+        return {"polled": url,
+                "events": [record.model_dump(mode="json") for record in records]}
 
     @app.get("/inbox", response_model=InboxResponse)
     async def get_inbox(all: Annotated[bool, Query(alias="all")] = False) -> InboxResponse:

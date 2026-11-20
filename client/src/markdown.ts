@@ -156,7 +156,7 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string): ReactNode[] {
 		const key = `${keyPrefix}-${index}`;
 		switch (token.type) {
 			case "text": return token.value;
-			case "code": return createElement("code", { key, className: "rounded bg-white/[0.08] px-1 py-0.5 font-mono text-[0.85em] text-ink" }, token.value);
+			case "code": return createElement("code", { key, className: "rounded bg-foreground/[0.08] px-1 py-0.5 font-mono text-[0.85em] text-ink" }, token.value);
 			case "strong": return createElement("strong", { key, className: "font-semibold text-ink" }, inlineNodes(token.children, key));
 			case "em": return createElement("em", { key }, token.value);
 			case "link": return createElement("a", {
@@ -174,24 +174,24 @@ export function Markdown({ text }: { text: string }) {
 			const key = `b${index}`;
 			switch (block.type) {
 				case "code":
-					return createElement("pre", { key, className: "my-2 overflow-x-auto rounded-md bg-white/[0.06] px-3 py-2 text-[0.82em] leading-relaxed" },
+					return createElement("pre", { key, className: "my-2 overflow-x-auto rounded-md bg-foreground/[0.06] px-3 py-2 text-[0.82em] leading-relaxed" },
 						createElement("code", { className: "font-mono whitespace-pre" }, block.value));
 				case "heading":
 					return createElement("p", { key, className: headingClass(block.level) }, inlineNodes(block.content, key));
 				case "list": {
 					const items = block.items.map((item, itemIndex) =>
-						createElement("li", { key: itemIndex, className: "pl-0.5" }, inlineNodes(item, `${key}-${itemIndex}`)));
+						createElement("li", { key: itemIndex, className: "break-words [overflow-wrap:anywhere] pl-0.5" }, inlineNodes(item, `${key}-${itemIndex}`)));
 					return block.ordered
 						? createElement("ol", { key, start: block.start, className: "my-1.5 list-decimal space-y-0.5 pl-5 marker:text-dim" }, items)
 						: createElement("ul", { key, className: "my-1.5 list-disc space-y-0.5 pl-5 marker:text-dim" }, items);
 				}
 				case "quote":
-					return createElement("blockquote", { key, className: "my-1.5 border-l-2 border-white/[0.12] pl-3 text-dim" },
+					return createElement("blockquote", { key, className: "my-1.5 border-l-2 border-foreground/[0.16] pl-3 text-dim" },
 						block.lines.map((entry, entryIndex) => createElement("p", {
-							key: entryIndex, className: "whitespace-pre-wrap break-words",
+							key: entryIndex, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]",
 						}, inlineNodes(entry, `${key}-${entryIndex}`))));
 				case "paragraph":
-					return createElement("p", { key, className: "whitespace-pre-wrap break-words" }, inlineNodes(block.content, key));
+					return createElement("p", { key, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]" }, inlineNodes(block.content, key));
 			}
 		}));
 }

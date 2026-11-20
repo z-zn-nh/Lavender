@@ -5,18 +5,42 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import ValidationError
 
 from lavender.db import Repository
 from lavender.models import Brief, Run, Schedule, Task
-from lavender.models.common import Trust, utcnow
-from lavender.models.script import ScriptBrief
+from lavender.models.common import Model, Trust, utcnow
+from lavender.models.script import ScheduleSpec, ScriptBrief
 
 from .multistep import MultiStepRunner
 from .runner import ScriptRunner
+from .archive import archive_due
 from .schedule import next_fire
 from .worker_runner import WorkerRunner
+
+
+class _SubscriptionConfig(Model):
+    """The schedule half of a Worker subscription stored in `Brief.context`.
+
+    Script tasks carry a full ScriptBrief; a Worker task created through
+    ``POST /tasks`` only needs its schedule rule, so the Scheduler reads that back
+    from ``context["subscription"]`` and treats the Task like any other.
+    """
+
+    schedule: ScheduleSpec | None = None
+    misfire_policy: Literal["run_once", "skip"] = "run_once"
+
+
+def _subscription_config(context: object) -> _SubscriptionConfig | None:
+    value = context.get("subscription") if isinstance(context, dict) else None
+    if value is None:
+        return None
+    try:
+        return _SubscriptionConfig.model_validate(value)
+    except ValidationError:
+        return None
 
 
 class Scheduler:
@@ -63,6 +87,10 @@ class Scheduler:
             await self._sleep(self.interval)
 
     def tick(self, now: datetime | None = None) -> None:
+        # Lazy: lavender.automations imports lavender.tasks.schedule, which would
+        # circle back through this package's __init__ if imported at module top.
+        from lavender.automations import fire_due
+
         current = now or self._now()
         self._expire_leases(current)
         for run in self.repo.list(Run, status="pending"):
@@ -89,6 +117,8 @@ class Scheduler:
             else:
                 self._spawn(self._queue(task))
             self._advance(schedule, config, current)
+        fire_due(self.repo, current)
+        archive_due(self.repo, current)
 
     def _expire_leases(self, current: datetime) -> None:
         """Fail running Runs whose lease expired; never touch the Task on shutdown."""
@@ -253,14 +283,14 @@ class Scheduler:
             raise ValueError(f"Task {task.id} has no Brief")
         return self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
 
-    def _config(self, task_id: str) -> ScriptBrief | None:
+    def _config(self, task_id: str) -> ScriptBrief | _SubscriptionConfig | None:
         brief = self.repo.current_brief(task_id)
         if brief is None:
             return None
         try:
             return ScriptBrief.model_validate(brief.context)
         except ValidationError:
-            return None
+            return _subscription_config(brief.context)
 
     def _busy(self, task_id: str) -> bool:
         if task_id in self._running:
@@ -274,6 +304,6 @@ class Scheduler:
             enabled=next_at is not None,
         ))
 
-    def _advance(self, schedule: Schedule, config: ScriptBrief, now: datetime) -> None:
+    def _advance(self, schedule: Schedule, config: ScriptBrief | _SubscriptionConfig, now: datetime) -> None:
         next_at = next_fire(config.schedule, now) if config.schedule is not None else None
         self._save(schedule, next_at=next_at, last_fire_at=now)

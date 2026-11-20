@@ -395,7 +395,11 @@ class WorkerRunner(ScriptRunner):
             finished = self.repo.finish_run(run.id, "delivered")
         except ValueError:
             finished = self.repo.get(Run, run.id)
-        self.repo.update_task(task.id, status="completed")
+        # A recurring subscription (TASK-23) stays open so its Schedule keeps
+        # firing; every other Worker Task completes as before.
+        recurring = not task.one_shot and isinstance(
+            self.repo.get(Brief, run.brief_id).context.get("subscription"), dict)
+        self.repo.update_task(task.id, status="open" if recurring else "completed")
         return finished
 
     def _background_artifacts(self, run: Run, artifacts: list[str]) -> list[str]:

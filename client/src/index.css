@@ -46,24 +46,24 @@
 	--color-sidebar-ring: var(--sidebar-ring);
 
 	/* Lavender brand tokens. */
-	--color-lav: #4f3c8f;
-	--color-bot: #bfa0fa;
-	--color-ink: #f2f2f2;
-	--color-dim: #8f8f92;
+	--color-lav: var(--lav);
+	--color-bot: var(--bot);
+	--color-ink: var(--ink);
+	--color-dim: var(--dim);
 }
 
 :root {
 	color-scheme: dark;
 	--radius: 10px;
 
-	--background: #000000;
+	--background: #0b0b0e;
 	--foreground: #f2f2f2;
-	--card: #0b0b0c;
+	--card: #121216;
 	--card-foreground: #f2f2f2;
 	--popover: #141417;
 	--popover-foreground: #f2f2f2;
 	--primary: #4f3c8f;
-	--primary-foreground: #f2f2f2;
+	--primary-foreground: #f7f6fb;
 	--secondary: rgb(255 255 255 / 4%);
 	--secondary-foreground: #f2f2f2;
 	--muted: rgb(255 255 255 / 4%);
@@ -78,21 +78,67 @@
 	--input: rgb(255 255 255 / 8%);
 	--ring: #4f3c8f;
 	--link: #bfa0fa;
-	--sidebar: #0b0b0c;
+	/* TASK-27 A1: the sidebar sits one shade brighter than the main area
+	   (#0b0b0e) so the two regions read as distinct surfaces. */
+	--sidebar: #121215;
 	--sidebar-foreground: #f2f2f2;
 	--sidebar-accent: rgb(255 255 255 / 4%);
 	--sidebar-accent-foreground: #f2f2f2;
 	--sidebar-border: rgb(255 255 255 / 6%);
 	--sidebar-ring: #4f3c8f;
 
-	/* Height of the fixed chat-top header (12px gap + 72px avatar + name +
-	   status). Shared by App (the veil/header) and Chat (the list padding). */
-	--chat-header-h: 120px;
+	--lav: #4f3c8f;
+	--bot: #bfa0fa;
+	--ink: #f2f2f2;
+	--dim: #8f8f92;
 
-	/* Extra band below the header where the veil fades from opaque black to
-	   transparent, so messages scrolling up dissolve into the black instead of
-	   popping out from under a hard edge. */
-	--chat-fade-h: 24px;
+	/* Theme-aware surface & state tokens (shared by Dark and Light palettes). */
+	--surface-subtle: rgb(255 255 255 / 3%);
+	--surface-card: rgb(255 255 255 / 4%);
+	--surface-code: rgb(0 0 0 / 50%);
+	--surface-code-deep: rgb(0 0 0 / 60%);
+	--surface-media: rgb(0 0 0 / 40%);
+	--diff-add-bg: rgb(16 185 129 / 10%);
+	--diff-add-fg: rgb(167 243 208 / 90%);
+	--diff-del-bg: rgb(239 68 68 / 10%);
+	--diff-del-fg: rgb(254 202 202 / 90%);
+	--composer-bg: rgb(255 255 255 / 4%);
+	--composer-border: rgb(255 255 255 / 8%);
+	--composer-focus-border: rgb(255 255 255 / 18%);
+	--composer-focus-ring: rgb(255 255 255 / 6%);
+	--veil-solid: #0b0b0e;
+	--veil-transparent: rgb(11 11 14 / 0%);
+	--capsule-bg: #15151b;
+	--capsule-border: rgb(255 255 255 / 9%);
+	--capsule-shadow: 0 6px 20px rgb(0 0 0 / 35%);
+	--popover-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+	--scrim: rgb(0 0 0 / 50%);
+	--selection-bg: rgb(79 60 143 / 55%);
+	--avatar-eyes: #000000;
+	--avatar-halo-rgb: 191 160 250;
+
+	/* Single source of truth for the left column (TASK-23 fix-1). The app grid
+	   subtracts exactly this width from the chat column, so the two can never
+	   drift apart. */
+	--left-w: 240px;
+
+	/* Shared top bar (TASK-23 fix-3). The window controls, the collapsed
+	   Inbox/search/compose icons and the sidebar's top row all render inside one
+	   row of exactly this height with `items-center`, so every icon sits on the
+	   same vertical centre. `--titlebar-x` is the symmetric left/right inset. */
+	--titlebar-h: 40px;
+	--titlebar-x: 12px;
+
+	/* The floating Inbox card column (TASK-23 fix-3). */
+	--inbox-card-w: 260px;
+
+	/* Height of the fixed chat-top header (14px top + 44px avatar + gap +
+	   status capsule). Shared by App (the veil/header) and Chat (list padding). */
+	--chat-header-h: 102px;
+
+	/* Extra band below the header where the veil fades smoothly to transparent,
+	   keeping messages clear of the floating status capsule. */
+	--chat-fade-h: 28px;
 
 	/* Where the veil has finished fading out: the top of the message list. The
 	   first message starts exactly here when the log is scrolled to the top. */
@@ -103,6 +149,69 @@
 	--ring-width: 1px;
 	--ring-gap: 3px;
 	--badge-size: 16px;
+}
+
+/* Soft porcelain Light mode paired with high-contrast slate ink & refined lavender. */
+:root[data-theme="light"] {
+	color-scheme: light;
+
+	--background: #f6f6fa;
+	--foreground: #181820;
+	--card: #ffffff;
+	--card-foreground: #181820;
+	--popover: #ffffff;
+	--popover-foreground: #181820;
+	--primary: #5b43ad;
+	--primary-foreground: #ffffff;
+	--secondary: rgb(24 24 32 / 4.5%);
+	--secondary-foreground: #181820;
+	--muted: rgb(24 24 32 / 4.5%);
+	--muted-foreground: #5c5c6b;
+	--accent: rgb(91 67 173 / 8%);
+	--accent-foreground: #181820;
+	--destructive: #d9383a;
+	--warning: #b45309;
+	--warning-foreground: #ffffff;
+	--success: #047857;
+	--border: rgb(24 24 32 / 9%);
+	--input: rgb(24 24 32 / 12%);
+	--ring: #5b43ad;
+	--link: #5b43ad;
+	--sidebar: #ededf4;
+	--sidebar-foreground: #181820;
+	--sidebar-accent: rgb(24 24 32 / 5%);
+	--sidebar-accent-foreground: #181820;
+	--sidebar-border: rgb(24 24 32 / 8%);
+	--sidebar-ring: #5b43ad;
+
+	--lav: #5b43ad;
+	--bot: #6d4ec4;
+	--ink: #181820;
+	--dim: #5c5c6b;
+
+	--surface-subtle: rgb(24 24 32 / 3.5%);
+	--surface-card: #ffffff;
+	--surface-code: #efeff6;
+	--surface-code-deep: #eaeaf2;
+	--surface-media: #e7e6ef;
+	--diff-add-bg: rgb(5 150 105 / 11%);
+	--diff-add-fg: #065f46;
+	--diff-del-bg: rgb(220 38 38 / 10%);
+	--diff-del-fg: #991b1b;
+	--composer-bg: #ffffff;
+	--composer-border: rgb(24 24 32 / 11%);
+	--composer-focus-border: rgb(91 67 173 / 44%);
+	--composer-focus-ring: rgb(91 67 173 / 12%);
+	--veil-solid: #f6f6fa;
+	--veil-transparent: rgb(246 246 250 / 0%);
+	--capsule-bg: #ffffff;
+	--capsule-border: rgb(24 24 32 / 9%);
+	--capsule-shadow: 0 6px 20px rgb(24 24 32 / 8%);
+	--popover-shadow: 0 10px 28px rgb(24 24 32 / 12%);
+	--scrim: rgb(24 24 32 / 22%);
+	--selection-bg: rgb(91 67 173 / 18%);
+	--avatar-eyes: #181820;
+	--avatar-halo-rgb: 109 78 196;
 }
 
 @layer base {
@@ -155,27 +264,27 @@
 	}
 
 	::selection {
-		background: rgb(79 60 143 / 55%);
+		background: var(--selection-bg);
 	}
 
 	@media (prefers-reduced-motion: reduce) {
 		*,
 		*::before,
 		*::after {
-			animation: none !important;
-			transition: none !important;
+			animation-duration: 0.01ms !important;
+			animation-iteration-count: 1 !important;
+			transition-duration: 0.01ms !important;
 		}
 	}
 }
 
-/* Enter/exit animation used by the vendored Radix surfaces. Tailwind variants
-   such as `data-[state=open]:animate-in` resolve through these utilities. */
+/* Enter/exit animation used by the vendored Radix surfaces (Dialog, DropdownMenu). */
 @utility animate-in {
-	animation: lav-enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+	animation: lav-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @utility animate-out {
-	animation: lav-exit 120ms ease-in both;
+	animation: lav-exit 150ms ease-out both;
 }
 
 @keyframes lav-enter {
@@ -198,9 +307,80 @@
 	}
 }
 
+@keyframes lav-pop-in {
+	from {
+		opacity: 0;
+		transform: scale(0.95) translateY(4px);
+	}
+
+	to {
+		opacity: 1;
+		transform: scale(1) translateY(0);
+	}
+}
+
+@keyframes lav-search-in {
+	from {
+		opacity: 0;
+		transform: translateX(-14px) scale(0.985);
+	}
+
+	to {
+		opacity: 1;
+		transform: translateX(0) scale(1);
+	}
+}
+
+@keyframes lav-search-out {
+	from {
+		opacity: 1;
+		transform: translateX(0) scale(1);
+	}
+
+	to {
+		opacity: 0;
+		transform: translateX(-12px) scale(0.985);
+	}
+}
+
+@keyframes lav-view-enter {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+@keyframes lav-slide-in-right {
+	from {
+		opacity: 0;
+		transform: translateX(14px);
+	}
+
+	to {
+		opacity: 1;
+		transform: translateX(0);
+	}
+}
+
 @keyframes lav-orbit {
 	to {
 		transform: rotate(360deg);
+	}
+}
+
+@keyframes lav-ball-bounce {
+	0%,
+	100% {
+		transform: translateY(0);
+	}
+
+	50% {
+		transform: translateY(-2.5px);
 	}
 }
 
@@ -213,18 +393,6 @@
 	to {
 		transform: scale(1.6);
 		opacity: 0;
-	}
-}
-
-@keyframes lav-blink {
-	0%,
-	93%,
-	100% {
-		transform: scaleY(1);
-	}
-
-	96% {
-		transform: scaleY(0.1);
 	}
 }
 
@@ -248,6 +416,24 @@
 	}
 }
 
+@keyframes lav-hint {
+	0% {
+		opacity: 0;
+	}
+
+	12% {
+		opacity: 1;
+	}
+
+	72% {
+		opacity: 1;
+	}
+
+	100% {
+		opacity: 0;
+	}
+}
+
 @keyframes lav-appear {
 	from {
 		opacity: 0;
@@ -261,27 +447,187 @@
 }
 
 @layer components {
-	/* App shell. Kept in CSS because the collapsed rail and the narrow-screen
-	   overlay both change the grid definition, which utilities cannot express
-	   across a media-query boundary reliably. */
+	/* App shell. Single-row two-column grid whose left track shrinks cleanly to
+	   0 when collapsed while <main> stays pinned in col-start-2 row-start-1. */
 	.app {
 		position: relative;
 		display: grid;
 		width: 100%;
 		height: 100%;
 		overflow: hidden;
-		background: #000;
-		grid-template-columns: 248px minmax(0, 1fr);
-		transition: grid-template-columns 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+		background: var(--background);
+		/* minmax(0, 1fr) keeps a long, unbreakable message from inflating the
+		   track past the remaining space; the first track is the shared
+		   --left-w so the chat column is always `window - left`. */
+		grid-template-columns: var(--left-w) minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr);
+		transition: grid-template-columns 220ms ease-out, background-color 180ms ease-out;
 	}
 
 	.app.sidebar-collapsed {
 		grid-template-columns: 0 minmax(0, 1fr);
 	}
 
+	/* Clear the single bottom-left floating Settings icon when the sidebar is
+	   collapsed on narrow columns without altering the grid. */
+	.app.sidebar-collapsed .chat-log,
+	.app.sidebar-collapsed .chat-log + div {
+		padding-left: clamp(0px, calc(920px - 100%), 48px);
+	}
+
+	.app.sidebar-collapsed .pageview-list {
+		padding-bottom: 48px;
+	}
+
+	/* TASK-33: suppress column & width transitions during pointer drag. */
+	.app.sidebar-resizing,
+	.app.sidebar-resizing .sidebar,
+	.app.sidebar-resizing .sidebar > div {
+		transition: none !important;
+		user-select: none;
+		cursor: col-resize;
+	}
+
 	.sidebar,
-	.conversation {
+	.conversation,
+	.chat-log {
 		min-width: 0;
+	}
+
+	/* TASK-27 A1: a hairline divider against the main area. In the collapsed
+	   grid the track is 0 wide, so the border disappears with the sidebar. */
+	.sidebar {
+		position: relative;
+		border-right: 1px solid var(--sidebar-border);
+	}
+
+	.search-drawer {
+		background: var(--sidebar);
+		border-right: 1px solid var(--sidebar-border);
+	}
+
+	.app.sidebar-collapsed.search-open > main > div:first-child {
+		padding-left: calc(var(--left-w) + 12px);
+	}
+
+	.app.sidebar-collapsed.search-open .sidebar-top-search {
+		width: 0;
+		margin-right: 0;
+		opacity: 0;
+		overflow: hidden;
+		pointer-events: none;
+	}
+
+	.search-drawer[data-state="open"] {
+		animation: lav-search-in 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
+	}
+
+	.search-drawer[data-state="closed"] {
+		animation: lav-search-out 150ms ease-out both;
+	}
+
+	/* TASK-30: lightweight view, bar and panel transitions (160-200ms ease-out). */
+	.view-enter {
+		animation: lav-view-enter 200ms ease-out both;
+	}
+
+	.right-panel-enter {
+		animation: lav-slide-in-right 200ms ease-out both;
+	}
+
+	.right-panel-enter[data-floating-task] {
+		position: absolute;
+		top: 56px;
+		right: 12px;
+		z-index: 40;
+		width: 220px;
+		max-height: calc(100% - 132px);
+		pointer-events: none;
+	}
+
+	.router-avatar-enter {
+		animation: lav-pop-in 180ms ease-out both;
+	}
+
+	.bar-fade-enter {
+		animation: lav-enter 180ms ease-out both;
+	}
+
+	.task-balls-fade-in {
+		animation: lav-enter 150ms ease-out both;
+	}
+
+	.task-title-enter {
+		animation: lav-view-enter 180ms ease-out both;
+	}
+
+	.task-popover {
+		opacity: 0;
+		transform: translateY(-4px);
+		transition: opacity 150ms ease-out, transform 150ms ease-out;
+	}
+
+	.task-popover[data-state="open"] {
+		opacity: 1;
+		transform: translateY(0);
+	}
+
+	.task-ball-bounce {
+		animation: lav-ball-bounce 1s ease-in-out infinite;
+	}
+
+	[data-slot="dialog-content"][data-state="open"],
+	[data-slot="dropdown-menu-content"][data-state="open"] {
+		animation: lav-pop-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+	}
+
+	.search-result-row {
+		animation: lav-view-enter 160ms ease-out both;
+	}
+
+	/* TASK-27 B2: one centred column owns the whole chat page. The header, the
+	   sync pills, the empty state, the message list, the composer and the
+	   shortcut hint all live inside it, so their central axis is identical
+	   whether the sidebar is expanded or collapsed. */
+	.chat-column {
+		width: 100%;
+		max-width: 760px;
+		margin-inline: auto;
+		padding-inline: 24px;
+	}
+
+	/* Keep Task chat centered identically to Router chat without squeezing the
+	   main column; on tighter widths, only the top assignment card yields cleanly
+	   beside the floating upper-right progress card. */
+	.task-detail {
+		container: task-detail / inline-size;
+	}
+
+	@container task-detail (inline-size < 1200px) {
+		.task-brief-card {
+			margin-inline-end: clamp(0px, calc((1224px - 100cqi) / 2 + 12px), 232px);
+		}
+	}
+
+	/* TASK-30: single-line full-radius pill composer (24px radius on 46px min
+	   height), subtly brightened border/halo on focus without layout shift,
+	   and smooth textarea height transition up to ~8 lines. */
+	.composer {
+		padding: 7px 9px;
+		border: 1px solid var(--composer-border);
+		border-radius: 24px;
+		background: var(--composer-bg);
+		box-shadow: 0 2px 14px rgb(0 0 0 / 12%);
+		transition: border-color 160ms ease-out, box-shadow 160ms ease-out, background-color 160ms ease-out;
+	}
+
+	.composer:focus-within {
+		border-color: var(--composer-focus-border);
+		box-shadow: 0 0 0 1px var(--composer-focus-ring), 0 6px 24px rgb(0 0 0 / 18%);
+	}
+
+	.composer textarea {
+		transition: height 160ms ease-out;
 	}
 
 	kbd {
@@ -289,8 +635,8 @@
 		font-size: 12px;
 		padding: 1px 4px;
 		border-radius: 4px;
-		background: rgb(255 255 255 / 6%);
-		color: #8f8f92;
+		background: var(--surface-card);
+		color: var(--dim);
 	}
 
 	/* The design keeps every scrollbar hidden. */
@@ -299,8 +645,7 @@
 	}
 
 	@media (max-width: 760px) {
-		.app,
-		.app.sidebar-collapsed {
+		.app {
 			grid-template-columns: 0 minmax(0, 1fr);
 		}
 
@@ -308,7 +653,7 @@
 			position: absolute;
 			inset: 0 auto 0 0;
 			z-index: 40;
-			width: 248px;
+			width: var(--left-w);
 			transition: transform 0.25s ease;
 		}
 
@@ -321,7 +666,7 @@
 			inset: 0;
 			z-index: 30;
 			display: block;
-			background: rgb(0 0 0 / 50%);
+			background: var(--scrim);
 		}
 	}
 
@@ -344,10 +689,24 @@
 	}
 
 	/* The large avatar (sidebar + chat top) gets exactly one decoration: a 1px
-	   lavender ring and a soft 24px lavender halo, drawn on the wrapper itself.
-	   There is no separate white outer ring and no extra glow circle. */
+	   lavender ring plus a soft lavender halo. The halo is a static radial
+	   gradient rather than a wide `box-shadow` blur: WebView2 re-rasterises a
+	   24px shadow blur whenever the layer is recomposited (window drag/resize),
+	   while the gradient is painted once and cached. */
+	/* TASK-27 B3: the halo is softened — both the ring and the glow run at
+	   half their previous opacity. */
 	.avatar-glow {
-		box-shadow: 0 0 0 1px rgb(191 160 250 / 35%), 0 0 24px rgb(191 160 250 / 25%);
+		box-shadow: 0 0 0 1px rgb(var(--avatar-halo-rgb) / 22%);
+	}
+
+	.avatar-glow::before {
+		content: "";
+		position: absolute;
+		inset: calc(-1 * (var(--ring-gap) + 10px));
+		z-index: -1;
+		border-radius: 50%;
+		pointer-events: none;
+		background: radial-gradient(circle closest-side, rgb(var(--avatar-halo-rgb) / 0%) 68%, rgb(var(--avatar-halo-rgb) / 14%) 82%, rgb(var(--avatar-halo-rgb) / 0%) 100%);
 	}
 
 	.avatar > svg {
@@ -358,12 +717,12 @@
 	}
 
 	.avatar-face {
-		fill: #bfa0fa;
+		fill: var(--avatar-color, #bfa0fa);
 	}
 
 	.avatar-eyes {
-		fill: #000;
-		stroke: #000;
+		fill: var(--avatar-eyes, #000);
+		stroke: var(--avatar-eyes, #000);
 	}
 
 	.avatar-gaze {
@@ -382,12 +741,10 @@
 		transform: translateX(6px);
 	}
 
-	.avatar-idle .avatar-eyes,
-	.avatar-waiting .avatar-eyes {
-		transform-box: fill-box;
-		transform-origin: center;
-		animation: lav-blink 5.5s infinite;
-	}
+	/* The resting states (idle / waiting) carry no infinite animation: a
+	   persistent per-frame animation keeps WebView2's compositor awake while the
+	   window is dragged, and there is nothing to signal when Lavender is idle. The
+	   `--avatar-gaze` transform below still marks the waiting state. */
 
 	.avatar-ring {
 		position: absolute;
@@ -437,8 +794,8 @@
 		height: var(--badge-size);
 		padding: 0 5px;
 		border-radius: 999px;
-		background: #4f3c8f;
-		color: #f2f2f2;
+		background: var(--lav);
+		color: #ffffff;
 		font-size: calc(var(--badge-size) * 0.58);
 		font-weight: 650;
 		line-height: 1;
@@ -446,6 +803,11 @@
 
 	.appear {
 		animation: lav-appear 0.22s ease both;
+	}
+
+	/* "没有新邮件": fades in under the Inbox icon, holds, then fades out. */
+	.hint-fade {
+		animation: lav-hint 1.5s ease forwards;
 	}
 
 	.breathe {
@@ -456,7 +818,7 @@
 		width: 4px;
 		height: 4px;
 		border-radius: 50%;
-		background: #8f8f92;
+		background: var(--dim);
 		animation: lav-thinking 1.3s ease-in-out infinite;
 	}
 
@@ -466,5 +828,232 @@
 
 	.thinking-dot:nth-child(3) {
 		animation-delay: 0.36s;
+	}
+
+	/* Atmospheric chat backgrounds: reserve a smooth gradient header band at
+	   the top edge so titlebar controls, avatar and capsule stay cleanly
+	   framed while dissolving naturally into the wallpaper horizon. */
+	[data-chat-veil] {
+		transition: opacity 220ms ease-out;
+	}
+
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) [data-chat-veil] {
+		background: linear-gradient(
+			to bottom,
+			var(--veil-solid) 0px,
+			rgb(11 11 14 / 86%) var(--titlebar-h),
+			rgb(11 11 14 / 40%) 94px,
+			var(--veil-transparent) var(--chat-content-top)
+		) !important;
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) [data-chat-veil] {
+		background: linear-gradient(
+			to bottom,
+			var(--veil-solid) 0px,
+			rgb(246 246 250 / 88%) var(--titlebar-h),
+			rgb(246 246 250 / 46%) 94px,
+			var(--veil-transparent) var(--chat-content-top)
+		) !important;
+	}
+
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-log {
+		-webkit-mask-image: linear-gradient(
+			to bottom,
+			transparent calc(var(--chat-header-h) - 8px),
+			#000 var(--chat-content-top),
+			#000 100%
+		);
+		mask-image: linear-gradient(
+			to bottom,
+			transparent calc(var(--chat-header-h) - 8px),
+			#000 var(--chat-content-top),
+			#000 100%
+		);
+	}
+
+	/* Keep reply text comfortably readable even in solid ("none") mode. */
+	.chat-reply-card {
+		max-width: 640px;
+	}
+
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
+		background: rgb(16 18 24 / 72%);
+		border-color: rgb(255 255 255 / 16%);
+		backdrop-filter: blur(16px) saturate(135%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
+		background: rgb(255 255 255 / 78%);
+		border-color: rgb(24 24 32 / 14%);
+	}
+
+	/* Shared chat-bubble geometry whenever a scenic background is active:
+	   assistant replies size cleanly around their content (up to 85%)
+	   with a top-left anchor aligned to the avatar. */
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-reply-card {
+		flex: 0 1 auto;
+		width: fit-content;
+		max-width: min(85%, 640px);
+		padding: 10px 15px;
+		border-radius: 6px 18px 18px 18px;
+		border: 1px solid rgb(255 255 255 / 14%);
+		background: rgb(14 16 24 / 68%);
+		box-shadow: 0 4px 18px rgb(0 0 0 / 20%);
+		backdrop-filter: blur(14px);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-reply-card {
+		border-color: rgb(24 24 32 / 10%);
+		background: rgb(255 255 255 / 82%);
+		box-shadow: 0 4px 16px rgb(24 24 32 / 6%);
+	}
+
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-user-bubble {
+		border-radius: 18px 18px 6px 18px;
+		backdrop-filter: blur(12px);
+	}
+
+	/* Style: 原图清透 (clear) — 星海靛紫玻璃气泡 */
+	.conversation[data-chat-bg="clear"] .chat-user-bubble {
+		background: linear-gradient(135deg, rgb(92 70 176 / 84%), rgb(66 50 132 / 88%));
+		border: 1px solid rgb(210 190 255 / 26%);
+		box-shadow: 0 4px 16px rgb(34 24 80 / 28%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="clear"] .chat-user-bubble {
+		background: linear-gradient(135deg, rgb(98 72 184 / 92%), rgb(79 56 156 / 95%));
+		border: 1px solid rgb(255 255 255 / 30%);
+	}
+
+	/* Style: 胶片噪点 (grain) — 细腻颗粒噪点纹理 + 暮紫墨色玻璃气泡 */
+	.chat-grain-overlay {
+		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.65'/%3E%3C/svg%3E");
+		background-size: 160px 160px;
+		mix-blend-mode: overlay;
+		opacity: 0.28;
+	}
+
+	.conversation[data-chat-bg="grain"] .chat-reply-card {
+		border-radius: 6px 16px 16px 16px;
+		border-color: rgb(255 255 255 / 12%);
+		background: rgb(14 14 20 / 74%);
+		box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 6px 20px rgb(0 0 0 / 24%);
+	}
+
+	.conversation[data-chat-bg="grain"] .chat-user-bubble {
+		border-radius: 16px 16px 5px 16px;
+		background: linear-gradient(135deg, rgb(88 70 156 / 86%), rgb(56 48 104 / 92%));
+		border: 1px solid rgb(191 160 250 / 26%);
+		color: #f5f3ff;
+		box-shadow: 0 4px 16px rgb(22 16 48 / 30%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="grain"] .chat-reply-card {
+		border-color: rgb(24 24 32 / 10%);
+		background: rgb(252 252 255 / 86%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="grain"] .chat-user-bubble {
+		background: linear-gradient(135deg, rgb(92 70 176 / 92%), rgb(68 50 140 / 95%));
+		border: 1px solid rgb(255 255 255 / 26%);
+		color: #ffffff;
+	}
+
+	/* Style: 柔焦磨砂 (frosted) — 强柔焦晕影 + 通透薰衣草高光玻璃气泡 */
+	.conversation[data-chat-bg="frosted"] .composer,
+	.conversation[data-chat-bg="frosted"] .chat-status-capsule {
+		background: rgb(255 255 255 / 12%);
+		border-color: rgb(255 255 255 / 22%);
+		backdrop-filter: blur(22px) saturate(145%);
+	}
+
+	.conversation[data-chat-bg="frosted"] .chat-reply-card {
+		border-radius: 6px 20px 20px 20px;
+		border-color: rgb(255 255 255 / 22%);
+		background: rgb(255 255 255 / 11%);
+		box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%), 0 8px 24px rgb(0 0 0 / 18%);
+		backdrop-filter: blur(22px) saturate(145%);
+	}
+
+	.conversation[data-chat-bg="frosted"] .chat-user-bubble {
+		border-radius: 20px 20px 6px 20px;
+		background: linear-gradient(135deg, rgb(124 92 214 / 80%), rgb(92 68 176 / 84%));
+		border: 1px solid rgb(255 255 255 / 30%);
+		box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 8px 22px rgb(0 0 0 / 20%);
+		backdrop-filter: blur(18px);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .composer,
+	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-status-capsule,
+	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-reply-card {
+		background: rgb(255 255 255 / 78%);
+		border-color: rgb(255 255 255 / 88%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-user-bubble {
+		background: linear-gradient(135deg, rgb(104 78 192 / 90%), rgb(82 58 164 / 94%));
+		border: 1px solid rgb(255 255 255 / 35%);
+		color: #ffffff;
+	}
+
+	/* Style: 深邃聚光 (vignette) — 极简碳黑微边气泡 */
+	.conversation[data-chat-bg="vignette"] .chat-reply-card {
+		border-radius: 6px 16px 16px 16px;
+		border-color: rgb(255 255 255 / 10%);
+		background: rgb(17 17 22 / 80%);
+	}
+
+	.conversation[data-chat-bg="vignette"] .chat-user-bubble {
+		border-radius: 16px 16px 5px 16px;
+		background: rgb(68 54 122 / 88%);
+		border: 1px solid rgb(191 160 250 / 24%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="vignette"] .chat-reply-card {
+		border-color: rgb(24 24 32 / 9%);
+		background: rgb(255 255 255 / 88%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="vignette"] .chat-user-bubble {
+		background: rgb(91 67 173 / 92%);
+		border: 1px solid rgb(91 67 173 / 30%);
+	}
+
+	/* Style: ASCII 字符画 (ascii) — 极客终端风格玻璃气泡与高对比像素边框 */
+	.conversation[data-chat-bg="ascii"] .composer,
+	.conversation[data-chat-bg="ascii"] .chat-status-capsule {
+		background: rgb(10 11 16 / 82%);
+		border-color: rgb(191 160 250 / 24%);
+		backdrop-filter: blur(12px);
+	}
+
+	.conversation[data-chat-bg="ascii"] .chat-reply-card {
+		border-radius: 6px 14px 14px 14px;
+		border: 1px solid rgb(255 255 255 / 16%);
+		background: rgb(10 12 18 / 80%);
+		box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 6px 20px rgb(0 0 0 / 28%);
+		backdrop-filter: blur(10px);
+	}
+
+	.conversation[data-chat-bg="ascii"] .chat-user-bubble {
+		border-radius: 14px 14px 4px 14px;
+		background: linear-gradient(135deg, rgb(92 70 182 / 90%), rgb(58 106 146 / 88%));
+		border: 1px solid rgb(165 180 252 / 34%);
+		box-shadow: 0 4px 16px rgb(0 0 0 / 28%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .composer,
+	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-status-capsule,
+	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-reply-card {
+		background: rgb(255 255 255 / 88%);
+		border-color: rgb(24 24 32 / 14%);
+	}
+
+	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-user-bubble {
+		background: linear-gradient(135deg, rgb(86 64 176 / 94%), rgb(52 94 134 / 92%));
+		border: 1px solid rgb(255 255 255 / 32%);
 	}
 }

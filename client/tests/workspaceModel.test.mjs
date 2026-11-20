@@ -41,6 +41,14 @@ test("result titles prefer the task name, then the first summary sentence, witho
   assert.equal(buildCards([versioned], [], [], new Set())[0].title, "版本 1.2 检查完成。");
 });
 
+test("result cards carry their artifacts for the Inbox preview (TASK-23)", () => {
+  const withFiles = event(1, "result.created", { task_id: "task-one",
+    result: { id: "r1", summary: "报告好了", artifacts: ["bg/t1/report.md", 7, "shot.png"] } });
+  const card = buildCards([withFiles], [], [], new Set())[0];
+  assert.deepEqual(card.artifacts, ["bg/t1/report.md", "shot.png"]);
+  assert.deepEqual(buildCards([result], [], [], new Set())[0].artifacts, []);
+});
+
 test("retry, answer and cancellation remove obsolete pause cards", () => {
   const pause = event(1, "card.inserted", { task_id: "task-one", kind: "task_stuck", question: "Which folder?" });
   for (const kind of ["task.retried", "task.answer", "task.cancelled", "runs.created"]) {

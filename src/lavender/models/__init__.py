@@ -7,7 +7,7 @@ from .api import (
 )
 from .common import ActionTier, Budget, Model, Permissions, Trust, Usage
 from .rows import (
-    Approval, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Automation, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
 )
 from .script import (
     DailySchedule, IntervalSchedule, OnceSchedule, ScheduleSpec, ScriptBrief, ScriptSpec,
@@ -27,7 +27,7 @@ from .worker import (
 )
 
 __all__ = [
-    "ActionTier", "Approval", "Brief", "Budget", "DailySchedule", "DeliveredReport",
+    "ActionTier", "Approval", "Automation", "Brief", "Budget", "DailySchedule", "DeliveredReport",
     "Event", "EventsResponse", "FailedReport", "Feedback", "Handle", "InboxActionRequest",
     "InboxActionResponse", "InboxDetail", "InboxItem", "InboxResponse", "IntervalSchedule",
     "Message", "Model", "OnceSchedule", "Permissions", "PostMessageRequest",

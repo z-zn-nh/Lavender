@@ -19,7 +19,7 @@ from lavender.tasks import Scheduler
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
 from .security import SecurityGuard
-from .text import chat_text, plain_reply
+from .text import chat_text, format_router_error, plain_reply
 from .tools import (
     ApprovalRequired, PermissionRevoked, SecurityDenied, Tool, ToolContext,
     TurnState, resource_key,
@@ -631,7 +631,7 @@ class Router:
                                 Message, conversation_id=conversation_id, state="open")]
                             self.repo.append_event(conversation_id, "router.error", {"reason": str(exc)})
                             if ids:
-                                self.repo.reply(conversation_id, self._say(conversation_id, "刚才出了点问题，这次没处理完。你可以稍后再试。", "Something went wrong and I couldn’t finish. You can try again in a moment."), ids,
+                                self.repo.reply(conversation_id, format_router_error(exc), ids,
                                                 waiting_user=True, trust="core")
                             pending = self.repo.pending_completions(conversation_id)
                             if pending:

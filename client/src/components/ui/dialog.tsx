@@ -47,7 +47,10 @@ function DialogOverlay({
 		<DialogPrimitive.Overlay
 			data-slot="dialog-overlay"
 			className={cn(
-				"data-[state=open]:animate-in data-[state=closed]:animate-out fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]",
+				// No backdrop blur: a full-screen `backdrop-filter` forces WebView2 to
+				// recomposite the whole window while the dialog is open (and while the
+				// window is dragged). A darker scrim reads the same on the black shell.
+				"data-[state=open]:animate-in data-[state=closed]:animate-out fixed inset-0 z-50 bg-black/70",
 				className,
 			)}
 			{...props}

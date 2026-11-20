@@ -73,9 +73,12 @@ const body = veil.replace(/^linear-gradient\(/, "").replace(/\)$/, "");
 const [direction, ...stops] = splitTop(body);
 
 const veilStops = stops.map(stop => {
-	const match = /^(#000|rgba\(0,\s*0,\s*0,\s*0\))\s+(.+)$/.exec(stop);
+	// Stops use theme-aware CSS variables (`var(--veil-solid)` -> opaque,
+	// `var(--veil-transparent)` -> transparent) across dark and light themes.
+	const match = /^(var\(--veil-(?:solid|transparent)\)|#0b0b0e|rgba\(11,\s*11,\s*14,\s*0\))\s+(.+)$/.exec(stop);
 	assert.ok(match, `unsupported veil stop: ${stop}`);
-	return { alpha: match[1] === "#000" ? 1 : 0, at: length(match[2]) };
+	const opaque = match[1] === "var(--veil-solid)" || match[1] === "#0b0b0e";
+	return { alpha: opaque ? 1 : 0, at: length(match[2]) };
 });
 
 function veilAlpha(y) {

@@ -373,3 +373,52 @@ async def test_nested_handle_action_uses_approval_gate(core, repo):
     approval, = repo.list(Approval)
     assert approval.handle_id == repo.list(Handle)[0].id
     assert approval.action_tiers == ["send"]
+
+
+async def test_router_error_replies_always_in_chinese_and_report_quota_reset(core, repo):
+    from lavender.model.openai_compat import RetryableModelError
+
+    # Non-Chinese input should still receive the unified Chinese fallback on router failure.
+    def fail_generic(request):
+        raise RuntimeError("upstream timeout")
+
+    m1, _ = repo.receive_message("chat1", 'localStorage.setItem("lavender.demo","tasks")')
+    router1 = core([classify(), fail_generic])
+    router1.start()
+    try:
+        await until(repo, lambda: repo.get(Message, m1.id).state == "waiting_user")
+    finally:
+        await router1.close()
+    replies1 = [e for e in repo.events(conversation_id="chat1") if e.kind == "reply.created"]
+    assert replies1[-1].payload["text"] == "刚才出了点问题，这次没处理完。你可以稍后再试。"
+
+    # 429 INFERENCE_CAP_ERROR with reset duration surfaces Chinese quota message + parsed recovery time.
+    def fail_quota(request):
+        raise RetryableModelError(
+            "HTTP 429 (status=429) [INFERENCE_CAP_ERROR]: model quota exhausted, resets in 2d 9h.",
+            status=429,
+        )
+
+    m2, _ = repo.receive_message("chat2", "hello")
+    router2 = core([classify(), fail_quota])
+    router2.start()
+    try:
+        await until(repo, lambda: repo.get(Message, m2.id).state == "waiting_user")
+    finally:
+        await router2.close()
+    replies2 = [e for e in repo.events(conversation_id="chat2") if e.kind == "reply.created"]
+    assert replies2[-1].payload["text"] == "当前模型额度已用完，约 2 天 9 小时后恢复。"
+
+    # 429 with rate limit without reset span still reports Chinese quota exhaustion.
+    def fail_limit(request):
+        raise RetryableModelError("HTTP 429 (status=429): rate limit exceeded", status=429)
+
+    m3, _ = repo.receive_message("chat3", "ping")
+    router3 = core([classify(), fail_limit])
+    router3.start()
+    try:
+        await until(repo, lambda: repo.get(Message, m3.id).state == "waiting_user")
+    finally:
+        await router3.close()
+    replies3 = [e for e in repo.events(conversation_id="chat3") if e.kind == "reply.created"]
+    assert replies3[-1].payload["text"] == "当前模型额度已用完，请稍后再试。"

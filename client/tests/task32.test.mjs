@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const app = read("../src/App.tsx");
+const chat = read("../src/Chat.tsx");
+const sidebar = read("../src/Sidebar.tsx");
+const pageView = read("../src/PageView.tsx");
+const controls = read("../src/WindowControls.tsx");
+const settings = read("../src/SettingsDialog.tsx");
+const useWorkspace = read("../src/useWorkspace.ts");
+const demo = read("../src/demoTasks.ts");
+const routerCore = read("../../src/lavender/router/core.py");
+const routerText = read("../../src/lavender/router/text.py");
+
+test("compact outer spacing and 32px gapless sidebar nav rows (TASK-32 #1 / TASK-35)", () => {
+	assert.match(app, /sidebar-toggle absolute left-3 top-2/);
+	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
+	assert.match(controls, /right-3 top-2 z-\[70\] flex h-8 items-center/);
+	assert.match(sidebar, /bg-sidebar px-3 pb-2 pt-2/);
+	assert.match(sidebar, /sidebar-nav flex h-8 items-center/);
+	assert.match(sidebar, /<nav className="mt-2\.5 flex shrink-0 flex-col gap-0\.5"/);
+	assert.match(chat, /<div className="shrink-0 min-w-0 pb-5 pt-2">/);
+});
+
+test("page title sits inside top bar row both expanded and collapsed (TASK-32 #2 / TASK-34)", () => {
+	assert.match(app, /PAGE_TITLES:\s*Record<NavTarget,\s*string>/);
+	assert.match(app, /z-\[60\] flex h-10 items-center[\s\S]*?<h1 className="pageview-title/);
+	assert.doesNotMatch(pageView, /<header\b|<h1\b/, "PageView no longer renders a duplicate body header");
+	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+4px\)\]/);
+});
+
+test("Library and 自动化 stay in sidebar nav while connectors stays at bottom alongside Settings (TASK-33 #1 / TASK-34 #3)", () => {
+	const navMatch = /<nav[\s\S]*?<\/nav>/.exec(sidebar);
+	assert.ok(navMatch, "Sidebar renders <nav>");
+	assert.match(navMatch[0], /label="Library"/);
+	assert.match(navMatch[0], /label="自动化"/);
+	assert.doesNotMatch(navMatch[0], /连接器/);
+	const sidebarBottomMatch = /\{\/\* Bottom row: left spacer[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/.exec(sidebar);
+	assert.ok(sidebarBottomMatch, "Sidebar renders bottom row");
+	assert.match(sidebarBottomMatch[1], /size-8 shrink-0/);
+	assert.match(sidebarBottomMatch[1], /连接器/);
+	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
+	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/, "collapsed bottom-left shows Settings only without Connectors");
+});
+
+test("chat avatar clears top edge without touching ceiling and top-right avatar centers with controls (TASK-32 #4)", () => {
+	assert.match(app, /view === "chat"\s*\?\s*\{\s*left:\s*chatCenterLeft,\s*top:\s*18,\s*width:\s*48,\s*height:\s*48\s*\}/);
+	assert.match(app, /:\s*\{\s*left:\s*`calc\(100% - \$\{cornerRight\} - 28px\)`,\s*top:\s*10,\s*width:\s*28,\s*height:\s*28\s*\}/);
+	// 48px avatar sits higher at top: 18 (outer halo starts below window ceiling at ~4.6px) while top-right 28px avatar stays aligned with WindowControls.
+	assert.match(app, /size=\{48\}/);
+});
+
+test("SettingsDialog exposes a frontend-only 演示 Task 动画 switch alongside URL/localStorage triggers (TASK-32 #6)", () => {
+	assert.match(settings, /演示 Task 动画/);
+	assert.match(settings, /role="switch"/);
+	assert.match(settings, /aria-checked=\{demoEnabled\}/);
+	assert.match(demo, /export function setTaskDemoEnabled/);
+	assert.match(useWorkspace, /setDemoEnabled/);
+	assert.match(app, /demoEnabled=\{data\.demoEnabled\}/);
+	assert.match(app, /onToggleDemo=\{data\.setDemoEnabled\}/);
+	assert.doesNotMatch(settings, /fetch\(|post/);
+});
+
+test("Router error reply unifies to Chinese and parses 429 quota reset info (TASK-32 #5)", () => {
+	assert.doesNotMatch(routerCore, /Something went wrong/);
+	assert.match(routerCore, /format_router_error\(exc\)/);
+	assert.match(routerText, /def format_router_error/);
+	assert.match(routerText, /当前模型额度已用完/);
+	assert.match(routerText, /INFERENCE_CAP_ERROR|inference_cap_error/);
+});

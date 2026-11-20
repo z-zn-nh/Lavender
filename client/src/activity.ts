@@ -158,3 +158,18 @@ export function formatDuration(ms: number | null): string {
 export function elapsedSeconds(item: ActivityItem, now: number = Date.now()): number {
   return Math.max(0, (now - item.startedAt) / 1000);
 }
+
+/**
+ * The workspace file a finished write produced, parsed from its summary. The
+ * server summarises `ws_write`/`ws_edit` as `写入 <path>` / `修改 <path>`
+ * (TASK-20 §2.2), so the client can surface the documented file as a pill next
+ * to the activity without a new field on the frame. Returns `null` for any
+ * other tool or a still-running row.
+ */
+export function activityArtifact(item: ActivityItem): string | null {
+  if (item.status === "running") return null;
+  if (item.tool !== "ws_write" && item.tool !== "ws_edit") return null;
+  const match = /^(?:写入|修改)\s+(.+)$/.exec(item.summary);
+  const path = match?.[1]?.trim() ?? "";
+  return path === "" ? null : path;
+}

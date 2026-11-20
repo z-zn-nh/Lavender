@@ -5,6 +5,15 @@ export const stateLabels: Record<BotState, string> = {
   idle: "空闲", thinking: "思考中", working: "工作中", waiting: "等你", stuck: "卡住",
 };
 
+export const taskStatusLabels: Record<string, string> = {
+  open: "排队中",
+  running: "运行中",
+  waiting_user: "等你处理",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
 export interface AttentionCard {
   id: string;
   kind: "approval" | "result" | "attention" | "connection" | "error";
@@ -13,6 +22,7 @@ export interface AttentionCard {
   taskId: string | null;
   createdAt: string;
   approval?: Approval;
+  artifacts?: string[];
   read: boolean;
 }
 
@@ -30,6 +40,145 @@ export function text(value: unknown): string {
 
 export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export const SIDEBAR_WIDTH_KEY = "lavender.sidebarWidth";
+export type ThemeMode = "dark" | "light";
+export const THEME_KEY = "lavender.theme";
+export type ChatBgPreset = "ascii" | "clear" | "grain" | "frosted" | "vignette" | "none";
+export const CHAT_BG_KEY = "lavender.chatBg";
+export type ChatWallpaperId = "lavender" | "cosmos";
+export const CHAT_WALLPAPER_KEY = "lavender.chatWallpaper";
+
+export interface ChatBgOption {
+	id: ChatBgPreset;
+	label: string;
+	shortLabel: string;
+	description: string;
+}
+
+export interface ChatWallpaperOption {
+	id: ChatWallpaperId;
+	label: string;
+	src: string;
+	description: string;
+}
+
+export const CHAT_WALLPAPERS: readonly ChatWallpaperOption[] = [
+	{ id: "lavender", label: "薰衣草暮色", src: "/wallpapers/lavender-mist.svg", description: "暮紫山岚与微光月影" },
+	{ id: "cosmos", label: "星际暮光", src: "/wallpapers/cosmos-horizon.jpg", description: "双月天际线与暖橘晚霞" },
+];
+
+const CHAT_WALLPAPER_IDS = new Set<string>(CHAT_WALLPAPERS.map(w => w.id));
+
+export function chatWallpaperSrc(id: ChatWallpaperId): string {
+	return CHAT_WALLPAPERS.find(w => w.id === id)?.src ?? CHAT_WALLPAPERS[0].src;
+}
+
+export function readChatWallpaper(storage?: Pick<Storage, "getItem"> | null): ChatWallpaperId {
+	try {
+		const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+		const raw = store?.getItem(CHAT_WALLPAPER_KEY);
+		return raw && CHAT_WALLPAPER_IDS.has(raw) ? (raw as ChatWallpaperId) : "lavender";
+	} catch {
+		return "lavender";
+	}
+}
+
+export function applyChatWallpaper(wallpaper: ChatWallpaperId, persist = true): ChatWallpaperId {
+	if (persist && typeof localStorage !== "undefined") {
+		try {
+			localStorage.setItem(CHAT_WALLPAPER_KEY, wallpaper);
+		} catch {
+			// Ignore storage quota errors in restricted webviews.
+		}
+	}
+	return wallpaper;
+}
+
+export const CHAT_BG_OPTIONS: readonly ChatBgOption[] = [
+	{ id: "clear", label: "原图清透", shortLabel: "原图", description: "锐利原图 + 柔顺天际渐变" },
+	{ id: "frosted", label: "柔焦磨砂", shortLabel: "磨砂", description: "虚化晕影底图 + 玻璃拟态卡片" },
+	{ id: "vignette", label: "深邃聚光", shortLabel: "聚光", description: "深色四周暗角 + 极简高对比" },
+	{ id: "grain", label: "胶片噪点", shortLabel: "噪点", description: "细腻颗粒噪点 + 半透明气泡" },
+	{ id: "ascii", label: "ASCII 字符", shortLabel: "字符", description: "原图转彩色等宽字符画背景" },
+	{ id: "none", label: "默认纯色", shortLabel: "纯色", description: "纯色主题背景" },
+];
+
+const CHAT_BG_IDS = new Set<string>(CHAT_BG_OPTIONS.map(o => o.id));
+
+export function readChatBg(storage?: Pick<Storage, "getItem"> | null): ChatBgPreset {
+	try {
+		const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+		const raw = store?.getItem(CHAT_BG_KEY);
+		return raw && CHAT_BG_IDS.has(raw) ? (raw as ChatBgPreset) : "clear";
+	} catch {
+		return "clear";
+	}
+}
+
+export function applyChatBg(preset: ChatBgPreset, persist = true): ChatBgPreset {
+	if (typeof document !== "undefined") {
+		if (preset === "none") {
+			delete document.documentElement.dataset.chatBg;
+		} else {
+			document.documentElement.dataset.chatBg = preset;
+		}
+	}
+	if (persist && typeof localStorage !== "undefined") {
+		try {
+			localStorage.setItem(CHAT_BG_KEY, preset);
+		} catch {
+			// Ignore storage quota errors in restricted webviews.
+		}
+	}
+	return preset;
+}
+
+export function readTheme(storage?: Pick<Storage, "getItem"> | null): ThemeMode {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    return store?.getItem(THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function applyTheme(theme: ThemeMode, persist = true): ThemeMode {
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.classList.toggle("dark", theme === "dark");
+    root.classList.toggle("light", theme === "light");
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "light" ? "#f6f6fa" : "#0b0b0e");
+  }
+  if (persist) {
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
+  }
+  return theme;
+}
+
+export function clampSidebarWidth(value: number, min = 200, max = 300, fallback = 240): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function readSidebarWidth(
+  storage?: Pick<Storage, "getItem"> | null,
+  min = 200,
+  max = 300,
+  fallback = 240,
+): number {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(SIDEBAR_WIDTH_KEY) ?? null;
+    if (raw === null) return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampSidebarWidth(parsed, min, max, fallback) : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 /** A short, one-line task name. Mirrors the server's `InboxItem.name` (goal[:60]). */
@@ -88,6 +237,7 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
       const named = taskNames.get(taskId)?.trim();
       cards.set(id, { id, kind: "result", title: named ? taskName(named) : summaryTitle || "结果已送达",
         body, taskId,
+        artifacts: Array.isArray(result.artifacts) ? result.artifacts.filter((item): item is string => typeof item === "string") : [],
         createdAt: event.created_at, read: read.has(id) });
     }
     if (event.conversation_id === "default") {
@@ -162,4 +312,11 @@ export function conversationState(events: LavenderEvent[]) {
     working: [...handles.values()].some(status => status === "queued" || status === "running"),
     failed,
   };
+}
+
+export function elapsedText(since: string): string {
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(since).getTime()) / 1000));
+  if (seconds < 60) return "不到 1 分钟";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
+  return `${Math.floor(seconds / 3600)} 小时`;
 }

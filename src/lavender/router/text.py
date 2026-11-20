@@ -51,6 +51,48 @@ def plain_reply(text: str, user_text: str = "") -> str:
     return "".join(lines)
 
 
+_RESET_SPAN_RE = re.compile(
+    r"(?:resets?|reset(?:\s+after)?|try\s+again)\s+(?:in|after)\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)(?![A-Za-z])\s*)+)",
+    re.IGNORECASE,
+)
+
+
+def _format_reset_duration(raw: str) -> str | None:
+    match = _RESET_SPAN_RE.search(raw)
+    if not match:
+        return None
+    span = match.group(1)
+    days = re.search(r"(\d+)\s*(?:days?|d)(?![A-Za-z])", span, re.IGNORECASE)
+    hours = re.search(r"(\d+)\s*(?:hours?|hrs?|h)(?![A-Za-z])", span, re.IGNORECASE)
+    minutes = re.search(r"(\d+)\s*(?:minutes?|mins?|m)(?![A-Za-z])", span, re.IGNORECASE)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{int(days.group(1))} 天")
+    if hours:
+        parts.append(f"{int(hours.group(1))} 小时")
+    if minutes and not days:
+        parts.append(f"{int(minutes.group(1))} 分钟")
+    if not parts:
+        return None
+    return f"约 {' '.join(parts)}后恢复"
+
+
+def format_router_error(exc: BaseException) -> str:
+    """Return a unified Chinese error reply, surfacing 429 quota/reset info safely."""
+    raw = str(exc)
+    status = getattr(exc, "status", None)
+    is_429 = status == 429 or str(status) == "429" or re.search(r"\b429\b", raw) is not None
+    lower = raw.lower()
+    has_cap = "inference_cap_error" in lower
+    has_quota_word = any(word in lower for word in ("limit", "quota")) or "额度" in raw
+    if (is_429 and (has_cap or has_quota_word)) or has_cap:
+        reset_hint = _format_reset_duration(raw)
+        if reset_hint:
+            return f"当前模型额度已用完，{reset_hint}。"
+        return "当前模型额度已用完，请稍后再试。"
+    return "刚才出了点问题，这次没处理完。你可以稍后再试。"
+
+
 def chat_text(user_text: str, chinese: str, english: str) -> str:
     """Localize deterministic fallbacks without another model request."""
     return chinese if re.search(r"[\u3400-\u9fff]", user_text) else english

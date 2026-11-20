@@ -1,37 +1,242 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import type { LavenderEvent } from "./api";
-import { postMessage } from "./api";
-import { errorText, record, text } from "./workspaceModel";
-import { finishedActivities } from "./activity";
+import type { Approval, LavenderEvent } from "./api";
+import { chatWallpaperSrc, errorText, record, text } from "./workspaceModel";
+import type { ChatBgPreset } from "./workspaceModel";
+import { postMessage, workspaceRawUrl } from "./api";
 import type { ActivityItem } from "./activity";
-import { ActivityStrip, FinishedActivities } from "./activityView";
+import { LiveActivityCard } from "./activityView";
+import { ApprovalBody } from "./Attention";
+import { artifactKind, artifactName, parseDiff } from "./panel";
 import { Avatar, Icon } from "./ui";
+import { Button } from "./components/ui/button";
 import { Markdown } from "./markdown";
+import SoulEditCard from "./SoulEditCard";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuTrigger,
+} from "./components/ui/dropdown-menu";
 
 export interface DraftRequest { key: number; text: string }
 
-type ConfirmMode = "auto" | "confirm";
+const QUICK_PROMPTS = [
+	{ label: "梳理今天待办", text: "帮我梳理一下今天可以优先处理的事项" },
+	{ label: "整理内容要点", text: "帮我把下面这段内容提炼成关键要点：\n" },
+	{ label: "设置每日提醒", text: "每天早上 9:00 提醒我【查看今日安排】" },
+] as const;
 
-const userPill = "max-w-[70%] whitespace-pre-wrap break-words rounded-[18px] bg-primary px-3.5 py-2 text-sm leading-relaxed text-ink";
+export const userPill = "chat-user-bubble max-w-[75%] min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[18px] bg-primary px-3.5 py-2 text-sm leading-relaxed text-primary-foreground";
 
-export default function Chat({ events, activities, thinking, draftRequest, onSending, onEvent }: {
+interface Entry {
+	id: number;
+	text: string;
+	user: boolean;
+	messageIds: string[];
+	artifacts: string[];
+}
+
+/** One chat entry: a user message, a Lavender reply or a Task result. */
+function buildEntries(events: LavenderEvent[]): Entry[] {
+	return events.filter(event => event.conversation_id === "default").flatMap((event): Entry[] => {
+		if (event.kind === "message.received") {
+			const message = record(event.payload.message);
+			const content = text(message.content);
+			const id = text(message.id);
+			return content ? [{ id: event.id, text: content, user: true, messageIds: id ? [id] : [], artifacts: [] }] : [];
+		}
+		if (event.kind === "reply.created") {
+			const content = text(event.payload.text);
+			const ids = Array.isArray(event.payload.message_ids) ? event.payload.message_ids.map(String) : [];
+			return content ? [{ id: event.id, text: content, user: false, messageIds: ids, artifacts: [] }] : [];
+		}
+		if (event.kind === "result.created") {
+			const result = record(event.payload.result);
+			const summary = text(result.summary);
+			const artifacts = Array.isArray(result.artifacts) ? result.artifacts.map(String).filter(Boolean) : [];
+			return summary ? [{ id: event.id, text: summary, user: false, messageIds: [], artifacts }] : [];
+		}
+		return [];
+	});
+}
+
+/** Task & conversation approvals surfaced inline in chat, plus replay decisions. */
+function chatApprovals(events: LavenderEvent[]): { approvals: Approval[]; decided: Record<string, string> } {
+	const approvals = new Map<string, Approval>();
+	const decided: Record<string, string> = {};
+	for (const event of events) {
+		if (event.conversation_id !== "default") continue;
+		if ((event.kind === "approvals.created" || event.kind === "approval.reassigned")
+			&& typeof event.payload.id === "string") {
+			const approval = event.payload as unknown as Approval;
+			approvals.set(approval.id, approval);
+		}
+		if (event.kind === "approval.decided" && typeof event.payload.id === "string") {
+			decided[event.payload.id] = text(event.payload.status);
+		}
+		if (event.kind === "approvals.router_approved" && typeof event.payload.approval_id === "string") {
+			decided[event.payload.approval_id] = "router_approved";
+		}
+	}
+	return { approvals: [...approvals.values()], decided };
+}
+
+export function ActionApprovalCard({ approval, decision, onDecide }: {
+	approval: Approval;
+	decision: string | null;
+	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+}) {
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const diff = parseDiff(String(approval.arguments.diff ?? ""));
+
+	async function decide(action: "approve" | "reject") {
+		setBusy(true); setError(null);
+		try { await onDecide(approval, action); }
+		catch (exc) { setError(errorText(exc)); }
+		finally { setBusy(false); }
+	}
+
+	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
+		return <p className="mt-2 text-xs text-dim" role="status">
+			{decision === "router_approved" ? "已由 Lavender 代为确认"
+				: decision === "approved" ? "已同意 · 继续执行"
+					: "已拒绝 · 已取消这一步"}
+		</p>;
+	}
+
+	return <div className="mt-2 rounded-[10px] border border-border bg-[var(--surface-subtle)] px-3.5 py-2.5" data-approval-card="action">
+		<div className="mb-1.5 flex items-center gap-2">
+			<h4 className="text-sm font-medium text-ink">需要你的确认</h4>
+			{approval.action_tiers.length > 0 && <span className="text-[11px] text-dim">{approval.action_tiers.join(" · ")}</span>}
+		</div>
+		<ApprovalBody approval={approval} />
+		{diff.length > 0 && <pre aria-label="改动" className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-[var(--surface-code)] py-1.5 font-mono text-[11px] leading-5">
+			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-dim">{line.text || " "}</div>)}
+		</pre>}
+		<div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+			<Button size="sm" disabled={busy} className="h-7 rounded-full px-3 text-xs" onClick={() => void decide("approve")}>{busy ? "处理中…" : "同意"}</Button>
+			<Button size="sm" variant="ghost" disabled={busy} className="h-7 rounded-full px-3 text-xs font-normal text-dim hover:text-ink" onClick={() => void decide("reject")}>拒绝</Button>
+		</div>
+		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
+	</div>;
+}
+
+export function AttachmentPill({ path, onOpen }: { path: string; onOpen: (path: string) => void }) {
+	const name = artifactName(path);
+	if (artifactKind(path) === "image") {
+		return <button onClick={() => onOpen(path)} aria-label={`查看图片 ${name}`}
+			className="block max-w-[260px] overflow-hidden rounded-[10px] border border-border bg-[var(--surface-media)] transition-opacity hover:opacity-90">
+			<img src={workspaceRawUrl(path)} alt={name} className="max-h-[180px] w-full object-cover" />
+		</button>;
+	}
+	return <button onClick={() => onOpen(path)}
+		className="flex max-w-full items-center gap-1.5 rounded-full border border-border bg-foreground/[0.04] px-2.5 py-1 text-xs text-dim transition-colors hover:bg-foreground/[0.08] hover:text-ink">
+		<Icon name="file" size={12} className="shrink-0" /><span className="truncate">{name}</span>
+	</button>;
+}
+
+/**
+ * The message log rows, isolated behind `memo`. A streaming command re-renders
+ * `Chat` on every activity frame (dozens a second), and without this the whole
+ * history — every markdown bubble, every attachment — was reconciled each time.
+ */
+const MessageList = memo(function MessageList({ entries, approvalByEntry, leftovers, decided, decisions, onDecide, onOpenArtifact, optimistic }: {
+	entries: Entry[];
+	approvalByEntry: Map<number, Approval[]>;
+	leftovers: Approval[];
+	decided: Record<string, string>;
+	decisions: Record<string, string>;
+	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	onOpenArtifact: (path: string) => void;
+	optimistic: { text: string; after: number } | null;
+}) {
+	const decisionFor = (approval: Approval): string | null =>
+		decisions[approval.id] ?? decided[approval.id] ?? null;
+
+	function renderApproval(approval: Approval) {
+		if (approval.tool_name === "propose_soul_edit" && (approval.task_id ?? null) === null) {
+			return <SoulEditCard key={approval.id} approval={approval} decision={decisionFor(approval)} onDecide={onDecide} />;
+		}
+		return <ActionApprovalCard key={approval.id} approval={approval} decision={decisionFor(approval)} onDecide={onDecide} />;
+	}
+
+	return <>
+		{entries.map(entry => {
+			const cards = approvalByEntry.get(entry.id) ?? [];
+			return <div key={entry.id}
+				className={`appear flex min-w-0 max-w-full gap-2.5 ${entry.user ? "justify-end" : "justify-start"}`}>
+				{!entry.user && <span className="mt-0.5 shrink-0"><Avatar state="idle" size={24} /></span>}
+				{entry.user
+					? <div className={userPill}>{entry.text}</div>
+					: <div className="chat-reply-card min-w-0 flex-1 py-0.5 transition-[background-color,border-color,padding] duration-200">
+						<Markdown text={entry.text} />
+						{entry.artifacts.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">
+							{entry.artifacts.map(path => <AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />)}
+						</div>}
+						{cards.map(renderApproval)}
+					</div>}
+			</div>;
+		})}
+		{leftovers.map(approval => <div key={approval.id} className="appear flex gap-2.5 justify-start">
+			<span className="mt-0.5 shrink-0"><Avatar state="idle" size={24} /></span>
+			<div className="min-w-0 flex-1">{renderApproval(approval)}</div>
+		</div>)}
+		{optimistic && !entries.some(entry => entry.user && entry.text === optimistic.text && entry.id > optimistic.after)
+			&& <div className="appear flex justify-end"><div className={`${userPill} bg-primary/70`}>{optimistic.text}</div></div>}
+	</>;
+});
+
+export default function Chat({
+	events,
+	activities,
+	thinking,
+	draftRequest,
+	decisions,
+	chatBg = "clear",
+	wallpaperSrc = chatWallpaperSrc("lavender"),
+	onDecide,
+	onOpenArtifact,
+	onSending,
+	onEvent,
+	onDraftConsumed,
+}: {
 	events: LavenderEvent[];
 	activities: ActivityItem[];
 	thinking: boolean;
 	draftRequest: DraftRequest | null;
+	decisions: Record<string, string>;
+	chatBg?: ChatBgPreset;
+	wallpaperSrc?: string;
+	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	onOpenArtifact: (path: string) => void;
 	onSending: (sending: boolean) => void;
 	onEvent: (event: LavenderEvent) => void;
+	onDraftConsumed?: () => void;
 }) {
-	const entries = useMemo(() => events.filter(event => event.conversation_id === "default")
-		.flatMap(event => {
-			const content = event.kind === "message.received" ? text(record(event.payload.message).content)
-				: event.kind === "reply.created" ? text(event.payload.text) : "";
-			return content ? [{ id: event.id, text: content, user: event.kind === "message.received" }] : [];
-		}), [events]);
-	const finished = useMemo(() => finishedActivities(activities), [activities]);
+	const entries = useMemo(() => buildEntries(events), [events]);
+	const chatApprovalState = useMemo(() => chatApprovals(events), [events]);
+	const { approvalByEntry, leftovers } = useMemo(() => {
+		const byEntry = new Map<number, Approval[]>();
+		const assigned = new Set<string>();
+		for (const entry of entries) {
+			if (entry.user) continue;
+			for (const approval of chatApprovalState.approvals) {
+				if (assigned.has(approval.id)) continue;
+				if (approval.message_ids.some(id => entry.messageIds.includes(id))) {
+					assigned.add(approval.id);
+					byEntry.set(entry.id, [...(byEntry.get(entry.id) ?? []), approval]);
+				}
+			}
+		}
+		return {
+			approvalByEntry: byEntry,
+			leftovers: chatApprovalState.approvals.filter(approval => !assigned.has(approval.id)),
+		};
+	}, [entries, chatApprovalState]);
+
 	const [draft, setDraft] = useState("");
-	const [mode, setMode] = useState<ConfirmMode>("auto");
 	const [sending, setSending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [optimistic, setOptimistic] = useState<{ text: string; after: number } | null>(null);
@@ -39,17 +244,50 @@ export default function Chat({ events, activities, thinking, draftRequest, onSen
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const nearBottom = useRef(true);
 	const sendLock = useRef(false);
+	const appliedDraftKey = useRef<number | null>(null);
+
+	function applyDraftTemplate(template: string) {
+		setDraft(template);
+		requestAnimationFrame(() => {
+			const el = inputRef.current;
+			if (!el) return;
+			el.focus();
+			const open = template.indexOf("【");
+			const close = open === -1 ? -1 : template.indexOf("】", open);
+			if (open !== -1 && close > open) {
+				el.setSelectionRange(open + 1, close);
+			}
+		});
+	}
 
 	useEffect(() => {
-		if (draftRequest) { setDraft(draftRequest.text); inputRef.current?.focus(); }
-	}, [draftRequest]);
+		if (!draftRequest || draftRequest.key === appliedDraftKey.current) return;
+		appliedDraftKey.current = draftRequest.key;
+		const template = draftRequest.text;
+		applyDraftTemplate(template);
+		onDraftConsumed?.();
+	}, [draftRequest, onDraftConsumed]);
+
 	useEffect(() => {
 		const log = logRef.current;
 		if (log && nearBottom.current) log.scrollTop = log.scrollHeight;
-	}, [entries.length, thinking, optimistic]);
+	}, [entries.length, thinking, optimistic, leftovers.length, activities]);
+
 	useEffect(() => {
 		const input = inputRef.current;
-		if (input) { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, 160)}px`; }
+		if (!input) return;
+		const minHeight = 32;
+		const maxHeight = 200;
+		const prev = input.style.height || `${minHeight}px`;
+		input.style.transition = "none";
+		input.style.height = "auto";
+		const scroll = input.scrollHeight;
+		const next = Math.min(Math.max(scroll, minHeight), maxHeight);
+		input.style.height = prev;
+		void input.offsetHeight;
+		input.style.transition = "";
+		input.style.height = `${next}px`;
+		input.style.overflowY = scroll > maxHeight ? "auto" : "hidden";
 	}, [draft]);
 
 	async function send() {
@@ -70,72 +308,80 @@ export default function Chat({ events, activities, thinking, draftRequest, onSen
 			requestAnimationFrame(() => inputRef.current?.focus());
 		}
 	}
+
 	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
 			event.preventDefault(); void send();
 		}
 	}
+
 	const busy = thinking || sending;
 	const canSend = !sending && draft.trim() !== "";
+	const scenic = chatBg !== "none";
 
-	return <div className="relative z-0 flex min-h-0 flex-1 flex-col">
-		<div className="chat-log min-h-0 flex-1 overflow-y-auto"
+	return <div className="relative z-0 min-w-0 flex min-h-0 flex-1 flex-col">
+		<div className="chat-log min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
 			ref={logRef} role="log" aria-label="与 Lavender 的连续对话" aria-live="polite"
 			onScroll={() => { const log = logRef.current; if (log) nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < 100; }}>
-			<div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-[var(--chat-content-top)]">
+			<div className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
 				{entries.length === 0 && !optimistic && !busy
-					? <div className="flex flex-1 flex-col items-center justify-center pb-16 text-center">
-						<span className="text-xs tracking-wide text-dim">留一点空间，给想做的事</span>
-						<h1 className="my-3.5 text-[22px] font-medium tracking-[-0.02em] text-ink">今天，想一起做点什么？</h1>
-						<p className="text-sm leading-relaxed text-dim">一个问题，或一件想交给我的事。<br />从这里开始就好。</p>
+					? <div className="flex flex-1 flex-col items-center justify-center pb-12 text-center">
+						<div className={`flex w-full max-w-[440px] flex-col items-center ${scenic ? "rounded-2xl border border-foreground/[0.12] bg-background/52 px-6 py-6 backdrop-blur-md shadow-[var(--popover-shadow)]" : ""}`}>
+							{!scenic && <div className="relative mb-5 h-[148px] w-full max-w-[360px] overflow-hidden rounded-2xl border border-border bg-[var(--surface-media)] shadow-[var(--popover-shadow)]">
+								<img src={wallpaperSrc} alt="Lavender 暮色插画" className="h-full w-full object-cover object-center" />
+								<div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-gradient-to-t from-background/70 via-transparent to-transparent" />
+							</div>}
+							<span className="text-[11px] font-medium tracking-[0.06em] text-dim/90">留一点空间，给想做的事</span>
+							<h1 className="mt-2.5 text-[22px] font-medium tracking-[-0.02em] text-ink">今天，想一起做点什么？</h1>
+							<p className="mt-2 text-sm leading-relaxed text-dim">一个问题，或一件想交给我的事。<br />从这里开始就好。</p>
+							<div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+								{QUICK_PROMPTS.map(item => <button key={item.label} type="button"
+									onClick={() => applyDraftTemplate(item.text)}
+									className="rounded-full border border-foreground/[0.12] bg-foreground/[0.04] px-3 py-1.5 text-xs text-ink/85 transition-colors duration-150 hover:border-ring/40 hover:bg-foreground/[0.08] hover:text-ink">
+									{item.label}
+								</button>)}
+							</div>
+						</div>
 					</div>
 					: <div className="mt-auto flex flex-col gap-5 pb-6">
-						{entries.map(entry => <div key={entry.id}
-							className={`appear flex gap-2.5 ${entry.user ? "justify-end" : "justify-start"}`}>
-							{!entry.user && <span className="mt-0.5 shrink-0"><Avatar state="idle" size={24} /></span>}
-							{entry.user
-								? <div className={userPill}>{entry.text}</div>
-								: <div className="min-w-0 flex-1 py-0.5"><Markdown text={entry.text} /></div>}
-						</div>)}
-						{optimistic && !entries.some(entry => entry.user && entry.text === optimistic.text && entry.id > optimistic.after)
-							&& <div className="appear flex justify-end"><div className={`${userPill} bg-primary/70`}>{optimistic.text}</div></div>}
-						{busy && <div className="appear flex items-center gap-2.5" role="status" aria-label="Lavender 正在思考">
-							<span className="mt-0.5 shrink-0"><Avatar state="thinking" size={24} /></span>
-							<span className="flex items-center gap-1 py-1"><i className="thinking-dot" /><i className="thinking-dot" /><i className="thinking-dot" /><span className="ml-1.5 text-xs text-dim">想一想…</span></span>
-						</div>}
-						<FinishedActivities items={finished} />
+						<MessageList entries={entries} approvalByEntry={approvalByEntry} leftovers={leftovers}
+							decided={chatApprovalState.decided} decisions={decisions} onDecide={onDecide}
+							onOpenArtifact={onOpenArtifact} optimistic={optimistic} />
+						<LiveActivityCard items={activities} thinking={busy} onOpenArtifact={onOpenArtifact} />
 					</div>}
 			</div>
 		</div>
 
-		<div className="shrink-0 pb-4 pt-2">
-			<div className="mx-auto w-full max-w-[680px] px-6">
-				<ActivityStrip items={activities} />
-				{error && <div className="mb-2 rounded-md bg-white/[0.04] px-3 py-2 text-xs text-ink" role="alert">{error}</div>}
-				<form className="rounded-[14px] border border-white/[0.08] bg-white/[0.04] p-3 transition-colors focus-within:border-white/[0.20]"
+		<div className="shrink-0 min-w-0 pb-5 pt-2">
+			<div className="chat-column">
+				{error && <div className="mb-2 rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs text-ink" role="alert">{error}</div>}
+				{/* TASK-31: single-line full-radius pill composer without execution mode
+				    and without button hover tooltips. */}
+				<form className="composer flex min-h-[46px] items-end gap-1.5"
 					onSubmit={event => { event.preventDefault(); void send(); }}>
-					<textarea ref={inputRef} value={draft} aria-label="消息" rows={2} disabled={sending}
+					<DropdownMenu>
+						<DropdownMenuTrigger asChild>
+							<button type="button" aria-label="更多操作"
+								className="flex size-8 shrink-0 items-center justify-center rounded-full text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
+								<Icon name="plus" size={16} />
+							</button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
+							<DropdownMenuItem disabled>
+								<Icon name="clip" size={14} />
+								<span>添加附件（即将开放）</span>
+							</DropdownMenuItem>
+						</DropdownMenuContent>
+					</DropdownMenu>
+					<textarea ref={inputRef} value={draft} aria-label="消息" rows={1} disabled={sending}
 						placeholder="和 Lavender 说说…"
-						className="max-h-40 w-full resize-none bg-transparent px-0.5 text-sm leading-6 text-ink outline-none placeholder:text-dim disabled:opacity-60"
+						className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent py-1 text-sm leading-6 text-ink outline-none placeholder:text-dim disabled:opacity-60"
 						onChange={event => setDraft(event.currentTarget.value)} onKeyDown={handleKey} />
-					<div className="mt-2 flex items-center gap-1.5">
-						<button type="button" aria-label="添加附件" title="添加附件"
-							className="flex size-8 items-center justify-center rounded-full text-dim transition-colors hover:bg-white/[0.06] hover:text-ink">
-							<Icon name="plus" size={16} />
-						</button>
-						<button type="button" aria-pressed={mode === "auto"} onClick={() => setMode("auto")}
-							className={`h-6 rounded-full border px-2.5 text-xs transition-colors ${mode === "auto" ? "border-white/[0.16] bg-white/[0.08] text-ink" : "border-white/[0.08] text-dim hover:text-ink"}`}>Auto</button>
-						<button type="button" aria-pressed={mode === "confirm"} onClick={() => setMode("confirm")}
-							className={`h-6 rounded-full border px-2.5 text-xs transition-colors ${mode === "confirm" ? "border-white/[0.16] bg-white/[0.08] text-ink" : "border-white/[0.08] text-dim hover:text-ink"}`}>需确认</button>
-						<button type="submit" disabled={!canSend} aria-label="发送消息" title="发送消息"
-							className={`ml-auto flex size-8 items-center justify-center rounded-full transition-colors ${canSend ? "bg-primary text-ink hover:bg-primary/85" : "bg-white/[0.06] text-dim"}`}>
-							<Icon name="send" size={15} />
-						</button>
-					</div>
+					<button type="submit" disabled={!canSend} aria-label="发送消息"
+						className={`flex size-8 shrink-0 items-center justify-center rounded-full transition-all duration-200 ease-out ${canSend ? "scale-100 bg-primary text-primary-foreground hover:bg-primary/85" : "scale-95 bg-foreground/[0.07] text-dim opacity-70"}`}>
+						<Icon name="send" size={15} />
+					</button>
 				</form>
-				<p className="flex justify-center gap-4 pt-2 text-[11px] text-dim">
-					<span><kbd>Enter</kbd> 发送</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
-				</p>
 			</div>
 		</div>
 	</div>;

@@ -23,6 +23,18 @@ class Row(Model):
     created_at: AwareDatetime = Field(default_factory=utcnow)
 
 
+# TASK-28 F / TASK-30: columns added by migrations 10/13/14, with their defaults.
+# Dumps omit them while at the default so INSERT column lists keep working on
+# databases migrated only to earlier versions; UPDATEs re-add them explicitly
+# when the column exists (see Repository._update).
+LATE_TASK_COLUMN_DEFAULTS = {
+    "archived_at": None,
+    "viewed_at": None,
+    "coordinator_enabled": False,
+    "unarchived_at": None,
+}
+
+
 class Task(Row):
     conversation_id: str
     goal: str
@@ -31,6 +43,18 @@ class Task(Row):
     one_shot: bool = False
     parent_task_id: str | None = None
     step_id: str | None = None
+    archived_at: AwareDatetime | None = None
+    viewed_at: AwareDatetime | None = None
+    unarchived_at: AwareDatetime | None = None
+    # TASK-28 E: opt in a Coordinator as the long-lived owner of event threads.
+    coordinator_enabled: bool = False
+
+    def model_dump(self, **kwargs):
+        data = super().model_dump(**kwargs)
+        for key, default in LATE_TASK_COLUMN_DEFAULTS.items():
+            if key in data and data[key] == default:
+                del data[key]
+        return data
 
 
 class Brief(Row):
@@ -72,6 +96,27 @@ class Schedule(Model):
     next_fire_at: AwareDatetime | None = None
     last_fire_at: AwareDatetime | None = None
     enabled: bool = True
+
+
+class Automation(Row):
+    """TASK-28 C: a named time- or event-triggered rule.
+
+    ``trigger`` holds a ScheduleSpec dict for time triggers, or
+    {source, include, exclude, from} for event triggers; ``action`` holds
+    {text} for remind and {prompt} for router_work. Kept out of the
+    repository's generic TABLES map (no conversation, no ledger event).
+    """
+
+    name: str
+    enabled: bool = True
+    trigger_kind: Literal["time", "event"]
+    trigger: dict[str, JsonValue] = Field(default_factory=dict)
+    action_kind: Literal["remind", "router_work"]
+    action: dict[str, JsonValue] = Field(default_factory=dict)
+    output_kind: Literal["line", "result"] = "line"
+    next_fire_at: AwareDatetime | None = None
+    last_fired_at: AwareDatetime | None = None
+    archived_at: AwareDatetime | None = None
 
 
 class Approval(Row):

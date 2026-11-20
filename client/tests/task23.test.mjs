@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+// Static regression guards for TASK-23. The hand-drawn layout put the
+// document/task panel on the right of the chat. TASK-26 then removed the
+// Inbox: the collapsed top bar is expand / search / create plus running-Task
+// avatars, and the chat-top avatar no longer toggles the sidebar.
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const app = read("../src/App.tsx");
+const sidebar = read("../src/Sidebar.tsx");
+const chat = read("../src/Chat.tsx");
+const panel = read("../src/RightPanel.tsx");
+const soul = read("../src/SoulEditCard.tsx");
+const taskBallMenu = read("../src/TaskBallMenu.tsx");
+
+test("the collapse toggle persists in App without remounting (TASK-31)", () => {
+  assert.doesNotMatch(sidebar, /aria-label="收起侧边栏"/, "Sidebar no longer owns a separate collapse button");
+  assert.match(sidebar, /aria-label="搜索"/, "search stays in sidebar top row");
+  assert.doesNotMatch(app, /toggleAvatar/, "the chat-top avatar toggle is gone");
+  assert.match(app, /className="sidebar-toggle [^"]*"/);
+  assert.match(app, /onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
+});
+
+test("the sidebar shows clean nav rows plus active Task list when expanded, without Inbox or 订阅 (TASK-37)", () => {
+  assert.match(sidebar, /label="Library"/, "the Library nav row is bound to the view");
+  assert.match(sidebar, /label="自动化"/, "the 自动化 nav row is bound to the view");
+  assert.match(sidebar, /onNavigate/, "nav rows switch the main-area view");
+  assert.match(sidebar, /aria-label="Task"/, "TASK-37 restores compact Task list inside expanded Sidebar");
+  assert.doesNotMatch(sidebar, /还没有 Task/, "empty Task state still omits placeholder copy");
+  assert.doesNotMatch(sidebar, /订阅/, "the 订阅 section is gone");
+  assert.doesNotMatch(sidebar, /InboxButton/, "the Inbox button is gone");
+  assert.doesNotMatch(sidebar, /onCreate/, "the sidebar has no create action");
+  assert.doesNotMatch(app, /CreateSubscriptionDialog|CreateAutomationDialog/, "create inserts a prompt template instead of opening a dialog");
+  assert.match(app, /<Sidebar view=\{view\}/, "App passes view and handlers to the sidebar");
+});
+
+test("the top bar renders search plus TaskBallMenu dropdown when collapsed (TASK-37)", () => {
+  assert.match(app, /aria-label="搜索"/);
+  assert.match(app, /handleCreateFromTopBar/);
+  assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
+  assert.match(taskBallMenu, /activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\)/, "up to four running-Task balls");
+  assert.match(taskBallMenu, /onSelectTask\(taskId\)/, "selecting a row opens the task");
+  assert.doesNotMatch(app, /InboxButton|InboxCards/, "the Inbox is gone from App");
+  assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the Inbox");
+});
+
+test("the right panel only takes space when there is something to show", () => {
+  assert.match(app, /const panelContent: PanelContent \| null = docPath \? \{ kind: "document", path: docPath \}/);
+  assert.match(app, /grid-cols-\[minmax\(0,1fr\)\]/, "the chat stays full width when the panel is closed");
+  assert.match(app, /\{panelContent && <RightPanel/, "the panel is mounted only on the task route, an open document, an open mail entry or the browser");
+  // TASK-25: the work panel header follows a.html — "任务" + running count.
+  assert.match(panel, /任务/);
+  assert.match(panel, /aria-label="关闭面板"/);
+});
+
+test("chat attachments open the document panel", () => {
+  assert.match(chat, /function AttachmentPill/);
+  assert.match(chat, /workspaceRawUrl/);
+  assert.match(chat, /onOpenArtifact/);
+});
+
+test("the persona approval card renders reason, diff and decisions inline", () => {
+  assert.match(soul, /修改人设/);
+  assert.match(soul, /parseDiff/);
+  assert.match(soul, /已同意/);
+  assert.match(soul, /已拒绝/);
+  assert.match(chat, /<SoulEditCard/);
+});
+
+test("user bubbles can never be clipped at the right edge (TASK-21b)", () => {
+  // The pill must be allowed to shrink, wrap anywhere and carry the right margin.
+  const pill = /const userPill = "([^"]+)"/.exec(chat);
+  assert.ok(pill, "Chat.tsx must define userPill");
+  assert.match(pill[1], /\bmin-w-0\b/, "the bubble must be allowed to shrink");
+  assert.match(pill[1], /\[overflow-wrap:anywhere\]/, "long tokens must wrap inside the bubble");
+  assert.match(pill[1], /break-words/);
+  // Long unbreakable text in the log scrolls vertically, never horizontally.
+  assert.match(chat, /chat-log[^"]*overflow-y-auto overflow-x-hidden/);
+  // Entries and the chat column are shrinkable flex/grid children.
+  assert.match(chat, /flex min-w-0 max-w-full gap-2\.5/);
+  assert.match(app, /className="conversation[^"]*\brelative isolate flex min-h-0 min-w-0 flex-col"/);
+});

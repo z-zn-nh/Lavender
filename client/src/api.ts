@@ -35,7 +35,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export type Trust = "user_typed" | "core" | "untrusted";
 export type ActionTier = "spend" | "delete" | "send" | "write_outside_workspace";
-export type TaskKind = "script" | "single_step" | "multi_step";
+export type TaskKind = "script" | "single_step" | "multi_step" | "background";
 export type TaskStatus = "open" | "running" | "waiting_user" | "completed" | "failed" | "cancelled";
 export type RunStatus = "pending" | "running" | "delivered" | "stuck" | "failed" | "cancelled";
 export type MessageState = "open" | "waiting_handle" | "waiting_user" | "answered";
@@ -79,6 +79,10 @@ export interface Task {
   kind: TaskKind;
   status: TaskStatus;
   one_shot: boolean;
+  archived_at?: string | null;
+  viewed_at?: string | null;
+  unarchived_at?: string | null;
+  coordinator_enabled?: boolean;
 }
 
 export interface Brief {
@@ -222,10 +226,112 @@ export interface TaskView {
   schedule: Schedule | null;
   runs: Run[];
   results: Result[];
+  archived_at?: string | null;
+  viewed_at?: string | null;
+  unarchived_at?: string | null;
 }
 
-export function getTasks(): Promise<{ tasks: TaskView[] }> {
-  return request<{ tasks: TaskView[] }>("/tasks");
+export type ScheduleSpec =
+  | { kind: "once"; at: string }
+  | { kind: "interval"; seconds: number }
+  | { kind: "daily"; time: string; timezone: string }
+  | { kind: "weekly"; days: number[]; time: string; timezone: string };
+
+export interface EventTrigger {
+  source: string;
+  include?: string[];
+  exclude?: string[];
+  from?: string[];
+}
+
+export interface AutomationItem {
+  id: string;
+  name: string;
+  created_at: string;
+  enabled: boolean;
+  trigger_kind: "time" | "event";
+  trigger: Record<string, unknown>;
+  action_kind: "remind" | "router_work";
+  action: Record<string, unknown>;
+  output_kind: "line" | "result";
+  next_fire_at: string | null;
+  last_fired_at: string | null;
+  archived_at: string | null;
+  legacy: boolean;
+}
+
+export interface CreateAutomationRequest {
+  name: string;
+  enabled?: boolean;
+  trigger: ScheduleSpec | EventTrigger;
+  action: { text: string; conversation_id?: string } | { prompt: string; conversation_id?: string };
+  output?: "line" | "result";
+  trigger_kind?: "time" | "event";
+  action_kind?: "remind" | "router_work";
+}
+
+export interface CreateTaskRequest {
+  goal: string;
+  instructions?: string | null;
+  schedule?: ScheduleSpec | null;
+  conversation_id?: string;
+}
+
+export function getTasks(archived = false): Promise<{ tasks: TaskView[] }> {
+  return request<{ tasks: TaskView[] }>(archived ? "/tasks?archived=1" : "/tasks");
+}
+
+export function getAutomations(archived = false): Promise<{ automations: AutomationItem[] }> {
+  return request<{ automations: AutomationItem[] }>(archived ? "/automations?archived=1" : "/automations");
+}
+
+export function createAutomation(payload: CreateAutomationRequest): Promise<AutomationItem> {
+  return request<AutomationItem>("/automations", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function patchAutomation(automationId: string,
+                                payload: Partial<Pick<CreateAutomationRequest, "name" | "enabled" | "trigger" | "action" | "output">>): Promise<AutomationItem> {
+  return request<AutomationItem>(`/automations/${encodeURIComponent(automationId)}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function archiveAutomation(automationId: string): Promise<AutomationItem> {
+  return request<AutomationItem>(`/automations/${encodeURIComponent(automationId)}/archive`, {
+    method: "POST",
+  });
+}
+
+/** Explicitly hand a task to Lavender. */
+export function createTask(payload: CreateTaskRequest): Promise<TaskView> {
+  return request<TaskView>("/tasks", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface WorkspaceFile {
+  path: string;
+  content: string;
+  offset: number;
+  truncated: boolean;
+}
+
+/** Read a text file out of the Router workspace for the document panel. */
+export function getWorkspaceFile(path: string): Promise<WorkspaceFile> {
+  return request<WorkspaceFile>(`/workspace/files?path=${encodeURIComponent(path)}`);
+}
+
+/** Raw URL for an image / PDF preview in the document panel. */
+export function workspaceRawUrl(path: string): string {
+  return `${API_BASE}/workspace/raw?path=${encodeURIComponent(path)}`;
 }
 
 export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject";

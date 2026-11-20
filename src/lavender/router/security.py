@@ -830,6 +830,38 @@ class SecurityGuard:
         return payload
 
 
+# TASK-28 B: tiers only the user may decide. The Router must never approve
+# these on the user's behalf; everything fails closed.
+USER_ONLY_TIERS = frozenset({"spend", "delete", "send", "outbound", "write_outside_workspace"})
+# Tool names that send something out on the user's behalf, whatever their tier.
+OUTBOUND_TOOL_RE = re.compile(r"^(send|post|publish|reply|email|message|notify)(_|$)", re.I)
+# Local, recoverable tools the Router may approve when no tier says otherwise.
+ROUTER_APPROVABLE_TOOLS = frozenset({"ws_write", "ws_edit", "run_command"})
+
+
+def user_only(approval) -> bool:
+    """True when only the user may decide this approval (TASK-28 B).
+
+    Spend, delete, outbound (send) and write_outside_workspace tiers are
+    always user-only, as is any tool whose name is outbound-shaped. Writes
+    outside the workspace are conservative: the user clicks them in person.
+    An approval carrying other tiers is
+    Router-approvable; without tiers a small whitelist of local, recoverable
+    tools decides. Anything the function cannot classify fails closed (True).
+    """
+    tiers = {str(tier) for tier in (getattr(approval, "action_tiers", None) or ())}
+    if tiers & USER_ONLY_TIERS:
+        return True
+    name = str(getattr(approval, "tool_name", "") or "")
+    if OUTBOUND_TOOL_RE.match(name):
+        return True
+    if tiers:
+        return False
+    if name in ROUTER_APPROVABLE_TOOLS:
+        return False
+    return True
+
+
 def _command_text(arguments: dict) -> str:
     raw = arguments.get("argv")
     if not isinstance(raw, list):
@@ -866,9 +898,10 @@ def undo_payload(categories, result) -> dict | None:
 __all__ = [
     "CATEGORIES", "DECISIONS", "DANGEROUS_PATTERNS", "DEFAULT_ACTIONS",
     "DEFAULT_POLICY", "DEFAULT_PROTECTED", "GateResult", "MANIFEST_NAME",
-    "POLICY_NAME", "SecurityGuard", "TRASH_NAME", "VERSIONS_NAME", "VERSION_KEEP",
+    "OUTBOUND_TOOL_RE", "POLICY_NAME", "ROUTER_APPROVABLE_TOOLS", "SecurityGuard",
+    "TRASH_NAME", "USER_ONLY_TIERS", "VERSIONS_NAME", "VERSION_KEEP",
     "dangerous_matches", "find_protected", "latest_version", "list_trash",
     "list_versions", "load_policy", "measure", "policy_path", "purge_trash",
     "read_version", "restore_trash", "restore_version", "safe_rel",
-    "snapshot_version", "trash_delete",
+    "snapshot_version", "trash_delete", "user_only",
 ]

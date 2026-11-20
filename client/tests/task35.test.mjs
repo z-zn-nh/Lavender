@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const app = read("../src/App.tsx");
+const chat = read("../src/Chat.tsx");
+const css = read("../src/index.css");
+const pageView = read("../src/PageView.tsx");
+const rightPanel = read("../src/RightPanel.tsx");
+const sidebar = read("../src/Sidebar.tsx");
+const taskBallMenu = read("../src/TaskBallMenu.tsx");
+const taskDetail = read("../src/TaskDetail.tsx");
+
+test("single-row grid layout and main row-start-1 pin content to top edge without collapsed-rail (TASK-35 #1 & #6)", () => {
+	assert.match(css, /\.app\s*\{[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);/);
+	assert.match(css, /\.app\.sidebar-collapsed\s*\{\s*grid-template-columns:\s*0\s+minmax\(0,\s*1fr\);\s*\}/);
+	assert.match(css, /@media \(max-width:\s*760px\)\s*\{\s*\.app\s*\{\s*grid-template-columns:\s*0\s+minmax\(0,\s*1fr\);\s*\}/);
+	assert.match(app, /<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">/);
+	assert.match(sidebar, /<aside id="sidebar" className="sidebar col-start-1 row-start-1 min-w-0 overflow-hidden"/);
+
+	for (const src of [app, css, sidebar, rightPanel]) {
+		assert.doesNotMatch(src, /collapsed-rail|--rail-w/, "TASK-34 vertical collapsed-rail and --rail-w must be removed");
+	}
+});
+
+test("no border-r or border-l divider classes remain across layout and page components (TASK-35 #4 & #6)", () => {
+	for (const [name, src] of [
+		["App.tsx", app],
+		["RightPanel.tsx", rightPanel],
+		["Sidebar.tsx", sidebar],
+		["Chat.tsx", chat],
+		["TaskDetail.tsx", taskDetail],
+		["PageView.tsx", pageView],
+		["TaskBallMenu.tsx", taskBallMenu],
+	]) {
+		assert.doesNotMatch(src, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, `${name} must not render border-r or border-l dividers`);
+	}
+});
+
+test("collapsed top-left icons align on titlebar row and persistent bottom-left Settings clears chat without Connectors (TASK-35 #1 & #2)", () => {
+	// Persistent collapse toggle sits at left-3 top-2; collapsed main top bar offsets by pl-12 and pt-2.
+	assert.match(app, /sidebar-toggle absolute left-3 top-2/);
+	assert.match(app, /className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\] flex h-10 items-center gap-2 pt-2(?:\s+transition-\[padding\] duration-200 ease-out)? \$\{collapsed \? "pl-12" : "pl-3"\}`\}/);
+	// Persistent bottom-left Settings sits at bottom-2 left-3 without Connectors or vertical rail.
+	assert.match(app, /<button type="button" onClick=\{\(\) => setSettings\("settings"\)\} aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
+	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/);
+	// Minimal non-grid CSS padding clears bottom-left Settings button on narrow columns.
+	assert.match(css, /\.app\.sidebar-collapsed \.chat-log,\s*\.app\.sidebar-collapsed \.chat-log \+ div\s*\{[^}]*padding-left:\s*clamp\(0px,\s*calc\(920px - 100%\),\s*48px\);/);
+});
+
+test("floating Task status capsule stays above --chat-content-top and never overlaps chat bubbles (TASK-35 #5)", () => {
+	const fadeMatch = /--chat-fade-h:\s*(\d+)px;/.exec(css);
+	const headerMatch = /--chat-header-h:\s*(\d+)px;/.exec(css);
+	assert.ok(fadeMatch && headerMatch);
+	const headerH = Number(headerMatch[1]);
+	const contentTop = headerH + Number(fadeMatch[1]);
+	assert.ok(contentTop >= headerH + 40, `message list start (${contentTop}px) must leave >= 40px below ${headerH}px header for the Task capsule`);
+	assert.match(app, /<div className="pointer-events-none absolute inset-x-0 top-\[var\(--chat-header-h\)\] z-50">/);
+	assert.match(app, /chat-status-capsule[\s\S]*?foregroundTask\.task\.goal/);
+});

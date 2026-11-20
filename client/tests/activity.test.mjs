@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  elapsedSeconds, finishedActivities, formatDuration, reduceActivity,
+  activityArtifact, elapsedSeconds, finishedActivities, formatDuration, reduceActivity,
   runningActivities, visibleRunning,
 } from "../src/activity.ts";
 
@@ -104,4 +104,18 @@ test("duration and elapsed formatting are stable", () => {
   const item = { startedAt: 1_000 };
   assert.equal(elapsedSeconds(item, 3_500), 2.5);
   assert.equal(elapsedSeconds(item, 500), 0);
+});
+
+test("a finished write exposes its workspace file for the preview pill", () => {
+  const write = reduceActivity(reduceActivity([], started("a", { tool: "ws_write", summary: "写入 docs/notes.md" })), finished("a"));
+  assert.equal(activityArtifact(write[0]), "docs/notes.md");
+  const edit = reduceActivity([], {
+    seq: 1, kind: "activity.started", activity_id: "b", tool: "ws_edit",
+    summary: "修改 src/main.py", started_at: "2026-11-11T12:00:00Z",
+  });
+  assert.equal(activityArtifact(edit[0]), null, "a running write has no artifact yet");
+  const done = reduceActivity(edit, { seq: 2, kind: "activity.finished", activity_id: "b", ok: true, duration_ms: 10 });
+  assert.equal(activityArtifact(done[0]), "src/main.py");
+  const fetch = reduceActivity(reduceActivity([], started("c", { tool: "web_fetch", summary: "抓取 example.com" })), finished("c", { tool: "web_fetch" }));
+  assert.equal(activityArtifact(fetch[0]), null, "only write tools produce a file");
 });

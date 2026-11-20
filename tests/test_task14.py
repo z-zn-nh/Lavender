@@ -184,9 +184,11 @@ async def test_core_replies_do_not_expose_internals(core, repo, chinese, mode):
     for value in ("internal_tool", "fixture_status_500", "D:/fixture/private.txt", message.id,
                   *(h.id for h in repo.list(Handle)), *(a.id for a in repo.list(Approval))):
         assert value not in text
-    assert any("\u3400" <= char <= "\u9fff" for char in text) == chinese
     if mode == "error":
+        assert any("\u3400" <= char <= "\u9fff" for char in text)
         assert any(e.kind == "router.error" and "fixture_status_500" in e.payload["reason"] for e in repo.events())
+    else:
+        assert any("\u3400" <= char <= "\u9fff" for char in text) == chinese
 
 
 def test_inbox_only_attention_and_results_without_memory(tmp_path, monkeypatch):

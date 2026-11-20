@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
 from lavender.models import (
-    Approval, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Automation, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
 )
+from lavender.events.models import EventOwner, SourceEvent, SourceEventRecord
 from lavender.models.common import Trust, lowest_trust, new_id, utcnow
-from lavender.models.rows import Row
+from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
 
 R = TypeVar("R", bound=Row)
 TABLES = {
@@ -106,6 +108,15 @@ class Repository:
     def _update(self, row: Row) -> None:
         values = self._values(row)
         values.pop("id")
+        if isinstance(row, Task):
+            # Task.model_dump omits default-valued late columns (TASK-28 F); an
+            # UPDATE must still be able to reset them (e.g. unarchive, disable
+            # the Coordinator) whenever the column actually exists.
+            columns = {r[1] for r in self.connection.execute("PRAGMA table_info(tasks)")}
+            for key in LATE_TASK_COLUMN_DEFAULTS:
+                if key in columns and key not in values:
+                    value = getattr(row, key)
+                    values[key] = value.isoformat() if isinstance(value, datetime) else value
         self.connection.execute(
             f"UPDATE {TABLES[type(row)]} SET {', '.join(key + ' = ?' for key in values)} WHERE id = ?",
             [*values.values(), row.id],
@@ -210,6 +221,11 @@ class Repository:
 
     def update_task(self, task_id: str, **changes) -> Task:
         task = self.get(Task, task_id)
+        if ("status" in changes and changes["status"] != task.status
+                and "unarchived_at" not in changes):
+            # TASK-30: a subsequent status transition ends the manual unarchive
+            # exemption so archive_due evaluates the new lifecycle state normally.
+            changes["unarchived_at"] = None
         updated = Task.model_validate({**task.model_dump(), **changes})
         with self.connection:
             self._update(updated)
@@ -249,6 +265,129 @@ class Repository:
     def schedules(self) -> list[Schedule]:
         return [Schedule.model_validate(dict(row)) for row in self.connection.execute(
             "SELECT * FROM schedules ORDER BY rowid")]
+
+    # TASK-28 C: automations live outside the generic TABLES map (no owning
+    # conversation, no ledger event); JSON columns are handled explicitly here.
+
+    @staticmethod
+    def _automation(row: sqlite3.Row) -> Automation:
+        data = dict(row)
+        data["trigger"] = json.loads(data["trigger"])
+        data["action"] = json.loads(data["action"])
+        return Automation.model_validate(data)
+
+    def add_automation(self, automation: Automation) -> Automation:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO automations(id, name, created_at, enabled, trigger_kind, trigger,"
+                " action_kind, action, output_kind, next_fire_at, last_fired_at, archived_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (automation.id, automation.name, automation.created_at.isoformat(),
+                 int(automation.enabled), automation.trigger_kind, json.dumps(automation.trigger),
+                 automation.action_kind, json.dumps(automation.action), automation.output_kind,
+                 automation.next_fire_at.isoformat() if automation.next_fire_at else None,
+                 automation.last_fired_at.isoformat() if automation.last_fired_at else None,
+                 automation.archived_at.isoformat() if automation.archived_at else None))
+        self._notify()
+        return automation
+
+    def save_automation(self, automation: Automation) -> Automation:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE automations SET name = ?, enabled = ?, trigger_kind = ?, trigger = ?,"
+                " action_kind = ?, action = ?, output_kind = ?, next_fire_at = ?,"
+                " last_fired_at = ?, archived_at = ? WHERE id = ?",
+                (automation.name, int(automation.enabled), automation.trigger_kind,
+                 json.dumps(automation.trigger), automation.action_kind,
+                 json.dumps(automation.action), automation.output_kind,
+                 automation.next_fire_at.isoformat() if automation.next_fire_at else None,
+                 automation.last_fired_at.isoformat() if automation.last_fired_at else None,
+                 automation.archived_at.isoformat() if automation.archived_at else None,
+                 automation.id))
+        self._notify()
+        return automation
+
+    def get_automation(self, automation_id: str) -> Automation:
+        row = self.connection.execute(
+            "SELECT * FROM automations WHERE id = ?", (automation_id,)).fetchone()
+        if row is None:
+            raise KeyError(automation_id)
+        return self._automation(row)
+
+    def automations(self) -> list[Automation]:
+        return [self._automation(row) for row in self.connection.execute(
+            "SELECT * FROM automations ORDER BY rowid")]
+
+    # TASK-28 D: source_events rows come from the event pipeline; the payload
+    # column holds the full untrusted SourceEvent JSON.
+
+    @staticmethod
+    def _source_event_record(row: sqlite3.Row) -> SourceEventRecord:
+        data = dict(row)
+        data["payload"] = json.loads(data["payload"])
+        return SourceEventRecord.model_validate(data)
+
+    def record_source_event(self, event: SourceEvent, *, stage: str, verdict: str,
+                            owner_task_id: str | None = None,
+                            automation_id: str | None = None) -> SourceEventRecord:
+        with self.connection:
+            cursor = self.connection.execute(
+                "INSERT INTO source_events(source, external_id, received_at, payload, stage,"
+                " verdict, owner_task_id, automation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (event.source, event.external_id, event.received_at.isoformat(),
+                 json.dumps(event.model_dump(mode="json")), stage, verdict,
+                 owner_task_id, automation_id))
+        self._notify()
+        return SourceEventRecord(
+            id=cursor.lastrowid, source=event.source, external_id=event.external_id,
+            received_at=event.received_at, payload=event.model_dump(mode="json"),
+            stage=stage, verdict=verdict, owner_task_id=owner_task_id,
+            automation_id=automation_id)
+
+    # TASK-28 E: event_owners registers the one coordinator-enabled Task that
+    # owns a (source, thread_key) thread; the pipeline hands its events over.
+
+    @staticmethod
+    def _event_owner(row: sqlite3.Row) -> EventOwner:
+        return EventOwner.model_validate(dict(row))
+
+    def register_event_owner(self, task_id: str, source: str, thread_key: str) -> EventOwner:
+        if not source.strip() or not thread_key.strip():
+            raise ValueError("source and thread_key must not be blank")
+        owner = EventOwner(task_id=task_id, source=source, thread_key=thread_key,
+                           created_at=utcnow())
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO event_owners(task_id, source, thread_key, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (owner.task_id, owner.source, owner.thread_key,
+                 owner.created_at.isoformat()))
+        self._notify()
+        return owner
+
+    def find_event_owner(self, source: str, thread_key: str) -> EventOwner | None:
+        row = self.connection.execute(
+            "SELECT * FROM event_owners WHERE source = ? AND thread_key = ?",
+            (source, thread_key)).fetchone()
+        return self._event_owner(row) if row is not None else None
+
+    def event_owners(self, task_id: str | None = None) -> list[EventOwner]:
+        sql = "SELECT * FROM event_owners"
+        params: list = []
+        if task_id is not None:
+            sql += " WHERE task_id = ?"
+            params.append(task_id)
+        return [self._event_owner(row) for row in self.connection.execute(sql, params)]
+
+    def find_source_event(self, source: str, external_id: str) -> SourceEventRecord | None:
+        row = self.connection.execute(
+            "SELECT * FROM source_events WHERE source = ? AND external_id = ?",
+            (source, external_id)).fetchone()
+        return self._source_event_record(row) if row is not None else None
+
+    def source_events(self) -> list[SourceEventRecord]:
+        return [self._source_event_record(row) for row in self.connection.execute(
+            "SELECT * FROM source_events ORDER BY id")]
 
     def start_run(self, run_id: str, lease_until) -> Run:
         run = self.get(Run, run_id)
