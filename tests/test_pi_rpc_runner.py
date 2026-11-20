@@ -11,6 +11,7 @@ import pytest
 
 from conftest import until
 from test_pi_rpc_worker import FAKE_PI, pid_is_running, records
+from lavender.constants import MAX_RETRIES
 from lavender.models import Brief, Budget, Result, Run, Task, Usage
 from lavender.tasks import Scheduler, worker_capabilities
 from lavender.tasks import scheduler as scheduler_module, worker_runner
@@ -26,6 +27,8 @@ def configure(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
     monkeypatch.setenv("LAVENDER_PI_SEED_HOME", str(tmp_path / "empty-pi-test-seed"))
     monkeypatch.delenv("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", raising=False)
+    monkeypatch.delenv("LAVENDER_PI_PROVIDER", raising=False)
+    monkeypatch.delenv("LAVENDER_PI_MODEL", raising=False)
 
 
 def make_run(repo, tmp_path, *, goal="fake goal", worker=None):
@@ -43,9 +46,12 @@ def make_run(repo, tmp_path, *, goal="fake goal", worker=None):
 
 async def test_select_and_deliver_with_compaction_and_trusted_config(repo, tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch, "compaction")
+    monkeypatch.setenv("LAVENDER_PI_PROVIDER", "fixture-provider")
+    monkeypatch.setenv("LAVENDER_PI_MODEL", "fixture-model")
     task, run, workdir = make_run(repo, tmp_path, worker={
         "kind": "pi_rpc", "cli": "not-installed", "argv": ["untrusted"],
         "env": {"LAVENDER_PI_RPC_ARGV": '["untrusted"]', "LAVENDER_PI_PRICES": '{}',
+                "LAVENDER_PI_PROVIDER": "untrusted", "LAVENDER_PI_MODEL": "untrusted",
                 "LAVENDER_EXTERNAL_SANDBOX": "0", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED": "1"},
     })
     # A competing module in the task workspace or process PYTHONPATH must not load.
@@ -63,6 +69,11 @@ async def test_select_and_deliver_with_compaction_and_trusted_config(repo, tmp_p
     await asyncio.wait_for(scheduler.drain(), 20)
     finished = repo.get(Run, run.id)
     assert finished.status == "delivered"
+    launch, = records(workdir, "session-launches.jsonl")
+    assert launch["argv"][:4] == ["--provider", "fixture-provider", "--model", "fixture-model"]
+    assert "untrusted" not in launch["argv"]
+    assert not any(e.kind == "worker.progress" and e.payload.get("message") == pi_rpc.DEFAULT_MODEL_WARNING
+                   for e in repo.events())
     assert repo.list(Result, task_id=task.id)[0].summary == "done"
     # Assistant turns: (7475, 6, 2944) and (4511, 6, 0). Compaction: (367, 25, 60).
     assert finished.usage.input_tokens == 12353
@@ -73,6 +84,32 @@ async def test_select_and_deliver_with_compaction_and_trusted_config(repo, tmp_p
     assert sorted(delta["input_tokens"] for delta in deltas) == [367, 4511, 7475]
     compaction = next(delta for delta in deltas if delta["input_tokens"] == 367)
     assert compaction["output_tokens"] == 25 and compaction["cached_tokens"] == 60
+
+
+@pytest.mark.parametrize("mode,retryable", [
+    ("unauthorized", False),
+    ("payment-required", False),
+    ("forbidden", False),
+    ("quota", False),
+    ("rate-limit", True),
+])
+async def test_provider_failure_retries_only_for_rate_limit(repo, tmp_path, monkeypatch, mode, retryable):
+    configure(tmp_path, monkeypatch, mode)
+    task, run, _ = make_run(repo, tmp_path)
+    scheduler = Scheduler(repo, tmp_path)
+    scheduler.tick()
+    await asyncio.wait_for(scheduler.drain(), 30)
+    runs = repo.list(Run, task_id=task.id)
+    assert repo.get(Run, run.id).status == "failed"
+    assert repo.get(Task, task.id).status == "waiting_user"
+    assert len(runs) == (MAX_RETRIES + 1 if retryable else 1)
+    failures = [event.payload for event in repo.events() if event.kind == "run.failed"]
+    assert len(failures) == len(runs)
+    assert all(failure["retryable"] is retryable for failure in failures)
+    assert [failure["will_retry"] for failure in failures] == [True] * (len(runs) - 1) + [False]
+    warnings = [e.payload["run_id"] for e in repo.events()
+                if e.kind == "worker.progress" and e.payload.get("message") == pi_rpc.DEFAULT_MODEL_WARNING]
+    assert warnings == [attempt.id for attempt in runs]
 
 
 async def _started(repo):

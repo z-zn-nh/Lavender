@@ -44,6 +44,8 @@ CAPABILITIES = MappingProxyType({
 CONTROL_PATH = ".lavender/pi-control.jsonl"
 CONTROL_READY = "starting Pi RPC"
 UNSANDBOXED_WARNING = "Pi RPC is running without the Windows Low-integrity sandbox"
+DEFAULT_MODEL_WARNING = ("Pi RPC will use Pi's global default provider/model; "
+                         "set LAVENDER_PI_PROVIDER and LAVENDER_PI_MODEL to select them explicitly")
 # Pi 1.5.2 --help: --no-tools would "Disable all tools by default (built-in
 # and extension)", so omit it and leave the built-in coding tools enabled.
 DEFAULT_PI_ARGV = [
@@ -73,6 +75,12 @@ WINDOWS_SHUTDOWN_ASSERTION = 3221226505
 UV_ASSERTION = b"UV_HANDLE_CLOSING"
 PRICE_KEYS = ("input", "output", "cacheRead")
 RATE_LIMIT = re.compile(r"\b429\b|\brate[\s_-]*limit|too many requests|requests.per.minute limit", re.I)
+NON_RETRYABLE_PROVIDER_ERROR = re.compile(
+    r"\binsufficient_quota\b|\(\s*40[123]\s*\)"
+    r"|\b40[123](?=\s*(?:[:({-]|unauthorized\b|payment required\b|forbidden\b|$))"
+    r'''|\b(?:http(?:\s+(?:error|status))?|status(?:\s+code)?)["']?[:=\s]+["']?40[123]\b''',
+    re.I,
+)
 
 # The shared Windows Job bootstrap's sys.exit(child_code) loses high DWORDs.
 # Reserve a small relay status for this exact DWORD, with no collision if Pi
@@ -117,13 +125,31 @@ def _resolve_pi(argv: list[str], workspace: Path, env) -> list[str]:
     raise FileNotFoundError(f"Pi executable not found on trusted PATH: {executable}")
 
 
-def _argv(workspace: Path, env, *, sandboxed=False) -> list[str]:
+def _argv(workspace: Path, env, *, sandboxed=False, write=None) -> list[str]:
     raw = env.get("LAVENDER_PI_RPC_ARGV")
     base = json.loads(raw) if raw is not None else DEFAULT_PI_ARGV
     if not isinstance(base, list) or not base or not all(isinstance(arg, str) and arg for arg in base):
         raise ValueError("LAVENDER_PI_RPC_ARGV must be a non-empty JSON argv list")
     if any(arg.partition("=")[0] in RESERVED_PI_FLAGS for arg in base[1:]):
         raise ValueError("Pi session and RPC mode flags are managed by the adapter")
+    model_flags = {"--provider": "LAVENDER_PI_PROVIDER", "--model": "LAVENDER_PI_MODEL"}
+    argv = [base[0]]
+    selected = set()
+    for arg in base[1:]:
+        flag, equals, value = arg.partition("=")
+        if flag in model_flags:
+            selected.add(flag)
+            if equals:  # Pi 1.5.2 parses only the two-token form.
+                argv.extend((flag, value))
+                continue
+        argv.append(arg)
+    for flag, key in model_flags.items():
+        if flag not in selected and (value := env.get(key, "").strip()):
+            argv.extend((flag, value))
+            selected.add(flag)
+    if not selected and write is not None:
+        write(ProgressEvent(message=DEFAULT_MODEL_WARNING))
+
     session_dir = _workspace_path(workspace, ".lavender/pi-session")
     session_dir.mkdir(parents=True, exist_ok=True)
     saved = [path.resolve() for path in session_dir.glob("*.jsonl") if path.is_file()]
@@ -131,7 +157,7 @@ def _argv(workspace: Path, env, *, sandboxed=False) -> list[str]:
         raise ValueError("Pi session directory must contain at most one in-workspace session file")
     # The dedicated directory contains Pi's sessionFile from get_state (see PoC
     # Resume); pass that exact absolute file rather than Pi's global --continue.
-    argv = [*base, "--mode", "rpc", "--session-dir", str(session_dir)]
+    argv += ["--mode", "rpc", "--session-dir", str(session_dir)]
     if saved:
         argv += ["--session", str(saved[0])]
     argv = _resolve_pi(argv, workspace, env)
@@ -186,8 +212,10 @@ def _usage(message: dict, prices: dict[str, float]) -> Usage:
 
 
 def _error(detail: str) -> FailedReport:
-    label = "Pi rate limit" if RATE_LIMIT.search(detail) else "Pi error"
-    return FailedReport(reason=f"{label}: {redact(detail)[-external.SUMMARY_TAIL:]}")
+    retryable = NON_RETRYABLE_PROVIDER_ERROR.search(detail) is None
+    label = "Pi rate limit" if retryable and RATE_LIMIT.search(detail) else "Pi error"
+    return FailedReport(reason=f"{label}: {redact(detail)[-external.SUMMARY_TAIL:]}",
+                        retryable=retryable)
 
 
 def _report(last: dict, aborted: bool):
@@ -453,6 +481,10 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             read.cancel()
             await asyncio.gather(read, return_exceptions=True)
         flush_usage()
+    error = last.get("errorMessage")
+    if (last.get("stopReason") == "error" and isinstance(error, str)
+            and NON_RETRYABLE_PROVIDER_ERROR.search(error)):
+        return False, _error(error)
     return False, None
 
 
@@ -575,7 +607,8 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
         stderr = external.decode_stderr(bytes(tail))
         details = (external.failure_details(code, stderr) if code is not None else
                    f"Pi did not exit cleanly; stderr: {redact(stderr.strip()) or '(empty)'}")
-        report = FailedReport(reason=f"{reason}; {details}", retryable=ready)
+        retryable = ready and NON_RETRYABLE_PROVIDER_ERROR.search(stderr) is None
+        report = FailedReport(reason=f"{reason}; {details}", retryable=retryable)
     if stdout_noise and isinstance(report, FailedReport):
         report.reason += f"; Pi stdout diagnostics: {stdout_noise}"
     return report
@@ -598,7 +631,7 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             preparing_sandbox = False
             control = _ControlFile(workspace)
             prices = _prices(values)
-            argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options)
+            argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options, write=write)
             report = await _run(argv, workspace, control, external.build_prompt(ticket), prices, write, options, values)
         except Exception as exc:
             report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"), retryable=not preparing_sandbox)

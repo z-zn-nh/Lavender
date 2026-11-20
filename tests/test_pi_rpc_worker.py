@@ -107,7 +107,8 @@ for line in sys.stdin:
         file.write(line)
     if kind == "prompt":
         if mode.startswith("reject-prompt"):
-            response(req, error="prompt fixture denied")
+            error = "402: payment required" if mode == "reject-prompt-quota" else "prompt fixture denied"
+            response(req, error=error)
             break
         response(req, {"disposition": "started"})
         emit("agent_start")
@@ -143,6 +144,19 @@ for line in sys.stdin:
             continue
         if mode == "rate-limit":
             turn("", "error", zero, errorMessage='fake API error (429): {"type":"rate_limit_exceeded"}')
+        elif mode == "text-rate-limit":
+            turn("", "error", zero, errorMessage="rate limit exceeded; retry in 402 seconds")
+        elif mode == "payment-required":
+            turn("", "error", zero, errorMessage="402: payment required")
+        elif mode == "unauthorized":
+            turn("", "error", zero, errorMessage="401 Unauthorized")
+        elif mode == "forbidden":
+            turn("", "error", zero, errorMessage='{"status":403,"message":"access denied"}')
+        elif mode in {"quota", "early-quota"}:
+            turn("", "error", zero, errorMessage='{"code":"insufficient_quota"}')
+        elif mode == "early-stderr-quota":
+            print("HTTP 402: payment required", file=sys.stderr, flush=True)
+            break
         elif mode == "other-error":
             turn("", "error", zero, errorMessage="fake provider unavailable")
         elif mode == "stuck-report":
@@ -256,6 +270,8 @@ def fake_argv(workspace, mode):
 def fake_env(workspace, mode, prices=None, argv=None):
     env = os.environ.copy()
     env.pop("LAVENDER_PI_PRICES", None)
+    env.pop("LAVENDER_PI_PROVIDER", None)
+    env.pop("LAVENDER_PI_MODEL", None)
     env["LAVENDER_PI_RPC_ARGV"] = json.dumps(fake_argv(workspace, mode) if argv is None else argv)
     env["LAVENDER_TASKS_ROOT"] = str(workspace.parent)
     env["LAVENDER_PI_SEED_HOME"] = str(workspace.parent / "empty-pi-test-seed")
@@ -323,7 +339,9 @@ async def test_delivered_and_exact_prompt(workspace):
     output = await run(workspace, "delivered")
     assert output[-1]["status"] == "delivered"
     assert output[-1]["summary"] == ("long prefix " * 150 + "all done")[-1500:]
-    assert [e["message"] for e in output if e["type"] == "progress"] == ["starting Pi RPC", "working"]
+    assert [e["message"] for e in output if e["type"] == "progress"] == [
+        pi_rpc.DEFAULT_MODEL_WARNING, "starting Pi RPC", "working",
+    ]
     ticket = Ticket.model_validate_json((workspace / "ticket.json").read_bytes())
     command, = records(workspace)
     assert command["type"] == "prompt" and command["message"] == build_prompt(ticket)
@@ -334,6 +352,23 @@ async def test_delivered_and_exact_prompt(workspace):
 def test_default_argv_keeps_builtin_tools_and_uses_high_thinking():
     assert not {"--no-tools", "-nt", "--no-builtin-tools", "-nbt"}.intersection(DEFAULT_PI_ARGV)
     assert DEFAULT_PI_ARGV[DEFAULT_PI_ARGV.index("--thinking") + 1] == "high"
+
+
+@pytest.mark.parametrize("explicit,expected", [
+    (None, ["--provider", "fixture-provider", "--model", "fixture-model"]),
+    (["--provider", "argv-provider"], ["--provider", "argv-provider", "--model", "fixture-model"]),
+    (["--provider", "argv-provider", "--model=argv-model"],
+     ["--provider", "argv-provider", "--model", "argv-model"]),
+])
+def test_model_flags_from_environment_unless_explicit(workspace, monkeypatch, explicit, expected):
+    monkeypatch.setattr(pi_rpc, "_resolve_pi", lambda argv, *_: argv)
+    env = {"LAVENDER_PI_PROVIDER": "fixture-provider", "LAVENDER_PI_MODEL": "fixture-model"}
+    if explicit is not None:
+        env["LAVENDER_PI_RPC_ARGV"] = json.dumps(["pi", *explicit])
+    progress = []
+    argv = pi_rpc._argv(workspace, env, sandboxed=True, write=progress.append)
+    assert argv[argv.index("--provider"):argv.index("--mode")] == expected
+    assert not progress
 
 
 @pytest.mark.parametrize("flag", [
@@ -451,11 +486,27 @@ async def test_incomplete_event_records_and_null_usage_do_not_break_run(workspac
 
 
 @pytest.mark.parametrize("mode,reason", [("rate-limit", "Pi rate limit: fake API error (429)"),
+                                         ("text-rate-limit", "Pi rate limit: rate limit exceeded"),
                                          ("other-error", "Pi error: fake provider unavailable")])
 async def test_retryable_errors(workspace, mode, reason):
     report = (await run(workspace, mode))[-1]
     assert report["status"] == "failed" and report["retryable"]
     assert report["reason"].startswith(reason)
+
+
+@pytest.mark.parametrize("mode,marker", [
+    ("unauthorized", "401"),
+    ("payment-required", "402"),
+    ("forbidden", "403"),
+    ("quota", "insufficient_quota"),
+    ("reject-prompt-quota", "402"),
+    ("early-quota", "insufficient_quota"),
+    ("early-stderr-quota", "402"),
+])
+async def test_auth_or_quota_error_is_not_retryable(workspace, mode, marker):
+    report = (await run(workspace, mode))[-1]
+    assert report["status"] == "failed" and report["retryable"] is False
+    assert marker in report["reason"]
 
 
 async def test_stale_stop_is_ignored_and_appended_steer_requires_complete_line(workspace):

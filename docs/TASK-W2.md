@@ -12,8 +12,14 @@ selection validation is in `tasks/tools.py`.
 Core launches its installed adapter as `python -I -m lavender.worker.pi_rpc
 <Ticket>` and generates the ticket itself. Configure `LAVENDER_PI_RPC_ARGV`
 (JSON argv) and `LAVENDER_PI_PRICES` (JSON USD-per-million rate table) in the
-Lavender process environment, not in a task. No task argv or env is copied;
-Pi RPC does not get the Router's `LAVENDER_MODEL*` settings or Python's
+Lavender process environment, not in a task. Set `LAVENDER_PI_PROVIDER` and
+`LAVENDER_PI_MODEL` there to add `--provider` and `--model`. Set both together
+to pin the provider and model (Pi requires `--model` with `--provider`). For
+each flag, an explicit value in `LAVENDER_PI_RPC_ARGV` wins so the lower-level
+launch override stays authoritative. With neither selector supplied by either
+source, core records a startup progress warning and Pi uses its global defaults.
+No task argv or env is copied; Pi RPC does not get the Router's `LAVENDER_MODEL*`
+settings or Python's
 `PYTHONPATH`/`PYTHONHOME`. If no argv is configured, Pi is looked up by name
 on absolute PATH entries outside the task directory. Prefer an absolute
 operator-controlled executable or `node.exe` plus the absolute Pi CLI script.
@@ -91,6 +97,9 @@ and `Scheduler.cancel_task`. Restart-on-feedback calls `Scheduler.cancel_run`.
   plus resume and usage). Other kinds have no declared capabilities here.
 - Core sums the existing `UsageEvent`s into `Run.usage`, including separately
   priced compaction summaries. Aborted assistant turns still report zero.
+- HTTP 401, 402, 403, and `insufficient_quota` are non-retryable; the Task goes
+  to `waiting_user`. A 429 or other rate-limit error without an auth or
+  quota-exhaustion signal still follows the normal retry policy.
 
 Installed Pi 1.5.2 `docs/json.md:138-157` says: "`compaction_end` contains the
 result when compaction succeeds" and "If compaction was aborted, `result` is
@@ -189,11 +198,14 @@ Run on native Windows with the Lavender venv, real Pi 1.5.2, a configured
 provider, and built-in tools enabled. The harness forces the Windows sandbox
 on and uses a fresh `D:\Lavender\.smoke-pi\<UTC timestamp>\tasks` root per
 invocation. Use the W2 environment settings above to select the real Pi CLI
-and seed directory if needed. Do not put credentials in the command line.
+and seed directory if needed. Pin the provider and model as below rather than
+relying on Pi's global settings. Do not put credentials in the command line.
 **Run one case at a time, and wait until no other client is using the provider
 slot** (chatflowsai permits only one concurrent call).
 
 ```powershell
+$env:LAVENDER_PI_PROVIDER = 'chatflowsai'
+$env:LAVENDER_PI_MODEL = 'gpt-6.2-sol'
 & 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case deliver
 & 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case resume
 & 'D:\Lavender\.venv\Scripts\python.exe' -B 'D:\Lavender\scripts\smoke_pi_rpc.py' --case stop
