@@ -18,7 +18,7 @@ from lavender.models import (
 )
 from lavender.tasks.worker_runner import _Outcome
 from lavender.tasks.cooldown_actions import choose
-from lavender.tasks.delegate import OUTSOURCE_TOOL
+from lavender.tasks.delegate import OUTSOURCE_TOOL, delegate_tasks
 from lavender.router.approvals import _approve_on_behalf
 from lavender.router import Router
 from lavender.router.tools import ToolContext, TurnState
@@ -297,7 +297,7 @@ def test_inbox_actions_success_and_user_typed_trust(tmp_path):
 
 
 @pytest.mark.parametrize("choice", ["wait", "switch", "switch_rejected", "switch_named", "switch_approved",
-                                    "api", "disabled"])
+                                    "switch_old_pending", "switch_other_adapter", "switch_stale", "api", "disabled"])
 def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
     from test_pi_subscription import use_subscription
     use_subscription(monkeypatch)
@@ -324,12 +324,18 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
         context["source_message_ids"] = [message.id]
     if choice == "switch_approved":
         approval = repo.add(Approval(task_id=task.id, conversation_id=task.conversation_id,
-                                     tool_name=OUTSOURCE_TOOL, action_tiers=["spend"]))
+                                     tool_name=OUTSOURCE_TOOL, action_tiers=["spend"],
+                                     arguments={"adapters": ["fallback"]}))
         repo.decide_approval(approval.id, "approved", trust="user_typed")
     if choice == "switch":
         context["coding"] = {"repo_path": str(tmp_path)}  # Cooldown is guarded even for pure coding.
     brief = repo.add(Brief(task_id=task.id, goal=task.goal, version=1, budget=Budget(max_cost_usd=0.25),
                            context=context))
+    if choice in {"switch_old_pending", "switch_other_adapter"}:
+        original_adapter = "fallback" if choice == "switch_old_pending" else "codex"
+        original = delegate_tasks(repo, task.id, [{"goal": "original child", "worker_cli": original_adapter}],
+                                  request_id="original")
+        old_approval = repo.get(Approval, original["approval_id"])
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="failed"))
     identity = ["pi_rpc", "fixture-provider", "fixture"]
     repo.subscription_event_once(task.conversation_id, "subscription.cooldown", run.id, {
@@ -357,21 +363,54 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
             request = {"action": f"cooldown_{action}", "episode": run.id, "adapter": "fallback"}
             response = client.post(url, json=request)
             assert response.status_code == 200, response.text
+            if choice in {"switch_old_pending", "switch_other_adapter"}:
+                assert response.json()["result"] == {"approval_id": old_approval.id, "approval_kind": "original_outsource"}
+                assert client.post(url, json=request).json()["result"] == response.json()["result"]
+                assert repo.list(Approval, task_id=task.id) == [old_approval]
+                assert repo.list(Run, task_id=task.id) == [run] and repo.current_brief(task.id) == brief
+                assert not repo.list(Task, parent_task_id=task.id)
+                assert client.post(url, json={"action": "approve", "approval_id": old_approval.id}).status_code == 200
+                child, = repo.list(Task, parent_task_id=task.id)
+                assert child.goal == "original child"
+                assert repo.current_brief(child.id).context["worker"]["cli"] == original_adapter
+                assert repo.list(Run, task_id=task.id) == [run] and repo.current_brief(task.id) == brief
+                assert not [e for e in repo.events() if e.kind == "adapter.cooldown_chosen"]
+                response = client.post(url, json=request)  # Switching requires a new explicit click.
+            assert response.status_code == 200, response.text
             result = response.json()["result"]
-            if choice in {"switch", "switch_rejected"}:
+            if choice in {"switch", "switch_rejected", "switch_other_adapter", "switch_stale"}:
                 approval = repo.get(Approval, result["approval_id"])
                 assert approval.tool_name == OUTSOURCE_TOOL and approval.status == "pending"
-                assert approval.arguments["adapters"] == ["fallback"] and approval.action_tiers == ["spend"]
+                assert result == {"approval_id": approval.id, "approval_kind": "switch"}
+                assert approval.arguments == {"adapters": ["fallback"], "cooldown_episode": run.id}
+                assert approval.action_tiers == ["spend"]
                 assert client.get(f"/inbox/{task.id}").json()["approvals"][0]["id"] == approval.id
                 assert client.post(url, json=request).json()["result"] == result
-                assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
+                assert len(repo.list(Run, task_id=task.id)) == 1
+                assert not any(call[0] == run.id for call in calls)
                 assert repo.current_brief(task.id) == brief
                 refused = client.portal.call(_approve_on_behalf,
                     type("Context", (), {"router": app.state.router})(), {"approval_id": approval.id})
                 assert refused["refused"]
+                if choice == "switch_stale":
+                    cooldown, = [e for e in repo.subscription_events() if e.kind == "subscription.cooldown"]
+                    client.portal.call(app.state.repo.subscription_event_once, task.conversation_id,
+                        "subscription.cooldown", "replacement", {**cooldown.payload,
+                            "episode": "replacement", "previous_episode": run.id})
+                    waiting = client.post(url, json={**request, "episode": "replacement"})
+                    assert waiting.json()["result"] == {"approval_id": approval.id, "approval_kind": "other_switch"}
+                    assert repo.list(Approval, task_id=task.id) == [approval]
                 decision = "reject" if choice == "switch_rejected" else "approve"
                 response = client.post(url, json={"action": decision, "approval_id": approval.id})
                 assert response.status_code == 200, response.text
+                assert client.post(url, json={"action": decision, "approval_id": approval.id}).status_code == 409
+                if choice == "switch_stale":
+                    assert client.post(url, json=request).status_code == 409
+                    assert repo.list(Run, task_id=task.id) == [run] and repo.current_brief(task.id) == brief
+                    assert not [e for e in repo.events() if e.kind == "adapter.cooldown_chosen"]
+                    fresh = client.post(url, json={**request, "episode": "replacement"}).json()["result"]
+                    assert fresh["approval_kind"] == "switch" and fresh["approval_id"] != approval.id
+                    return
                 if choice == "switch_rejected":
                     assert client.post(url, json=request).status_code == 409
                     assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
@@ -401,7 +440,10 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
                 assert approved_brief.budget == brief.budget
             elif action == "switch":
                 switched = repo.get(Run, result["run_id"])
-                assert repo.get(Brief, switched.brief_id).context["worker"] == {"kind": "external", "cli": "fallback"}
+                switched_brief = repo.get(Brief, switched.brief_id)
+                assert switched_brief.context["worker"] == {"kind": "external", "cli": "fallback"}
+                assert WorkerRunner(repo, tmp_path).external_admitted(task, switched, switched_brief)
+                assert len([e for e in repo.events() if e.kind == "adapter.cooldown_chosen"]) == 1
             else:
                 assert repo.get(Run, result["run_id"]).status == "pending" and not calls
                 assert repo.get(Task, task.id).status == "open"

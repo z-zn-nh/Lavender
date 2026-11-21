@@ -4,8 +4,8 @@ import type { Approval, CooldownAction, LavenderEvent } from "./api";
 import { chatWallpaperSrc, errorText, record, text } from "./workspaceModel";
 import type { ChatBgPreset } from "./workspaceModel";
 import { postInboxAction, postMessage, workspaceRawUrl } from "./api";
-import { cooldownCards } from "./taskDetailModel";
-import type { CooldownCard } from "./taskDetailModel";
+import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
+import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
 import type { ActivityItem } from "./activity";
 import { LiveActivityCard } from "./activityView";
 import { ApprovalBody } from "./Attention";
@@ -105,9 +105,10 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 	}
 
 	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
+		const cooldownSwitch = approval.tool_name === "external_outsource" && Boolean(text(approval.arguments.cooldown_episode));
 		return <p className="mt-2 text-xs text-dim" role="status">
 			{decision === "router_approved" ? "已由 Lavender 代为确认"
-				: decision === "approved" ? "已同意 · 继续执行"
+				: decision === "approved" ? (cooldownSwitch ? "已同意" : "已同意 · 继续执行")
 					: "已拒绝 · 已取消这一步"}
 		</p>;
 	}
@@ -132,8 +133,7 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 	const [adapter, setAdapter] = useState(card.adapters[0] ?? "");
 	const [busy, setBusy] = useState(false);
-	const [chosen, setChosen] = useState<CooldownAction | null>(null);
-	const [submittedApprovalId, setSubmittedApprovalId] = useState<string | null>(null);
+	const [submission, setSubmission] = useState<CooldownSubmission | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	async function choose(action: CooldownAction) {
 		setBusy(true);
@@ -141,16 +141,15 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 		try {
 			const { result } = await postInboxAction(card.taskId, { action, episode: card.episode,
 				...(action === "cooldown_switch" ? { adapter } : {}) });
-			if (action === "cooldown_api") setSubmittedApprovalId(text(result.approval_id) || null);
-			else setChosen(action);
+			setSubmission(cooldownSubmission(action, result));
 		} catch (err) {
 			setError(errorText(err));
 		} finally {
 			setBusy(false);
 		}
 	}
-	const awaitingApproval = card.awaitingApproval || Boolean(submittedApprovalId && submittedApprovalId !== card.approvalId);
-	const disabled = busy || card.closed || awaitingApproval || chosen !== null;
+	const feedback = cooldownFeedback(card, submission);
+	const disabled = busy || card.closed || feedback.pending || feedback.queued;
 	return <section data-adapter-cooldown className="min-w-0 rounded-lg border border-border bg-secondary px-3 py-2.5">
 		<p className="text-sm font-medium">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
 		{card.configFix ? <p className="text-xs text-dim">请先修正订阅配置</p> : card.resetAt &&
@@ -164,7 +163,7 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 			<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>切换适配器</Button>
 			<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}</Button>
 		</div>
-		{awaitingApproval && !card.closed && <p className="mt-1 text-xs text-dim">已提交费用审批</p>}
+		{feedback.message && <p role="status" className="mt-1 text-xs text-dim">{feedback.message}</p>}
 		{error && <p role="alert" className="mt-1 break-words text-xs text-dim">{error}</p>}
 	</section>;
 }

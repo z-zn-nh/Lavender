@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createDemoFixture } from "../src/demoTasks.ts";
-import { buildTaskStream, cooldownCards } from "../src/taskDetailModel.ts";
+import { buildTaskStream, cooldownCards, cooldownFeedback, cooldownSubmission } from "../src/taskDetailModel.ts";
 
 test("cooldown cards require core trust, deduplicate by episode and close only on trusted decisions", () => {
 	const event = (id, kind, trust, payload) => ({ id, kind, trust, payload, created_at: "2030-01-01", conversation_id: "default" });
@@ -21,17 +21,52 @@ test("cooldown cards require core trust, deduplicate by episode and close only o
 			budget: { max_cost_usd: 0.25 }, description: "Continue once with the pay-as-you-go API." },
 		action_tiers: ["spend"], message_ids: [], handle_id: null, task_id: "task", status: "pending" };
 	records.push(event(5, "approvals.created", "untrusted", { ...approval, id: "other", task_id: "different-task" }));
-	assert.equal(cooldownCards(records).get(2).awaitingApproval, false);
+	assert.equal(cooldownCards(records).get(2).approval, null);
 	records.push(event(6, "approvals.created", "untrusted", approval));
-	assert.equal(cooldownCards(records).get(2).awaitingApproval, true);
-	assert.equal(cooldownCards(records).get(2).approvalId, "approval");
+	assert.deepEqual(cooldownCards(records).get(2).approval, { id: "approval", kind: "api" });
 	const denied = [...records, event(7, "approval.decided", "user_typed", { ...approval, status: "denied" })];
-	assert.equal(cooldownCards(denied).get(2).awaitingApproval, false);
+	assert.equal(cooldownCards(denied).get(2).approval, null);
 	assert.equal(cooldownCards(denied).get(2).closed, false);
 	records.push(event(7, "approval.decided", "user_typed", { ...approval, status: "approved" }));
 	records.push(event(8, "adapter.cooldown_chosen", "user_typed", { episode: "epoch" }));
-	assert.equal(cooldownCards(records).get(2).awaitingApproval, false);
+	assert.equal(cooldownCards(records).get(2).approval, null);
 	assert.equal(cooldownCards(records).get(2).closed, true);
+});
+
+test("a cooldown switch only shows queued for a Run, not a reused approval", () => {
+	const event = (id, kind, trust, payload) => ({ id, kind, trust, payload, created_at: "2030-01-01", conversation_id: "default" });
+	const records = [event(1, "adapter.cooldown", "core", { episode: "epoch", task_id: "task", choices: { switch: ["fallback"] } })];
+	const card = () => cooldownCards(records).get(1);
+	const waiting = cooldownSubmission("cooldown_switch", { approval_id: "original", approval_kind: "original_outsource" });
+	assert.deepEqual(cooldownFeedback(card(), waiting), { queued: false, pending: true, message: "请先处理原委托，尚未切换" });
+	const queued = cooldownSubmission("cooldown_switch", { run_id: "run" });
+	assert.deepEqual(cooldownFeedback(card(), queued), { queued: true, pending: false, message: "已排队" });
+	assert.throws(() => cooldownSubmission("cooldown_switch", {}), /未收到/);
+
+	records.push(event(2, "approval.decided", "untrusted", { id: "original", status: "approved" }));
+	assert.equal(cooldownFeedback(card(), waiting).pending, true);
+	records.push(event(3, "approval.decided", "user_typed", { id: "original", status: "approved" }));
+	assert.deepEqual(cooldownFeedback(card(), waiting), { queued: false, pending: false, message: "原委托已批准；如需切换，请再次点击" });
+	assert.equal(card().closed, false);
+});
+
+test("switch approval replay and rejection or expiry never show a queued Run", () => {
+	const event = (id, kind, trust, payload) => ({ id, kind, trust, payload, created_at: "2030-01-01", conversation_id: "default" });
+	const records = [event(1, "adapter.cooldown", "core", { episode: "epoch", task_id: "task", choices: { switch: ["fallback"] } })];
+	const card = () => cooldownCards(records).get(1);
+	const approval = { id: "switch", tool_name: "external_outsource", task_id: "task", status: "pending",
+		action_tiers: ["spend"], arguments: { cooldown_episode: "epoch", adapters: ["fallback"] } };
+	records.push(event(2, "approvals.created", "untrusted", { ...approval, arguments: { cooldown_episode: "other" } }));
+	assert.equal(card().approval, null);
+	records.push(event(3, "approvals.created", "untrusted", approval));
+	assert.deepEqual(cooldownFeedback(card(), null), { queued: false, pending: true, message: "等待切换确认，尚未切换" });
+	const waiting = cooldownSubmission("cooldown_switch", { approval_id: "switch", approval_kind: "switch" });
+	records.push(event(4, "approval.decided", "user_typed", { ...approval, status: "denied" }));
+	assert.equal(card().closed, false);
+	assert.deepEqual(cooldownFeedback(card(), waiting), { queued: false, pending: false, message: "已拒绝，尚未切换" });
+	records.push(event(5, "subscription.cooldown", "core", { previous_episode: "epoch" }));
+	assert.equal(card().closed, true);
+	assert.deepEqual(cooldownFeedback(card(), waiting), { queued: false, pending: false, message: "" });
 });
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");

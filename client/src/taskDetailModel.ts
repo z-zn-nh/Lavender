@@ -1,4 +1,4 @@
-import type { Approval, Brief, InboxDetail, LavenderEvent, Run, TaskView } from "./api";
+import type { Approval, Brief, CooldownAction, InboxDetail, LavenderEvent, Run, TaskView } from "./api";
 
 export type TaskSenderRole = "router" | "worker" | "coordinator" | "user";
 
@@ -28,26 +28,73 @@ export interface CooldownCard {
 	api: boolean;
 	budget: number | null;
 	closed: boolean;
-	awaitingApproval: boolean;
-	approvalId: string | null;
+	approval: CooldownApproval | null;
+	decisions: ReadonlyMap<string, "approved" | "denied">;
+}
+
+interface CooldownApproval {
+	id: string;
+	kind: "api" | "switch" | "other_switch" | "original_outsource";
+}
+
+export type CooldownSubmission = { runId: string } | { approval: CooldownApproval };
+
+export function cooldownSubmission(action: CooldownAction, result: Record<string, unknown>): CooldownSubmission {
+	const approvalId = text(result.approval_id);
+	const runId = text(result.run_id);
+	if (runId && !approvalId) return { runId };
+	if (approvalId && !runId && action !== "cooldown_wait") {
+		const kind = result.approval_kind;
+		return { approval: { id: approvalId, kind: action === "cooldown_api" ? "api"
+			: kind === "original_outsource" || kind === "other_switch" ? kind : "switch" } };
+	}
+	throw new Error("未收到有效的排队或审批结果。");
+}
+
+export function cooldownFeedback(card: CooldownCard, submission: CooldownSubmission | null) {
+	if (submission && "runId" in submission) return { queued: true, pending: false, message: "已排队" };
+	if (card.closed) return { queued: false, pending: false, message: "" };
+	const approval = card.approval ?? submission?.approval;
+	const decision = approval && card.decisions.get(approval.id);
+	let message = "";
+	if (decision === "denied") message = "已拒绝，尚未切换";
+	else if (decision === "approved") message = approval?.kind === "original_outsource"
+		? "原委托已批准；如需切换，请再次点击" : "已确认，尚未切换";
+	else if (approval?.kind === "api") message = "已提交费用审批";
+	else if (approval?.kind === "original_outsource") message = "请先处理原委托，尚未切换";
+	else if (approval?.kind === "other_switch") message = "请先处理上一张切换确认，尚未切换";
+	else if (approval) message = "等待切换确认，尚未切换";
+	return { queued: false, pending: Boolean(approval && !decision), message };
 }
 
 export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard> {
 	const cards = new Map<number, CooldownCard>();
 	const seen = new Set<string>();
 	const closed = new Set<string>();
-	const pendingSpend = new Map<string, string>();
-	const decidedSpend = new Set<string>();
+	const approvalsByEpisode = new Map<string, CooldownApproval[]>();
+	const decisionsByConversation = new Map<string, Map<string, "approved" | "denied">>();
 	for (const ev of events) {
 		const p = ev.payload;
-		// Approval rows intentionally use untrusted creation events, even for the
-		// user-only spend flow. Match the reserved tool and the exact card owner.
-		if (ev.kind === "approvals.created" && ev.trust === "untrusted" && p.tool_name === "subscription_api_spend"
-			&& p.status === "pending" && Array.isArray(p.action_tiers) && p.action_tiers.length === 1
-			&& p.action_tiers[0] === "spend" && text(p.id) && text(p.task_id) && text(record(p.arguments).episode)) {
-			pendingSpend.set(JSON.stringify([ev.conversation_id, p.task_id, record(p.arguments).episode]), text(p.id));
+		// Approval creation is untrusted; user decisions and cooldown state have their own trust checks.
+		if (ev.kind === "approvals.created" && ev.trust === "untrusted" && p.status === "pending"
+			&& Array.isArray(p.action_tiers) && p.action_tiers.length === 1 && p.action_tiers[0] === "spend") {
+			const id = text(p.id), taskId = text(p.task_id), args = record(p.arguments);
+			const kind = p.tool_name === "subscription_api_spend" ? "api"
+				: p.tool_name === "external_outsource" ? "switch" : null;
+			const episode = text(kind === "api" ? args.episode : args.cooldown_episode);
+			if (kind && episode && id && taskId) {
+				const key = JSON.stringify([ev.conversation_id, taskId, episode]);
+				const approvals = approvalsByEpisode.get(key) ?? [];
+				approvals.push({ id, kind });
+				approvalsByEpisode.set(key, approvals);
+			}
 		}
-		if (ev.kind === "approval.decided" && ev.trust === "user_typed") decidedSpend.add(text(ev.payload.id));
+		if (ev.kind === "approval.decided" && ev.trust === "user_typed" && text(p.id)
+			&& (p.status === "approved" || p.status === "denied")) {
+			const decisions = decisionsByConversation.get(ev.conversation_id) ?? new Map();
+			decisions.set(text(p.id), p.status);
+			decisionsByConversation.set(ev.conversation_id, decisions);
+		}
 		if ((ev.kind === "subscription.wait" || ev.kind === "subscription.reset" || ev.kind === "subscription.cooldown") && ev.trust === "core") {
 			const previous = ev.kind === "subscription.cooldown" ? ev.payload.previous_episode : ev.payload.episode;
 			if (typeof previous === "string") closed.add(previous);
@@ -63,9 +110,10 @@ export function cooldownCards(events: LavenderEvent[]): Map<number, CooldownCard
 		if (!episode || !taskId || seen.has(episode)) continue;
 		seen.add(episode);
 		const available = record(p.choices);
-		const spendId = pendingSpend.get(JSON.stringify([ev.conversation_id, taskId, episode]));
+		const decisions = decisionsByConversation.get(ev.conversation_id) ?? new Map();
+		const approvals = approvalsByEpisode.get(JSON.stringify([ev.conversation_id, taskId, episode]));
 		cards.set(ev.id, { episode, taskId, reason: text(p.reason), resetAt: text(p.reset_at), configFix: p.requires_config_fix === true,
-			approvalId: spendId ?? null, awaitingApproval: Boolean(spendId && !decidedSpend.has(spendId)),
+			approval: approvals?.find(({ id }) => !decisions.has(id)) ?? null, decisions,
 			wait: available.wait === true, api: available.api === true, closed: closed.has(episode),
 			budget: typeof p.max_cost_usd === "number" ? p.max_cost_usd : null,
 			adapters: Array.isArray(available.switch) ? available.switch.filter((value): value is string => typeof value === "string") : [],

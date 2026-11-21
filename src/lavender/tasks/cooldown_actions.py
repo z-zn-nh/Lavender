@@ -119,14 +119,18 @@ def _pending_spend(repo, task, episode):
                  if approval.tool_name == SPEND_TOOL and approval.arguments.get("episode") == episode), None)
 
 
+def _available_choices(scheduler, task, episode):
+    brief, state = _state(scheduler, task, episode)
+    if _pending_spend(scheduler.repo, task, episode):
+        raise ValueError("Decide the pending spend approval first")
+    return brief, state, choices(scheduler.repo, task, brief, state, scheduler.workspace)
+
+
 def choose(scheduler, task, episode, choice, adapter=None, *, trust):
     if trust != "user_typed":
         raise ValueError("Cooldown choices require a direct user action")
     repo = scheduler.repo
-    brief, state = _state(scheduler, task, episode)
-    if _pending_spend(repo, task, episode):
-        raise ValueError("Decide the pending spend approval first")
-    available = choices(repo, task, brief, state, scheduler.workspace)
+    brief, state, available = _available_choices(scheduler, task, episode)
     if choice == "wait" and available["wait"]:
         run = Run(task_id=task.id, brief_id=brief.id)
         if scheduler.worker_runner.subscriptions.request_wait(state["identity"], queue=run):
@@ -134,10 +138,14 @@ def choose(scheduler, task, episode, choice, adapter=None, *, trust):
     elif choice == "switch" and adapter in available["switch"]:
         approval = outsourcing_approval(repo, task, brief, {adapter}, arguments={"cooldown_episode": episode},
                                         allow_coding_auto=False)
-        if approval is not None and not user_approved(repo, approval):
-            if approval.status != "pending":
+        if approval is not None:
+            if approval.status == "pending":
+                pending_episode = approval.arguments.get("cooldown_episode")
+                kind = ("switch" if pending_episode == episode else
+                        "other_switch" if pending_episode else "original_outsource")
+                return {"approval_id": approval.id, "approval_kind": kind}
+            if not user_approved(repo, approval):
                 raise ValueError("External outsourcing was not approved")
-            return {"approval_id": approval.id}
         run = repo.queue_cooldown_handoff(task, brief, episode, choice, {"kind": "external", "cli": adapter})
         return {"run_id": run.id}
     elif choice == "api" and available["api"]:
@@ -161,10 +169,15 @@ def apply_cooldown_switch(scheduler, approval):
     if task.conversation_id != approval.conversation_id:
         return False
     try:
-        result = choose(scheduler, task, episode, "switch", names[0], trust="user_typed")
+        brief, _, available = _available_choices(scheduler, task, episode)
     except ValueError:
-        return False  # The cooldown episode or adapter availability can have changed.
-    return "run_id" in result
+        return False  # The cooldown episode or approval window can have changed.
+    adapter = names[0]
+    if adapter not in available["switch"]:
+        return False
+    # The decision applies its own adapter, never a different card's authorization.
+    repo.queue_cooldown_handoff(task, brief, episode, "switch", {"kind": "external", "cli": adapter})
+    return True
 
 
 def approve_spend(scheduler, task, approval, *, trust):

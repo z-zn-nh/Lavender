@@ -66,9 +66,46 @@ def _names_adapter(quote: str, name: str) -> bool:
 
 def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, names: set[str], *,
                          arguments: dict, allow_coding_auto: bool = True) -> Approval | None:
-    """Return the dossier's single decision, or None for an authorized current turn."""
+    """Reuse pending cards, but reuse decisions only within their authorized scope."""
+    target_adapters = sorted(names)
+    episode = arguments.get("cooldown_episode")
+    run_id = arguments.get("run_id")
+    if brief is not None and run_id and (handoff := brief.context.get("cooldown_handoff")) and any(
+        e.kind == "adapter.cooldown_chosen" and e.trust == "user_typed"
+        and e.payload.get("choice") == "switch" and e.payload.get("episode") == handoff
+        and e.payload.get("task_id") == task.id and e.payload.get("run_id") == run_id
+        and e.payload.get("brief_id") == brief.id
+        for e in repo.events(conversation_id=task.conversation_id)
+    ):
+        return None  # The exact handoff Run and immutable Brief were already authorized.
+
     if allow_coding_auto and brief is not None and coding_config(brief) and not brief.context.get("mixed_task"):
         return None
+    cards = [row for row in repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id)
+             if row.tool_name == OUTSOURCE_TOOL]
+    pending = next((row for row in cards if row.status == "pending"), None)
+    original = [row for row in cards if "cooldown_episode" not in row.arguments]
+    if episode is not None:
+        if pending is not None:
+            return pending  # Do not replace the parameters of an existing request.
+        for row in reversed(cards):
+            if row.arguments.get("cooldown_episode") == episode and row.arguments.get("adapters") == target_adapters:
+                return row
+        # A fresh user click may use the old card's adapter scope, not switch by approval alone.
+        for row in reversed(original):
+            approved_names = row.arguments.get("adapters")
+            if isinstance(approved_names, list) and names.issubset(approved_names) and user_approved(repo, row):
+                return row
+    else:
+        # A switch confirmation cannot authorize another delegation or direct Run.
+        key = "run_id" if run_id else "request_id"
+        for row in original:
+            if (arguments.get(key) and row.arguments.get(key) == arguments[key]
+                    and row.arguments.get("adapters") == target_adapters
+                    and (run_id or (row.arguments.get("children") == arguments.get("children")
+                                    and row.arguments.get("parent_run_id") == arguments.get("parent_run_id")))):
+                return row
+
     ids = brief.context.get("source_message_ids", []) if brief is not None else []
     if isinstance(ids, list) and all(isinstance(mid, str) for mid in ids):
         try:
@@ -79,12 +116,10 @@ def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, name
         ids, quote = [], ""
     if names and all(_names_adapter(quote, name) for name in names):
         return None
-    existing = next((row for row in repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id)
-                     if row.tool_name == OUTSOURCE_TOOL), None)
-    return existing or repo.add(Approval(
+    return pending or repo.add(Approval(
         conversation_id=task.conversation_id, task_id=task.id, tool_name=OUTSOURCE_TOOL,
         action_tiers=["spend"], message_ids=ids,
-        arguments={**arguments, "adapters": sorted(names)},
+        arguments={**arguments, "adapters": target_adapters},
     ))
 
 
