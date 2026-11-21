@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import time
@@ -38,7 +41,11 @@ from lavender.worker.pi_subscription import subscription_from_env
 
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
-from .snapshots import archive_pi_sessions, draft_matches_snapshot, rollback_directory, snapshot_directory
+from .snapshots import (
+    _lstat_if_present, archive_pi_sessions, draft_matches_snapshot, is_link_or_reparse,
+    rollback_directory, rmtree_writable, safe_task_path, set_readonly, set_writable,
+    snapshot_directory, validate_relative_subpath, walk_plain_files, walk_plain_tree,
+)
 from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
@@ -48,6 +55,437 @@ from .subscriptions import SubscriptionLedger
 EOF_GRACE_S = 1.0
 PI_STOP_GRACE_S = pi_rpc.ABORT_TIMEOUT_S + 5.0
 LOG = logging.getLogger(__name__)
+_TASK_RESERVED_ROOTS = frozenset({
+    "drafts", "shared", ".lavender", "snapshots", ".failed_runs", ".lavender-cli-tmp",
+})
+_TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts"})
+_HARD_FAIL_EVENT_KINDS = frozenset({
+    "run.failed", "background.failed", "run.cancelled", "pi.owner_unconfirmed",
+})
+
+
+def _plain_file(info: os.stat_result) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _open_nofollow_plain_read(
+    path: Path, *, expected_stat: os.stat_result | None = None,
+) -> tuple[int, os.stat_result]:
+    linfo = path.lstat()
+    if not _plain_file(linfo):
+        raise ValueError(f"refusing non-regular or linked file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        finfo = os.fstat(fd)
+        if not _plain_file(finfo) or not os.path.samestat(linfo, finfo):
+            raise ValueError(f"file changed or unsafe after open: {path}")
+        if expected_stat is not None and not os.path.samestat(expected_stat, finfo):
+            raise ValueError(f"file identity changed before open: {path}")
+        return fd, finfo
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    fd, _ = _open_nofollow_plain_read(path)
+    digest = hashlib.sha256()
+    try:
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _unlink_temp(path: Path) -> None:
+    info = _lstat_if_present(path)
+    if info is not None:
+        set_writable(path)
+        path.unlink()
+
+
+def _stream_nofollow_to_temp(
+    src_path: Path, expected_stat: os.stat_result | None, tmp_path: Path,
+) -> tuple[str, int]:
+    src_fd, _ = _open_nofollow_plain_read(src_path, expected_stat=expected_stat)
+    tmp_flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    tmp_fd: int | None = None
+    digest = hashlib.sha256()
+    total_bytes = 0
+    try:
+        tmp_fd = os.open(tmp_path, tmp_flags, stat.S_IREAD | stat.S_IWRITE)
+        while True:
+            chunk = os.read(src_fd, 1 << 16)
+            if not chunk:
+                break
+            digest.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                written = os.write(tmp_fd, view)
+                if written <= 0:
+                    raise OSError(f"short write staging artifact: {tmp_path}")
+                view = view[written:]
+            total_bytes += len(chunk)
+    finally:
+        os.close(src_fd)
+        if tmp_fd is not None:
+            os.close(tmp_fd)
+    return digest.hexdigest(), total_bytes
+
+
+def _uses_task_root(
+    repo: Repository,
+    task: Task,
+    brief: Brief | None,
+    run: Run | None = None,
+    *,
+    allow_pi: bool = True,
+) -> bool:
+    if brief is None:
+        return True
+    if allow_pi and pi_brief(brief):
+        return True
+    if brief.context.get("cooldown_handoff"):
+        return True
+    if allow_pi:
+        runs = repo.list(Run, task_id=task.id)
+        if run is not None:
+            prior_runs: list[Run] = []
+            for item in runs:
+                if item.id == run.id:
+                    break
+                prior_runs.append(item)
+        else:
+            prior_runs = runs
+        clean = [item for item in prior_runs if item.status in {"stuck", "delivered"}]
+        if clean and pi_brief(repo.get(Brief, clean[-1].brief_id)):
+            return True
+    return False
+
+
+def _authoritative_workdir(
+    repo: Repository,
+    workspace: Path,
+    task: Task,
+    brief: Brief | None,
+    run: Run | None = None,
+    *,
+    allow_pi: bool = True,
+) -> Path:
+    task_dir = workspace / "tasks" / task.id
+    value = brief.context.get("workdir") if brief is not None else None
+    if isinstance(value, str) and value:
+        path = Path(value)
+        if not path.is_absolute():
+            path = workspace / path
+        resolved = path.resolve()
+        if not resolved.is_relative_to(workspace.resolve()):
+            raise ValueError("background workdir must stay inside the workspace")
+        return resolved
+    if run is not None and task.kind != "background" and not _uses_task_root(
+        repo, task, brief, run, allow_pi=allow_pi,
+    ):
+        candidate = task_dir / "drafts" / run.id
+        safe_task_path(workspace, candidate, allow_missing=True)
+        return candidate
+    return task_dir
+
+
+@dataclass
+class _StagedPromotion:
+    promoted: list[dict]
+    hashes: dict[str, str]
+    events: list
+    _commit_fn: Callable[[], None]
+    _rollback_fn: Callable[[], None]
+    _finalized: bool = False
+
+    def commit(self) -> None:
+        if self._finalized:
+            return
+        self._commit_fn()
+        self._finalized = True
+
+    def rollback(self) -> None:
+        if self._finalized:
+            return
+        try:
+            self._rollback_fn()
+        finally:
+            self._finalized = True
+
+
+def _promote_artifacts(
+    repo: Repository,
+    workspace: str | Path,
+    task: Task,
+    run: Run,
+    artifacts: list[str] | None = None,
+    *,
+    source_dir: str | Path | None = None,
+    allow_running_admission: bool = False,
+) -> _StagedPromotion | None:
+    """Validate and stage accepted artifacts into read-only task shared/ for two-phase commit."""
+    stored_run = repo.get(Run, run.id)
+    if run.task_id != task.id or stored_run.task_id != task.id:
+        raise ValueError("run does not belong to task")
+    if allow_running_admission:
+        if stored_run.status != "running":
+            return None
+    elif run.status != "delivered" or stored_run.status != "delivered":
+        return None
+    events = repo.events(conversation_id=task.conversation_id)
+    if any(
+        event.kind in _HARD_FAIL_EVENT_KINDS and event.payload.get("run_id") == run.id
+        for event in events
+    ):
+        return None
+    if pi_owner_unconfirmed(repo, task, events=events):
+        return None
+
+    if artifacts is None:
+        results = [item for item in repo.list(Result, task_id=task.id) if item.run_id == run.id]
+        artifacts = list(results[-1].artifacts) if results else []
+    if not artifacts:
+        return _StagedPromotion([], {}, events, lambda: None, lambda: None)
+
+    workspace_root = Path(workspace).resolve()
+    task_dir = workspace_root / "tasks" / task.id
+    safe_task_path(workspace_root, task_dir)
+    brief = repo.get(Brief, stored_run.brief_id)
+    if source_dir is not None:
+        resolved_source = Path(source_dir)
+        if not resolved_source.is_absolute():
+            resolved_source = workspace_root / resolved_source
+    else:
+        resolved_source = _authoritative_workdir(
+            repo, workspace_root, task, brief, stored_run, allow_pi=True,
+        )
+    safe_task_path(task_dir, resolved_source, allow_missing=False, expect_file=False)
+
+    shared_dir = task_dir / "shared"
+    safe_task_path(task_dir, shared_dir, allow_missing=True, expect_file=False)
+    shared_info = _lstat_if_present(shared_dir)
+    if shared_info is not None and not stat.S_ISDIR(shared_info.st_mode):
+        raise ValueError(f"unsafe non-directory shared/: {shared_dir}")
+
+    # Stage 1: Fully plan and validate every source and target before touching disk.
+    planned: list[tuple[str, Path, os.stat_result, Path]] = []
+    seen: set[str] = set()
+    for raw in artifacts:
+        src_path, rel = validate_relative_subpath(
+            resolved_source, raw, allow_missing=False, expect_file=True, reject_internal=True,
+        )
+        src_lstat = src_path.lstat()
+        if not _plain_file(src_lstat):
+            raise ValueError(f"unsafe source artifact: {src_path}")
+        dest_path, clean_rel = validate_relative_subpath(
+            shared_dir, rel, allow_missing=True, expect_file=False, reject_internal=True,
+        )
+        dest_info = _lstat_if_present(dest_path)
+        if dest_info is not None and not _plain_file(dest_info):
+            raise ValueError(f"refusing to overwrite unsafe shared target: {dest_path}")
+        if clean_rel not in seen:
+            seen.add(clean_rel)
+            planned.append((clean_rel, src_path, src_lstat, dest_path))
+
+    seen_parts = [tuple(item[0].split("/")) for item in planned]
+    for i, parts_a in enumerate(seen_parts):
+        for j, parts_b in enumerate(seen_parts):
+            if i != j and len(parts_a) < len(parts_b) and parts_b[:len(parts_a)] == parts_a:
+                raise ValueError(
+                    f"conflicting artifact paths: {'/'.join(parts_a)} and {'/'.join(parts_b)}"
+                )
+
+    created_dirs: list[Path] = []
+    tmp_files: list[Path] = []
+    bak_files: list[Path] = []
+    committed: list[tuple[Path, Path | None]] = []
+    rollback_errors: list[str] = []
+    preserved_baks: set[Path] = set()
+
+    def _ensure_dir_tracked(target_dir: Path) -> None:
+        missing: list[Path] = []
+        cursor = target_dir
+        while True:
+            info = _lstat_if_present(cursor)
+            if info is not None:
+                if not stat.S_ISDIR(info.st_mode) or is_link_or_reparse(info):
+                    raise ValueError(f"unsafe directory in shared/: {cursor}")
+                break
+            missing.append(cursor)
+            if cursor == shared_dir or cursor == task_dir:
+                break
+            cursor = cursor.parent
+        for folder in reversed(missing):
+            folder.mkdir()
+            created_dirs.append(folder)
+
+    def _rollback_batch(cause: Exception | None = None) -> None:
+        for dest_path, bak_path in reversed(committed):
+            try:
+                if bak_path is not None:
+                    if _lstat_if_present(bak_path) is None:
+                        rollback_errors.append(f"{dest_path}: missing backup {bak_path}")
+                        continue
+                    if os.name == "nt" and _lstat_if_present(dest_path) is not None:
+                        set_writable(dest_path)
+                    os.replace(bak_path, dest_path)
+                    set_readonly(dest_path)
+                elif _lstat_if_present(dest_path) is not None:
+                    set_writable(dest_path)
+                    dest_path.unlink()
+            except Exception as rb_exc:
+                rollback_errors.append(f"{dest_path}: {rb_exc}")
+                if bak_path is not None:
+                    preserved_baks.add(bak_path)
+        for tmp_path in tmp_files:
+            with suppress(OSError, ValueError):
+                _unlink_temp(tmp_path)
+        for bak_path in bak_files:
+            if bak_path in preserved_baks:
+                continue
+            with suppress(OSError, ValueError):
+                _unlink_temp(bak_path)
+        for folder in reversed(created_dirs):
+            with suppress(OSError):
+                folder.rmdir()
+        if rollback_errors:
+            detail = "; ".join(rollback_errors)
+            if cause is not None:
+                raise OSError(f"{cause}; shared rollback incomplete: {detail}") from cause
+            raise OSError(f"shared rollback incomplete: {detail}")
+
+    def _commit_batch() -> None:
+        for bak_path in bak_files:
+            with suppress(OSError, ValueError):
+                _unlink_temp(bak_path)
+
+    # Stage 2: Open each source once (O_NOFOLLOW + fstat + samestat), stream-hash to same-dir temp.
+    # Stage 3: Atomically swap via os.replace; any mid-batch failure rolls back the whole batch.
+    staged: list[tuple[str, Path, Path, str, int]] = []
+    promoted: list[dict] = []
+    hashes: dict[str, str] = {}
+    try:
+        _ensure_dir_tracked(shared_dir)
+        safe_task_path(task_dir, shared_dir, allow_missing=False, expect_file=False)
+
+        for clean_rel, src_path, src_lstat, dest_path in planned:
+            _ensure_dir_tracked(dest_path.parent)
+            safe_task_path(shared_dir, dest_path, allow_missing=True, expect_file=False)
+            dest_info = _lstat_if_present(dest_path)
+            if dest_info is not None and not _plain_file(dest_info):
+                raise ValueError(f"refusing to overwrite unsafe shared target: {dest_path}")
+            tmp_path = dest_path.parent / f".promote-{uuid4().hex}.tmp"
+            tmp_files.append(tmp_path)
+            digest_hex, total_bytes = _stream_nofollow_to_temp(src_path, src_lstat, tmp_path)
+            set_readonly(tmp_path)
+            staged.append((clean_rel, dest_path, tmp_path, digest_hex, total_bytes))
+
+        for clean_rel, dest_path, tmp_path, digest_hex, total_bytes in staged:
+            safe_task_path(shared_dir, dest_path, allow_missing=True, expect_file=False)
+            dest_info = _lstat_if_present(dest_path)
+            bak_path: Path | None = None
+            made_writable = False
+            if dest_info is not None:
+                if not _plain_file(dest_info):
+                    raise ValueError(f"refusing to overwrite unsafe shared file: {dest_path}")
+                if _sha256_file(dest_path) == digest_hex:
+                    set_readonly(dest_path)
+                    _unlink_temp(tmp_path)
+                    promoted.append({"path": clean_rel, "sha256": digest_hex, "size": total_bytes})
+                    hashes[clean_rel] = digest_hex
+                    continue
+                bak_path = dest_path.parent / f".promote-bak-{uuid4().hex}.tmp"
+                bak_files.append(bak_path)
+                _stream_nofollow_to_temp(dest_path, dest_info, bak_path)
+                if os.name == "nt":
+                    set_writable(dest_path)
+                    made_writable = True
+            try:
+                os.replace(tmp_path, dest_path)
+            except Exception:
+                if made_writable:
+                    try:
+                        set_readonly(dest_path)
+                    except Exception as ro_exc:
+                        rollback_errors.append(f"{dest_path}: {ro_exc}")
+                        if bak_path is not None:
+                            preserved_baks.add(bak_path)
+                raise
+            committed.append((dest_path, bak_path))
+            set_readonly(dest_path)
+            promoted.append({"path": clean_rel, "sha256": digest_hex, "size": total_bytes})
+            hashes[clean_rel] = digest_hex
+    except Exception as exc:
+        _rollback_batch(exc)
+        raise
+
+    return _StagedPromotion(
+        promoted=promoted,
+        hashes=hashes,
+        events=events,
+        _commit_fn=_commit_batch,
+        _rollback_fn=_rollback_batch,
+    )
+
+
+def _emit_shared_promoted(
+    repo: Repository,
+    task: Task,
+    run: Run,
+    promoted: list[dict],
+    hashes: dict[str, str],
+    events: list,
+) -> None:
+    if not promoted:
+        return
+    payload = {
+        "task_id": task.id,
+        "run_id": run.id,
+        "files": promoted,
+        "hashes": hashes,
+    }
+    already_emitted = any(
+        event.kind == "shared.promoted"
+        and event.trust == "core"
+        and event.payload.get("task_id") == task.id
+        and event.payload.get("run_id") == run.id
+        and event.payload.get("hashes") == hashes
+        for event in events
+    )
+    if not already_emitted:
+        repo.append_event(task.conversation_id, "shared.promoted", payload, "core")
+
+
+def promote(
+    repo: Repository,
+    workspace: str | Path,
+    task: Task,
+    run: Run,
+    artifacts: list[str] | None = None,
+    *,
+    source_dir: str | Path | None = None,
+) -> list[dict]:
+    """Promote accepted Run artifacts into read-only task shared/ and record hashes (trust=core)."""
+    staged = _promote_artifacts(
+        repo, workspace, task, run, artifacts,
+        source_dir=source_dir, allow_running_admission=False,
+    )
+    if staged is None:
+        return []
+    staged.commit()
+    _emit_shared_promoted(repo, task, run, staged.promoted, staged.hashes, staged.events)
+    return staged.promoted
 
 
 def _worker_kind(brief: Brief | None) -> str | None:
@@ -59,11 +497,6 @@ def _worker_kind(brief: Brief | None) -> str | None:
 def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
-
-
-def _plain_file(info: os.stat_result) -> bool:
-    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-            and not getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 class _PiControl:
@@ -293,29 +726,179 @@ class WorkerRunner(ScriptRunner):
             current = self._next_run(current, task)
             brief = self.repo.get(Brief, current.brief_id)
 
-    def _workdir(self, task: Task, brief: Brief | None = None) -> Path:
-        """Background Runs work inside the Router workspace so chat can read the outputs."""
-        brief = brief if brief is not None else self.repo.current_brief(task.id)
+    def promote(
+        self,
+        task: Task,
+        run: Run,
+        artifacts: list[str] | None = None,
+        *,
+        source_dir: str | Path | None = None,
+    ) -> list[dict]:
+        """Promote accepted Run artifacts into read-only task shared/ and record hashes (trust=core)."""
+        if source_dir is None:
+            stored_run = self.repo.get(Run, run.id)
+            if run.task_id == task.id and stored_run.task_id == task.id:
+                brief = self.repo.get(Brief, stored_run.brief_id)
+                source_dir = self._workdir(task, brief, stored_run)
+        return promote(self.repo, self.workspace, task, run, artifacts, source_dir=source_dir)
+
+    def _task_dir(self, task: Task) -> Path:
+        return self.workspace / "tasks" / task.id
+
+    def draft_dir(self, task: Task, run: Run) -> Path:
+        task_dir = self._task_dir(task)
+        candidate = task_dir / "drafts" / run.id
+        safe_task_path(self.workspace, candidate, allow_missing=True)
+        return candidate
+
+    def shared_dir(self, task: Task) -> Path:
+        task_dir = self._task_dir(task)
+        candidate = task_dir / "shared"
+        safe_task_path(self.workspace, candidate, allow_missing=True)
+        return candidate
+
+    def _uses_task_root(self, task: Task, brief: Brief | None, run: Run | None = None) -> bool:
+        return _uses_task_root(
+            self.repo, task, brief, run, allow_pi=self._worker_argv_override is None,
+        )
+
+    def _is_background_workdir(self, task: Task, brief: Brief | None) -> bool:
         value = brief.context.get("workdir") if brief is not None else None
-        if not isinstance(value, str) or not value:
-            return self.workspace / "tasks" / task.id
-        path = Path(value)
-        if not path.is_absolute():
-            path = self.workspace / path
-        resolved = path.resolve()
-        if not resolved.is_relative_to(self.workspace):
-            raise ValueError("background workdir must stay inside the workspace")
-        return resolved
+        return task.kind == "background" or (isinstance(value, str) and bool(value))
+
+    def _workdir(self, task: Task, brief: Brief | None = None, run: Run | None = None) -> Path:
+        """Background Runs work in Router workspace; Worker Runs use per-Run draft cells."""
+        brief = brief if brief is not None else self.repo.current_brief(task.id)
+        return _authoritative_workdir(
+            self.repo, self.workspace, task, brief, run,
+            allow_pi=self._worker_argv_override is None,
+        )
+
+    def _failed_dir(self, task: Task, run: Run, brief: Brief | None = None) -> Path:
+        if self._is_background_workdir(task, brief):
+            return self._workdir(task, brief, run) / ".failed_runs" / run.id
+        return self._task_dir(task) / ".failed_runs" / run.id
+
+    def _seed_draft_from_task(self, task: Task, draft: Path) -> None:
+        task_dir = self._task_dir(task)
+        if _lstat_if_present(task_dir) is None:
+            draft.mkdir(parents=True, exist_ok=True)
+            return
+        safe_task_path(self.workspace, task_dir)
+        seed_files = walk_plain_files(task_dir, ignore=_TASK_RESERVED_ROOTS)
+        draft.mkdir(parents=True, exist_ok=True)
+        for rel, src_path in sorted(seed_files.items()):
+            dest = draft / rel
+            if _lstat_if_present(dest) is None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, dest, follow_symlinks=False)
+
+    def _capture_shared_baseline(
+        self, task: Task, run: Run,
+    ) -> tuple[Path, bool, dict[str, str], set[str], Path | None]:
+        task_dir = self._task_dir(task)
+        safe_task_path(self.workspace, task_dir, allow_missing=True)
+        shared_dir = self.shared_dir(task)
+        info = _lstat_if_present(shared_dir)
+        if info is None:
+            return shared_dir, False, {}, set(), None
+        safe_task_path(task_dir, shared_dir, allow_missing=False, expect_file=False)
+        plain, dirs = walk_plain_tree(shared_dir, include_internal=True)
+        hashes: dict[str, str] = {}
+        for rel, fpath in sorted(plain.items()):
+            set_readonly(fpath)
+            hashes[rel] = _sha256_file(fpath)
+        shared_snapshot = self.workspace / ".lavender" / "shared_snapshots" / run.id
+        if _lstat_if_present(shared_snapshot) is not None:
+            rmtree_writable(shared_snapshot)
+        shutil.copytree(shared_dir, shared_snapshot)
+        return shared_dir, True, hashes, dirs, shared_snapshot
+
+    def _verify_and_restore_shared(
+        self,
+        task: Task,
+        state: tuple[Path, bool, dict[str, str], set[str], Path | None] | None,
+    ) -> str | None:
+        if state is None:
+            return None
+        shared_dir, shared_present, expected_hashes, expected_dirs, shared_snapshot = state
+        task_dir = self._task_dir(task)
+        tampered = False
+        restore_ok = True
+        try:
+            try:
+                info = _lstat_if_present(shared_dir)
+            except (OSError, ValueError) as exc:
+                restore_ok = False
+                return f"worker attempted to modify read-only shared/ and restore failed: {exc}"
+            if not shared_present:
+                if info is not None:
+                    tampered = True
+                    try:
+                        rmtree_writable(shared_dir)
+                        if _lstat_if_present(shared_dir) is not None:
+                            raise OSError(f"shared/ still present after restore: {shared_dir}")
+                    except (OSError, shutil.Error, ValueError) as exc:
+                        restore_ok = False
+                        return f"worker attempted to modify read-only shared/ and restore failed: {exc}"
+                return "worker attempted to modify read-only shared/" if tampered else None
+            if info is None:
+                tampered = True
+            else:
+                try:
+                    safe_task_path(task_dir, shared_dir, allow_missing=False, expect_file=False)
+                    current_files, current_dirs = walk_plain_tree(shared_dir, include_internal=True)
+                    current_hashes = {rel: _sha256_file(path) for rel, path in sorted(current_files.items())}
+                    if current_hashes != expected_hashes or current_dirs != expected_dirs:
+                        tampered = True
+                    else:
+                        for fpath in current_files.values():
+                            set_readonly(fpath)
+                except (OSError, ValueError):
+                    tampered = True
+            if tampered:
+                try:
+                    rmtree_writable(shared_dir)
+                    if shared_snapshot is None or not shared_snapshot.is_dir():
+                        raise ValueError("missing shared_snapshot backup")
+                    shutil.copytree(shared_snapshot, shared_dir)
+                    restored_files, restored_dirs = walk_plain_tree(shared_dir, include_internal=True)
+                    restored_hashes = {rel: _sha256_file(path) for rel, path in sorted(restored_files.items())}
+                    if restored_hashes != expected_hashes or restored_dirs != expected_dirs:
+                        raise ValueError("restored shared/ does not match baseline")
+                    for fpath in restored_files.values():
+                        set_readonly(fpath)
+                except (OSError, shutil.Error, ValueError) as exc:
+                    restore_ok = False
+                    return f"worker attempted to modify read-only shared/ and restore failed: {exc}"
+                return "worker attempted to modify read-only shared/"
+            return None
+        finally:
+            if (
+                restore_ok
+                and shared_snapshot is not None
+                and _lstat_if_present(shared_snapshot) is not None
+            ):
+                with suppress(OSError, shutil.Error, ValueError):
+                    rmtree_writable(shared_snapshot)
 
     async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
-        workdir = self._workdir(task, brief)
+        workdir = self._workdir(task, brief, run)
+        is_bg = self._is_background_workdir(task, brief)
+        task_dir = self._task_dir(task)
+        is_task_root = workdir == task_dir
+        if not is_task_root and not is_bg:
+            self._seed_draft_from_task(task, workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         run_dir = self.workspace / ".lavender" / "runs" / run.id
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         if not is_pi and brief.context.get("cooldown_handoff"):
             archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
-        snapshot_directory(workdir, snapshot, pi_session=is_pi)
+        if is_task_root and not is_bg:
+            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_TASK_SNAPSHOT_IGNORE)
+        else:
+            snapshot_directory(workdir, snapshot, pi_session=is_pi)
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
@@ -328,12 +911,30 @@ class WorkerRunner(ScriptRunner):
         process = None
         control = None
         dispatch = None
+        shared_state = None
+        shared_violation: str | None = None
         meter = self._subscription_runs.get(run.id)
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
             original_context = self._context(task, run, brief)
+            permissions = brief.permissions
+            if not is_bg:
+                shared_state = self._capture_shared_baseline(task, run)
+                shared_dir, shared_present, shared_hashes, _, _ = shared_state
+                read_paths = list(permissions.read_paths)
+                if "shared/" not in read_paths:
+                    read_paths.append("shared/")
+                permissions = permissions.model_copy(update={"read_paths": read_paths})
+                if shared_present:
+                    rel_shared = os.path.relpath(shared_dir, workdir).replace("\\", "/")
+                    original_context["shared"] = {
+                        "path": rel_shared,
+                        "task_path": "shared/",
+                        "read_only": True,
+                        "files": sorted(shared_hashes),
+                    }
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context,
                                       archive=run_dir / "previous-pi-session")
@@ -341,7 +942,7 @@ class WorkerRunner(ScriptRunner):
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             ticket = Ticket(
                 goal=brief.goal, verify=list(brief.verify),
-                permissions=brief.permissions, budget=brief.budget,
+                permissions=permissions, budget=brief.budget,
                 context=dispatch.context if dispatch is not None else original_context,
             )
             options = {} if os.name == "nt" else {"start_new_session": True}
@@ -399,6 +1000,8 @@ class WorkerRunner(ScriptRunner):
                                    for key, text in control.steers.items()]
         except asyncio.CancelledError:
             await self._cancel_run(started, task, process)
+            self._verify_and_restore_shared(task, shared_state)
+            shared_state = None
             raise
         except Exception as exc:
             outcome.error = str(exc) or type(exc).__name__
@@ -445,10 +1048,28 @@ class WorkerRunner(ScriptRunner):
                         passed, error = await self._verify(brief, workdir, timeout)
                     except asyncio.CancelledError:
                         await self._cancel_run(started, task)
+                        self._verify_and_restore_shared(task, shared_state)
+                        shared_state = None
                         raise
                     if not passed:
                         outcome.error = error
                         outcome.retryable = True
+        if shared_state is not None:
+            shared_violation = self._verify_and_restore_shared(task, shared_state)
+            shared_state = None
+            if shared_violation is not None:
+                outcome.error = shared_violation
+                outcome.retryable = False
+        if (outcome.error is None and isinstance(outcome.report, DeliveredReport)
+                and task.kind == "single_step" and not is_bg):
+            try:
+                for raw_artifact in public_artifacts(outcome.report.artifacts):
+                    validate_relative_subpath(
+                        workdir, raw_artifact, allow_missing=False, expect_file=True, reject_internal=True,
+                    )
+            except ValueError as exc:
+                outcome.error = f"invalid delivered artifact: {exc}"
+                outcome.retryable = False
         if dispatch is not None and outcome.error is None and isinstance(
                 outcome.report, (DeliveredReport, StuckReport)):
             try:
@@ -726,6 +1347,19 @@ class WorkerRunner(ScriptRunner):
             raise ValueError("verify script must stay inside the workspace")
         return [sys.executable, str(script), *command[1:]]
 
+    def _rollback_staged_promotion(
+        self, task: Task, run: Run, artifacts: list[str], promotion: _StagedPromotion,
+    ) -> None:
+        try:
+            promotion.rollback()
+        except Exception as rb_exc:
+            reason = redact(f"artifact promotion rollback failed: {rb_exc}")
+            self.repo.append_event(task.conversation_id, "shared.promote_failed", {
+                "task_id": task.id, "run_id": run.id,
+                "reason": reason[:1000], "artifacts": list(artifacts),
+            }, "core")
+            raise
+
     def _deliver(self, run: Run, task: Task, report: DeliveredReport, **finish_options) -> Run:
         summary = redact(report.summary)[:RESULT_SUMMARY_LIMIT]
         artifacts = public_artifacts(report.artifacts)
@@ -735,6 +1369,68 @@ class WorkerRunner(ScriptRunner):
                         artifacts=artifacts)
         if task.kind == "background":
             return self._deliver_background(run, task, result, **finish_options)
+        brief = self.repo.get(Brief, run.brief_id)
+        stored_run = self.repo.get(Run, run.id)
+        promotion: _StagedPromotion | None = None
+        if (stored_run.status == "running" and task.kind == "single_step"
+                and not self._is_background_workdir(task, brief) and artifacts):
+            try:
+                promotion = _promote_artifacts(
+                    self.repo,
+                    self.workspace,
+                    task,
+                    stored_run,
+                    artifacts,
+                    source_dir=self._workdir(task, brief, stored_run),
+                    allow_running_admission=True,
+                )
+                if promotion is None:
+                    raise ValueError("artifact promotion blocked by run or task safety state")
+            except Exception as exc:
+                reason = redact(f"artifact promotion failed: {exc}")
+                self.repo.append_event(task.conversation_id, "shared.promote_failed", {
+                    "task_id": task.id, "run_id": run.id,
+                    "reason": reason[:1000], "artifacts": list(artifacts),
+                }, "core")
+                try:
+                    restored = self.rollback(run)
+                except Exception:
+                    restored = False
+                if not restored:
+                    reason += "; rollback incomplete"
+                try:
+                    failed = self.repo.finish_run(run.id, "failed")
+                except ValueError:
+                    failed = self.repo.get(Run, run.id)
+                self.repo.append_event(task.conversation_id, "run.failed", {
+                    "task_id": task.id, "run_id": run.id, "reason": reason,
+                    "retryable": False, "will_retry": False,
+                }, "core")
+                self.repo.update_task(task.id, status="waiting_user")
+                self._failed_card(task, failed, reason)
+                return failed
+        try:
+            finished = self.repo.finish_run(run.id, "delivered", **finish_options)
+        except ValueError:
+            if promotion is not None:
+                self._rollback_staged_promotion(task, run, artifacts, promotion)
+            finished = self.repo.get(Run, run.id)
+            if finished.status in {"cancelled", "failed", "stuck"}:
+                return finished
+            raise
+        except Exception:
+            if promotion is not None:
+                self._rollback_staged_promotion(task, run, artifacts, promotion)
+            raise
+        if finished.status != "delivered":
+            if promotion is not None:
+                self._rollback_staged_promotion(task, run, artifacts, promotion)
+            return finished
+        if promotion is not None:
+            promotion.commit()
+            _emit_shared_promoted(
+                self.repo, task, finished, promotion.promoted, promotion.hashes, promotion.events,
+            )
         waiting = self._waiting(task)
         self.repo.record_result(result, "result.created", {
             "result": result.model_dump(mode="json"),
@@ -745,14 +1441,9 @@ class WorkerRunner(ScriptRunner):
                 "artifacts": artifacts, "waiting_user": waiting,
             },
         }, "untrusted")
-        try:
-            finished = self.repo.finish_run(run.id, "delivered", **finish_options)
-        except ValueError:
-            finished = self.repo.get(Run, run.id)
         # A recurring subscription (TASK-23) stays open so its Schedule keeps
         # firing; every other Worker Task completes as before.
-        recurring = not task.one_shot and isinstance(
-            self.repo.get(Brief, run.brief_id).context.get("subscription"), dict)
+        recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
         self.repo.update_task(task.id, status="open" if recurring else "completed")
         return finished
 
@@ -810,8 +1501,15 @@ class WorkerRunner(ScriptRunner):
         if task.kind == "background" and not provider_pause:
             return self._fail_background(run, task, reason)
         stored = self.repo.get(Run, run.id)
+        brief = self.repo.get(Brief, run.brief_id)
+        workdir = self._workdir(task, brief, run)
+        ignore_names = (
+            _TASK_SNAPSHOT_IGNORE
+            if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
+            else frozenset()
+        )
         clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
-            self._workdir(task, self.repo.get(Brief, run.brief_id)), self._path(stored.snapshot_ref))
+            workdir, self._path(stored.snapshot_ref), ignore_names=ignore_names)
         restored = clean or (stored.snapshot_ref is not None and self.rollback(run))
         if not restored and (provider_pause or stored.snapshot_ref is not None):
             reason += "; rollback incomplete"
@@ -984,10 +1682,20 @@ class WorkerRunner(ScriptRunner):
             snapshot = self.workspace / snapshot
         task = self.repo.get(Task, run.task_id)
         brief = self.repo.get(Brief, run.brief_id)
-        workdir = self._workdir(task, brief)
-        failed = workdir / ".failed_runs" / run.id
+        workdir = self._workdir(task, brief, run)
+        failed = self._failed_dir(task, run, brief)
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         archive = self.workspace / ".lavender" / "runs" / run.id / "failed-pi-session"
+        ignore_names = (
+            _TASK_SNAPSHOT_IGNORE
+            if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
+            else frozenset()
+        )
+        if ignore_names:
+            return rollback_directory(
+                workdir, snapshot, failed, pi_session=is_pi,
+                pi_archive=archive if is_pi else None, ignore_names=ignore_names,
+            )
         return rollback_directory(workdir, snapshot, failed, pi_session=is_pi, pi_archive=archive if is_pi else None)
 
     def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:

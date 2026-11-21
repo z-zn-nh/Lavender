@@ -86,7 +86,7 @@ async def test_builtin_worker_subprocess_through_create_worker_task(repo, tmp_pa
         run = repo.list(Run, task_id=task_id)[0]
         finished = await asyncio.wait_for(WorkerRunner(repo, workspace).run(run), 15)
         assert finished.status == "delivered"
-        assert (workdir / "hello.txt").read_text(encoding="utf-8") == "hello"
+        assert (workdir / "drafts" / run.id / "hello.txt").read_text(encoding="utf-8") == "hello"
         assert repo.get(Task, task_id).status == "completed"
         assert repo.get(Run, run.id).usage.input_tokens == 1
         assert repo.list(SideEffect)[0].action == "write"

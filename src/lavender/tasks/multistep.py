@@ -28,9 +28,10 @@ from lavender.models.common import utcnow
 from lavender.models.multistep import MultiStepBrief, Step, matches
 
 from .runner import LEASE_GRACE_S
-from .snapshots import IGNORE
+from .snapshots import IGNORE, rmtree_writable, safe_task_path, walk_plain_files
 
 POLL_S = 0.2
+_STEP_IGNORE_ROOTS = frozenset({"drafts", "shared", ".lavender", "snapshots"})
 
 
 def _hash(path: Path) -> str:
@@ -41,36 +42,23 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _safe_path(root: Path, path: Path) -> Path:
-    """Reject links in every existing component and enforce the real boundary."""
-    root = root.absolute()
-    path = path.absolute()
-    if not path.is_relative_to(root):
-        raise ValueError("path outside task boundary")
-    suffix = path.relative_to(root).parts
-    for part in [root, *(root.joinpath(*suffix[:i]) for i in range(1, len(suffix) + 1))]:
-        if part.exists() or part.is_symlink():
-            info = part.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError(f"link/reparse point in task: {part}")
-    if not path.resolve().is_relative_to(root.resolve()):
-        raise ValueError("path outside real task boundary")
-    return path
+def _safe_path(root: Path, path: Path, *, allow_missing: bool = True) -> Path:
+    return safe_task_path(root, path, allow_missing=allow_missing)
 
 
 def _files(root: Path) -> dict[str, Path]:
-    _safe_path(root, root)
-    root = root.resolve()
-    files = {}
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = [name for name in dirs if not internal_path(name)]
-        for name in dirs + names:
-            if internal_path(name):
-                continue
-            path = _safe_path(root, Path(directory) / name)
-            if path.is_file():
-                files[path.relative_to(root).as_posix()] = path
-    return files
+    return walk_plain_files(root, ignore=_STEP_IGNORE_ROOTS)
+
+
+def _copy_ignore(root: Path):
+    def ignored(directory, names):
+        prefix = Path(directory).relative_to(root)
+        at_root = prefix == Path()
+        return {
+            name for name in names
+            if internal_path(name) or (at_root and name.casefold() in _STEP_IGNORE_ROOTS)
+        }
+    return ignored
 
 
 class MultiStepRunner:
@@ -166,12 +154,13 @@ class MultiStepRunner:
         child = next(iter(self.repo.list(Task, parent_task_id=parent.id, step_id=step.id)), None)
         child = child or Task(conversation_id=parent.conversation_id, goal=step.goal, kind="single_step",
                               one_shot=True, parent_task_id=parent.id, step_id=step.id)
+        parent_dir = self.task_dir(parent.id)
         child_dir = self.task_dir(child.id)
         _safe_path(child_dir, child_dir)
-        _files(self.task_dir(parent.id))
+        _files(parent_dir)
         if child_dir.exists():
-            shutil.rmtree(child_dir)
-        shutil.copytree(self.task_dir(parent.id), child_dir, ignore=IGNORE, symlinks=True)
+            rmtree_writable(child_dir)
+        shutil.copytree(parent_dir, child_dir, ignore=_copy_ignore(parent_dir), symlinks=True)
         manifest = {rel: _hash(path) for rel, path in _files(child_dir).items()}
         path = self._manifest_path(child.id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,27 +191,33 @@ class MultiStepRunner:
 
     def _merge(self, parent: Task, child: Task, step: Step) -> None:
         child_dir, parent_dir = self.task_dir(child.id), self.task_dir(parent.id)
+        runs = [item for item in self.repo.list(Run, task_id=child.id) if item.status == "delivered"]
+        source_dir = child_dir
+        if runs and hasattr(self.worker_runner, "draft_dir"):
+            candidate = self.worker_runner.draft_dir(child, runs[-1])
+            if candidate.is_dir():
+                source_dir = candidate
         manifest = {rel: value for rel, value in json.loads(
             self._manifest_path(child.id).read_text(encoding="utf-8")).items() if not internal_path(rel)}
-        current = _files(child_dir)
+        current = _files(source_dir)
         _files(parent_dir)
         merged, ignored, deleted = [], [], []
         for rel, path in sorted(current.items()):
             if manifest.get(rel) == _hash(path):
                 continue
             if matches(rel, step.write_globs):
-                _safe_path(child_dir, path)
-                target = _safe_path(parent_dir, parent_dir / rel)
+                _safe_path(source_dir, path, allow_missing=False)
+                target = _safe_path(parent_dir, parent_dir / rel, allow_missing=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _safe_path(parent_dir, target)
+                _safe_path(parent_dir, target, allow_missing=True)
                 shutil.copy2(path, target, follow_symlinks=False)
                 merged.append(rel)
             else:
                 ignored.append(rel)
         for rel in sorted(set(manifest) - set(current)):
             if matches(rel, step.write_globs):
-                _safe_path(child_dir, child_dir / rel)
-                _safe_path(parent_dir, parent_dir / rel).unlink(missing_ok=True)
+                _safe_path(source_dir, source_dir / rel, allow_missing=True)
+                _safe_path(parent_dir, parent_dir / rel, allow_missing=True).unlink(missing_ok=True)
                 deleted.append(rel)
             else:
                 ignored.append(rel)

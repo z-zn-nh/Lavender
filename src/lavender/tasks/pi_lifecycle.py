@@ -7,7 +7,7 @@ import stat
 from lavender.models import Brief, Run
 from lavender.redaction import redact, redact_line
 
-from .snapshots import PI_SESSION_DIR, archive_pi_sessions
+from .snapshots import PI_SESSION_DIR, archive_pi_sessions, safe_task_path
 
 CHECKPOINT = "pi.session_checkpoint"
 FACT_FIELDS = {
@@ -161,8 +161,13 @@ def fallback_note(repo, task, prior, workdir, original_context):
                      if e.kind == "card.inserted" and e.payload.get("run_id") == prior.id), None)
     shared = workdir / "shared"
     lines = [redact(note)[:1500]] if isinstance(note, str) and note else []
-    if shared.is_dir() and shared.resolve().is_relative_to(workdir):
-        lines.append("Read-only reference files: shared/")
+    if shared.is_dir():
+        try:
+            safe_task_path(workdir, shared)
+        except ValueError:
+            pass
+        else:
+            lines.append("Read-only reference files: shared/")
     return "\n".join(lines)
 
 
@@ -208,6 +213,8 @@ class PiDispatch:
         self.context = {"pi_session_ref": self.session_ref, "pi_facts": facts}
         if "mandate" in original_context:
             self.context["mandate"] = original_context["mandate"]
+        if "shared" in original_context:
+            self.context["shared"] = original_context["shared"]
         if resume:
             if repo.get(Brief, checkpoint["brief_id"]).goal != brief.goal:
                 self.context["pi_revised_goal"] = brief.goal

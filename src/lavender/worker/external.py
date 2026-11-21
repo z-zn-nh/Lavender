@@ -118,6 +118,8 @@ def build_prompt(ticket: Ticket) -> str:
                   json.dumps(ctx["epitaph"], ensure_ascii=False)]
     if ctx.get("mandate"):
         lines += ["", "## Mandate (read-only)", json.dumps(ctx["mandate"], ensure_ascii=False)]
+    if ctx.get("shared"):
+        lines += ["", "## Shared (read-only)", json.dumps(ctx["shared"], ensure_ascii=False)]
     if ctx.get("step"):
         lines += ["", "## Step", json.dumps(ctx["step"], ensure_ascii=False)]
     lines += ["", "## Finishing",

@@ -368,7 +368,7 @@ async def test_ticket_has_readonly_mandate(repo: Repository, tmp_path) -> None:
         assert finished.status == "delivered"
 
         ticket_data = json.loads((workspace / ".lavender" / "runs" / run.id / "ticket.json").read_text(encoding="utf-8"))
-        seen = json.loads((workspace / "tasks" / task_id / "seen_mandate.json").read_text(encoding="utf-8"))
+        seen = json.loads((workspace / "tasks" / task_id / "drafts" / run.id / "seen_mandate.json").read_text(encoding="utf-8"))
         mandate = repo.current_mandate(task_id)
         assert mandate is not None
         expected = {**mandate.model_dump(mode="json"), "read_only": True}

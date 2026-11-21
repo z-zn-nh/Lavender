@@ -18,6 +18,11 @@ from lavender.models import (
 )
 from lavender.worker.watchdog import Watchdog, WatchdogBreach
 
+
+def _safe_task_path():
+    from lavender.tasks.snapshots import safe_task_path
+    return safe_task_path
+
 TOOLS = [
     ToolDescription(
         name="read_file",
@@ -171,15 +176,75 @@ class Worker:
             },
         )
 
-    def _resolve(self, value: str) -> Path | None:
+    def _shared_mount(self) -> Path | None:
+        shared_cfg = self.ticket.context.get("shared") if isinstance(self.ticket.context, dict) else None
+        if not isinstance(shared_cfg, dict):
+            return None
+        raw = shared_cfg.get("path")
+        if not isinstance(raw, str) or not raw:
+            return None
+        safe_task_path = _safe_task_path()
         try:
-            path = Path(value)
-            if not path.is_absolute():
-                path = self.workdir / path
-            path = path.resolve()
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = self.workdir / candidate
+            resolved = candidate.resolve()
+            if not resolved.exists() and not candidate.is_symlink():
+                return None
+            safe_task_path(resolved, resolved)
         except (OSError, RuntimeError, ValueError):
             return None
-        return path if path.is_relative_to(self.workdir) else None
+        return resolved
+
+    def _resolve(self, value: str, *, allow_shared: bool = False) -> Path | None:
+        shared_root = self._shared_mount()
+        safe_task_path = _safe_task_path()
+        if shared_root is not None:
+            normalized = value.replace("\\", "/")
+            while normalized.startswith("./"):
+                normalized = normalized[2:]
+            normalized = normalized.rstrip("/")
+            if (normalized == "shared" or normalized.startswith("shared/")) and ".." not in Path(normalized).parts:
+                if not allow_shared:
+                    return None
+                sub = normalized[len("shared"):].lstrip("/")
+                alias = shared_root / sub if sub else shared_root
+                try:
+                    alias_resolved = alias.resolve()
+                    if alias_resolved == shared_root or alias_resolved.is_relative_to(shared_root):
+                        safe_task_path(shared_root, alias, allow_missing=False, expect_file=False)
+                        return alias_resolved
+                except (OSError, RuntimeError, ValueError):
+                    return None
+                return None
+        try:
+            raw_path = Path(value)
+            candidate = raw_path if raw_path.is_absolute() else self.workdir / raw_path
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if resolved.is_relative_to(self.workdir):
+            if shared_root is not None and (resolved == shared_root or resolved.is_relative_to(shared_root)):
+                if not allow_shared:
+                    return None
+                try:
+                    safe_task_path(shared_root, candidate, allow_missing=False, expect_file=False)
+                except ValueError:
+                    return None
+                return resolved
+            try:
+                safe_task_path(self.workdir, candidate, allow_missing=not allow_shared, expect_file=False)
+            except ValueError:
+                return None
+            return resolved
+        if allow_shared and shared_root is not None:
+            if resolved == shared_root or resolved.is_relative_to(shared_root):
+                try:
+                    safe_task_path(shared_root, resolved, allow_missing=False, expect_file=False)
+                except ValueError:
+                    return None
+                return resolved
+        return None
 
     async def _execute(self, call: ToolCall):
         arguments = call.arguments
@@ -196,7 +261,8 @@ class Worker:
         value = arguments.get("path", "." if call.name == "list_dir" else None)
         if not isinstance(value, str) or not value:
             return ToolResult(name=call.name, error="path is required"), None, None
-        path = self._resolve(value)
+        allow_shared = call.name in {"read_file", "list_dir"}
+        path = self._resolve(value, allow_shared=allow_shared)
         if path is None:
             self.watchdog.overreach(call.name, value)
             return ToolResult(name=call.name,
@@ -215,6 +281,10 @@ class Worker:
                                  for entry in path.iterdir())
                 return ToolResult(name=call.name, value="\n".join(entries)), None, None
 
+            shared_root = self._shared_mount()
+            if shared_root is not None and (path == shared_root or path.is_relative_to(shared_root)):
+                self.watchdog.overreach(call.name, value)
+                return ToolResult(name=call.name, error=f"shared/ is read-only: {value}"), None, None
             content = arguments.get("content")
             if not isinstance(content, str):
                 raise ValueError("content must be a string")

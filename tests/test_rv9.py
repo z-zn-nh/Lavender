@@ -236,4 +236,4 @@ async def test_side_effect_credentials_redacted_in_storage_logs_and_events(repo,
     assert result.artifacts == [artifact]
     card = next(e.payload["card"] for e in events if e.kind == "result.created")
     assert card["artifacts"] == [artifact]
-    assert (runner.workspace / "tasks" / task.id / artifact).read_text() == "fixture"
+    assert (runner.workspace / "tasks" / task.id / "drafts" / run.id / artifact).read_text() == "fixture"

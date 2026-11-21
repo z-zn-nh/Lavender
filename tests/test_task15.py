@@ -111,7 +111,7 @@ async def test_builtin_subprocess_result_card_and_write_file_are_isolated(repo, 
     workspace = tmp_path / "workspace"
     finished = await asyncio.wait_for(WorkerRunner(repo, workspace).run(run), 15)
     assert finished.status == "delivered"
-    assert (workspace / "tasks" / task.id / r"new\tmp.txt").read_bytes() == content.encode("utf-8")
+    assert (workspace / "tasks" / task.id / "drafts" / run.id / r"new\tmp.txt").read_bytes() == content.encode("utf-8")
     result, = repo.list(Result, task_id=task.id)
     assert result.summary == expected
     assert result.artifacts == [r"new\tmp.txt"]

@@ -90,14 +90,14 @@ async def test_next_run_feedback_enters_ticket_once_and_is_consumed(repo, tmp_pa
     first = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     await asyncio.wait_for(runner.run(first), 15)
     assert repo.get(Feedback, feedback.id).consumed_by_run_id == first.id
-    assert (workspace / "tasks" / task.id / "feedback.txt").read_text(encoding="utf-8") == "Use blue"
+    assert (workspace / "tasks" / task.id / "drafts" / first.id / "feedback.txt").read_text(encoding="utf-8") == "Use blue"
     ticket = json.loads((workspace / ".lavender" / "runs" / first.id / "ticket.json")
                         .read_text(encoding="utf-8"))
     assert ticket["context"]["feedback"] == ["Use blue"]
 
     second = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     await asyncio.wait_for(runner.run(second), 15)
-    assert (workspace / "tasks" / task.id / "feedback.txt").read_text(encoding="utf-8") == ""
+    assert (workspace / "tasks" / task.id / "drafts" / second.id / "feedback.txt").read_text(encoding="utf-8") == ""
     ticket = json.loads((workspace / ".lavender" / "runs" / second.id / "ticket.json")
                         .read_text(encoding="utf-8"))
     assert ticket["context"]["feedback"] == []
@@ -121,7 +121,7 @@ async def test_immediate_feedback_cancels_run_without_cancelling_task(repo, tmp_
     scheduler.start()
     try:
         first = repo.list(Run, task_id=task_id)[0]
-        started = workspace / "tasks" / task_id / "started.txt"
+        started = workspace / "tasks" / task_id / "drafts" / first.id / "started.txt"
         await until(repo, lambda: repo.get(Run, first.id).status == "running" and started.exists())
         feedback = router.tools["give_feedback"]
         await feedback.execute(

@@ -300,7 +300,7 @@ async def test_artifact_filename_survives_cli_report_logs_and_card(repo, tmp_pat
     assert (await runner.run(run)).status == "delivered"
     result, = repo.list(Result, task_id=task.id)
     assert result.artifacts == ["sk-utils.py"] and result.summary == "Created sk-utils.py"
-    assert (runner.workspace / "tasks" / task.id / result.artifacts[0]).exists()
+    assert (runner.workspace / "tasks" / task.id / "drafts" / run.id / result.artifacts[0]).exists()
     card = next(e.payload["card"] for e in repo.events() if e.kind == "result.created")
     assert card["artifacts"] == result.artifacts
     log = runner.workspace / ".lavender/runs" / run.id / "stdout.txt"

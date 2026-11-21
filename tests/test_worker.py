@@ -186,7 +186,7 @@ async def test_delivered_ticket_context_and_result(repo, tmp_path):
     assert repo.get(Task, task.id).status == "completed"
     result, = repo.list(Result, task_id=task.id)
     assert result.summary == "done"
-    assert (workspace / "tasks" / task.id / "made.txt").read_text(encoding="utf-8") == "job"
+    assert (workspace / "tasks" / task.id / "drafts" / run.id / "made.txt").read_text(encoding="utf-8") == "job"
     updated = repo.get(Run, run.id)
     assert updated.usage.input_tokens == 5
     assert updated.usage.output_tokens == 7
@@ -336,7 +336,7 @@ async def test_stuck_run_does_not_roll_back(repo, tmp_path):
 
     workdir = workspace / "tasks" / task.id
     assert finished.status == "stuck"
-    assert (workdir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (workdir / "drafts" / run.id / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert not (workdir / ".failed_runs").exists()
     assert repo.get(Task, task.id).status == "waiting_user"
     card = [event for event in repo.events()
@@ -375,8 +375,8 @@ async def test_answer_task_full_flow(repo, tmp_path):
         await scheduler.close()
         await router.close()
 
-    assert (workspace / "tasks" / task_id / "answered.txt").read_text(encoding="utf-8") == "Blue"
     delivered = [run for run in repo.list(Run, task_id=task_id) if run.status == "delivered"][-1]
+    assert (workspace / "tasks" / task_id / "drafts" / delivered.id / "answered.txt").read_text(encoding="utf-8") == "Blue"
     ticket = json.loads((workspace / ".lavender" / "runs" / delivered.id / "ticket.json")
                         .read_text(encoding="utf-8"))
     assert ticket["context"]["answer"] == "Blue"

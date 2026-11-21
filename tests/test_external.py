@@ -105,7 +105,7 @@ async def test_worker_runner_runs_external_cli_from_brief(repo, tmp_path, monkey
     assert finished.status == "delivered"
     result, = repo.list(Result, task_id=task.id)
     assert result.summary == "made it"
-    assert (tmp_path / "workspace" / "tasks" / task.id / "prompt.txt").exists()
+    assert (tmp_path / "workspace" / "tasks" / task.id / "drafts" / run.id / "prompt.txt").exists()
 
 
 async def test_stderr_is_bounded_and_separate_from_report_protocol(tmp_path, monkeypatch):

@@ -404,11 +404,13 @@ def test_workspace_alias_rejected_before_acl_edits(tmp_path, kind):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows bootstrap")
 async def test_actual_setup_failure_fails_run_closed(repo, tmp_path, monkeypatch):
+    from lavender.constants import MAX_RETRIES
     task = repo.add(Task(conversation_id="sandbox", goal="g", kind="single_step"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="g",
                            context={"worker": {"kind": "external", "cli": "fake"}}))
-    run = repo.add(Run(task_id=task.id, brief_id=brief.id))
-    workspace = tmp_path / "work" / "tasks" / task.id
+    # Pin retry_count at MAX_RETRIES so retry does not rotate into a fresh empty drafts/<run2.id> cell without the hardlink.
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, retry_count=MAX_RETRIES))
+    workspace = tmp_path / "work" / "tasks" / task.id / "drafts" / run.id
     workspace.mkdir(parents=True)
     original = tmp_path / "outside.txt"
     original.write_text("untouched")
@@ -1033,7 +1035,8 @@ async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_pat
                            context={"worker": {"kind": "external", "cli": "fake"}}))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id))
     root = tmp_path / "work"
-    workspace = root / "tasks" / task.id
+    task_dir = root / "tasks" / task.id
+    workspace = task_dir / "drafts" / run.id
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
     monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-I", "-c",
         lingering_child_source() + "time.sleep(30)\n"]}))
@@ -1047,7 +1050,7 @@ async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_pat
             assert api.WaitForSingleObject(cli, 0) == api.WaitForSingleObject(child, 0) == 0
             reasons = [e.payload for e in repo.events() if e.kind == "run.failed"]
             assert len(reasons) == 1 and "wall-clock budget exceeded" in str(reasons[0])
-            retained = workspace / ".failed_runs" / run.id / "heartbeat"
+            retained = task_dir / ".failed_runs" / run.id / "heartbeat"
             size = retained.stat().st_size
             await asyncio.sleep(.2)
             assert retained.stat().st_size == size

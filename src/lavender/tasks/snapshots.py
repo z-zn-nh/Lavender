@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ntpath
+import os
 from pathlib import Path
 from filecmp import cmp
 import shutil
@@ -12,41 +14,224 @@ from .runtime_state import cleanup_cli_state
 
 
 PI_SESSION_DIR = ".lavender/pi-session"
+REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+NON_DELIVERABLE_DIRS = frozenset({
+    ".lavender", "drafts", "shared", ".failed_runs", ".lavender-cli-tmp", "snapshots",
+})
 
 
 def IGNORE(directory, names):
     return {name for name in names if internal_path(name)}
 
 
-def _ignore(root: Path, *, pi_session: bool):
+def is_link_or_reparse(info: os.stat_result) -> bool:
+    return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE_POINT)
+
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def set_readonly(path: Path) -> None:
+    info = path.lstat()
+    if is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"refusing to chmod non-regular or linked file: {path}")
+    os.chmod(path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+
+
+def set_writable(path: Path) -> None:
+    info = _lstat_if_present(path)
+    if info is None:
+        return
+    if is_link_or_reparse(info):
+        raise ValueError(f"refusing to chmod link/reparse point: {path}")
+    if stat.S_ISDIR(info.st_mode):
+        os.chmod(path, stat.S_IRWXU)
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_nlink != 1:
+            raise ValueError(f"refusing to chmod hard-linked file: {path}")
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+
+
+def rmtree_writable(path: Path) -> None:
+    info = _lstat_if_present(path)
+    if info is None:
+        return
+    if is_link_or_reparse(info):
+        if stat.S_ISDIR(info.st_mode):
+            path.rmdir()
+        else:
+            path.unlink()
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        if info.st_nlink == 1:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
+        return
+
+    def _onexc(func, target, exc):
+        tpath = Path(target)
+        tinfo = _lstat_if_present(tpath)
+        if tinfo is not None and not is_link_or_reparse(tinfo):
+            if stat.S_ISDIR(tinfo.st_mode):
+                os.chmod(tpath, stat.S_IRWXU)
+            else:
+                os.chmod(tpath, stat.S_IWRITE | stat.S_IREAD)
+        func(target)
+
+    shutil.rmtree(path, onexc=_onexc)
+
+
+def safe_task_path(root: Path, path: Path, *, allow_missing: bool = False,
+                   expect_file: bool = False) -> Path:
+    """Reject links/reparse points on every component and enforce the real root boundary."""
+    root = root.absolute()
+    path = path.absolute()
+    if not path.is_relative_to(root):
+        raise ValueError("path outside task boundary")
+    suffix = path.relative_to(root).parts
+    leaf_info: os.stat_result | None = None
+    components = [root, *(root.joinpath(*suffix[:i]) for i in range(1, len(suffix) + 1))]
+    for index, part in enumerate(components):
+        info = _lstat_if_present(part)
+        if info is None:
+            if not allow_missing:
+                raise ValueError(f"missing path in task boundary: {part}")
+            continue
+        if is_link_or_reparse(info):
+            raise ValueError(f"link/reparse point in task: {part}")
+        is_last = index == len(components) - 1
+        if not is_last and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"non-directory parent in task: {part}")
+        if is_last:
+            leaf_info = info
+    if expect_file:
+        if leaf_info is None:
+            raise ValueError(f"missing file in task: {path}")
+        if not stat.S_ISREG(leaf_info.st_mode) or leaf_info.st_nlink != 1:
+            raise ValueError(f"linked or non-regular file in task: {path}")
+    resolved_root = root.resolve()
+    resolved_path = path.resolve()
+    if not resolved_path.is_relative_to(resolved_root):
+        raise ValueError("path outside real task boundary")
+    if expect_file and resolved_path == resolved_root:
+        raise ValueError("file path cannot equal root boundary")
+    return path
+
+
+def validate_relative_subpath(root: Path, raw: str | Path, *, allow_missing: bool = False,
+                              expect_file: bool = True, reject_internal: bool = True) -> tuple[Path, str]:
+    """Validate a relative path under root, rejecting traversal, links, reparse points, and internal paths."""
+    if not isinstance(raw, (str, Path)):
+        raise ValueError("path must be a string or Path")
+    text = str(raw)
+    if not text or not text.strip() or "\x00" in text:
+        raise ValueError("invalid empty or null-byte path")
+    drive, tail = ntpath.splitdrive(text)
+    if drive or text.startswith(("/", "\\")) or Path(text).is_absolute():
+        raise ValueError(f"path must be relative: {text!r}")
+    normalized = tail.replace("\\", "/")
+    raw_parts = [part for part in normalized.split("/") if part and part != "."]
+    if not raw_parts:
+        raise ValueError(f"invalid relative path: {text!r}")
+    for part in raw_parts:
+        if part == "..":
+            raise ValueError(f"path traversal refused: {text!r}")
+        if ":" in part:
+            raise ValueError(f"alternate data stream path refused: {text!r}")
+    if reject_internal:
+        if internal_path(text):
+            raise ValueError(f"internal task path refused: {text!r}")
+        if any(part.split(":", 1)[0].rstrip(" .").casefold() in NON_DELIVERABLE_DIRS for part in raw_parts):
+            raise ValueError(f"internal task path refused: {text!r}")
+    clean_rel = "/".join(raw_parts)
+    validated = safe_task_path(
+        root, root.absolute() / clean_rel,
+        allow_missing=allow_missing, expect_file=expect_file,
+    )
+    return validated, clean_rel
+
+
+def walk_plain_tree(
+    root: Path, *, ignore: frozenset[str] = frozenset(), include_internal: bool = False,
+) -> tuple[dict[str, Path], set[str]]:
+    """Return ({posix_rel: path}, {posix_rel_dir}) for plain unlinked files and dirs under root."""
+    safe_task_path(root, root)
+    resolved_root = root.resolve()
+    ignored = {name.casefold() for name in ignore}
+    files: dict[str, Path] = {}
+    plain_dirs: set[str] = set()
+    for directory, dirs, names in os.walk(resolved_root, followlinks=False):
+        rel_dir = Path(directory).relative_to(resolved_root)
+        kept_dirs: list[str] = []
+        for name in dirs:
+            if (not include_internal and internal_path(name)) or (rel_dir == Path() and name.casefold() in ignored):
+                continue
+            dpath = safe_task_path(resolved_root, Path(directory) / name, allow_missing=False, expect_file=False)
+            dinfo = dpath.lstat()
+            if not stat.S_ISDIR(dinfo.st_mode) or is_link_or_reparse(dinfo):
+                raise ValueError(f"non-directory or link in tree: {dpath}")
+            plain_dirs.add(dpath.relative_to(resolved_root).as_posix())
+            kept_dirs.append(name)
+        dirs[:] = kept_dirs
+        for name in names:
+            if (not include_internal and internal_path(name)) or (rel_dir == Path() and name.casefold() in ignored):
+                continue
+            path = safe_task_path(resolved_root, Path(directory) / name, expect_file=True)
+            files[path.relative_to(resolved_root).as_posix()] = path
+    return files, plain_dirs
+
+
+def walk_plain_files(root: Path, *, ignore: frozenset[str] = frozenset()) -> dict[str, Path]:
+    """Return {posix_rel: resolved_path} for plain regular unlinked files under root."""
+    return walk_plain_tree(root, ignore=ignore)[0]
+
+
+def _ignore(root: Path, *, pi_session: bool, ignore_names: frozenset[str] = frozenset()):
+    ignored_roots = {name.casefold() for name in ignore_names}
+
     def ignored(directory, names):
         prefix = Path(directory).relative_to(root)
-        return {name for name in names if internal_path(name) or
-                (pi_session and (prefix / name).as_posix().casefold() == PI_SESSION_DIR)}
+        at_root = prefix == Path()
+        return {
+            name for name in names
+            if internal_path(name)
+            or (at_root and name.casefold() in ignored_roots)
+            or (pi_session and (prefix / name).as_posix().casefold() == PI_SESSION_DIR)
+        }
     return ignored
 
 
-def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False) -> None:
+def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False,
+                       ignore_names: frozenset[str] = frozenset()) -> None:
     source.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session))
+    if target.exists() or _lstat_if_present(target) is not None:
+        rmtree_writable(target)
+    shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session, ignore_names=ignore_names))
 
 
-def draft_matches_snapshot(source: Path, snapshot: Path) -> bool:
+def draft_matches_snapshot(source: Path, snapshot: Path,
+                           *, ignore_names: frozenset[str] = frozenset()) -> bool:
     """Compare draft bytes, never follow task-created links or count Pi runtime files."""
     if not snapshot.is_dir():
         return False
+    ignored_roots = {name.casefold() for name in ignore_names}
 
     def walk(folder, prefix=Path()):
+        at_root = prefix == Path()
         for path in folder.iterdir():
+            if at_root and path.name.casefold() in ignored_roots:
+                continue
             relative = prefix / path.name
             if internal_path(path.name) or relative.as_posix().casefold() in {
                 PI_SESSION_DIR, ".lavender/pi-control.jsonl",
             }:
                 continue
             info = path.lstat()
-            if getattr(info, "st_file_attributes", 0) & 0x400:
+            if is_link_or_reparse(info):
                 raise ValueError("draft reparse point")
             if stat.S_ISDIR(info.st_mode):
                 if relative.as_posix() != ".lavender":
@@ -68,11 +253,10 @@ def draft_matches_snapshot(source: Path, snapshot: Path) -> bool:
 
 
 def _plain_directory(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
+    info = _lstat_if_present(path)
+    if info is None:
         return False
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if not stat.S_ISDIR(info.st_mode) or is_link_or_reparse(info):
         raise ValueError("Pi state path is not a plain directory")
     return True
 
@@ -104,8 +288,10 @@ def archive_pi_sessions(source: Path, archive: Path, *, legacy: bool = False) ->
 
 
 def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session: bool = False,
-                       pi_archive: Path | None = None) -> bool:
+                       pi_archive: Path | None = None,
+                       ignore_names: frozenset[str] = frozenset()) -> bool:
     """Move the dirty tree aside, then restore the snapshot in place."""
+    ignored_roots = {name.casefold() for name in ignore_names}
     try:
         source.mkdir(parents=True, exist_ok=True)
         if not snapshot.is_dir() or not cleanup_cli_state(source):
@@ -114,6 +300,8 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
         # recursively traversing them, and fail before moving any changed types.
         for entry in snapshot.rglob("*"):
             relative = entry.relative_to(snapshot)
+            if relative.parts and relative.parts[0].casefold() in ignored_roots:
+                continue
             if pi_session and (relative.as_posix().casefold() == PI_SESSION_DIR or
                                relative.as_posix().casefold().startswith(PI_SESSION_DIR + "/")):
                 continue
@@ -122,7 +310,7 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
             except FileNotFoundError:
                 continue
             if (stat.S_IFMT(current.st_mode) != stat.S_IFMT(entry.lstat().st_mode)
-                    or getattr(current, "st_file_attributes", 0) & 0x400):
+                    or is_link_or_reparse(current)):
                 return False
         if pi_session:
             if pi_archive is None:
@@ -131,20 +319,22 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
         # TASK-08 rollback: move whole entries, never recurse through dirty paths.
         failed.mkdir(parents=True, exist_ok=True)
         for entry in list(source.iterdir()):
-            if entry.name == ".failed_runs":
+            if entry.name == ".failed_runs" or entry.name.casefold() in ignored_roots:
                 continue
             destination = failed / entry.name
-            if destination.exists():
-                shutil.rmtree(destination) if destination.is_dir() else destination.unlink()
+            if _lstat_if_present(destination) is not None:
+                rmtree_writable(destination)
             shutil.move(str(entry), str(destination))
         for entry in list(snapshot.iterdir()):
+            if entry.name.casefold() in ignored_roots:
+                continue
             destination = source / entry.name
             # copy2 accepts a directory destination; that would silently restore
             # a file under the wrong name. Any remaining destination is a conflict.
             if destination.exists() or destination.is_symlink():
                 return False
             if entry.is_dir():
-                shutil.copytree(entry, destination, ignore=_ignore(snapshot, pi_session=pi_session))
+                shutil.copytree(entry, destination, ignore=_ignore(snapshot, pi_session=pi_session, ignore_names=ignore_names))
             else:
                 shutil.copy2(entry, destination)
     except (OSError, shutil.Error, ValueError):

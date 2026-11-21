@@ -125,7 +125,8 @@ async def test_core_cleans_credentials_after_forced_stop(repo, tmp_path, monkeyp
                           context={"worker": {"kind": "external", "cli": "codex"}}))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id))
     runner = WorkerRunner(repo, tmp_path / "workspace")
-    workdir = runner.workspace / "tasks" / task.id
+    task_dir = runner.workspace / "tasks" / task.id
+    workdir = task_dir / "drafts" / run.id
     running = asyncio.create_task(runner.run(run))
     try:
         async with asyncio.timeout(12):
@@ -143,7 +144,7 @@ async def test_core_cleans_credentials_after_forced_stop(repo, tmp_path, monkeyp
             result = await asyncio.wait_for(running, 15)
             assert result.status == "failed"
         assert not (workdir / ".lavender-cli-tmp").exists()
-        assert not list((workdir / ".failed_runs").rglob("auth.json"))
+        assert not list((task_dir / ".failed_runs").rglob("auth.json"))
         assert (seed / "auth.json").read_text() == '{"fixture": true}'
     finally:
         if not running.done():

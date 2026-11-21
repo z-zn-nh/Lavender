@@ -65,7 +65,7 @@ async def test_real_worker_subprocess_inherits_and_overrides(
     finished = await asyncio.wait_for(WorkerRunner(repo, workspace).run(run), 20)
     assert finished.status == "delivered"
     assert repo.get(Task, task.id).status == "completed"
-    assert (workspace / "tasks" / task.id / "hello.txt").read_text() == "hello"
+    assert (workspace / "tasks" / task.id / "drafts" / run.id / "hello.txt").read_text() == "hello"
     assert repo.list(Result, task_id=task.id)[0].artifacts == ["hello.txt"]
     assert len(requests) == 2
     for request in requests:
