@@ -35,11 +35,12 @@ from lavender.models import (
     worker_event_adapter,
 )
 from lavender.models.common import utcnow
-from lavender.models.worker import PiProviderEvent, PiSessionEvent, PiSubscriptionEvent
+from lavender.models.worker import DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent
 from lavender.worker import pi_rpc
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
 
+from .delegate import DelegationError, delegate_tasks, on_child_finished
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import (
@@ -257,8 +258,9 @@ def _promote_artifacts(
     *,
     source_dir: str | Path | None = None,
     allow_running_admission: bool = False,
+    destination_parent: Task | None = None,
 ) -> _StagedPromotion | None:
-    """Validate and stage accepted artifacts into read-only task shared/ for two-phase commit."""
+    """Validate and stage artifacts for W4g delivery or re-export to a Lead's shared/."""
     stored_run = repo.get(Run, run.id)
     if run.task_id != task.id or stored_run.task_id != task.id:
         raise ValueError("run does not belong to task")
@@ -275,6 +277,14 @@ def _promote_artifacts(
         return None
     if pi_owner_unconfirmed(repo, task, events=events):
         return None
+    if destination_parent is not None:
+        if (allow_running_admission or source_dir is not None
+                or task.parent_task_id != destination_parent.id
+                or task.conversation_id != destination_parent.conversation_id):
+            raise ValueError("invalid delegated promotion source or destination")
+        if (pi_owner_unconfirmed(repo, destination_parent, events=events)
+                or repo.list(Run, task_id=destination_parent.id, status="running")):
+            return None
 
     if artifacts is None:
         results = [item for item in repo.list(Result, task_id=task.id) if item.run_id == run.id]
@@ -286,8 +296,11 @@ def _promote_artifacts(
     task_dir = workspace_root / "tasks" / task.id
     safe_task_path(workspace_root, task_dir)
     brief = repo.get(Brief, stored_run.brief_id)
-    coding_repo = coding_repo_path(brief) if task.kind != "background" else None
-    if source_dir is not None:
+    coding_repo = (coding_repo_path(brief)
+                   if task.kind != "background" and destination_parent is None else None)
+    if destination_parent is not None:
+        resolved_source = task_dir / "shared"
+    elif source_dir is not None:
         resolved_source = Path(source_dir)
         if not resolved_source.is_absolute():
             resolved_source = workspace_root / resolved_source
@@ -306,8 +319,11 @@ def _promote_artifacts(
     else:
         safe_task_path(task_dir, resolved_source, allow_missing=False, expect_file=False)
 
-    shared_dir = task_dir / "shared"
-    safe_task_path(task_dir, shared_dir, allow_missing=True, expect_file=False)
+    target_dir = (task_dir if destination_parent is None
+                  else workspace_root / "tasks" / destination_parent.id)
+    safe_task_path(workspace_root, target_dir, allow_missing=destination_parent is not None)
+    shared_dir = target_dir / "shared"
+    safe_task_path(target_dir, shared_dir, allow_missing=True, expect_file=False)
     shared_info = _lstat_if_present(shared_dir)
     if shared_info is not None and not stat.S_ISDIR(shared_info.st_mode):
         raise ValueError(f"unsafe non-directory shared/: {shared_dir}")
@@ -327,8 +343,9 @@ def _promote_artifacts(
         src_lstat = src_path.lstat()
         if not _plain_file(src_lstat):
             raise ValueError(f"unsafe source artifact: {src_path}")
+        dest_rel = rel if destination_parent is None else f"delegates/{task.id}/{rel}"
         dest_path, clean_rel = validate_relative_subpath(
-            shared_dir, rel, allow_missing=True, expect_file=False, reject_internal=True,
+            shared_dir, dest_rel, allow_missing=True, expect_file=False, reject_internal=True,
         )
         dest_info = _lstat_if_present(dest_path)
         if dest_info is not None and not _plain_file(dest_info):
@@ -352,9 +369,9 @@ def _promote_artifacts(
     rollback_errors: list[str] = []
     preserved_baks: set[Path] = set()
 
-    def _ensure_dir_tracked(target_dir: Path) -> None:
+    def _ensure_dir_tracked(directory: Path) -> None:
         missing: list[Path] = []
-        cursor = target_dir
+        cursor = directory
         while True:
             info = _lstat_if_present(cursor)
             if info is not None:
@@ -362,7 +379,7 @@ def _promote_artifacts(
                     raise ValueError(f"unsafe directory in shared/: {cursor}")
                 break
             missing.append(cursor)
-            if cursor == shared_dir or cursor == task_dir:
+            if cursor == target_dir:
                 break
             cursor = cursor.parent
         for folder in reversed(missing):
@@ -416,7 +433,7 @@ def _promote_artifacts(
     hashes: dict[str, str] = {}
     try:
         _ensure_dir_tracked(shared_dir)
-        safe_task_path(task_dir, shared_dir, allow_missing=False, expect_file=False)
+        safe_task_path(target_dir, shared_dir, allow_missing=False, expect_file=False)
 
         for clean_rel, src_path, src_lstat, dest_path in planned:
             _ensure_dir_tracked(dest_path.parent)
@@ -485,6 +502,8 @@ def _emit_shared_promoted(
     promoted: list[dict],
     hashes: dict[str, str],
     events: list,
+    *,
+    child_task_id: str | None = None,
 ) -> None:
     if not promoted:
         return
@@ -493,6 +512,7 @@ def _emit_shared_promoted(
         "run_id": run.id,
         "files": promoted,
         "hashes": hashes,
+        **({"child_task_id": child_task_id} if child_task_id is not None else {}),
     }
     already_emitted = any(
         event.kind == "shared.promoted"
@@ -661,6 +681,52 @@ class WorkerRunner(ScriptRunner):
         self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
         self._pi_owners: set[str] = set()  # Retained until tree drain succeeds.
+
+    def request_delegate(
+        self,
+        task_id: str,
+        children,
+        *,
+        request_id: str | None = None,
+        parent_run_id: str | None = None,
+        max_fanout: int | None = None,
+    ) -> dict:
+        """Create one-shot delegated child Tasks with independent draft cells (one layer only)."""
+        return delegate_tasks(
+            self.repo,
+            task_id,
+            children,
+            workspace=self.workspace,
+            request_id=request_id,
+            parent_run_id=parent_run_id,
+            max_fanout=max_fanout,
+        )
+
+    def _handle_delegate_event(self, task: Task, run: Run, event: DelegateEvent) -> dict:
+        return delegate_tasks(
+            self.repo,
+            task.id,
+            event.children,
+            workspace=self.workspace,
+            request_id=event.request_id,
+            parent_run_id=run.id,
+        )
+
+    def _notify_delegate_parent(
+        self,
+        child_task: Task,
+        child_run: Run,
+        *,
+        status: str,
+        summary: str | None = None,
+        reason: str | None = None,
+        question: str | None = None,
+        artifacts: list[str] | None = None,
+    ) -> None:
+        on_child_finished(
+            self.repo, self.workspace, child_task, child_run,
+            status=status, summary=summary, reason=reason, question=question, artifacts=artifacts,
+        )
 
     def active_pi_run_id(self, task_id: str) -> str | None:
         control = self._pi_controls.get(task_id)
@@ -1354,6 +1420,15 @@ class WorkerRunner(ScriptRunner):
                     self.repo.append_event(task.conversation_id, "worker.side_effect", {
                         **event.model_dump(mode="json"), "side_effect_id": effect.id,
                     }, "untrusted")
+                elif isinstance(event, DelegateEvent):
+                    if control is None:
+                        outcome.error, outcome.retryable = "Unexpected Pi delegate event", False
+                        await self._kill_tree(process)
+                        break
+                    try:
+                        self._handle_delegate_event(task, run, event)
+                    except DelegationError as exc:
+                        LOG.warning("Rejected delegate request for task %s: %s", task.id, exc)
                 else:
                     report = event
                     if meter is not None and isinstance(report, FailedReport) and report.provider_failure:
@@ -1532,6 +1607,7 @@ class WorkerRunner(ScriptRunner):
                 }, "core")
                 self.repo.update_task(task.id, status="waiting_user")
                 self._failed_card(task, failed, reason)
+                self._notify_delegate_parent(task, failed, status="failed", reason=reason)
                 return failed
         try:
             finished = self.repo.finish_run(run.id, "delivered", **finish_options)
@@ -1569,6 +1645,13 @@ class WorkerRunner(ScriptRunner):
         # firing; every other Worker Task completes as before.
         recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
         self.repo.update_task(task.id, status="open" if recurring else "completed")
+        self._notify_delegate_parent(
+            task,
+            finished,
+            status="delivered",
+            summary=summary,
+            artifacts=artifacts,
+        )
         return finished
 
     def _background_artifacts(self, run: Run, artifacts: list[str]) -> list[str]:
@@ -1616,6 +1699,7 @@ class WorkerRunner(ScriptRunner):
             ],
             "button_actions": ["answer", "cancel"],
         }, "untrusted")
+        self._notify_delegate_parent(task, finished, status="stuck", question=report.question)
         return finished
 
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
@@ -1652,6 +1736,7 @@ class WorkerRunner(ScriptRunner):
             "stderr": stderr,
         }, "untrusted")
         if outcome.stopped:
+            self._notify_delegate_parent(task, failed, status="failed", reason=reason)
             return failed  # The scheduler owns Task state for an explicit stop.
         if will_retry:
             self.repo.update_task(task.id, status="open")
@@ -1662,11 +1747,13 @@ class WorkerRunner(ScriptRunner):
                 self.repo.append_event(task.conversation_id, "adapter.draft_ready", {
                     "task_id": task.id, "run_id": run.id, "rolled_back": not clean,
                 })
+            self._notify_delegate_parent(task, failed, status="failed", reason=reason)
             return failed
         if retryable:
             self._paused_card(task, failed, reason)
         else:
             self._failed_card(task, failed, reason)
+        self._notify_delegate_parent(task, failed, status="failed", reason=reason)
         return failed
 
     def _fail_background(self, run: Run, task: Task, reason: str) -> Run:
@@ -1730,6 +1817,7 @@ class WorkerRunner(ScriptRunner):
                 })
                 self.repo.update_task(task.id, status="waiting_user")
                 self._failed_card(task, failed, reason, show_retry=owner_gone)
+                self._notify_delegate_parent(task, failed, status="failed", reason=reason)
                 return failed
             outcome = _Outcome()
             retry = task.kind != "background" and run.retry_count < MAX_RETRIES
@@ -1753,6 +1841,7 @@ class WorkerRunner(ScriptRunner):
         }, "untrusted")
         self.repo.update_task(task.id, status="waiting_user")
         self._failed_card(task, failed, reason)
+        self._notify_delegate_parent(task, failed, status="failed", reason=reason)
         return failed
 
     def _paused_card(self, task: Task, run: Run, reason: str) -> None:
@@ -1790,13 +1879,14 @@ class WorkerRunner(ScriptRunner):
         self._processes.pop(run.id, None)
         restored = self.rollback(run)
         try:
-            self.repo.finish_run(run.id, "cancelled")
+            cancelled = self.repo.finish_run(run.id, "cancelled")
         except ValueError:
             return
         # Shutdown only cancels the Run; keep the Task and its schedule intact.
         self.repo.append_event(task.conversation_id, "run.cancelled",
                                {"task_id": task.id, "run_id": run.id,
                                 "rollback_complete": restored})
+        self._notify_delegate_parent(task, cancelled, status="cancelled", reason="delegated child cancelled")
 
     def rollback(self, run: Run) -> bool:
         stored = self.repo.get(Run, run.id)
@@ -1890,6 +1980,15 @@ class WorkerRunner(ScriptRunner):
             context["mandate"] = {**mandate.model_dump(mode="json"), "read_only": True}
         if "step" in brief.context:
             context["step"] = brief.context["step"]
+        if "delegate" in brief.context:
+            context["delegate"] = brief.context["delegate"]
+        delegate_results = [
+            item
+            for item in self.repo.inbox(task.id, task=task, events=events, unconsumed_feedback=feedback)
+            if item.get("kind") == "delegate.result" and item.get("trust") == "core"
+        ]
+        if delegate_results:
+            context["delegate_results"] = delegate_results
         if dead_ends or side_effects:
             context["epitaph"] = {"dead_ends": dead_ends, "side_effects": side_effects}
             context["dead_ends"] = dead_ends

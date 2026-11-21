@@ -22,6 +22,7 @@ from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
 from .cooldown_actions import is_paid, publish_cards
+from .delegate import active_delegated_children, is_delegated_child, on_child_finished, recover_delegate_results
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import pi_brief, unread_facts
@@ -88,6 +89,7 @@ class Scheduler:
         for task in self.repo.list(Task, status="running"):
             runs = self.repo.list(Run, task_id=task.id)
             if (task.kind in {"multi_step", "single_step", "background"} and runs
+                    and not is_delegated_child(self.repo, task)
                     and runs[-1].status == "cancelled"
                     and (not task.parent_task_id or self.repo.get(Task, task.parent_task_id).status != "cancelled")):
                 self._queue(task)
@@ -119,6 +121,8 @@ class Scheduler:
         publish_cards(self)
         tasks = list(self.repo.list(Task))
         if tasks:
+            for parent_id in {child.parent_task_id for child in tasks if is_delegated_child(self.repo, child)}:
+                recover_delegate_results(self.repo, self.workspace, parent_id)
             task_events_by_id, payload_events_by_id, events_by_conv = bucket_conversation_events(self.repo, tasks)
             sub_events = self.repo.subscription_events()
             runs_by_task = group_by_task_id(self.repo.list(Run))
@@ -222,6 +226,7 @@ class Scheduler:
         results_by_task: dict[str, list[Result]] | None = None,
         approvals_by_task: dict[str, list[Approval]] | None = None,
         unconsumed_feedback_by_task: dict[str, list[Feedback]] | None = None,
+        target_task_ids: set[str] | None = None,
     ) -> None:
         """Queue one resume Run for each paused or delivered Lead dossier with eligible unread facts."""
         current = now or self._now()
@@ -243,6 +248,8 @@ class Scheduler:
             unconsumed_feedback_by_task = group_by_task_id(self.repo.list(Feedback, consumed_by_run_id=None))
 
         for task in task_list:
+            if target_task_ids is not None and task.id not in target_task_ids:
+                continue
             if (task.archived_at is not None
                     or task.parent_task_id is not None
                     or task.kind in {"script", "background"}):
@@ -303,14 +310,26 @@ class Scheduler:
                 task_events=f_events,
                 unconsumed_feedback=t_feedback,
             )
+            has_delegate_result = any(
+                fact.get("trust") == "core" and fact.get("kind") == "delegate.result"
+                for fact in facts
+            )
+            if has_delegate_result and active_delegated_children(
+                self.repo,
+                task.id,
+                all_tasks=task_list,
+                runs_by_task=runs_by_task,
+                conv_events=conv_events,
+            ):
+                has_delegate_result = False
             if is_need_answer:
-                eligible = any(
+                eligible = has_delegate_result or any(
                     fact.get("trust") == "user_typed"
                     or (fact.get("trust") == "core" and fact.get("kind") in {"pi.approval_applied", "pi.steer"})
                     for fact in facts
                 )
             else:
-                eligible = any(fact.get("trust") == "user_typed" for fact in facts)
+                eligible = has_delegate_result or any(fact.get("trust") == "user_typed" for fact in facts)
             if not eligible:
                 continue
             self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
@@ -455,6 +474,23 @@ class Scheduler:
         task = self.repo.update_task(task_id, status="cancelled")
         self.repo.append_event(task.conversation_id, "task.cancelled",
                                {"task_id": task.id}, trust)
+        if task.parent_task_id is not None and is_delegated_child(self.repo, task):
+            try:
+                parent = self.repo.get(Task, task.parent_task_id)
+            except KeyError:
+                parent = None
+            if parent is not None and parent.status != "cancelled":
+                child_runs = self.repo.list(Run, task_id=task.id)
+                if child_runs:
+                    on_child_finished(
+                        self.repo,
+                        self.workspace,
+                        task,
+                        child_runs[-1],
+                        status="cancelled",
+                        reason="delegated child cancelled",
+                    )
+                self._wake_unread_leads(target_task_ids={task.parent_task_id})
         self._spawn_pending()
         return task
 
@@ -478,14 +514,23 @@ class Scheduler:
             if run.status not in {"pending", "running"}:
                 continue
             try:
-                self.repo.finish_run(run.id, "cancelled")
+                finished = self.repo.finish_run(run.id, "cancelled")
             except ValueError:
                 continue
             task = self.repo.get(Task, task_id)
             self.repo.append_event(task.conversation_id, "run.cancelled",
                                    {"task_id": task_id, "run_id": run.id})
+            on_child_finished(self.repo, self.workspace, task, finished,
+                              status="cancelled", reason="delegated child cancelled")
             cancelled = True
         if cancelled or had_running:
+            task = self.repo.get(Task, task_id)
+            if is_delegated_child(self.repo, task):
+                self._wake_unread_leads(target_task_ids={task.parent_task_id})
+            else:
+                recover_delegate_results(self.repo, self.workspace, task.id)
+                if self._has_unread_delegate_result(task.id):
+                    self._wake_unread_leads(target_task_ids={task.id})
             self._spawn_pending()
         return cancelled or had_running
 
@@ -630,7 +675,25 @@ class Scheduler:
                 self._running.pop(run.task_id)
                 publish_cards(self)
                 if not self._closing:
+                    if is_delegated_child(self.repo, task) and task.parent_task_id is not None:
+                        self._wake_unread_leads(target_task_ids={task.parent_task_id})
+                    else:
+                        recover_delegate_results(self.repo, self.workspace, task.id)
+                        if self._has_unread_delegate_result(task.id):
+                            self._wake_unread_leads(target_task_ids={task.id})
                     self._spawn_pending()
+
+    def _has_unread_delegate_result(self, task_id: str) -> bool:
+        try:
+            task = self.repo.get(Task, task_id)
+        except KeyError:
+            return False
+        if task.parent_task_id is not None:
+            return False
+        return any(
+            item.get("trust") == "core" and item.get("kind") == "delegate.result"
+            for item in self.repo.inbox(task.id, task=task)
+        )
 
     def _catch_up(self) -> None:
         now = self._now()

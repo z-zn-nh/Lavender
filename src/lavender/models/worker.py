@@ -89,8 +89,31 @@ class FailedReport(Model):
     provider_failure: PiProviderFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class DelegateChildSpec(Model):
+    goal: str = Field(min_length=1)
+    key: str | None = None
+    verify: list[list[str]] = Field(default_factory=list)
+    budget: Budget | None = None
+    handoff_note: str | None = None
+
+    @field_validator("goal")
+    @classmethod
+    def reject_blank_goal(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("delegate child goal must not be empty")
+        return stripped
+
+
+class DelegateEvent(Model):
+    type: Literal["delegate"] = "delegate"
+    request_id: str | None = None
+    children: list[DelegateChildSpec] = Field(default_factory=list)
+
+
 ReportEvent = Annotated[DeliveredReport | StuckReport | FailedReport, Field(discriminator="status")]
 WorkerEvent = Annotated[
-    ProgressEvent | UsageEvent | SideEffectEvent | PiSessionEvent | PiSubscriptionEvent | PiProviderEvent | ReportEvent, Field(discriminator="type")
+    ProgressEvent | UsageEvent | SideEffectEvent | PiSessionEvent | PiSubscriptionEvent | PiProviderEvent | DelegateEvent | ReportEvent, Field(discriminator="type")
 ]
 worker_event_adapter = TypeAdapter(WorkerEvent)
+

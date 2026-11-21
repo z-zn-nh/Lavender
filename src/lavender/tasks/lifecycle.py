@@ -212,6 +212,8 @@ def has_unread_fact(
     for event in events_list:
         if event.id <= settled_id:
             continue
+        if event.trust == "core" and event.kind == "delegate.result":
+            return True
         if event.trust != "user_typed":
             continue
         if event.kind in {"router.quote", "task.answer", "mandate.versioned"}:

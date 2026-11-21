@@ -116,3 +116,40 @@ def max_active_workers(env: Mapping[str, str] | None = None) -> int:
             f"{MAX_ACTIVE_WORKERS_LIMIT}, got {raw!r}"
         ) from exc
     return validate_max_active_workers(parsed)
+
+
+# Lead delegation fanout cap (W4k).
+MIN_DELEGATE_FANOUT = 1
+MAX_DELEGATE_FANOUT_LIMIT = 16
+MAX_DELEGATE_FANOUT = 5
+
+
+def validate_max_delegate_fanout(value: int) -> int:
+    """Validate the Lead delegation fanout cap (positive integer up to MAX_DELEGATE_FANOUT_LIMIT)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"MAX_DELEGATE_FANOUT must be an integer between {MIN_DELEGATE_FANOUT} and {MAX_DELEGATE_FANOUT_LIMIT}, "
+            f"got {value!r}"
+        )
+    if not (MIN_DELEGATE_FANOUT <= value <= MAX_DELEGATE_FANOUT_LIMIT):
+        raise ValueError(
+            f"MAX_DELEGATE_FANOUT must be between {MIN_DELEGATE_FANOUT} and {MAX_DELEGATE_FANOUT_LIMIT}, got {value}"
+        )
+    return value
+
+
+def max_delegate_fanout(env: Mapping[str, str] | None = None) -> int:
+    """Resolve and validate the Lead delegation fanout cap from env or MAX_DELEGATE_FANOUT."""
+    values = os.environ if env is None else env
+    raw = values.get("LAVENDER_MAX_DELEGATE_FANOUT", "").strip()
+    if not raw:
+        return validate_max_delegate_fanout(MAX_DELEGATE_FANOUT)
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"LAVENDER_MAX_DELEGATE_FANOUT must be an integer between {MIN_DELEGATE_FANOUT} and "
+            f"{MAX_DELEGATE_FANOUT_LIMIT}, got {raw!r}"
+        ) from exc
+    return validate_max_delegate_fanout(parsed)
+

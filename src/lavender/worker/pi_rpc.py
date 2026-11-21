@@ -22,10 +22,15 @@ import signal
 import sys
 from types import MappingProxyType
 
+from pydantic import ValidationError
+
 from lavender.artifacts import internal_path, public_artifacts
 from lavender.constants import HEARTBEAT_S
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket, Usage, UsageEvent
-from lavender.models.worker import PiProviderEvent, PiProviderFailure, PiSessionEvent, PiSubscriptionEvent
+from lavender.models.worker import (
+    DelegateChildSpec, DelegateEvent, PiProviderEvent, PiProviderFailure,
+    PiSessionEvent, PiSubscriptionEvent,
+)
 from lavender.redaction import redact, redact_line
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import KILL_TIMEOUT_S, ScriptRunner
@@ -278,6 +283,60 @@ class _ControlFile:
                     yield command
 
 
+def parse_delegate_command(command: dict) -> DelegateEvent:
+    """Parse a Pi control-file ``delegate`` command into a DelegateEvent."""
+    if not isinstance(command, dict) or command.get("cmd") != "delegate":
+        raise ValueError("not a delegate control command")
+    request_id = command.get("request_id")
+    if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()):
+        raise ValueError("delegate request_id must be a non-empty string")
+    raw_children = None
+    for field in ("children", "tasks", "splits"):
+        if field in command:
+            raw_children = command[field]
+            break
+    if not isinstance(raw_children, list):
+        raise ValueError("delegate control command requires a 'children' list")
+    specs: list[DelegateChildSpec] = []
+    for item in raw_children:
+        if not isinstance(item, dict):
+            raise ValueError("each delegated child entry must be an object")
+        normalized = dict(item)
+        if "key" not in normalized:
+            for alias in ("step_id", "id", "name"):
+                if alias in normalized:
+                    normalized["key"] = normalized[alias]
+                    break
+        specs.append(DelegateChildSpec.model_validate({
+            key: normalized[key]
+            for key in ("goal", "key", "verify", "budget", "handoff_note")
+            if key in normalized
+        }))
+    return DelegateEvent(
+        request_id=request_id.strip() if isinstance(request_id, str) else None,
+        children=specs,
+    )
+
+
+def parse_control_command(command: dict) -> tuple[str, object]:
+    """Parse one JSON object read from ``.lavender/pi-control.jsonl``."""
+    if not isinstance(command, dict):
+        raise ValueError("control command must be an object")
+    cmd = command.get("cmd")
+    if cmd == "stop":
+        return "stop", None
+    if cmd == "steer":
+        text = command.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("steer control command requires non-empty text")
+        steer_id = command.get("steer_id")
+        return "steer", (text, steer_id if isinstance(steer_id, str) else None)
+    if cmd == "delegate":
+        return "delegate", parse_delegate_command(command)
+    raise ValueError(f"unknown control command: {cmd!r}")
+
+
+
 def _rpc_record(raw: bytes):
     try:
         record = json.loads(raw)
@@ -391,6 +450,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         if stage == "retry_setup":
             raise TimeoutError
         if stage == "post_turn":
+            await poll_control_commands(flush_delegate_only=True)
             return True, settled_report
         if budget_deadline is not None and loop.time() >= budget_deadline:
             raise TimeoutError
@@ -449,6 +509,33 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             await inspect_session("before_prompt")
         else:
             await start_prompt()
+
+    async def poll_control_commands(*, flush_delegate_only: bool = False):
+        nonlocal abort_deadline
+        for raw_command in control.commands():
+            try:
+                cmd, payload = parse_control_command(raw_command)
+            except (ValueError, ValidationError) as exc:
+                if raw_command.get("cmd") == "delegate":
+                    write(ProgressEvent(message=f"Pi delegate control rejected: {redact(str(exc))[:200]}"))
+                continue
+            if cmd == "delegate":
+                write(payload)
+                continue
+            if flush_delegate_only:
+                continue
+            if cmd == "stop":
+                abort_deadline = loop.time() + ABORT_TIMEOUT_S
+                await send("clear_queue")
+                break
+            if cmd == "steer":
+                text, steer_id = payload
+                if steer_id is not None:
+                    text = f"[Lavender steer {steer_id}]\n{text}"
+                if stage == "prompt":
+                    await send("steer", message=text)
+                elif stage != "post_turn":
+                    deferred_steers.append(text)
 
     try:
         if subscription:
@@ -529,6 +616,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                             tokens = context_tokens(data) if success else None
                             if tokens is not None:
                                 write(PiSessionEvent(context_tokens=tokens))
+                            await poll_control_commands(flush_delegate_only=True)
                             return True, settled_report
                     elif command and event.get("success") is not True:
                         if command == "steer":
@@ -608,6 +696,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     flush_usage(settled)
                     report = _report(last, settled)
                     if rotation is None or isinstance(report, FailedReport):
+                        await poll_control_commands(flush_delegate_only=True)
                         return True, report
                     settled_report = report
                     await inspect_session("post_turn")
@@ -624,20 +713,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             if now >= next_poll:
                 next_poll = now + CONTROL_POLL_S
                 if process.returncode is None and abort_deadline is None:
-                    for command in control.commands():
-                        if command.get("cmd") == "stop":
-                            abort_deadline = loop.time() + ABORT_TIMEOUT_S
-                            await send("clear_queue")
-                            break
-                        text = command.get("text")
-                        if command.get("cmd") == "steer" and isinstance(text, str) and text.strip():
-                            steer_id = command.get("steer_id")
-                            if isinstance(steer_id, str):
-                                text = f"[Lavender steer {steer_id}]\n{text}"
-                            if stage == "prompt":
-                                await send("steer", message=text)
-                            elif stage != "post_turn":
-                                deferred_steers.append(text)
+                    await poll_control_commands()
             if abort_deadline is None and now >= next_beat:
                 write(ProgressEvent(message="Pi RPC still running"))
                 next_beat = now + heartbeat_s
@@ -646,6 +722,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             if stage == "retry_setup":
                 return False, FailedReport(reason="Pi retry-disable acknowledgment timed out", retryable=False)
             if stage == "post_turn" and settled_report is not None:
+                await poll_control_commands(flush_delegate_only=True)
                 return True, settled_report
             if stage == "before_prompt" or (budget_deadline is not None and loop.time() >= budget_deadline):
                 return False, FailedReport(reason="wall-clock budget exceeded", retryable=False)
@@ -666,6 +743,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     if stage == "retry_setup":
         return False, FailedReport(reason="Pi exited before disabling automatic retries", retryable=False)
     if settled_report is not None and abort_deadline is None:
+        await poll_control_commands(flush_delegate_only=True)
         return True, settled_report
     error = last.get("errorMessage")
     if (last.get("stopReason") == "error" and isinstance(error, str)

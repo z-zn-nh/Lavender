@@ -924,6 +924,25 @@ class Repository:
                     for key in ("level", "text", "source_message_ids", "mandate_version", "goal", "router_summary"):
                         if key in event.payload:
                             item[key] = event.payload[key]
+            elif event.kind == "delegate.result":
+                if event.trust != "core":
+                    continue
+                for key in (
+                    "request_id",
+                    "parent_task_id",
+                    "child_task_id",
+                    "child_run_id",
+                    "step_id",
+                    "key",
+                    "status",
+                    "summary",
+                    "reason",
+                    "question",
+                    "artifacts",
+                    "hashes",
+                ):
+                    if key in event.payload:
+                        item[key] = event.payload[key]
             else:
                 continue
             items.append(item)

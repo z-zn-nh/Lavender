@@ -16,6 +16,19 @@ FACT_FIELDS = {
     "pi.steer": ("text", "steer_id"),
     "pi.subscription_update": ("scheduled_for",),
     "router.quote": ("level", "quote", "source_message_ids", "mandate_version", "goal", "router_summary"),
+    "delegate.result": (
+        "request_id",
+        "child_task_id",
+        "child_run_id",
+        "step_id",
+        "key",
+        "status",
+        "summary",
+        "reason",
+        "question",
+        "artifacts",
+        "hashes",
+    ),
 }
 
 
