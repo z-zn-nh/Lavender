@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 15.
+then regenerate this document. Schema version: 16.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -84,6 +84,16 @@ Migration 15 adds `mandates` (W4b): immutable versioned initial authorization
 per dossier keyed by `(task_id, version)` with no-update/no-delete triggers;
 only `user_typed` versions are permitted, and existing Tasks receive no fake
 Mandate on migration.
+
+Migration 16 adds `archive_bigrams` (W5e), a derived, rebuildable index of
+adjacent Han character pairs in archived messages and replies. It stores one
+posting per pair and FTS row. The event trigger writes both indexes in the same
+transaction, using `archive_han_bigrams` registered by `migrate()` on the writer
+connection. Only two-Han-character queries use these postings; other queries
+keep trigram FTS or escaped LIKE. To rebuild the postings on the core writer
+connection, clear `archive_bigrams` and rerun the backfill below in one
+transaction. To revert just the search path, use LIKE and leave the derived
+table and event history intact.
 
 ## Migration 1
 
@@ -462,4 +472,39 @@ CREATE TRIGGER mandates_no_update BEFORE UPDATE ON mandates
 BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
 CREATE TRIGGER mandates_no_delete BEFORE DELETE ON mandates
 BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
+```
+
+## Migration 16
+
+```sql
+-- W5e: one posting per adjacent Han pair and archive row; no copied text.
+CREATE TABLE archive_bigrams (
+    term TEXT NOT NULL,
+    archive_rowid INTEGER NOT NULL,
+    PRIMARY KEY (term, archive_rowid)
+) WITHOUT ROWID;
+
+DROP TRIGGER archive_message;
+DROP TRIGGER archive_reply;
+CREATE TRIGGER archive_insert AFTER INSERT ON events
+WHEN NEW.kind IN ('message.received', 'reply.created')
+BEGIN
+    INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+    VALUES (CASE NEW.kind WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.content')
+                          ELSE json_extract(NEW.payload, '$.text') END,
+            NEW.conversation_id,
+            CASE NEW.kind WHEN 'message.received' THEN 'message' ELSE 'reply' END,
+            CASE NEW.kind WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.id')
+                          ELSE CAST(NEW.id AS TEXT) END,
+            NEW.created_at);
+    INSERT INTO archive_bigrams(term, archive_rowid)
+    SELECT value, last_insert_rowid()
+    FROM json_each(archive_han_bigrams(CASE NEW.kind
+        WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.content')
+        ELSE json_extract(NEW.payload, '$.text') END));
+END;
+
+INSERT OR IGNORE INTO archive_bigrams(term, archive_rowid)
+SELECT grams.value, archive_fts.rowid
+FROM archive_fts CROSS JOIN json_each(archive_han_bigrams(archive_fts.text)) AS grams;
 ```

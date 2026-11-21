@@ -18,6 +18,8 @@ from lavender.events.models import EventOwner, SourceEvent, SourceEventRecord
 from lavender.models.common import Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
 
+from .schema import is_han_bigram
+
 R = TypeVar("R", bound=Row)
 TABLES = {
     Task: "tasks", Brief: "briefs", Run: "runs", Approval: "approvals",
@@ -1343,21 +1345,24 @@ class Repository:
         if not query:
             return []
         limit = max(1, min(int(limit), 50))
-        where, params = "", []
-        if len(query) >= 3:
+        archive, order = "archive_fts", "created_at DESC"
+        if is_han_bigram(query):
+            # Drive the query from the postings, then fetch the original archive rows.
+            archive = "archive_bigrams CROSS JOIN archive_fts ON archive_fts.rowid = archive_bigrams.archive_rowid"
+            order += ", archive_fts.rowid"  # Match the legacy LIKE scan on timestamp ties.
+            where, params = "archive_bigrams.term = ?", [query]
+        elif len(query) >= 3:
             # A quoted phrase is a literal for FTS5; doubled quotes escape user quotes.
-            where = "archive_fts MATCH ?"
-            params.append('"' + query.replace('"', '""') + '"')
+            where, params = "archive_fts MATCH ?", ['"' + query.replace('"', '""') + '"']
         else:
             escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where = "text LIKE ? ESCAPE '\\'"
-            params.append(f"%{escaped}%")
+            where, params = "text LIKE ? ESCAPE '\\'", [f"%{escaped}%"]
         if conversation_id is not None:
             where += " AND conversation_id = ?"
             params.append(conversation_id)
         rows = self.connection.execute(
-            "SELECT text, conversation_id, source, ref_id, created_at FROM archive_fts "
-            f"WHERE {where} ORDER BY created_at DESC LIMIT ?", [*params, limit])
+            f"SELECT text, conversation_id, source, ref_id, created_at FROM {archive} "
+            f"WHERE {where} ORDER BY {order} LIMIT ?", [*params, limit])
         results = []
         for row in rows:
             text = row["text"] or ""

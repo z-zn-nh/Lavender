@@ -1,7 +1,35 @@
 """Ordered, transactional SQLite migrations. Never edit an applied migration."""
 
+import json
+import re
 import sqlite3
 from pathlib import Path
+
+# CJK unified and compatibility ideographs, including supplementary planes,
+# plus ideographic zero. Punctuation, radicals and kana do not form postings.
+_HAN = (
+    r"[\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFA6D\uFA70-\uFAD9"
+    r"\U00020000-\U0002A6DF\U0002A700-\U0002B739\U0002B740-\U0002B81D"
+    r"\U0002B820-\U0002CEA1\U0002CEB0-\U0002EBE0\U0002EBF0-\U0002EE5D"
+    r"\U0002F800-\U0002FA1D\U00030000-\U0003134A\U00031350-\U00033479]"
+)
+_HAN_PAIR = re.compile(_HAN + "{2}")
+_HAN_RUN = re.compile(_HAN + "{2,}")
+
+
+def is_han_bigram(text: str) -> bool:
+    return _HAN_PAIR.fullmatch(text) is not None
+
+
+def _archive_han_bigrams(text: str | None) -> str:
+    terms: set[str] = set()
+    if isinstance(text, str):
+        # SQLite LIKE stops at NUL; preserve the legacy search's match boundary.
+        for match in _HAN_RUN.finditer(text.partition("\0")[0]):
+            run = match[0]
+            terms.update(run[i:i + 2] for i in range(len(run) - 1))
+    return json.dumps(sorted(terms), ensure_ascii=False)
+
 
 MIGRATIONS = [
     """
@@ -338,10 +366,43 @@ BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
 CREATE TRIGGER mandates_no_delete BEFORE DELETE ON mandates
 BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
 """,
+    """
+-- W5e: one posting per adjacent Han pair and archive row; no copied text.
+CREATE TABLE archive_bigrams (
+    term TEXT NOT NULL,
+    archive_rowid INTEGER NOT NULL,
+    PRIMARY KEY (term, archive_rowid)
+) WITHOUT ROWID;
+
+DROP TRIGGER archive_message;
+DROP TRIGGER archive_reply;
+CREATE TRIGGER archive_insert AFTER INSERT ON events
+WHEN NEW.kind IN ('message.received', 'reply.created')
+BEGIN
+    INSERT INTO archive_fts(text, conversation_id, source, ref_id, created_at)
+    VALUES (CASE NEW.kind WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.content')
+                          ELSE json_extract(NEW.payload, '$.text') END,
+            NEW.conversation_id,
+            CASE NEW.kind WHEN 'message.received' THEN 'message' ELSE 'reply' END,
+            CASE NEW.kind WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.id')
+                          ELSE CAST(NEW.id AS TEXT) END,
+            NEW.created_at);
+    INSERT INTO archive_bigrams(term, archive_rowid)
+    SELECT value, last_insert_rowid()
+    FROM json_each(archive_han_bigrams(CASE NEW.kind
+        WHEN 'message.received' THEN json_extract(NEW.payload, '$.message.content')
+        ELSE json_extract(NEW.payload, '$.text') END));
+END;
+
+INSERT OR IGNORE INTO archive_bigrams(term, archive_rowid)
+SELECT grams.value, archive_fts.rowid
+FROM archive_fts CROSS JOIN json_each(archive_han_bigrams(archive_fts.text)) AS grams;
+""",
 ]
 
 
 def migrate(connection: sqlite3.Connection) -> None:
+    connection.create_function("archive_han_bigrams", 1, _archive_han_bigrams, deterministic=True)
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA busy_timeout = 5000")
@@ -452,6 +513,16 @@ Migration 15 adds `mandates` (W4b): immutable versioned initial authorization
 per dossier keyed by `(task_id, version)` with no-update/no-delete triggers;
 only `user_typed` versions are permitted, and existing Tasks receive no fake
 Mandate on migration.
+
+Migration 16 adds `archive_bigrams` (W5e), a derived, rebuildable index of
+adjacent Han character pairs in archived messages and replies. It stores one
+posting per pair and FTS row. The event trigger writes both indexes in the same
+transaction, using `archive_han_bigrams` registered by `migrate()` on the writer
+connection. Only two-Han-character queries use these postings; other queries
+keep trigram FTS or escaped LIKE. To rebuild the postings on the core writer
+connection, clear `archive_bigrams` and rerun the backfill below in one
+transaction. To revert just the search path, use LIKE and leave the derived
+table and event history intact.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
