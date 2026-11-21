@@ -880,8 +880,8 @@ class WorkerRunner(ScriptRunner):
         """Use only for Runs dispatched by this process, never for cold leases."""
         return run_id not in self._pi_owners
 
-    def pi_owner_unconfirmed(self, task: Task) -> bool:
-        return pi_owner_unconfirmed(self.repo, task)
+    def pi_owner_unconfirmed(self, task: Task, *, events=None) -> bool:
+        return pi_owner_unconfirmed(self.repo, task, events=events)
 
     def expire(self, run: Run, task: Task, reason: str, *, owner_gone: bool = False) -> Run:
         """Fail an expired Run without touching a draft whose owner is unknown."""

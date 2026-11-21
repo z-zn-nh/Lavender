@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import json
 import sqlite3
 from datetime import datetime
@@ -818,12 +819,19 @@ class Repository:
         self._notify()
         return updated
 
-    def inbox_cursor(self, task_id: str) -> int:
+    def inbox_cursor(
+        self,
+        task_id: str,
+        *,
+        task: Task | None = None,
+        events: Sequence[Event] | None = None,
+    ) -> int:
         """Return the per-dossier inbox cursor (Pi checkpoint or dossier checkpoint)."""
-        task = self.get(Task, task_id)
+        target = self.get(Task, task_id) if task is None else task
+        conv_events = self.events(conversation_id=target.conversation_id) if events is None else events
         cursor = 0
-        for event in self.events(conversation_id=task.conversation_id):
-            if event.trust != "core" or event.payload.get("task_id") != task.id:
+        for event in conv_events:
+            if event.trust != "core" or event.payload.get("task_id") != target.id:
                 continue
             if event.kind not in {"pi.session_checkpoint", "dossier.inbox_checkpoint"}:
                 continue
@@ -841,19 +849,33 @@ class Repository:
             payload["run_id"] = run_id
         return self.append_event(task.conversation_id, "dossier.inbox_checkpoint", payload, "core")
 
-    def inbox(self, task_id: str, after_cursor: int | None = None) -> list[dict]:
+    def inbox(
+        self,
+        task_id: str,
+        after_cursor: int | None = None,
+        *,
+        task: Task | None = None,
+        events: Sequence[Event] | None = None,
+        unconsumed_feedback: Sequence[Feedback] | None = None,
+    ) -> list[dict]:
         """Merge feedback, answers, applied approvals, subscription updates, steers, and Router quotes."""
-        task = self.get(Task, task_id)
+        target = self.get(Task, task_id) if task is None else task
         if after_cursor is None:
-            cursor = self.inbox_cursor(task.id)
+            cursor = self.inbox_cursor(target.id, task=target, events=events)
         else:
             if isinstance(after_cursor, bool) or not isinstance(after_cursor, int) or after_cursor < 0:
                 raise ValueError("after_cursor must be a non-negative integer")
             cursor = after_cursor
-        unconsumed_feedback_ids = {fb.id for fb in self.unconsumed_feedback(task.id)}
+        fb_list = self.unconsumed_feedback(target.id) if unconsumed_feedback is None else unconsumed_feedback
+        unconsumed_feedback_ids = {fb.id for fb in fb_list}
+        source_events = (
+            self.events(after=cursor, conversation_id=target.conversation_id)
+            if events is None
+            else (e for e in events if e.id > cursor)
+        )
         items: list[dict] = []
-        for event in self.events(after=cursor, conversation_id=task.conversation_id):
-            if event.payload.get("task_id") != task.id:
+        for event in source_events:
+            if event.payload.get("task_id") != target.id:
                 continue
             item: dict = {
                 "id": event.id,
@@ -1332,3 +1354,41 @@ class Repository:
     def conversations(self) -> list[str]:
         return [row[0] for row in self.connection.execute(
             "SELECT DISTINCT conversation_id FROM events ORDER BY conversation_id")]
+
+    def hot_dossiers(self, conversation_id: str, *, now: datetime | None = None) -> list[Task]:
+        """Return top-level non-background dossiers in ``conversation_id`` currently in stage ``hot``."""
+        from lavender.tasks.lifecycle import bucket_events, group_by_task_id, stage
+
+        tasks = [
+            task for task in self.list(Task, conversation_id=conversation_id)
+            if task.parent_task_id is None and task.kind != "background" and task.status != "cancelled"
+        ]
+        if not tasks:
+            return []
+        current = now or utcnow()
+        events = self.events(conversation_id=conversation_id)
+        by_task, by_payload = bucket_events(events)
+        sub_events = self.subscription_events()
+        runs_by_task = group_by_task_id(self.list(Run))
+        results_by_task = group_by_task_id(self.list(Result))
+        feedback_by_task = group_by_task_id(self.list(Feedback, consumed_by_run_id=None))
+        approvals_by_task: dict[str, list[Approval]] = {}
+        for approval in self.list(Approval, conversation_id=conversation_id, status="pending"):
+            if approval.task_id is not None:
+                approvals_by_task.setdefault(approval.task_id, []).append(approval)
+        return [
+            task
+            for task in tasks
+            if stage(
+                self,
+                task,
+                current,
+                task_events=by_task.get(task.id, []),
+                fact_events=by_payload.get(task.id, []),
+                subscription_events=sub_events,
+                runs=runs_by_task.get(task.id, []),
+                results=results_by_task.get(task.id, []),
+                pending_approvals=approvals_by_task.get(task.id, []),
+                unconsumed_feedback=feedback_by_task.get(task.id, []),
+            ) == "hot"
+        ]

@@ -68,7 +68,8 @@ def _hold_reason(task_events: list[Event]) -> str | None:
         for event in task_events
     ):
         return "pi_owner_unconfirmed"
-    hold: str | None = None
+    explicit_hold: str | None = None
+    stage_hold: str | None = None
     for event in task_events:
         if event.trust != "core":
             continue
@@ -80,15 +81,16 @@ def _hold_reason(task_events: list[Event]) -> str | None:
                 or event.payload.get("blocked") is True
             ):
                 reason = event.payload.get("reason") or event.payload.get("hold") or stage
-                hold = reason if isinstance(reason, str) and reason else "warm_unmerged"
+                stage_hold = reason if isinstance(reason, str) and reason else "warm_unmerged"
             else:
-                hold = None
+                stage_hold = None
         elif event.kind in {"dossier.blocked", "dossier.hold", "warm_unmerged"}:
             reason = event.payload.get("reason") or event.payload.get("hold") or "warm_unmerged"
-            hold = reason if isinstance(reason, str) and reason else "warm_unmerged"
+            explicit_hold = reason if isinstance(reason, str) and reason else "warm_unmerged"
         elif event.kind == "dossier.unblocked":
-            hold = None
-    return hold
+            explicit_hold = None
+            stage_hold = None
+    return explicit_hold or stage_hold
 
 
 def _stuck_question(task_events: list[Event], run_id: str | None) -> tuple[bool, str | None]:

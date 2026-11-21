@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import ValidationError
 
 from lavender.db import Repository
-from lavender.models import Approval, Brief, Run, Schedule, Task
+from lavender.models import Approval, Brief, Feedback, Result, Run, Schedule, Task
 from lavender.redaction import redact
 from lavender.models.common import Model, Trust, utcnow
 from lavender.models.script import ScheduleSpec, ScriptBrief
@@ -22,6 +22,7 @@ from .archive import archive_due
 from .schedule import next_fire
 from .cooldown_actions import is_paid, publish_cards
 from .dossier import dossier_state
+from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import pi_brief, unread_facts
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
 
@@ -104,7 +105,70 @@ class Scheduler:
         self._expire_leases(current)
         self.worker_runner.subscriptions.recover(self._running)
         publish_cards(self)
-        self._wake_unread_leads()
+        tasks = list(self.repo.list(Task))
+        if tasks:
+            task_events_by_id, payload_events_by_id, events_by_conv = bucket_conversation_events(self.repo, tasks)
+            sub_events = self.repo.subscription_events()
+            runs_by_task = group_by_task_id(self.repo.list(Run))
+            results_by_task = group_by_task_id(self.repo.list(Result))
+            approvals_by_task = group_by_task_id(
+                a for a in self.repo.list(Approval, status="pending") if a.task_id is not None
+            )
+            feedback_by_task = group_by_task_id(self.repo.list(Feedback, consumed_by_run_id=None))
+
+            archived_ids = archive_due(
+                self.repo,
+                current,
+                tasks=tasks,
+                task_events_by_id=task_events_by_id,
+                runs_by_task=runs_by_task,
+                results_by_task=results_by_task,
+                unconsumed_feedback_by_task=feedback_by_task,
+            )
+            if archived_ids:
+                archived_set = set(archived_ids)
+                tasks = [
+                    t.model_copy(update={"archived_at": current}) if t.id in archived_set else t
+                    for t in tasks
+                ]
+            unarchived_ids: set[str] = set()
+            stage_events = sync_dossier_stages(
+                self.repo,
+                current,
+                tasks=tasks,
+                task_events_by_id=task_events_by_id,
+                payload_events_by_id=payload_events_by_id,
+                subscription_events=sub_events,
+                runs_by_task=runs_by_task,
+                results_by_task=results_by_task,
+                approvals_by_task=approvals_by_task,
+                unconsumed_feedback_by_task=feedback_by_task,
+                unarchived_ids=unarchived_ids,
+            )
+            if unarchived_ids:
+                tasks = [
+                    t.model_copy(update={"archived_at": None}) if t.id in unarchived_ids else t
+                    for t in tasks
+                ]
+            for ev in stage_events:
+                tid = ev.payload.get("task_id")
+                if isinstance(tid, str):
+                    task_events_by_id.setdefault(tid, []).append(ev)
+                    payload_events_by_id.setdefault(tid, []).append(ev)
+                events_by_conv.setdefault(ev.conversation_id, []).append(ev)
+
+            self._wake_unread_leads(
+                current,
+                tasks=tasks,
+                events_by_conv=events_by_conv,
+                task_events_by_id=task_events_by_id,
+                payload_events_by_id=payload_events_by_id,
+                subscription_events=sub_events,
+                runs_by_task=runs_by_task,
+                results_by_task=results_by_task,
+                approvals_by_task=approvals_by_task,
+                unconsumed_feedback_by_task=feedback_by_task,
+            )
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
             if task.status == "cancelled" or (task.parent_task_id and
@@ -137,38 +201,101 @@ class Scheduler:
                 self._spawn(self._queue(task, scheduled_for=schedule.next_fire_at))
             self._advance(schedule, config, current)
         fire_due(self.repo, current)
-        archive_due(self.repo, current)
 
-    def _wake_unread_leads(self) -> None:
+    def _wake_unread_leads(
+        self,
+        now: datetime | None = None,
+        *,
+        tasks: list[Task] | None = None,
+        events_by_conv: dict[str, list] | None = None,
+        task_events_by_id: dict[str, list] | None = None,
+        payload_events_by_id: dict[str, list] | None = None,
+        subscription_events: list | None = None,
+        runs_by_task: dict[str, list[Run]] | None = None,
+        results_by_task: dict[str, list[Result]] | None = None,
+        approvals_by_task: dict[str, list[Approval]] | None = None,
+        unconsumed_feedback_by_task: dict[str, list[Feedback]] | None = None,
+    ) -> None:
         """Queue one resume Run for each paused or delivered Lead dossier with eligible unread facts."""
-        for task in self.repo.list(Task):
+        current = now or self._now()
+        task_list = list(self.repo.list(Task) if tasks is None else tasks)
+        if not task_list:
+            return
+        if events_by_conv is None or task_events_by_id is None or payload_events_by_id is None:
+            task_events_by_id, payload_events_by_id, events_by_conv = bucket_conversation_events(self.repo, task_list)
+        sub_events = self.repo.subscription_events() if subscription_events is None else subscription_events
+        if runs_by_task is None:
+            runs_by_task = group_by_task_id(self.repo.list(Run))
+        if results_by_task is None:
+            results_by_task = group_by_task_id(self.repo.list(Result))
+        if approvals_by_task is None:
+            approvals_by_task = group_by_task_id(
+                a for a in self.repo.list(Approval, status="pending") if a.task_id is not None
+            )
+        if unconsumed_feedback_by_task is None:
+            unconsumed_feedback_by_task = group_by_task_id(self.repo.list(Feedback, consumed_by_run_id=None))
+
+        for task in task_list:
             if (task.archived_at is not None
                     or task.parent_task_id is not None
                     or task.kind in {"script", "background"}):
                 continue
+            t_events = task_events_by_id.get(task.id, [])
+            f_events = payload_events_by_id.get(task.id, [])
+            t_runs = runs_by_task.get(task.id, [])
+            t_results = results_by_task.get(task.id, [])
+            t_approvals = approvals_by_task.get(task.id, [])
+            t_feedback = unconsumed_feedback_by_task.get(task.id, [])
+            if stage(
+                self.repo,
+                task,
+                current,
+                task_events=t_events,
+                fact_events=f_events,
+                subscription_events=sub_events,
+                runs=t_runs,
+                results=t_results,
+                pending_approvals=t_approvals,
+                unconsumed_feedback=t_feedback,
+            ) == "cold":
+                continue
             brief = self.repo.current_brief(task.id)
             if not pi_brief(brief):
                 continue
-            if self._busy(task.id) or self.worker_runner.pi_owner_unconfirmed(task):
+            conv_events = events_by_conv.get(task.conversation_id, [])
+            if self._busy(task.id) or self.worker_runner.pi_owner_unconfirmed(task, events=f_events):
                 continue
             if not self.worker_runner.subscription_allows(brief, scheduler=True):
                 continue
-            runs = self.repo.list(Run, task_id=task.id)
-            cell = dossier_state(self.repo, task, runs=runs)
+            cell = dossier_state(
+                self.repo,
+                task,
+                events=f_events,
+                subscription_events=sub_events,
+                runs=t_runs,
+                results=t_results,
+                pending_approvals=t_approvals,
+            )
             if cell.state in {"blocked", "need_approval", "failed", "working"}:
                 continue
             is_need_answer = (
                 task.status == "waiting_user"
-                and (not runs or runs[-1].status == "stuck")
+                and (not t_runs or t_runs[-1].status == "stuck")
             )
             is_delivered_rework = (
-                bool(runs)
-                and runs[-1].status == "delivered"
+                bool(t_runs)
+                and t_runs[-1].status == "delivered"
                 and task.status in {"completed", "open"}
             )
             if not (is_need_answer or is_delivered_rework):
                 continue
-            _, _, facts, _ = unread_facts(self.repo, task)
+            _, _, facts, _ = unread_facts(
+                self.repo,
+                task,
+                events=conv_events,
+                task_events=f_events,
+                unconsumed_feedback=t_feedback,
+            )
             if is_need_answer:
                 eligible = any(
                     fact.get("trust") == "user_typed"

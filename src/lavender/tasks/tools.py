@@ -13,6 +13,7 @@ from lavender.router.tools import Tool
 from lavender.worker.external import registry
 
 from .dossier import dossier_block_reason, dossier_state
+from .lifecycle import stage
 from .schedule import next_fire
 from .pi_lifecycle import pi_brief, pi_owner_unconfirmed
 
@@ -659,6 +660,21 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     created_by = getattr(context, "created_by", "user_typed")
     source_trust = getattr(context, "source_trust", "user_typed")
 
+    scheduler = context.router.scheduler
+    current_now = scheduler._now() if scheduler is not None else utcnow()
+    current_stage = stage(repo, task, current_now)
+    if current_stage == "cold":
+        raise ValueError("Task is archived")
+    if task.archived_at is not None:
+        if task.status != "completed":
+            raise ValueError("Task is archived")
+        if level in {"tune", "turn"} and not source_message_ids:
+            raise ValueError("Task is archived")
+        if level == "overturn":
+            raise ValueError("Task is archived")
+        if level is None and trust not in {"user_typed", "core"}:
+            raise ValueError("Task is archived")
+
     if level == "tune":
         if worker_origin:
             raise ValueError("Workers cannot inject user quotes")
@@ -685,6 +701,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
                 "router_summary": {"text": text.strip(), "trust": "untrusted"},
             }
         quote_event = repo.append_event(task.conversation_id, "router.quote", payload, quote_trust)
+        if task.archived_at is not None:
+            task = repo.update_task(task.id, archived_at=None)
         mandate = repo.current_mandate(task.id)
         return {
             "task_id": task.id,
@@ -736,6 +754,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
                 summary_payload["goal"] = fields["goal"]
             turn_payload["router_summary"] = summary_payload
         quote_event = repo.append_event(task.conversation_id, "router.quote", turn_payload, "user_typed")
+        if task.archived_at is not None:
+            task = repo.update_task(task.id, archived_at=None)
         return {
             "task_id": task.id,
             "level": "turn",
@@ -861,10 +881,12 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             await scheduler.cancel_run(task.id)
         brief = _current_brief(repo, task.id)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-        repo.update_task(task.id, status="open")
+        task = repo.update_task(task.id, status="open", archived_at=None)
         repo.append_event(task.conversation_id, "feedback.applied", {
             "task_id": task.id, "feedback_id": feedback.id, "run_id": run.id,
         }, trust)
+    elif task.archived_at is not None:
+        task = repo.update_task(task.id, archived_at=None)
     return {
         "task_id": task.id, "feedback_id": feedback.id, "mode": mode,
         "brief_id": brief.id, "version": brief.version,

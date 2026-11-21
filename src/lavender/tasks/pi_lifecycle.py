@@ -24,9 +24,10 @@ def pi_brief(brief: Brief | None) -> bool:
     return isinstance(worker, dict) and worker.get("kind") == "pi_rpc"
 
 
-def pi_owner_unconfirmed(repo, task) -> bool:
+def pi_owner_unconfirmed(repo, task, *, events=None) -> bool:
+    source = repo.events(conversation_id=task.conversation_id) if events is None else events
     return any(e.kind == "pi.owner_unconfirmed" and e.trust == "core" and e.payload.get("task_id") == task.id
-               for e in repo.events(conversation_id=task.conversation_id))
+               for e in source)
 
 
 def session_dir(workdir: Path) -> Path:
@@ -94,19 +95,32 @@ def _safe_fact(value):
     return _redact_data(json.loads(redact_line(json.dumps(value))))
 
 
-def unread_facts(repo, task):
-    events = repo.events(conversation_id=task.conversation_id)
-    task_events = [e for e in events if e.payload.get("task_id") == task.id]
-    checkpoints = [e.payload for e in task_events if e.kind == CHECKPOINT and e.trust == "core"]
+def unread_facts(repo, task, *, events=None, task_events=None, unconsumed_feedback=None):
+    conv_events = repo.events(conversation_id=task.conversation_id) if events is None else events
+    payload_events = (
+        [e for e in conv_events if e.payload.get("task_id") == task.id]
+        if task_events is None
+        else task_events
+    )
+    checkpoints = [e.payload for e in payload_events if e.kind == CHECKPOINT and e.trust == "core"]
     checkpoint = checkpoints[-1] if checkpoints else {}
-    cursor = events[-1].id if events else 0
-    read_through = max(checkpoint.get("read_through", 0), repo.inbox_cursor(task.id))
+    cursor = conv_events[-1].id if conv_events else 0
+    read_through = max(
+        checkpoint.get("read_through", 0),
+        repo.inbox_cursor(task.id, task=task, events=payload_events),
+    )
     acked = {key for cp in checkpoints for key in cp.get("steer_acks", [])}
-    unconsumed = repo.unconsumed_feedback(task.id)
+    unconsumed = repo.unconsumed_feedback(task.id) if unconsumed_feedback is None else list(unconsumed_feedback)
     unconsumed_ids = {item.id for item in unconsumed}
     seen_feedback_ids: set[str] = set()
     facts = []
-    for item in repo.inbox(task.id, after_cursor=read_through):
+    for item in repo.inbox(
+        task.id,
+        after_cursor=read_through,
+        task=task,
+        events=payload_events,
+        unconsumed_feedback=unconsumed,
+    ):
         kind = item["kind"]
         if kind == "pi.steer" and item.get("steer_id") in acked:
             continue
