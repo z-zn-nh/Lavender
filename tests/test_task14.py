@@ -54,6 +54,8 @@ async def test_stable_voice_prompt_and_clock_in_both_protocols(core, repo, api):
         assert "say naturally what you will do" in system
         return ChatResponse(text="行，今天就当你的外置大脑。")
 
+    # Non-empty desk exercises both classify and act system prompts.
+    repo.add(Task(conversation_id="chat", goal="active", status="running"))
     router = core([inspect, inspect])
     repo.receive_message("chat", "今天脑子不转了，借你的用用。")
     await router.run_turn("chat")
@@ -87,7 +89,7 @@ async def test_stable_voice_prompt_and_clock_in_both_protocols(core, repo, api):
 ])
 async def test_plain_reply_is_saved_and_archived(core, repo, source, expected):
     message, _ = repo.receive_message("chat", "给我结论。")
-    router = core([classify("question"), ChatResponse(text=source)])
+    router = core([ChatResponse(text=source)])
     await router.run_turn("chat")
     reply, = replies(repo)
     assert reply.payload["text"] == expected
@@ -95,7 +97,7 @@ async def test_plain_reply_is_saved_and_archived(core, repo, source, expected):
     assert repo.get(Message, message.id).content == "给我结论。"
     archived, = repo.connection.execute("SELECT text FROM archive_fts WHERE source='reply'").fetchall()
     assert archived["text"] == expected
-    assert len(router.model.requests) == 2
+    assert len(router.model.requests) == 1
 
 
 @pytest.mark.parametrize("user_request,source", [
@@ -107,7 +109,7 @@ async def test_plain_reply_is_saved_and_archived(core, repo, source, expected):
     ("Give me a regex", r"^\*\*([^*]+)\*\*$"),
 ])
 async def test_requested_code_and_literals_are_not_rewritten(core, repo, user_request, source):
-    router = core([classify("question"), ChatResponse(text=source)])
+    router = core([ChatResponse(text=source)])
     repo.receive_message("chat", user_request)
     await router.run_turn("chat")
     assert replies(repo)[0].payload["text"] == source
@@ -126,8 +128,8 @@ async def test_question_and_slow_ack_and_completion_are_cleaned(core, repo):
         return ChatResponse(text="**算好了**，答案是 `42`。")
 
     router = core([
-        classify(), ChatResponse(text="**你想算哪一项？**", waiting_user=True),
-        classify("question"), ChatResponse(text="**好**，我来算。", tool_calls=[ToolCall(name="slow")]),
+        ChatResponse(text="**你想算哪一项？**", waiting_user=True),
+        ChatResponse(text="**好**，我来算。", tool_calls=[ToolCall(name="slow")]),
         complete,
     ], [Tool("slow", slow, slow=True)])
     first, _ = repo.receive_message("chat", "帮我算一下。")
@@ -142,7 +144,7 @@ async def test_question_and_slow_ack_and_completion_are_cleaned(core, repo):
     release.set()
     await until(repo, lambda: repo.get(Message, first.id).state == "answered")
     assert replies(repo)[2].payload["text"] == "算好了，答案是 42。"
-    assert len(router.model.requests) == 5
+    assert len(router.model.requests) == 3
 
 
 async def test_cleaning_and_natural_status_append_keep_clock_and_waiting(repo, tmp_path):
@@ -151,14 +153,14 @@ async def test_cleaning_and_natural_status_append_keep_clock_and_waiting(repo, t
         repo.update_task(state["task_id"], status="completed")
         return ChatResponse(text="现在是 **13:41**。好，我来整理。", waiting_user=True)
 
-    router = task_router(repo, tmp_path, [classify(), ChatResponse(tool_calls=[
+    router = task_router(repo, tmp_path, [ChatResponse(tool_calls=[
         ToolCall(name="create_worker_task", arguments={"goal": "整理"})]), compose])
     try:
         message, _ = repo.receive_message("chat", "现在几点？帮我整理一下。")
         await router.run_turn("chat")
         assert replies(repo)[0].payload["text"] == "现在是 13:41。好，我来整理。\n\n刚看了下，这个任务已经做完了。"
         assert repo.get(Message, message.id).state == "waiting_user"
-        assert len(router.model.requests) == 3
+        assert len(router.model.requests) == 2
     finally:
         await close(router)
 
@@ -173,8 +175,9 @@ async def test_core_replies_do_not_expose_internals(core, repo, chinese, mode):
         raise RuntimeError("fixture_status_500 tool_secret D:/fixture/private.txt")
 
     tool = Tool("internal_tool", slow, slow=True, action_tiers={"send"} if mode == "approval" else ())
-    script = [classify(), fail if mode == "error" else ChatResponse(tool_calls=[ToolCall(name=tool.name)])]
+    script = [fail if mode == "error" else ChatResponse(tool_calls=[ToolCall(name=tool.name)])]
     if mode in {"revoke", "correction"}:
+        repo.add(Task(conversation_id="chat", goal="active", status="running"))
         script = [classify(mode, revoke_scope="file:D:/fixture/private.txt")]
     router = core(script, [tool])
     message, _ = repo.receive_message("chat", "帮我处理一下。" if chinese else "Please handle this.")
@@ -252,7 +255,7 @@ async def test_nightly_memory_still_feeds_router_without_announcements(core, rep
         assert "Never narrate memory mechanics" in build_messages(request)[0]["content"]
         return ChatResponse(text="喝杯茶吧，正合你口味。")
 
-    router = core([classify("question"), answer])
+    router = core([answer])
     router.memory = memory
     repo.receive_message("chat", "喝点什么好？")
     await router.run_turn("chat")

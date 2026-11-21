@@ -9,8 +9,8 @@ from conftest import classify
 
 def test_http_and_websocket_live_events_and_reconnect(tmp_path):
     app = create_app(tmp_path / "core.db", FakeModelClient([
-        classify("question"), ChatResponse(text="Hello!"),
-        classify("question"), ChatResponse(text="Again!"),
+        ChatResponse(text="Hello!"),
+        ChatResponse(text="Again!"),
     ]), workspace=tmp_path)
     with TestClient(app) as client:
         with client.websocket_connect("/ws?after=0") as websocket:

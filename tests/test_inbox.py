@@ -406,7 +406,6 @@ async def test_give_feedback_tool_is_untrusted_and_revises_brief(repo, tmp_path)
 
 async def test_progress_events_do_not_enter_router_context(repo):
     router = Router(repo, FakeModelClient([
-        classify("question"),
         ChatResponse(text="Noted."),
     ]), [])
     repo.append_event("chat", "worker.progress",

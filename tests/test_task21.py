@@ -73,7 +73,7 @@ def test_over_length_soul_is_clipped_with_a_warning(tmp_path, caplog):
 # --- the system prompt -------------------------------------------------------
 
 async def test_system_prompt_puts_the_persona_before_the_mechanical_rules(repo, tmp_path):
-    router, _ = build(repo, tmp_path, [classify("question"), ChatResponse(text="好。")])
+    router, _ = build(repo, tmp_path, [ChatResponse(text="好。")])
     repo.receive_message("chat", "你是谁？")
     await router.run_turn("chat")
     request = router.model.requests[0]
@@ -91,7 +91,7 @@ async def test_system_prompt_puts_the_persona_before_the_mechanical_rules(repo, 
 
 
 async def test_over_length_persona_is_capped_in_the_prompt(repo, tmp_path):
-    router, _ = build(repo, tmp_path, [classify("question"), ChatResponse(text="好。")])
+    router, _ = build(repo, tmp_path, [ChatResponse(text="好。")])
     router.soul.path.write_text("x" * (SOUL_LIMIT + 100), encoding="utf-8")
     repo.receive_message("chat", "在吗")
     await router.run_turn("chat")
@@ -103,7 +103,6 @@ async def test_over_length_persona_is_capped_in_the_prompt(repo, tmp_path):
 
 async def test_propose_records_an_approval_without_writing(repo, tmp_path):
     router, _ = build(repo, tmp_path, [
-        classify(),
         call(EDIT_TOOL, {"new_content": "新的性格\n第二行", "reason": "更简洁"}),
     ])
     before = router.soul.raw()
@@ -124,7 +123,6 @@ async def test_propose_records_an_approval_without_writing(repo, tmp_path):
 
 async def test_approving_writes_the_persona_and_keeps_a_backup(repo, tmp_path):
     router, _ = build(repo, tmp_path, [
-        classify(),
         call(EDIT_TOOL, {"new_content": "新的性格", "reason": "测试"}),
     ])
     before = router.soul.raw()
@@ -145,7 +143,6 @@ async def test_approving_writes_the_persona_and_keeps_a_backup(repo, tmp_path):
 
 async def test_rejecting_never_writes(repo, tmp_path):
     router, _ = build(repo, tmp_path, [
-        classify(),
         call(EDIT_TOOL, {"new_content": "新的性格", "reason": "测试"}),
     ])
     before = router.soul.raw()
@@ -220,8 +217,7 @@ def test_persona_endpoint_and_approved_edit(tmp_path):
 
 
 def test_server_runs_the_whole_propose_then_approve_flow(tmp_path):
-    script = [classify(),
-              call(EDIT_TOOL, {"new_content": "端到端性格", "reason": "测试"})]
+    script = [call(EDIT_TOOL, {"new_content": "端到端性格", "reason": "测试"})]
     app = create_app(tmp_path / "core.db", FakeModelClient(script), workspace=tmp_path)
     with TestClient(app) as client:
         client.post("/messages", json={"conversation_id": "default", "content": "改一下性格"})

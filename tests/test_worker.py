@@ -499,7 +499,6 @@ async def test_result_card_waiting_user_through_router_turn(repo, tmp_path):
     scheduler = Scheduler(repo, workspace, interval=0.01,
                           worker_runner=worker_runner(repo, workspace, script))
     router = Router(repo, FakeModelClient([
-        classify("new_work"),
         tool_call("create_worker_task", {"goal": "job"}),
         ChatResponse(text="Started."),
     ]), [*script_task_tools(), *worker_task_tools()], workspace, scheduler=scheduler)

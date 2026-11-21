@@ -97,8 +97,8 @@ def summarize(text="早先的对话摘要"):
 
 async def test_epoch_rolls_past_high_water(core, repo):
     repo.receive_message("chat", "第一条消息 " + "x" * 400)
-    router = core([classify(), ChatResponse(text="收到第一条。" + "y" * 400), summarize(),
-                   classify(), ChatResponse(text="收到第二条。")])
+    router = core([ChatResponse(text="收到第一条。" + "y" * 400), summarize(),
+                   ChatResponse(text="收到第二条。")])
     router.epoch_high_water_tokens = 100
     await router.run_turn("chat")
 
@@ -123,7 +123,7 @@ async def test_epoch_summary_failure_keeps_epoch_and_reply(core, repo):
     def broken(request):
         raise RuntimeError("model down")
 
-    router = core([classify(), ChatResponse(text="Hi there."), broken])
+    router = core([ChatResponse(text="Hi there."), broken])
     router.epoch_high_water_tokens = 10
     await router.run_turn("chat")
 
@@ -136,7 +136,7 @@ async def test_epoch_summary_failure_keeps_epoch_and_reply(core, repo):
 
 async def test_empty_summary_does_not_roll(core, repo):
     repo.receive_message("chat", "hello " + "x" * 400)
-    router = core([classify(), ChatResponse(text="Hi."), ChatResponse(text="  ")])
+    router = core([ChatResponse(text="Hi."), ChatResponse(text="  ")])
     router.epoch_high_water_tokens = 10
     await router.run_turn("chat")
     assert repo.epoch_start("chat") == 0
@@ -152,7 +152,7 @@ async def _big(context, arguments):
 async def test_long_tool_output_is_clipped_and_saved(core, repo, tmp_path):
     repo.receive_message("chat", "run big")
     big = Tool("big", _big)
-    router = core([classify(), call("big", {"size": 5000}), ChatResponse(text="done")], [big])
+    router = core([call("big", {"size": 5000}), ChatResponse(text="done")], [big])
     await router.run_turn("chat")
 
     request = router.model.requests[-1]
@@ -171,7 +171,7 @@ async def test_turn_limit_gives_only_paths(core, repo):
     repo.receive_message("chat", "run many")
     big = Tool("big", _big)
     calls = ChatResponse(tool_calls=[ToolCall(name="big", arguments={"size": 2900}) for _ in range(5)])
-    router = core([classify(), calls, ChatResponse(text="done")], [big])
+    router = core([calls, ChatResponse(text="done")], [big])
     await router.run_turn("chat")
 
     values = [result.value for result in router.model.requests[-1].tool_results]
@@ -209,7 +209,7 @@ async def test_read_topic_and_search_tools(core, repo, tmp_path):
     store.ensure()
     (store.topics_dir / "课程.md").write_text("矿物加工学周三上课", encoding="utf-8")
     repo.receive_message("chat", "上次说的矿物加工学")
-    router = core([classify(), call("read_topic", {"name": "课程"}), call("read_topic", {"name": "缺失"}),
+    router = core([call("read_topic", {"name": "课程"}), call("read_topic", {"name": "缺失"}),
                    call("read_topic", {"name": "../PROFILE"}), call("search_archive", {"query": "矿物加工"}),
                    ChatResponse(text="ok")], memory_tools())
     await router.run_turn("chat")

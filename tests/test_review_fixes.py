@@ -21,7 +21,6 @@ async def test_file_revoke_is_normalized_and_blocks_write(core, repo):
 
     write_tool = Tool("write", write, write_path_arg="path")
     router = core([
-        classify(),
         ChatResponse(tool_calls=[
             ToolCall(name="first"),
             ToolCall(name="write", arguments={"path": "x.txt"}),
@@ -56,7 +55,7 @@ async def test_ambiguous_correction_is_forwarded_when_next_message_names_a_handl
 
     tool = Tool("slow", slow, slow=True, resources=lambda arguments: [arguments["resource"]])
     router = core([
-        classify(), call("slow", {"resource": "account:a"}),
+        call("slow", {"resource": "account:a"}),
         classify(), call("slow", {"resource": "account:b"}),
         classify("ambiguous"),
         designate,
@@ -85,7 +84,7 @@ async def test_ambiguous_correction_is_forwarded_when_next_message_names_a_handl
 
 
 async def test_model_and_derived_events_are_untrusted(core, repo):
-    router = core([classify("question"), ChatResponse(text="Hi")])
+    router = core([ChatResponse(text="Hi")])
     repo.receive_message("chat", "Hello")
     await router.run_turn("chat")
 

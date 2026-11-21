@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import json
 import logging
 import math
@@ -11,10 +12,12 @@ from lavender import constants
 from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
-from lavender.models import Approval, Handle, Message, Run, Task
+from lavender.models import Approval, Handle, Message, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
+from lavender.redaction import redact
 from lavender.tasks import Scheduler
+from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
 
 from .activity import Activity, ActivityStream, short_result, summarize
@@ -88,22 +91,78 @@ class Router:
             ],
         }
 
+    def _now(self) -> datetime:
+        return self.scheduler._now() if self.scheduler is not None else utcnow()
+
+    def _desk_status(self, conversation_id: str) -> tuple[bool, list[Task]]:
+        """Return (non_empty_desk, hot_dossiers) reusing W4d lifecycle staging."""
+        hot_dossiers = self.repo.hot_dossiers(conversation_id, now=self._now())
+        has_active_handle = any(
+            handle.status in {"queued", "running"}
+            for handle in self.repo.list(Handle, conversation_id=conversation_id)
+        )
+        has_pending_approval = bool(
+            self.repo.list(Approval, conversation_id=conversation_id, status="pending")
+        )
+        return bool(hot_dossiers or has_active_handle or has_pending_approval), hot_dossiers
+
+    @staticmethod
+    def _compact_card_text(value: str, limit: int) -> str:
+        clean = " ".join(redact(value).split())
+        if len(clean) <= limit:
+            return clean
+        return clean[:max(0, limit - 1)].rstrip() + "…"
+
+    def _fact_cards(self, conversation_id: str, hot_dossiers: list[Task]) -> list[dict[str, str]]:
+        """Read-only projection of hot dossiers (no internal IDs, no Mandate/wake side effects)."""
+        conv_events = self.repo.events(conversation_id=conversation_id)
+        sub_events = self.repo.subscription_events()
+        pending_approvals = self.repo.list(Approval, conversation_id=conversation_id, status="pending")
+        cards: list[dict[str, str]] = []
+        for task in hot_dossiers:
+            results = self.repo.list(Result, task_id=task.id)
+            cell = dossier_state(
+                self.repo,
+                task,
+                events=conv_events,
+                subscription_events=sub_events,
+                results=results,
+                pending_approvals=pending_approvals,
+            )
+            latest_result = (
+                self._compact_card_text(results[-1].summary, constants.ACTIVITY_RESULT_LIMIT)
+                if results else ""
+            )
+            cards.append({
+                "title": self._compact_card_text(task.goal, 120),
+                "dossier_state": cell.state,
+                "latest_result": latest_result,
+            })
+        return cards
+
     def _request(self, conversation_id: str, phase: str, messages: list[Message],
                  results: list[ToolResult] = ()) -> ChatRequest:
+        non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
+        context: dict = {
+            "memory": self._memory_context(conversation_id),
+            "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
+                      for task in self.repo.list(Task, conversation_id=conversation_id)
+                      if task.status not in {"completed", "cancelled"}],
+            "created_tasks": self._created_tasks(conversation_id, results),
+            "clock": {
+                "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
+                "timezone": constants.DREAM_TIMEZONE,
+            },
+        }
+        if non_empty_desk and hot_dossiers:
+            context["fact_cards"] = self._fact_cards(conversation_id, hot_dossiers)
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
             handles=self.repo.list(Handle, conversation_id=conversation_id),
             events=self._epoch_events(conversation_id),
             tools=[tool.describe() for tool in self.tools.values()],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
-            context={"memory": self._memory_context(conversation_id),
-                     "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
-                               for task in self.repo.list(Task, conversation_id=conversation_id)
-                               if task.status not in {"completed", "cancelled"}],
-                     "created_tasks": self._created_tasks(conversation_id, results), "clock": {
-                "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
-                "timezone": constants.DREAM_TIMEZONE,
-            }},
+            context=context,
         )
 
     def _created_tasks(self, conversation_id: str, results: list[ToolResult]) -> list[dict]:
@@ -533,7 +592,17 @@ class Router:
         async with self._turn_lock:
             if not self.has_work(conversation_id):
                 return False
-            await self.classify_unread(conversation_id)
+            unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
+            if unread:
+                non_empty_desk, _ = self._desk_status(conversation_id)
+                if non_empty_desk:
+                    await self.classify_unread(conversation_id)
+                else:
+                    async with self._classification_lock:
+                        for message in self.repo.list(
+                            Message, conversation_id=conversation_id, classification=None
+                        ):
+                            self.repo.classify(message.id, "question")
             completions = self.repo.pending_completions(conversation_id)
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
             # A new message can answer a previous question. Waiting alone never spins.

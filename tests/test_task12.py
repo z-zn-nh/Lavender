@@ -254,7 +254,7 @@ async def test_failed_task_creation_reply_preserves_answer_and_updates_status(re
         assert any(e.kind == "run.failed" for e in request.events)
         return ChatResponse(text="现在是 13:41，已创建任务。")
 
-    model = FakeModelClient([classify(), ChatResponse(tool_calls=[
+    model = FakeModelClient([ChatResponse(tool_calls=[
         ToolCall(name="create_worker_task", arguments={"goal": "job"})]), compose])
     tool = next(t for t in worker_task_tools() if t.name == "create_worker_task")
     router = Router(repo, model, [Tool(tool.name, create)], tmp_path, scheduler=scheduler)
@@ -267,7 +267,7 @@ async def test_failed_task_creation_reply_preserves_answer_and_updates_status(re
         assert "已创建" in reply.payload["text"]
         assert reply.payload["text"].startswith("现在是 13:41，已创建任务。")
         assert ("需要你来确认下一步" in reply.payload["text"]) == (timing == "during_reply")
-        assert len(repo.list(Run)) == 1 and len(model.requests) == 3
+        assert len(repo.list(Run)) == 1 and len(model.requests) == 2
     finally:
         await router.close()
         await scheduler.close()

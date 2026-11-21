@@ -25,7 +25,7 @@ async def test_batch_read_one_reply_covers_every_message(core, repo):
         assert [m.content for m in request.messages] == ["Make it blue", "Actually, green"]
         return ChatResponse(text="Using green, following your latest message.", usage=Usage(output_tokens=8))
 
-    router = core([classify(), answer])
+    router = core([answer])
     await router.run_turn("chat")
     assert [m.id for m in router.model.requests[0].messages] == [first.id, second.id]
     assert {m.state for m in repo.list(Message)} == {"answered"}
@@ -36,8 +36,8 @@ async def test_batch_read_one_reply_covers_every_message(core, repo):
 
 async def test_waiting_user_resumes_with_answer(core, repo):
     original, _ = repo.receive_message("chat", "Draft a note")
-    router = core([classify(), ChatResponse(text="Who is it for?", waiting_user=True),
-                   classify("question"), ChatResponse(text="Here is your note.")])
+    router = core([ChatResponse(text="Who is it for?", waiting_user=True),
+                   ChatResponse(text="Here is your note.")])
     await router.run_turn("chat")
     assert repo.get(Message, original.id).state == "waiting_user"
     assert not await router.run_turn("chat")
@@ -58,17 +58,17 @@ async def test_handle_completion_wakes_router_without_another_user_message(core,
         assert any(e.kind == "handle.completed" and e.payload["result"] == {"answer": 42} for e in request.events)
         return ChatResponse(text="The answer is 42.")
 
-    router = core([classify(), call("slow"), complete], [Tool("slow", slow, slow=True)])
+    router = core([call("slow"), complete], [Tool("slow", slow, slow=True)])
     message, _ = repo.receive_message("chat", "Find the answer")
     router.start()
     await until(repo, lambda: repo.get(Message, message.id).state == "waiting_handle")
     handle = repo.list(Handle)[0]
     assert handle.status == "running"
-    assert len(router.model.requests) == 2
+    assert len(router.model.requests) == 1
     release.set()
     await until(repo, lambda: repo.get(Message, message.id).state == "answered")
     assert repo.get(Handle, handle.id).status == "completed"
-    assert len(router.model.requests) == 3
+    assert len(router.model.requests) == 2
     assert not repo.pending_completions("chat")
     assert replay_messages(repo.events()) == {m.id: m for m in repo.list(Message)}
 
@@ -317,7 +317,7 @@ async def test_correction_delivered_to_existing_handle_without_restart(core, rep
         await release.wait()
         return "revised"
 
-    router = core([classify(), call("slow"), classify(kind)], [Tool("slow", slow, slow=True)])
+    router = core([call("slow"), classify(kind)], [Tool("slow", slow, slow=True)])
     original, _ = repo.receive_message("chat", "Draft")
     await router.run_turn("chat")
     handle = repo.list(Handle)[0]
@@ -336,7 +336,7 @@ async def test_correction_cannot_target_another_conversation(core, repo):
     handle = repo.start_handle(Handle(conversation_id="other", tool_name="slow", message_ids=[other.id]))
     message, _ = repo.receive_message("chat", "Change it")
     router = core([classify("correction", target_handle_id=handle.id)])
-    await router.run_turn("chat")
+    await router.classify_unread("chat")
     assert repo.get(Message, message.id).state == "waiting_user"
     assert not [e for e in repo.events() if e.kind == "handle.correction"]
 
@@ -345,7 +345,7 @@ async def test_side_question_does_not_restart_or_wait_for_handle(core, repo):
     async def slow(context, arguments):
         await asyncio.Event().wait()
 
-    router = core([classify(), call("slow"), classify("question"), ChatResponse(text="Yes.")],
+    router = core([call("slow"), classify("question"), ChatResponse(text="Yes.")],
                   [Tool("slow", slow, slow=True)])
     original, _ = repo.receive_message("chat", "Work")
     await router.run_turn("chat")
@@ -368,7 +368,7 @@ async def test_revoke_arriving_during_tool_blocks_next_action_and_persists(core,
         performed.append("network")
         return "sent"
 
-    router = core([classify(), ChatResponse(tool_calls=[ToolCall(name="first"), ToolCall(name="network")]),
+    router = core([ChatResponse(tool_calls=[ToolCall(name="first"), ToolCall(name="network")]),
                    classify("revoke", revoke_scope="send")],
                   [Tool("first", first), Tool("network", network, network=True)])
     repo.receive_message("chat", "Read and search")
@@ -377,8 +377,8 @@ async def test_revoke_arriving_during_tool_blocks_next_action_and_persists(core,
     assert repo.revoked_scopes("chat") == {"send"}
     assert not repo.list(Approval)
     reopened = Repository(tmp_path / "core.db")
-    another = Router(reopened, FakeModelClient([classify(), call("network"),
-                                               classify(), call("network"), ChatResponse(text="Done")]),
+    another = Router(reopened, FakeModelClient([call("network"),
+                                               call("network"), ChatResponse(text="Done")]),
                      [Tool("network", network, network=True)])
     try:
         reopened.receive_message("chat", "Try again")
@@ -403,7 +403,7 @@ async def test_running_handle_observes_stop_before_its_next_action(core, repo):
         await context.checkpoint()
         actions.append("next")
 
-    router = core([classify(), call("slow"), classify("revoke")], [Tool("slow", slow, slow=True)])
+    router = core([call("slow"), classify("revoke")], [Tool("slow", slow, slow=True)])
     repo.receive_message("chat", "Work")
     await router.run_turn("chat")
     await asyncio.wait_for(started.wait(), 3)
@@ -425,8 +425,10 @@ async def test_resource_lock_queue_is_fifo_and_unrelated_resources_run(core, rep
 
     tool = Tool("work", work, slow=True, resources=lambda args: [args["resource"]])
     script = []
-    for name, resource in [("a", "account:mail"), ("b", "account:mail"), ("c", "account:other")]:
-        script.extend([classify(), call("work", {"name": name, "resource": resource})])
+    for index, (name, resource) in enumerate([("a", "account:mail"), ("b", "account:mail"), ("c", "account:other")]):
+        if index > 0:
+            script.append(classify())
+        script.append(call("work", {"name": name, "resource": resource}))
     router = core(script, [tool])
     for name in ("a", "b", "c"):
         repo.receive_message("chat", name)
@@ -452,7 +454,7 @@ async def test_queued_handle_rechecks_revoke_after_lock_release(core, repo):
         await release.wait()
         return "done"
 
-    router = core([classify(), call("work"), classify(), call("work"), classify("revoke")],
+    router = core([call("work"), classify(), call("work"), classify("revoke")],
                   [Tool("work", work, slow=True, resources=lambda _: ["account:mail"])])
     repo.receive_message("chat", "First")
     await router.run_turn("chat")
@@ -475,7 +477,7 @@ async def test_action_tiers_create_approval_instead_of_execution(core, repo, tie
     async def action(context, arguments):
         executed.append(True)
 
-    router = core([classify(), call("action")],
+    router = core([call("action")],
                   [Tool("action", action, slow=slow, action_tiers=frozenset({tier}))])
     message, _ = repo.receive_message("chat", "Do it")
     await router.run_turn("chat")
@@ -499,7 +501,7 @@ async def test_read_then_network_approval_resets_next_turn(core, repo, tmp_path)
         executed.append("network")
         return "result"
 
-    router = core([classify(), call("read", {"path": str(outside)}), call("network"),
+    router = core([call("read", {"path": str(outside)}), call("network"),
                    classify(), call("network"), ChatResponse(text="Found it")],
                   [Tool("read", read, read_path_arg="path"), Tool("network", network, network=True)])
     repo.receive_message("chat", "Read and search")
@@ -520,7 +522,7 @@ async def test_write_outside_derived_from_resolved_path_and_file_key_aliases(cor
         executed.append(arguments)
 
     tool = Tool("write", write, write_path_arg="path")
-    router = core([classify(), call("write", {"path": "../outside.txt"})], [tool])
+    router = core([call("write", {"path": "../outside.txt"})], [tool])
     assert router.resource_keys(tool, {"path": "a/../draft.md"}) == router.resource_keys(
         tool, {"path": str(tmp_path / "workspace" / "draft.md")})
     repo.receive_message("chat", "Write")
@@ -536,7 +538,7 @@ async def test_handle_failure_releases_lock(core, repo):
         await release.wait()
         raise RuntimeError("broken tool")
 
-    router = core([classify(), call("work"), classify(), call("work")],
+    router = core([call("work"), classify(), call("work")],
                   [Tool("work", work, slow=True, resources=lambda _: ["account:mail"])])
     for _ in range(2):
         repo.receive_message("chat", "Work")
@@ -564,7 +566,7 @@ async def test_shutdown_before_callback_starts_cancels_running_and_queued(core, 
         starts.append(context.handle_id)
         await asyncio.Event().wait()
 
-    router = core([classify(), call("work"), classify(), call("work")],
+    router = core([call("work"), classify(), call("work")],
                   [Tool("work", work, slow=True, resources=lambda _: ["account:mail"])])
     for _ in range(2):
         repo.receive_message("chat", "Work")
@@ -577,6 +579,8 @@ async def test_shutdown_before_callback_starts_cancels_running_and_queued(core, 
 
 
 async def test_failed_classification_waits_without_inventing_a_class(core, repo):
+    # Non-empty desk triggers classify_unread so failed classification can be exercised.
+    repo.add(Task(conversation_id="chat", goal="active", status="running"))
     router = core([ChatResponse(), classify("question"), ChatResponse(text="Recovered")])
     message, _ = repo.receive_message("chat", "Hello")
     router.start()
@@ -597,7 +601,7 @@ async def test_nested_handle_action_uses_approval_gate(core, repo):
     async def work(context, arguments):
         return await context.perform("send", {"text": "hello"})
 
-    router = core([classify(), call("work")], [Tool("work", work, slow=True),
+    router = core([call("work")], [Tool("work", work, slow=True),
                   Tool("send", send, action_tiers=frozenset({"send"}))])
     repo.receive_message("chat", "Work")
     await router.run_turn("chat")
@@ -616,7 +620,7 @@ async def test_router_error_replies_always_in_chinese_and_report_quota_reset(cor
         raise RuntimeError("upstream timeout")
 
     m1, _ = repo.receive_message("chat1", 'localStorage.setItem("lavender.demo","tasks")')
-    router1 = core([classify(), fail_generic])
+    router1 = core([fail_generic])
     router1.start()
     try:
         await until(repo, lambda: repo.get(Message, m1.id).state == "waiting_user")
@@ -633,7 +637,7 @@ async def test_router_error_replies_always_in_chinese_and_report_quota_reset(cor
         )
 
     m2, _ = repo.receive_message("chat2", "hello")
-    router2 = core([classify(), fail_quota])
+    router2 = core([fail_quota])
     router2.start()
     try:
         await until(repo, lambda: repo.get(Message, m2.id).state == "waiting_user")
@@ -647,7 +651,7 @@ async def test_router_error_replies_always_in_chinese_and_report_quota_reset(cor
         raise RetryableModelError("HTTP 429 (status=429): rate limit exceeded", status=429)
 
     m3, _ = repo.receive_message("chat3", "ping")
-    router3 = core([classify(), fail_limit])
+    router3 = core([fail_limit])
     router3.start()
     try:
         await until(repo, lambda: repo.get(Message, m3.id).state == "waiting_user")

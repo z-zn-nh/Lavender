@@ -58,7 +58,7 @@ async def test_creation_race_preserves_entire_reply(repo, tmp_path, initial, fin
         repo.update_run(state["run_id"], status=run_status)
         return ChatResponse(text=original, waiting_user=True)
 
-    router = task_router(repo, tmp_path, [classify(), call("create_worker_task", goal="write"),
+    router = task_router(repo, tmp_path, [call("create_worker_task", goal="write"),
                                         set_initial, compose])
     try:
         message, _ = repo.receive_message("chat", "现在几点？创建任务，并回答另一个问题。")
@@ -70,7 +70,7 @@ async def test_creation_race_preserves_entire_reply(repo, tmp_path, initial, fin
         assert task.id not in text
         assert reply.payload["waiting_user"] is True
         assert repo.get(Message, message.id).state == "waiting_user"
-        assert len(router.model.requests) == 4
+        assert len(router.model.requests) == 3
     finally:
         await close(router)
 
@@ -118,7 +118,7 @@ async def test_clock_answer_stays_with_router(repo, tmp_path, monkeypatch, mixed
             return call("create_worker_task", goal="Write notes.txt with Lavender 联调 OK and read it back.")
         return ChatResponse(text="2026-11-10 13:41，Asia/Shanghai。" + ("已创建任务。" if mixed else ""))
 
-    router = task_router(repo, tmp_path, [classify("question"), answer, *([answer] if mixed else [])])
+    router = task_router(repo, tmp_path, [answer, *([answer] if mixed else [])])
     try:
         repo.receive_message("chat", "今天几号、现在几点？" + ("再写 notes.txt 并读回。" if mixed else ""))
         await router.run_turn("chat")

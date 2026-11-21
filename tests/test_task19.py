@@ -433,7 +433,7 @@ def respond(request):
 async def test_run_background_delivers_to_chat_without_inbox(repo, tmp_path):
     router, scheduler = background_router(
         repo, tmp_path, DELIVERED_WORKER,
-        [classify(), _call_background("写一张便签"), respond, respond])
+        [_call_background("写一张便签"), respond, respond])
     try:
         scheduler.start()
         router.start()
@@ -463,7 +463,7 @@ async def test_run_background_delivers_to_chat_without_inbox(repo, tmp_path):
 async def test_run_background_failure_relays_one_line_without_retry(repo, tmp_path):
     router, scheduler = background_router(
         repo, tmp_path, FAILED_WORKER,
-        [classify(), _call_background("会失败的事"), respond, respond])
+        [_call_background("会失败的事"), respond, respond])
     try:
         scheduler.start()
         router.start()

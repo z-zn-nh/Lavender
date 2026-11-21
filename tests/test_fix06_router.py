@@ -58,7 +58,7 @@ async def test_06a_3_slow_result_is_saved_and_reused(core, repo):
     async def slow(context, arguments):
         return "S" * 12000
 
-    router = core([classify(), ChatResponse(tool_calls=[ToolCall(name="slow")]),
+    router = core([ChatResponse(tool_calls=[ToolCall(name="slow")]),
                    ChatResponse(text="done")], [Tool("slow", slow, slow=True)])
     repo.receive_message("chat", "run")
     await router.run_turn("chat")
