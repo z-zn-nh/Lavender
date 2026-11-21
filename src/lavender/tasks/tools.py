@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from lavender.models import Brief, Budget, Feedback, Handle, Message, Run, Schedule, Task
+from lavender.models import Approval, Brief, Budget, Feedback, Handle, Message, Run, Schedule, Task
 from lavender.models.common import Trust, utcnow
 from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
@@ -12,6 +12,7 @@ from lavender.router.tools import Tool
 
 from lavender.worker.external import registry
 
+from .dossier import dossier_block_reason, dossier_state
 from .schedule import next_fire
 from .pi_lifecycle import pi_brief, pi_owner_unconfirmed
 
@@ -93,6 +94,7 @@ FEEDBACK_PARAMETERS = {
     "properties": {
         "task_id": {"type": "string"},
         "text": {"type": "string"},
+        "level": {"type": "string", "enum": ["tune", "turn", "overturn"]},
         "mode": {"type": "string", "enum": ["next_run", "immediate"]},
         "goal": {"type": "string"},
         "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
@@ -144,7 +146,8 @@ def worker_task_tools() -> list[Tool]:
              description="Retry a paused Worker Task.",
              parameters=RETRY_PARAMETERS),
         Tool("give_feedback", give_feedback,
-             description="Record feedback for a Task, optionally revising its goal, verify, or budget.",
+             description="Record feedback or direction change (tune, turn, overturn) for a Task, "
+                         "optionally revising its goal, verify, or budget.",
              parameters=FEEDBACK_PARAMETERS, resources=_feedback_resources),
     ]
 
@@ -166,12 +169,25 @@ def _task_resources(arguments: dict) -> list[str]:
 
 
 def _feedback_resources(arguments: dict) -> list[str]:
+    if arguments.get("level") == "overturn":
+        return _task_resources(arguments)
+    if arguments.get("level") in {"tune", "turn"}:
+        return []
     return _task_resources(arguments) if arguments.get("mode") == "immediate" else []
 
 
 def can_wait_for_pi_stop(context) -> bool:
     action = context.tool.execute
-    return action is cancel_task or (action is give_feedback and context.arguments.get("mode") == "immediate")
+    if action is cancel_task:
+        return True
+    if action is give_feedback:
+        level = context.arguments.get("level")
+        if level in {"tune", "turn"}:
+            return False
+        if level == "overturn":
+            return True
+        return context.arguments.get("mode") == "immediate"
+    return False
 
 
 def pi_stop_target(context) -> str | None:
@@ -188,6 +204,19 @@ def pi_stop_target(context) -> str | None:
         raise ValueError("The targeted Pi Task is not running in this conversation")
     if context.tool.execute is cancel_task:
         _authorize_cancel(context, task_id)
+    elif context.arguments.get("level") == "overturn":
+        _authorize_cancel(context, task_id)
+        _validate_overturn_preconditions(context.router.repo, task)
+        fields = _feedback_fields(context, context.arguments)
+        context.router.repo.validate_overturn_anchor(
+            task.id,
+            source_message_ids=list(getattr(context, "message_ids", ()) or ()),
+            created_by=getattr(context, "created_by", "user_typed"),
+            source_trust=getattr(context, "source_trust", "user_typed"),
+            origin=getattr(context, "origin", "user"),
+            worker_origin=bool(getattr(context, "worker_origin", False)),
+            attempted_goal=fields.get("goal") or context.arguments["text"].strip(),
+        )
     else:
         _feedback_fields(context, context.arguments)
     return run_id
@@ -546,6 +575,59 @@ def _feedback_fields(context, arguments):
     return fields
 
 
+def _validate_overturn_preconditions(repo, task: Task) -> None:
+    if task.parent_task_id is not None:
+        raise ValueError("Cannot overturn a child task")
+    if pi_owner_unconfirmed(repo, task):
+        raise ValueError("Cannot overturn a Pi Task whose process owner is unconfirmed")
+    if repo.list(Approval, task_id=task.id, status="pending"):
+        raise ValueError("Cannot overturn a dossier with a pending approval")
+    if (reason := dossier_block_reason(repo, task)) is not None:
+        raise ValueError(f"Cannot overturn a blocked dossier ({reason})")
+    cell = dossier_state(repo, task)
+    if cell.state == "blocked":
+        raise ValueError(f"Cannot overturn a blocked dossier ({cell.reason or 'blocked'})")
+
+    queue = list(repo.list(Task, parent_task_id=task.id))
+    while queue:
+        child = queue.pop(0)
+        if child.status == "running" or any(
+            run.status in {"pending", "running"} for run in repo.list(Run, task_id=child.id)
+        ):
+            raise ValueError("Cannot overturn a dossier while a child task is running")
+        if pi_owner_unconfirmed(repo, child):
+            raise ValueError("Cannot overturn a dossier while a child task owner is unconfirmed")
+        if repo.list(Approval, task_id=child.id, status="pending"):
+            raise ValueError("Cannot overturn a dossier while a child task has a pending approval")
+        if (child_reason := dossier_block_reason(repo, child)) is not None:
+            raise ValueError(f"Cannot overturn a dossier while a child task is blocked ({child_reason})")
+        if dossier_state(repo, child).state == "blocked":
+            raise ValueError("Cannot overturn a dossier while a child task is blocked")
+        queue.extend(repo.list(Task, parent_task_id=child.id))
+
+
+def _cancel_task_without_scheduler(repo, task_id: str, *, trust: Trust = "core") -> Task:
+    task = repo.get(Task, task_id)
+    repo.update_task(task_id, status="cancelled")
+    for child in repo.list(Task, parent_task_id=task_id):
+        if child.status not in {"completed", "cancelled"}:
+            _cancel_task_without_scheduler(repo, child.id, trust=trust)
+    for schedule in [item for item in repo.schedules() if item.task_id == task_id]:
+        repo.save_schedule(Schedule(
+            task_id=schedule.task_id, next_fire_at=None,
+            last_fire_at=schedule.last_fire_at, enabled=False,
+        ))
+    for pending in repo.list(Run, task_id=task_id):
+        if pending.status in {"pending", "running"}:
+            try:
+                repo.finish_run(pending.id, "cancelled")
+            except ValueError:
+                pass
+    task = repo.update_task(task_id, status="cancelled")
+    repo.append_event(task.conversation_id, "task.cancelled", {"task_id": task.id}, trust)
+    return task
+
+
 async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     repo = context.router.repo
     task_id = arguments.get("task_id")
@@ -554,6 +636,9 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         raise ValueError("task_id is required")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("text is required")
+    level = arguments.get("level")
+    if level is not None and level not in {"tune", "turn", "overturn"}:
+        raise ValueError("level must be tune, turn, or overturn")
     mode = arguments.get("mode", "next_run")
     if mode not in {"next_run", "immediate"}:
         raise ValueError("mode must be next_run or immediate")
@@ -563,9 +648,179 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         raise ValueError(f"Unknown task {task_id}") from exc
     if task.status == "cancelled":
         raise ValueError("Task is cancelled")
+    if level is not None and task.conversation_id != context.conversation_id:
+        raise ValueError("Task belongs to another conversation")
 
     brief = _current_brief(repo, task.id)
     fields = _feedback_fields(context, arguments)
+    source_message_ids = list(getattr(context, "message_ids", ()) or ())
+    worker_origin = bool(getattr(context, "worker_origin", False))
+    origin = getattr(context, "origin", "user")
+    created_by = getattr(context, "created_by", "user_typed")
+    source_trust = getattr(context, "source_trust", "user_typed")
+
+    if level == "tune":
+        if worker_origin:
+            raise ValueError("Workers cannot inject user quotes")
+        if source_message_ids:
+            verified_ids, verified_quote = repo.verify_user_messages(task.conversation_id, source_message_ids)
+            quote_trust: Trust = "user_typed"
+            payload: dict = {
+                "task_id": task.id,
+                "level": "tune",
+                "quote": verified_quote,
+                "source_message_ids": verified_ids,
+            }
+            if text.strip() != verified_quote or trust != "user_typed":
+                payload["router_summary"] = {"text": text.strip(), "trust": "untrusted"}
+        else:
+            verified_ids = []
+            verified_quote = None
+            quote_trust = "untrusted"
+            payload = {
+                "task_id": task.id,
+                "level": "tune",
+                "text": text.strip(),
+                "source_message_ids": [],
+                "router_summary": {"text": text.strip(), "trust": "untrusted"},
+            }
+        quote_event = repo.append_event(task.conversation_id, "router.quote", payload, quote_trust)
+        mandate = repo.current_mandate(task.id)
+        return {
+            "task_id": task.id,
+            "level": "tune",
+            "event_id": quote_event.id,
+            "quote": verified_quote,
+            "brief_id": brief.id,
+            "version": brief.version,
+            "mandate_version": mandate.version if mandate is not None else None,
+            "run_id": None,
+        }
+
+    if level == "turn":
+        mandate = repo.version_mandate(
+            task.id,
+            source_message_ids=source_message_ids,
+            goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
+            goal_from_quote=(trust != "user_typed" or "goal" not in fields),
+            goal_summary=fields["goal"] if (trust != "user_typed" and "goal" in fields) else None,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+        )
+        target_goal = fields.get("goal") or mandate.goal
+        if "goal" in fields or "verify" in fields or "budget" in fields or target_goal != brief.goal:
+            brief = repo.version_brief(
+                brief,
+                goal=target_goal if target_goal != brief.goal else None,
+                verify=fields.get("verify"),
+                budget=fields.get("budget"),
+                created_by=trust,
+                reason="turn",
+                source_trust=trust,
+            )
+            if target_goal != task.goal:
+                task = repo.update_task(task.id, goal=target_goal)
+        turn_payload: dict = {
+            "task_id": task.id,
+            "level": "turn",
+            "quote": mandate.original_quote,
+            "source_message_ids": list(mandate.source_message_ids),
+            "mandate_version": mandate.version,
+            "goal": mandate.goal,
+        }
+        if trust != "user_typed":
+            summary_payload: dict = {"trust": "untrusted", "text": text.strip()}
+            if "goal" in fields:
+                summary_payload["goal"] = fields["goal"]
+            turn_payload["router_summary"] = summary_payload
+        quote_event = repo.append_event(task.conversation_id, "router.quote", turn_payload, "user_typed")
+        return {
+            "task_id": task.id,
+            "level": "turn",
+            "event_id": quote_event.id,
+            "quote": mandate.original_quote,
+            "brief_id": brief.id,
+            "version": brief.version,
+            "mandate_version": mandate.version,
+            "run_id": None,
+        }
+
+    if level == "overturn":
+        _authorize_cancel(context, task.id)
+        if (run_id := _bound_pi_stop(context, task.id)) is not None:
+            _check_pi_stop(context, task, run_id)
+        _validate_overturn_preconditions(repo, task)
+        verified_ids, verified_quote = repo.validate_overturn_anchor(
+            task.id,
+            source_message_ids=source_message_ids,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+            attempted_goal=fields.get("goal") or text.strip(),
+        )
+        scheduler = context.router.scheduler
+        if scheduler is not None:
+            task = await scheduler.cancel_task(task.id, trust="core")
+        else:
+            task = _cancel_task_without_scheduler(repo, task.id, trust="core")
+        archived_at = utcnow()
+        task = repo.update_task(task.id, status="cancelled", archived_at=archived_at)
+
+        new_goal = fields.get("goal") or verified_quote
+        new_task = repo.add(Task(
+            conversation_id=task.conversation_id,
+            goal=new_goal,
+            kind="single_step",
+            one_shot=task.one_shot,
+        ))
+        new_context: dict = {"source_message_ids": verified_ids}
+        for key in ("heartbeat_s", "verify_timeout_s"):
+            if key in brief.context:
+                new_context[key] = brief.context[key]
+        old_worker = brief.context.get("worker")
+        if isinstance(old_worker, dict) and old_worker.get("kind") != "builtin_api":
+            new_context["worker"] = dict(old_worker)
+        new_brief = repo.add(Brief(
+            task_id=new_task.id,
+            version=1,
+            goal=new_task.goal,
+            verify=fields.get("verify", []),
+            budget=fields.get("budget") or Budget(),
+            context=new_context,
+        ))
+        new_mandate = repo.pin_mandate(
+            new_task.id,
+            source_message_ids=verified_ids,
+            goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
+            goal_summary=new_task.goal,
+            created_by="user_typed",
+            source_trust="user_typed",
+            origin=origin,
+            worker_origin=worker_origin,
+        )
+        new_run = repo.add(Run(task_id=new_task.id, brief_id=new_brief.id, status="pending"))
+        repo.append_event(task.conversation_id, "dossier.overturned", {
+            "task_id": task.id,
+            "new_task_id": new_task.id,
+            "mandate_version": new_mandate.version,
+            "source_message_ids": verified_ids,
+            "archived_at": archived_at.isoformat(),
+        }, "core")
+        return {
+            "task_id": new_task.id,
+            "new_task_id": new_task.id,
+            "previous_task_id": task.id,
+            "archived_task_id": task.id,
+            "level": "overturn",
+            "brief_id": new_brief.id,
+            "version": new_brief.version,
+            "mandate_version": new_mandate.version,
+            "run_id": new_run.id,
+        }
+
     pi_run_id = None
     if mode == "immediate" and task.kind != "script":
         if pi_owner_unconfirmed(repo, task):

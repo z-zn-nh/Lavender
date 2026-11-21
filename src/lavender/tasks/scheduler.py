@@ -21,7 +21,8 @@ from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
 from .cooldown_actions import is_paid, publish_cards
-from .pi_lifecycle import pi_brief
+from .dossier import dossier_state
+from .pi_lifecycle import pi_brief, unread_facts
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
 
 LOG = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ class Scheduler:
         self._expire_leases(current)
         self.worker_runner.subscriptions.recover(self._running)
         publish_cards(self)
+        self._wake_unread_leads()
         for run in self.repo.list(Run, status="pending"):
             task = self.repo.get(Task, run.task_id)
             if task.status == "cancelled" or (task.parent_task_id and
@@ -136,6 +138,50 @@ class Scheduler:
             self._advance(schedule, config, current)
         fire_due(self.repo, current)
         archive_due(self.repo, current)
+
+    def _wake_unread_leads(self) -> None:
+        """Queue one resume Run for each paused or delivered Lead dossier with eligible unread facts."""
+        for task in self.repo.list(Task):
+            if (task.archived_at is not None
+                    or task.parent_task_id is not None
+                    or task.kind in {"script", "background"}):
+                continue
+            brief = self.repo.current_brief(task.id)
+            if not pi_brief(brief):
+                continue
+            if self._busy(task.id) or self.worker_runner.pi_owner_unconfirmed(task):
+                continue
+            if not self.worker_runner.subscription_allows(brief, scheduler=True):
+                continue
+            runs = self.repo.list(Run, task_id=task.id)
+            cell = dossier_state(self.repo, task, runs=runs)
+            if cell.state in {"blocked", "need_approval", "failed", "working"}:
+                continue
+            is_need_answer = (
+                task.status == "waiting_user"
+                and (not runs or runs[-1].status == "stuck")
+            )
+            is_delivered_rework = (
+                bool(runs)
+                and runs[-1].status == "delivered"
+                and task.status in {"completed", "open"}
+            )
+            if not (is_need_answer or is_delivered_rework):
+                continue
+            _, _, facts, _ = unread_facts(self.repo, task)
+            if is_need_answer:
+                eligible = any(
+                    fact.get("trust") == "user_typed"
+                    or (fact.get("trust") == "core" and fact.get("kind") in {"pi.approval_applied", "pi.steer"})
+                    for fact in facts
+                )
+            else:
+                eligible = any(fact.get("trust") == "user_typed" for fact in facts)
+            if not eligible:
+                continue
+            self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+            if task.status != "open":
+                self.repo.update_task(task.id, status="open")
 
     def _expire_leases(self, current: datetime) -> None:
         """Fail running Runs whose lease expired; never touch the Task on shutdown."""

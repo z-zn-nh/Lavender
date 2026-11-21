@@ -15,6 +15,7 @@ FACT_FIELDS = {
     "pi.approval_applied": ("approval_id", "outcome"),
     "pi.steer": ("text", "steer_id"),
     "pi.subscription_update": ("scheduled_for",),
+    "router.quote": ("level", "quote", "source_message_ids", "mandate_version", "goal", "router_summary"),
 }
 
 
@@ -99,20 +100,38 @@ def unread_facts(repo, task):
     checkpoints = [e.payload for e in task_events if e.kind == CHECKPOINT and e.trust == "core"]
     checkpoint = checkpoints[-1] if checkpoints else {}
     cursor = events[-1].id if events else 0
-    read_through = checkpoint.get("read_through", 0)
+    read_through = max(checkpoint.get("read_through", 0), repo.inbox_cursor(task.id))
     acked = {key for cp in checkpoints for key in cp.get("steer_acks", [])}
+    unconsumed = repo.unconsumed_feedback(task.id)
+    unconsumed_ids = {item.id for item in unconsumed}
+    seen_feedback_ids: set[str] = set()
     facts = []
-    for event in task_events:
-        fields = FACT_FIELDS.get(event.kind)
-        if (fields and read_through < event.id and event.payload.get("steer_id") not in acked
-                and (event.kind != "pi.approval_applied" or event.trust == "core")):
-            record = {"id": event.id, "kind": event.kind, "trust": event.trust,
-                      **{key: event.payload[key] for key in fields if key in event.payload}}
+    for item in repo.inbox(task.id, after_cursor=read_through):
+        kind = item["kind"]
+        if kind == "pi.steer" and item.get("steer_id") in acked:
+            continue
+        if kind == "feedback":
+            fid = item.get("feedback_id")
+            if fid not in unconsumed_ids:
+                continue
+            seen_feedback_ids.add(fid)
+            facts.append({"id": fid, "kind": "feedback", "trust": item["trust"], "text": redact(item["text"])})
+            continue
+        fields = FACT_FIELDS.get(kind)
+        if fields:
+            record = {"id": item["id"], "kind": kind, "trust": item["trust"],
+                      **{key: item[key] for key in fields if key in item}}
+            if kind == "router.quote":
+                summary = record.get("router_summary")
+                if not (isinstance(summary, dict) and summary.get("trust") == "untrusted"):
+                    record.pop("router_summary", None)
+                if item["trust"] != "user_typed" and "text" in item:
+                    record["text"] = item["text"]
             facts.append(_safe_fact(record))
-    feedback = repo.unconsumed_feedback(task.id)
-    facts.extend({"id": item.id, "kind": "feedback", "trust": item.trust, "text": redact(item.text)}
-                 for item in feedback)
-    return checkpoint, cursor, facts, [item.id for item in feedback]
+    for item in unconsumed:
+        if item.id not in seen_feedback_ids:
+            facts.append({"id": item.id, "kind": "feedback", "trust": item.trust, "text": redact(item.text)})
+    return checkpoint, cursor, facts, [item.id for item in unconsumed]
 
 
 def prior_run(repo, run):

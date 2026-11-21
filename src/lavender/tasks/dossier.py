@@ -8,7 +8,7 @@ from lavender.db import Repository
 from lavender.models import Approval, Event, Result, Run, Schedule, Task
 from lavender.models.api import DossierCell, DossierState
 
-__all__ = ["DossierCell", "DossierState", "dossier_state"]
+__all__ = ["DossierCell", "DossierState", "dossier_block_reason", "dossier_state"]
 
 _UNSET = object()
 
@@ -148,6 +148,21 @@ def _is_unviewed_delivery(task: Task, runs: Sequence[Run], results: Sequence[Res
     if latest_run is not None and latest_run.status == "delivered" and latest_run.created_at > task.viewed_at:
         return True
     return False
+
+
+def dossier_block_reason(
+    repo: Repository,
+    task: Task,
+    *,
+    events: Sequence[Event] | None = None,
+    subscription_events: Sequence[Event] | None = None,
+) -> str | None:
+    """Return active hold/warm_unmerged/cooldown block reason even while a Run is working."""
+    conv_events = repo.events(conversation_id=task.conversation_id) if events is None else events
+    task_events = [event for event in conv_events if event.payload.get("task_id") == task.id]
+    return _hold_reason(task_events) or _cooldown_reason(
+        repo, task, task_events, subscription_events,
+    )
 
 
 def dossier_state(

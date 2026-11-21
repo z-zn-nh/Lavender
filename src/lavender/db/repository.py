@@ -434,6 +434,53 @@ class Repository:
         event_ids = [item[1] for item in verified.values()]
         return ids, quote, event_ids
 
+    def verify_user_messages(
+        self,
+        conversation_id: str,
+        source_message_ids: list[str] | tuple[str, ...],
+    ) -> tuple[list[str], str]:
+        """Verify message_ids against real user_typed message.received ledger events."""
+        raw_ids = [mid for mid in dict.fromkeys(source_message_ids or ())]
+        if not raw_ids:
+            raise ValueError("At least one verified user_typed source message is required")
+        verified_ids: list[str] = []
+        quotes: list[str] = []
+        for mid in raw_ids:
+            if not isinstance(mid, str) or not mid:
+                raise ValueError(f"Invalid source_message_id {mid!r}")
+            msg_row = self.connection.execute(
+                "SELECT id, conversation_id, content, classification FROM messages WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if msg_row is None:
+                raise ValueError(f"source_message_id {mid!r} does not exist")
+            if msg_row["conversation_id"] != conversation_id:
+                raise ValueError(f"source_message_id {mid!r} belongs to another conversation")
+            if msg_row["classification"] == "revoke":
+                raise ValueError(f"source_message_id {mid!r} is classified as 'revoke' and cannot be used")
+            ev_row = self.connection.execute(
+                "SELECT id, conversation_id, trust, payload FROM events"
+                " WHERE kind = 'message.received' AND json_extract(payload, '$.message.id') = ?"
+                " ORDER BY id ASC LIMIT 1",
+                (mid,),
+            ).fetchone()
+            if ev_row is None:
+                raise ValueError(f"source_message_id {mid!r} was not recorded by receive_message")
+            if ev_row["conversation_id"] != conversation_id:
+                raise ValueError(f"source_message_id {mid!r} event belongs to another conversation")
+            if ev_row["trust"] != "user_typed":
+                raise ValueError(f"source_message_id {mid!r} has trust {ev_row['trust']!r}, expected 'user_typed'")
+            payload = json.loads(ev_row["payload"])
+            ev_msg = payload.get("message") if isinstance(payload, dict) else None
+            if (not isinstance(ev_msg, dict) or ev_msg.get("id") != mid
+                    or ev_msg.get("conversation_id") != conversation_id
+                    or not isinstance(ev_msg.get("content"), str)
+                    or ev_msg["content"] != msg_row["content"]):
+                raise ValueError(f"source_message_id {mid!r} failed message ledger verification")
+            verified_ids.append(mid)
+            quotes.append(ev_msg["content"])
+        return verified_ids, "\n".join(quotes)
+
     def _validate_mandate_source(
         self,
         task: Task,
@@ -481,6 +528,118 @@ class Repository:
             effective_origin=effective_origin,
             attempted_goal=attempted_goal,
         )
+
+    def _check_mandate_watermark(
+        self,
+        task: Task,
+        history: list[Mandate],
+        verified_ids: list[str],
+        verified_event_ids: list[int],
+        *,
+        created_by: str,
+        source_trust: str | None,
+        origin: str,
+        worker_origin: bool,
+        source_event_id: int | None = None,
+        attempted_goal: str | None = None,
+    ) -> None:
+        used_message_ids = {mid for row in history for mid in row.source_message_ids}
+        max_prior_event_id = 0
+        for prior_mid in used_message_ids:
+            ev_row = self.connection.execute(
+                "SELECT id FROM events WHERE kind = 'message.received'"
+                " AND json_extract(payload, '$.message.id') = ? ORDER BY id ASC LIMIT 1",
+                (prior_mid,),
+            ).fetchone()
+            if ev_row is not None and int(ev_row["id"]) > max_prior_event_id:
+                max_prior_event_id = int(ev_row["id"])
+
+        for mid, ev_id in zip(verified_ids, verified_event_ids):
+            if mid in used_message_ids or ev_id <= max_prior_event_id:
+                self._reject_mandate(
+                    task,
+                    reason=(
+                        f"Mandate anchor {mid!r} (event {ev_id}) already used or not newer than "
+                        f"prior watermark {max_prior_event_id}"
+                    ),
+                    event_trust="untrusted",
+                    created_by=created_by,
+                    effective_trust=created_by if source_trust is None else source_trust,
+                    effective_origin="worker" if worker_origin else origin,
+                    source_message_ids=verified_ids,
+                    source_event_id=source_event_id,
+                    attempted_goal=attempted_goal,
+                )
+
+    def validate_overturn_anchor(
+        self,
+        task_id: str,
+        *,
+        source_message_ids: list[str] | tuple[str, ...] = (),
+        source_event_id: int | None = None,
+        created_by: str = "user_typed",
+        source_trust: str | None = "user_typed",
+        origin: str = "user",
+        worker_origin: bool = False,
+        attempted_goal: str | None = None,
+    ) -> tuple[list[str], str]:
+        task = self.get(Task, task_id)
+        verified_ids, verified_quote, verified_event_ids = self._validate_mandate_source(
+            task,
+            source_message_ids=source_message_ids,
+            source_event_id=source_event_id,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+            attempted_goal=attempted_goal,
+        )
+        history = self.mandates(task.id)
+        if history:
+            self._check_mandate_watermark(
+                task,
+                history,
+                verified_ids,
+                verified_event_ids,
+                created_by=created_by,
+                source_trust=source_trust,
+                origin=origin,
+                worker_origin=worker_origin,
+                source_event_id=source_event_id,
+                attempted_goal=attempted_goal,
+            )
+        else:
+            created_row = self.connection.execute(
+                "SELECT id FROM events WHERE kind = 'tasks.created'"
+                " AND json_extract(payload, '$.id') = ? ORDER BY id ASC LIMIT 1",
+                (task.id,),
+            ).fetchone()
+            watermark_id = int(created_row["id"]) if created_row is not None else 0
+            if watermark_id == 0:
+                brief_row = self.connection.execute(
+                    "SELECT id FROM events WHERE kind = 'briefs.created'"
+                    " AND json_extract(payload, '$.task_id') = ? ORDER BY id ASC LIMIT 1",
+                    (task.id,),
+                ).fetchone()
+                if brief_row is not None:
+                    watermark_id = int(brief_row["id"])
+            for mid, ev_id in zip(verified_ids, verified_event_ids):
+                if ev_id <= watermark_id:
+                    self._reject_mandate(
+                        task,
+                        reason=(
+                            f"Overturn anchor {mid!r} (event {ev_id}) must be strictly newer than "
+                            f"task creation watermark {watermark_id}"
+                        ),
+                        event_trust="untrusted",
+                        created_by=created_by,
+                        effective_trust=created_by if source_trust is None else source_trust,
+                        effective_origin="worker" if worker_origin else origin,
+                        source_message_ids=verified_ids,
+                        source_event_id=source_event_id,
+                        attempted_goal=attempted_goal,
+                    )
+        return verified_ids, verified_quote
 
     def current_mandate(self, task_id: str) -> Mandate | None:
         row = self.connection.execute(
@@ -566,6 +725,7 @@ class Repository:
         source_message_ids: list[str] | tuple[str, ...] = (),
         source_event_id: int | None = None,
         goal: str | None = None,
+        goal_from_quote: bool = False,
         goal_summary: str | None = None,
         read_paths: list[str] | tuple[str, ...] | None = None,
         write_paths: list[str] | tuple[str, ...] | None = None,
@@ -594,40 +754,29 @@ class Repository:
             raise ValueError(f"Task {task.id} has no Mandate")
         current = history[-1]
 
-        used_message_ids = {mid for row in history for mid in row.source_message_ids}
-        max_prior_event_id = 0
-        for prior_mid in used_message_ids:
-            ev_row = self.connection.execute(
-                "SELECT id FROM events WHERE kind = 'message.received'"
-                " AND json_extract(payload, '$.message.id') = ? ORDER BY id ASC LIMIT 1",
-                (prior_mid,),
-            ).fetchone()
-            if ev_row is not None and int(ev_row["id"]) > max_prior_event_id:
-                max_prior_event_id = int(ev_row["id"])
-
-        for mid, ev_id in zip(verified_ids, verified_event_ids):
-            if mid in used_message_ids or ev_id <= max_prior_event_id:
-                self._reject_mandate(
-                    task,
-                    reason=(
-                        f"Mandate anchor {mid!r} (event {ev_id}) already used or not newer than "
-                        f"prior watermark {max_prior_event_id}"
-                    ),
-                    event_trust="untrusted",
-                    created_by=created_by,
-                    effective_trust=created_by if source_trust is None else source_trust,
-                    effective_origin="worker" if worker_origin else origin,
-                    source_message_ids=verified_ids,
-                    source_event_id=source_event_id,
-                    attempted_goal=goal,
-                )
+        self._check_mandate_watermark(
+            task,
+            history,
+            verified_ids,
+            verified_event_ids,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+            source_event_id=source_event_id,
+            attempted_goal=goal,
+        )
 
         if isinstance(target, Mandate) and target.version != current.version:
             raise ValueError(f"Stale mandate version {target.version}; current is {current.version}")
 
+        resolved_goal = (
+            verified_quote if (goal is None and goal_from_quote)
+            else (current.goal if goal is None else goal)
+        )
         field_trust = dict(current.field_trust)
         field_trust["original_quote"] = "user_typed"
-        if goal is not None:
+        if goal is not None or goal_from_quote:
             field_trust["goal"] = "user_typed"
         if read_paths is not None:
             field_trust["read_paths"] = "user_typed"
@@ -644,7 +793,7 @@ class Repository:
             version=current.version + 1,
             source_message_ids=verified_ids,
             original_quote=verified_quote,
-            goal=current.goal if goal is None else goal,
+            goal=resolved_goal,
             goal_summary=current.goal_summary if goal_summary is None else goal_summary,
             read_paths=list(current.read_paths if read_paths is None else read_paths),
             write_paths=list(current.write_paths if write_paths is None else write_paths),
@@ -668,6 +817,95 @@ class Repository:
                         event_payload, "user_typed")
         self._notify()
         return updated
+
+    def inbox_cursor(self, task_id: str) -> int:
+        """Return the per-dossier inbox cursor (Pi checkpoint or dossier checkpoint)."""
+        task = self.get(Task, task_id)
+        cursor = 0
+        for event in self.events(conversation_id=task.conversation_id):
+            if event.trust != "core" or event.payload.get("task_id") != task.id:
+                continue
+            if event.kind not in {"pi.session_checkpoint", "dossier.inbox_checkpoint"}:
+                continue
+            read_through = event.payload.get("read_through")
+            if isinstance(read_through, int) and not isinstance(read_through, bool) and read_through > cursor:
+                cursor = read_through
+        return cursor
+
+    def advance_inbox_cursor(self, task_id: str, read_through: int, *, run_id: str | None = None) -> Event:
+        if isinstance(read_through, bool) or not isinstance(read_through, int) or read_through < 0:
+            raise ValueError("read_through must be a non-negative integer")
+        task = self.get(Task, task_id)
+        payload: dict = {"task_id": task.id, "read_through": read_through}
+        if run_id is not None:
+            payload["run_id"] = run_id
+        return self.append_event(task.conversation_id, "dossier.inbox_checkpoint", payload, "core")
+
+    def inbox(self, task_id: str, after_cursor: int | None = None) -> list[dict]:
+        """Merge feedback, answers, applied approvals, subscription updates, steers, and Router quotes."""
+        task = self.get(Task, task_id)
+        if after_cursor is None:
+            cursor = self.inbox_cursor(task.id)
+        else:
+            if isinstance(after_cursor, bool) or not isinstance(after_cursor, int) or after_cursor < 0:
+                raise ValueError("after_cursor must be a non-negative integer")
+            cursor = after_cursor
+        unconsumed_feedback_ids = {fb.id for fb in self.unconsumed_feedback(task.id)}
+        items: list[dict] = []
+        for event in self.events(after=cursor, conversation_id=task.conversation_id):
+            if event.payload.get("task_id") != task.id:
+                continue
+            item: dict = {
+                "id": event.id,
+                "event_id": event.id,
+                "kind": event.kind,
+                "trust": event.trust,
+                "created_at": event.created_at.isoformat(),
+            }
+            if event.kind == "feedback.created":
+                fid = event.payload.get("id")
+                if fid not in unconsumed_feedback_ids:
+                    continue
+                item["kind"] = "feedback"
+                item["feedback_id"] = fid
+                item["text"] = event.payload.get("text", "")
+                if "mode" in event.payload:
+                    item["mode"] = event.payload["mode"]
+                if event.payload.get("goal") is not None:
+                    item["goal"] = event.payload["goal"]
+            elif event.kind == "task.answer":
+                item["answer"] = event.payload.get("answer")
+            elif event.kind == "pi.approval_applied":
+                if event.trust != "core":
+                    continue
+                item["approval_id"] = event.payload.get("approval_id")
+                item["outcome"] = event.payload.get("outcome")
+            elif event.kind == "pi.subscription_update":
+                if event.trust != "core":
+                    continue
+                item["scheduled_for"] = event.payload.get("scheduled_for")
+            elif event.kind == "pi.steer":
+                if event.trust != "core":
+                    continue
+                item["text"] = event.payload.get("text")
+                if "steer_id" in event.payload:
+                    item["steer_id"] = event.payload["steer_id"]
+            elif event.kind == "router.quote":
+                if event.trust == "user_typed":
+                    for key in ("level", "quote", "source_message_ids", "mandate_version", "goal"):
+                        if key in event.payload:
+                            item[key] = event.payload[key]
+                    raw_summary = event.payload.get("router_summary")
+                    if isinstance(raw_summary, dict) and raw_summary.get("trust") == "untrusted":
+                        item["router_summary"] = dict(raw_summary)
+                else:
+                    for key in ("level", "text", "source_message_ids", "mandate_version", "goal", "router_summary"):
+                        if key in event.payload:
+                            item[key] = event.payload[key]
+            else:
+                continue
+            items.append(item)
+        return items
 
     def wake_stuck_run(self, task: Task, brief: Brief, *, fact_kind: str | None = None,
                        fact: dict | None = None, trust: Trust = "core") -> Run | None:
