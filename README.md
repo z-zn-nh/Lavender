@@ -45,6 +45,8 @@ The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set
 `deepseek-v4.1-flash`). Keep credentials in the launch environment. When a key is
 present, invalid API mode, URL, key format, or empty model name fails configuration
 before any request; diagnostics name the field without echoing its value.
+`LAVENDER_MODEL_USER_AGENT` sets the HTTP `User-Agent` for both modes (default
+`Lavender/0.1` when unset or blank).
 
 Router classification, actions, summaries, and Dreaming share the selected client
 and the same `ChatResponse` contract: text, tool calls, classifications, and usage
@@ -322,13 +324,14 @@ See [TASK-13](docs/TASK-13.md) for the live-run diagnosis and offline regression
 `LAVENDER_WORKER_MODEL` selects the built-in Worker's model:
 
 - Unset or `inherit`: use the Router's `LAVENDER_MODEL_BASE_URL`,
-  `LAVENDER_MODEL_API_KEY`, `LAVENDER_MODEL`, and `LAVENDER_MODEL_API`, including
-  the same defaults and support for both `chat` and `responses`.
+  `LAVENDER_MODEL_API_KEY`, `LAVENDER_MODEL`, `LAVENDER_MODEL_API`, and
+  `LAVENDER_MODEL_USER_AGENT`, including the same defaults and support for both
+  `chat` and `responses`.
 - An explicit model name: override only the model; keep the same base URL, key,
-  and API mode. For example, `cline-pass/deepseek-v4.1-flash`.
+  API mode, and User-Agent. For example, `cline-pass/deepseek-v4.1-flash`.
 - `fake:<path.json>`: load a scripted `FakeModelClient` for offline tests.
 
-The core passes only those four known model variables to the real built-in Worker
+The core passes only those five known model variables to the real built-in Worker
 through its subprocess environment. It removes all `LAVENDER_MODEL_*` variables
 and `LAVENDER_MODEL` for external CLI adapters, custom Worker commands, and fake
 Workers. Configuration is never added to tickets, logs, events, or run files.

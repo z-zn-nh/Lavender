@@ -2,6 +2,7 @@
 
 - `lavender/model/openai_compat.py`：`OpenAICompatClient`，只用标准库，`/chat/completions` 且 `stream=true`。happycoding 网关对非流式请求约 30 秒就返回 524，所以必须用流式。
 - 配置：`LAVENDER_MODEL_API_KEY`（未设置时退回离线模型）、`LAVENDER_MODEL_BASE_URL`（默认 `https://api.deepseek.com/v1`）、`LAVENDER_MODEL`（默认 `deepseek-v4.1-flash`）。key 只走环境变量，不进仓库。
+- `LAVENDER_MODEL_USER_AGENT` 设置模型请求的 HTTP `User-Agent`，未设置或留空时为 `Lavender/0.1`。
 - 各阶段的映射：
   - classify：强制调用 `submit_classifications` 工具。
   - act：Router 工具，外加 `ask_user`（对应 `waiting_user`）；纯文本即回复。

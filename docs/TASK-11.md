@@ -12,6 +12,7 @@
 | `LAVENDER_MODEL_BASE_URL` | 共用 base；默认 `https://api.deepseek.com/v1` |
 | `LAVENDER_MODEL_API_KEY` | 仅从环境读取；缺失时服务器仍为离线模式 |
 | `LAVENDER_MODEL` | 共用模型名；默认 `deepseek-v4.1-flash` |
+| `LAVENDER_MODEL_USER_AGENT` | 两种 API 共用的 HTTP `User-Agent`；未设置或留空时为 `Lavender/0.1` |
 
 构造器新增可选关键字 `api="responses"`，旧调用继续使用 `chat`。
 Router 的 classify / act / summarize 和 Dreaming 都经过同一个客户端。

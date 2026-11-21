@@ -87,12 +87,15 @@ def test_builtin_environment_is_an_exact_allowlist(repo, tmp_path, monkeypatch, 
     task, brief, _ = make_task(repo)
     for name in MODEL_ENV_VARS:
         monkeypatch.setenv(name, "fixture-" + name)
+    monkeypatch.setenv("LAVENDER_MODEL_USER_AGENT", "FixtureWorker/2.0")
     monkeypatch.setenv("LAVENDER_MODEL_EXTRA", "private-unused")
     if selection is not None:
         monkeypatch.setenv("LAVENDER_WORKER_MODEL", selection)
     values = WorkerRunner(repo, tmp_path)._worker_env(brief)
     names = {name for name in values if name == "LAVENDER_MODEL" or name.startswith("LAVENDER_MODEL_")}
-    assert names == (set() if selection and selection.startswith("fake:") else MODEL_ENV_VARS)
+    fake = selection is not None and selection.startswith("fake:")
+    assert names == (set() if fake else MODEL_ENV_VARS)
+    assert values.get("LAVENDER_MODEL_USER_AGENT") == (None if fake else "FixtureWorker/2.0")
     assert all(values[name] == os.environ[name] for name in names)
 
 

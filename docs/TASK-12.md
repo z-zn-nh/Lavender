@@ -11,16 +11,17 @@
 
 | `LAVENDER_WORKER_MODEL` | 行为 |
 | --- | --- |
-| 未设置 / `inherit` | 继承 Router 的 URL、key、模型名和 API 类型 |
+| 未设置 / `inherit` | 继承 Router 的 URL、key、模型名、API 类型和 User-Agent |
 | 显式模型名 | 仅覆盖模型名，例如 `cline-pass/deepseek-v4.1-flash` |
 | `fake:<path.json>` | 保留离线脚本模型 |
 
-四个共享变量为 `LAVENDER_MODEL_BASE_URL`、`LAVENDER_MODEL_API_KEY`、
-`LAVENDER_MODEL`、`LAVENDER_MODEL_API`。默认 URL 为
+五个共享变量为 `LAVENDER_MODEL_BASE_URL`、`LAVENDER_MODEL_API_KEY`、
+`LAVENDER_MODEL`、`LAVENDER_MODEL_API`、`LAVENDER_MODEL_USER_AGENT`。默认 URL 为
 `https://api.deepseek.com/v1`，默认模型为 `deepseek-v4.1-flash`，默认 API 为
 `chat`；设置 `responses` 使用 Responses 流式协议。
+`LAVENDER_MODEL_USER_AGENT` 未设置或留空时使用 `Lavender/0.1`。
 
-`WorkerRunner` 启动前过滤环境：仅实际内置 Worker 获得上述四个已知变量；
+`WorkerRunner` 启动前过滤环境：仅实际内置 Worker 获得上述五个已知变量；
 未知 `LAVENDER_MODEL_*` 变量全部移除。外部 CLI 适配器、自定义 Worker 命令和
 fake Worker 不获得任何共享模型变量。环境只在进程内存中构造，不加入
 `ticket.json`、Brief、事件、日志或 Run 文件。外部 CLI 沿用自己的认证配置。

@@ -127,6 +127,33 @@ class FakeResponse(io.BytesIO):
         self.close()
 
 
+@pytest.mark.parametrize("api,endpoint", [("chat", "chat/completions"), ("responses", "responses")])
+@pytest.mark.parametrize("override,expected", [
+    (None, "Lavender/0.1"), ("   ", "Lavender/0.1"), ("FixtureClient/2.0", "FixtureClient/2.0"),
+])
+async def test_client_sends_user_agent(monkeypatch, api, endpoint, override, expected):
+    monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "k")
+    monkeypatch.setenv("LAVENDER_MODEL_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("LAVENDER_MODEL_API", api)
+    if override is not None:
+        monkeypatch.setenv("LAVENDER_MODEL_USER_AGENT", override)
+
+    requests = []
+
+    def urlopen(request, timeout):
+        requests.append(request)
+        if api == "chat":
+            return FakeResponse(b"".join(sse(delta(content="OK"))))
+        return FakeResponse(b'data: {"type": "response.completed", "response": {"status": "completed", "output": []}}\n\n')
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", urlopen)
+    client = OpenAICompatClient.from_env(required=True)
+    await client.chat(ChatRequest(phase="summarize", conversation_id="chat", messages=[]))
+    request, = requests
+    assert request.full_url == f"https://example.test/v1/{endpoint}"
+    assert request.get_header("User-agent") == expected
+
+
 async def test_client_retries_gateway_timeouts(monkeypatch):
     attempts = []
 

@@ -31,8 +31,10 @@ RETRY_STATUS = {402, 408, 409, 425, 429}
 EVENT_TEXT_LIMIT = 1500
 CLASSIFY_TOOL = "submit_classifications"
 ASK_TOOL = "ask_user"
+DEFAULT_USER_AGENT = "Lavender/0.1"
 MODEL_ENV_VARS = frozenset({
     "LAVENDER_MODEL_BASE_URL", "LAVENDER_MODEL_API_KEY", "LAVENDER_MODEL", "LAVENDER_MODEL_API",
+    "LAVENDER_MODEL_USER_AGENT",
 })
 
 
@@ -468,7 +470,8 @@ def to_response(request: ChatRequest, folded: dict) -> ChatResponse:
 
 class OpenAICompatClient:
     def __init__(self, base_url: str, api_key: str, model: str, *, timeout: float = 300,
-                 retries: int = 3, extra_body: dict | None = None, api: str = "chat") -> None:
+                 retries: int = 3, extra_body: dict | None = None, api: str = "chat",
+                 user_agent: str = DEFAULT_USER_AGENT) -> None:
         if api not in {"chat", "responses"}:
             raise ModelConfigError("LAVENDER_MODEL_API must be 'chat' or 'responses'")
         if not api_key or not api_key.strip():
@@ -495,6 +498,7 @@ class OpenAICompatClient:
         self.timeout = timeout
         self.retries = retries
         self.extra_body = extra_body or {}
+        self.user_agent = user_agent if user_agent.strip() else DEFAULT_USER_AGENT
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *,
@@ -507,7 +511,8 @@ class OpenAICompatClient:
             return None
         return cls(values.get("LAVENDER_MODEL_BASE_URL", "https://api.deepseek.com/v1"), key,
                    values.get("LAVENDER_MODEL", "deepseek-v4.1-flash") if model is None else model,
-                   api=values.get("LAVENDER_MODEL_API", "chat"))
+                   api=values.get("LAVENDER_MODEL_API", "chat"),
+                   user_agent=values.get("LAVENDER_MODEL_USER_AGENT", DEFAULT_USER_AGENT))
 
     def _body(self, request: ChatRequest) -> dict:
         tools, choice = build_tools(request)
@@ -526,7 +531,7 @@ class OpenAICompatClient:
                 time.sleep(min(30, 2 ** attempt) + random.random())
             request = urllib.request.Request(self.url, data=data, method="POST", headers={
                 "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json",
-                "Accept": "text/event-stream"})
+                "Accept": "text/event-stream", "User-Agent": self.user_agent})
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     parser = parse_responses_sse if self.api == "responses" else parse_sse
