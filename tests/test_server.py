@@ -65,7 +65,7 @@ def test_http_validation_pagination_and_offline_default(tmp_path):
             pages.extend(page["events"])
             cursor = page["last_event_id"]
         assert pages == whole["events"]
-        assert any(e["kind"] == "reply.created" and "offline" in e["payload"]["text"] for e in pages)
+        assert any(e["kind"] == "reply.created" and "未连接模型" in e["payload"]["text"] for e in pages)
     # Reopening the app keeps the event cursor and ledger.
     with TestClient(create_app(tmp_path / "core.db", workspace=tmp_path)) as client:
         assert client.get("/events").json() == whole

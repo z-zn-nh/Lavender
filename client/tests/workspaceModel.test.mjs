@@ -64,13 +64,29 @@ test("external send preview preserves recipient and full draft before approval",
   assert.equal(preview.outbound, true);
 });
 
-test("connection cards require a real failure mentioning missing account credentials", () => {
+test("connection failures keep the connection action without displaying raw diagnostics", () => {
   assert.equal(needsConnection("Missing account credentials"), true);
   assert.equal(needsConnection("未连接邮箱账号"), true);
   assert.equal(needsConnection("permission_revoked"), false);
-  const failed = event(1, "router.error", { reason: "API key not configured" });
-  assert.equal(buildCards([failed], [], [], new Set())[0].kind, "connection");
-  assert.equal(buildCards([failed, event(2, "reply.created", { text: "Recovered" })], [], [], new Set()).length, 0);
+  for (const payload of [{ reason: "API key not configured" }, { reason: "", error: "Missing account credentials" }]) {
+    const failed = event(1, "router.error", payload);
+    const [card] = buildCards([failed], [], [], new Set());
+    assert.equal(card.kind, "connection");
+    assert.equal(card.body, "请检查账号或密钥配置，连接后再试。");
+    assert.equal(buildCards([failed, event(2, "reply.created", { text: "Recovered" })], [], [], new Set()).length, 0);
+  }
+});
+
+test("default error cards use fixed Chinese copy for English, empty and missing reasons", () => {
+  for (const payload of [{ reason: "TimeoutError: upstream leaked debug details" }, { reason: "" }, { error: "Upstream error" }, {}]) {
+    for (const kind of ["router.error", "epoch.failed"]) {
+      const failure = event(1, kind, payload);
+      const [card] = buildCards([failure], [], [], new Set());
+      assert.equal(card.kind, "error");
+      assert.equal(card.body, "这次请求未完成，请稍后重试。");
+      assert.equal(buildCards([failure], [], [], new Set([card.id])).length, 0);
+    }
+  }
 });
 
 test("thinking tracks real message states and does not stick after a failed turn", () => {

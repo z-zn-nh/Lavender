@@ -5,6 +5,7 @@ import { test } from "node:test";
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const app = read("../src/App.tsx");
 const chat = read("../src/Chat.tsx");
+const soulEdit = read("../src/SoulEditCard.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 const pageView = read("../src/PageView.tsx");
 const controls = read("../src/WindowControls.tsx");
@@ -61,6 +62,16 @@ test("SettingsDialog exposes a frontend-only 演示 Task 动画 switch alongside
 	assert.match(app, /demoEnabled=\{data\.demoEnabled\}/);
 	assert.match(app, /onToggleDemo=\{data\.setDemoEnabled\}/);
 	assert.doesNotMatch(settings, /fetch\(|post/);
+});
+
+test("persona and ordinary chat approvals use the Lavender avatar (W5c)", () => {
+	const personaCard = /data-approval-card="soul"[\s\S]*?<h4[^>]*>修改人设/.exec(soulEdit)?.[0];
+	assert.ok(personaCard);
+	assert.match(soulEdit, /import \{[^}]*\bAvatar\b[^}]*\} from "\.\/ui"/);
+	assert.match(personaCard, /<Avatar state="idle"/);
+	assert.doesNotMatch(personaCard, />\s*r\s*</);
+	assert.match(chat, /!entry\.user && <span[^>]*><Avatar state="idle"/);
+	assert.match(chat, /leftovers\.map\(approval =>[\s\S]*?<Avatar state="idle"[^>]*\/>[\s\S]*?\{renderApproval\(approval\)\}/);
 });
 
 test("Router error reply unifies to Chinese and parses 429 quota reset info (TASK-32 #5)", () => {

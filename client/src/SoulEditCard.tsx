@@ -4,7 +4,7 @@ import { errorText, text } from "./workspaceModel";
 import { parseDiff } from "./panel";
 import type { DiffLine } from "./panel";
 import { Button } from "./components/ui/button";
-import { Icon } from "./ui";
+import { Avatar, Icon } from "./ui";
 
 const DIFF_MAX_H = 240;
 
@@ -54,7 +54,7 @@ export default function SoulEditCard({ approval, decision, onDecide }: {
 
 	return <div className="mt-2 rounded-[10px] border border-border bg-[var(--surface-subtle)] px-3.5 py-2.5" data-approval-card="soul">
 		<div className="flex items-center gap-2">
-			<span className="flex size-5 items-center justify-center rounded-full bg-primary text-[10px] font-semibold text-primary-foreground">r</span>
+			<Avatar state="idle" size={20} className="shrink-0" />
 			<h4 className="text-sm font-medium text-ink">修改人设</h4>
 		</div>
 		<p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-dim">{reason}</p>

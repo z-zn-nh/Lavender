@@ -272,10 +272,12 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
       taskId: task.id, createdAt: task.created_at, read: false });
   }
   if (failure !== null) {
-    const body = text(failure.payload.reason ?? failure.payload.error) || "暂时无法完成这次请求，请稍后重试。";
     const id = `error:${failure.id}`;
-    if (!read.has(id)) cards.set(id, { id, kind: needsConnection(body) ? "connection" : "error",
-      title: needsConnection(body) ? "连接账号后继续" : "这次请求遇到了问题", body,
+    // Diagnostic text can classify the failure, but must not become card copy.
+    const connection = [failure.payload.reason, failure.payload.error].some(value => needsConnection(text(value)));
+    if (!read.has(id)) cards.set(id, { id, kind: connection ? "connection" : "error",
+      title: connection ? "连接账号后继续" : "这次请求遇到了问题",
+      body: connection ? "请检查账号或密钥配置，连接后再试。" : "这次请求未完成，请稍后重试。",
       taskId: null, createdAt: failure.created_at, read: false });
   }
   return [...cards.values()].sort((a, b) => Number(a.kind === "result") - Number(b.kind === "result")

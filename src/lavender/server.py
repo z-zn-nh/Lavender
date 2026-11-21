@@ -100,7 +100,7 @@ class _OfflineModel:
         if request.phase == "classify":
             return ChatResponse(classifications=[Classification(message_id=m.id, kind="question")
                                                  for m in request.messages])
-        return ChatResponse(text="Message received. This prototype is offline; no model or external tools are connected.")
+        return ChatResponse(text="收到你的消息了。当前未连接模型，请先配置模型连接。")
 
 
 def _task_view(
