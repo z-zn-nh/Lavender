@@ -67,6 +67,24 @@ class WebSocketEvent(Model):
     event: Event
 
 
+DossierState = Literal[
+    "working",
+    "waiting",
+    "ready",
+    "need_answer",
+    "need_approval",
+    "blocked",
+    "failed",
+]
+
+
+class DossierCell(Model):
+    state: DossierState
+    question: str | None = None
+    approval_id: str | None = None
+    reason: str | None = None
+
+
 class TaskView(Model):
     task: Task
     brief: Brief | None = None
@@ -76,6 +94,7 @@ class TaskView(Model):
     archived_at: AwareDatetime | None = None
     viewed_at: AwareDatetime | None = None
     unarchived_at: AwareDatetime | None = None
+    dossier_state: DossierCell | None = None
 
 
 class TasksResponse(Model):

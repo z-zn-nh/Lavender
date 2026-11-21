@@ -28,7 +28,7 @@ from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.openai_compat import OpenAICompatClient
 from lavender.models import (
-    Approval, Automation, Brief, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
+    Approval, Automation, Brief, Event, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
     Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
@@ -50,6 +50,7 @@ from lavender.router.workspace import (
 )
 from lavender.tasks import Scheduler
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
+from lavender.tasks.dossier import dossier_state
 from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
@@ -101,18 +102,37 @@ class _OfflineModel:
         return ChatResponse(text="Message received. This prototype is offline; no model or external tools are connected.")
 
 
-def _task_view(repo: Repository, task: Task) -> TaskView:
+def _task_view(
+    repo: Repository,
+    task: Task,
+    *,
+    events: list[Event] | None = None,
+    subscription_events: list[Event] | None = None,
+    pending_approvals: list[Approval] | None = None,
+) -> TaskView:
     brief = repo.current_brief(task.id)
-    runs = repo.list(Run, task_id=task.id)[-10:]
+    all_runs = repo.list(Run, task_id=task.id)
+    runs = all_runs[-10:]
     run_ids = {run.id for run in runs}
-    results = [result for result in repo.list(Result, task_id=task.id) if result.run_id in run_ids]
+    all_results = repo.list(Result, task_id=task.id)
+    results = [result for result in all_results if result.run_id in run_ids]
     try:
         schedule = repo.get_schedule(task.id)
     except KeyError:
         schedule = None
+    cell = dossier_state(
+        repo,
+        task,
+        events=events,
+        subscription_events=subscription_events,
+        runs=all_runs,
+        results=all_results,
+        schedule=schedule,
+        pending_approvals=pending_approvals,
+    )
     return TaskView(task=task, brief=brief, schedule=schedule, runs=runs, results=results,
                     archived_at=task.archived_at, viewed_at=task.viewed_at,
-                    unarchived_at=task.unarchived_at)
+                    unarchived_at=task.unarchived_at, dossier_state=cell)
 
 
 def _belongs(event, task_id: str, run_ids: set[str]) -> bool:
@@ -380,7 +400,26 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = app.state.repo
         tasks = [task for task in repo.list(Task)
                  if (task.archived_at is not None) == archived]
-        return TasksResponse(tasks=[_task_view(repo, task) for task in tasks])
+        if not tasks:
+            return TasksResponse(tasks=[])
+        events_by_conversation: dict[str, list[Event]] = {}
+        for conversation_id in dict.fromkeys(task.conversation_id for task in tasks):
+            events_by_conversation[conversation_id] = repo.events(conversation_id=conversation_id)
+        subscription_events = repo.subscription_events()
+        approvals_by_task: dict[tuple[str, str], list[Approval]] = {}
+        for approval in repo.list(Approval, status="pending"):
+            if approval.task_id is not None:
+                approvals_by_task.setdefault((approval.conversation_id, approval.task_id), []).append(approval)
+        return TasksResponse(tasks=[
+            _task_view(
+                repo,
+                task,
+                events=events_by_conversation[task.conversation_id],
+                subscription_events=subscription_events,
+                pending_approvals=approvals_by_task.get((task.conversation_id, task.id), []),
+            )
+            for task in tasks
+        ])
 
     @app.post("/tasks/{task_id}/viewed", response_model=TaskView)
     async def mark_task_viewed(task_id: str) -> TaskView:
