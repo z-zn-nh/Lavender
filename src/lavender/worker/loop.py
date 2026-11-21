@@ -65,6 +65,7 @@ TOOLS = [
                 "summary": {"type": "string"},
                 "artifacts": {"type": "array", "items": {"type": "string"}},
                 "question": {"type": "string"},
+                "need": {"type": "string", "enum": ["answer", "approval", "blocked"]},
                 "reason": {"type": "string"},
                 "handoff_ref": {"type": "string"},
             },
@@ -118,7 +119,7 @@ def _report_from_arguments(arguments: dict[str, JsonValue]) -> DeliveredReport |
         question = arguments.get("question")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("stuck requires a question")
-        return StuckReport(question=question,
+        return StuckReport(question=question, need=arguments.get("need", "answer"),
                            handoff_ref=_optional_string(arguments, "handoff_ref"))
     if status == "failed":
         reason = arguments.get("reason")
@@ -147,10 +148,14 @@ class Worker:
         self._turns = 0
         self._last_results: list[ToolResult] = []
         self._history: list[ToolExchange] = []
+        outline = ""
+        if ticket.context.get("outline_policy") == "required":
+            outline = ("This Run is for planning only. Do not write files. Call finish with status=stuck, "
+                       "need=approval, and a 3-5 line outline in question.\n")
         self._message = Message(
             conversation_id="worker",
             content=(
-                f"Working directory: {self.workdir}\n"
+                f"{outline}Working directory: {self.workdir}\n"
                 f"Ticket:\n{json.dumps(ticket.model_dump(mode='json'), ensure_ascii=False, indent=2)}"
             ),
         )

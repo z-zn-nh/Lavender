@@ -159,6 +159,21 @@ def resolve(argv: list[str]) -> list[str]:
     return [path, *argv[1:]]
 
 
+def outline_instruction(ticket: Ticket) -> str:
+    report = (f'End with {REPORT_PREFIX}'
+              r'{"status":"stuck","need":"approval","question":"First step\nSecond step\nThird step"}')
+    match ticket.context.get("outline_policy"):
+        case "required":
+            return ("This Run is for planning only. Do not modify the draft, perform side effects, or delegate. "
+                    "Put a tailored 3-5 line outline with no blank lines in question. " + report)
+        case "before_delegate":
+            return ("Decide whether you need to delegate before doing any work. If you do, do not delegate, "
+                    "modify the draft, or perform side effects yet; give a 3-5 line outline with no blank lines. " + report)
+        case "approved":
+            return "The user approved the outline. Apply any tune facts and proceed without asking for another outline."
+    return ""
+
+
 def build_prompt(ticket: Ticket) -> str:
     ctx = ticket.context
     lines = [
@@ -191,6 +206,8 @@ def build_prompt(ticket: Ticket) -> str:
               f"End with exactly one line: {REPORT_PREFIX}" + '{"status": "delivered", "summary": "...", "artifacts": ["path"]}',
               f'If you are blocked and need the user, end with {REPORT_PREFIX}' + '{"status": "stuck", "question": "..."}',
               f'If the goal cannot be done, end with {REPORT_PREFIX}' + '{"status": "failed", "reason": "..."}']
+    if instruction := outline_instruction(ticket):
+        lines += ["", "## Outline policy", instruction]
     return "\n".join(lines)
 
 
@@ -201,7 +218,8 @@ def parse_report(line: str):
         return DeliveredReport(summary=str(data.get("summary") or "done"),
                                artifacts=[str(a) for a in data.get("artifacts") or []])
     if status == "stuck":
-        return StuckReport(question=str(data.get("question") or "The Worker is blocked."))
+        return StuckReport(question=str(data.get("question") or "The Worker is blocked."),
+                           need=data.get("need", "answer"))
     return FailedReport(reason=str(data.get("reason") or "the CLI reported failure"))
 
 

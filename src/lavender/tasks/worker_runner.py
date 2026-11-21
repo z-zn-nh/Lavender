@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from lavender import constants
 from lavender.constants import (
     DEFAULT_WORKER_ARGV, HEARTBEAT_S, MAX_RETRIES, RESULT_SUMMARY_LIMIT,
     VERIFY_TIMEOUT_S,
@@ -31,7 +32,7 @@ from lavender.model.openai_compat import MODEL_ENV_VARS
 from lavender.artifacts import public_artifacts
 from lavender.redaction import redact, redact_line, redact_output
 from lavender.models import (
-    Brief, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
+    Approval, Brief, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
     SideEffect, SideEffectEvent, StuckReport, Task, Ticket, Usage, UsageEvent,
     worker_event_adapter,
 )
@@ -41,7 +42,10 @@ from lavender.worker import external, pi_rpc
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
 
-from .delegate import DelegationError, delegate_tasks, on_child_finished, outsourcing_approval, user_approved
+from .delegate import (
+    OUTLINE_TOOL, DelegationError, delegate_tasks, on_child_finished, outline_approval,
+    outsourcing_approval, user_approved,
+)
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import (
@@ -681,6 +685,18 @@ class _Outcome:
     finish_options: dict = field(default_factory=dict)
     rotation: str | None = None
     context_tokens: int | None = None
+    attempted_delegation: bool = False
+    reported_side_effect: bool = False
+    outline: list[str] | None = None
+
+
+def _outline_lines(report) -> list[str]:
+    if not isinstance(report, StuckReport) or report.need != "approval":
+        raise ValueError('Outline required: stop with need="approval" and a 3–5 line outline in question')
+    lines = [line.strip() for line in redact(report.question).strip().splitlines()]
+    if not 3 <= len(lines) <= 5 or not all(lines):
+        raise ValueError("Outline must contain 3–5 non-empty lines")
+    return lines
 
 
 def _add_usage(current: Usage, delta: Usage) -> Usage:
@@ -738,6 +754,7 @@ class WorkerRunner(ScriptRunner):
             workspace=self.workspace,
             request_id=event.request_id,
             parent_run_id=run.id,
+            worker_request=True,
         )
 
     def _notify_delegate_parent(
@@ -794,6 +811,10 @@ class WorkerRunner(ScriptRunner):
         await self._kill_tree(process)
         return True
 
+    def outline_admitted(self, task: Task) -> bool:
+        approval = outline_approval(self.repo, task)
+        return approval is None or user_approved(self.repo, approval)
+
     def external_admitted(self, task: Task, run: Run, brief: Brief) -> bool:
         if not brief.context.get("external_outsource") or _worker_kind(brief) != "external":
             return True
@@ -828,7 +849,7 @@ class WorkerRunner(ScriptRunner):
         if current is not None and current.id != run.brief_id:
             run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
-        if not self.external_admitted(task, run, brief):
+        if not self.outline_admitted(task) or not self.external_admitted(task, run, brief):
             return self.repo.get(Run, run.id)
         current = run
         while True:
@@ -870,6 +891,11 @@ class WorkerRunner(ScriptRunner):
                     await self.merge_worktree(task, handles=self.handles)
                 return delivered
             if outcome.error is None and isinstance(report, StuckReport):
+                if outcome.outline is not None:
+                    return self.repo.finish_run(current.id, "stuck", outline=Approval(
+                        conversation_id=task.conversation_id, task_id=task.id, tool_name=OUTLINE_TOOL,
+                        action_tiers=[], arguments={"run_id": current.id, "draft": "\n".join(outcome.outline)},
+                    ), **outcome.finish_options)
                 return self._stuck(current, task, report, **outcome.finish_options)
             reason = outcome.error
             if reason is None:
@@ -1088,6 +1114,13 @@ class WorkerRunner(ScriptRunner):
 
     async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
         is_bg = self._is_background_workdir(task, brief)
+        lead = task.kind == "single_step" and task.parent_task_id is None and not is_bg
+        approved = lead and (approval := outline_approval(self.repo, task)) is not None and user_approved(
+            self.repo, approval)
+        first_work = lead and not any(r.id != run.id and r.status in {"delivered", "stuck"}
+                                      for r in self.repo.list(Run, task_id=task.id))
+        planning = (first_work and not approved
+                    and (brief.budget.max_seconds or 0) > constants.OUTLINE_SECONDS)
         coding_repo = coding_repo_path(brief) if not is_bg else None
         is_coding = coding_repo is not None
         selected = external_adapter(brief) if self._worker_argv_override is None else None
@@ -1193,12 +1226,13 @@ class WorkerRunner(ScriptRunner):
                                       archive=run_dir / "previous-pi-session")
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
-            if fresh and dispatch is None:
+            if (fresh or approved or planning) and dispatch is None:
                 _, facts_cursor, original_context["inbox"], feedback_ids = unread_facts(self.repo, task)
-                note = fallback_note(self.repo, task, prior_run(self.repo, run), workdir, original_context)
-                for key in ("answer", "user_answer", "feedback", "feedback_records", "last_result", "last_result_summary"):
-                    original_context.pop(key, None)
-                original_context["handoff_note"] = note
+                if fresh:
+                    note = fallback_note(self.repo, task, prior_run(self.repo, run), workdir, original_context)
+                    for key in ("answer", "user_answer", "feedback", "feedback_records", "last_result", "last_result_summary"):
+                        original_context.pop(key, None)
+                    original_context["handoff_note"] = note
             if guarded:
                 original_context["external_sandbox_required"] = True
                 # Never launch in a repo worktree outside the sandbox scope.
@@ -1209,6 +1243,12 @@ class WorkerRunner(ScriptRunner):
                 budget=brief.budget.model_copy(update={"max_seconds": max_seconds}),
                 context=dispatch.context if dispatch is not None else original_context,
             )
+            if planning:
+                ticket.context["outline_policy"] = "required"
+            elif lead and not approved and is_pi:
+                ticket.context["outline_policy"] = "before_delegate"
+            elif approved:
+                ticket.context["outline_policy"] = "approved"
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief)
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
@@ -1216,7 +1256,10 @@ class WorkerRunner(ScriptRunner):
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
             if kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
-                if rotation_policy(options["env"]).enabled:
+                if rotation_policy(options["env"]).enabled and not planning and not (
+                    approved and (prior := prior_run(self.repo, run)) is not None
+                    and prior.id == approval.arguments.get("run_id")
+                ):
                     ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch)
             if meter is not None and is_pi:
                 ticket.context["pi_subscription"] = True
@@ -1242,6 +1285,8 @@ class WorkerRunner(ScriptRunner):
                     process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
                 current.stdout = outcome.stdout + current.stdout
                 current.stderr = outcome.stderr + current.stderr
+                current.attempted_delegation |= outcome.attempted_delegation
+                current.reported_side_effect |= outcome.reported_side_effect
                 outcome = current
                 if outcome.rotation is None or outcome.error is not None:
                     break
@@ -1295,6 +1340,22 @@ class WorkerRunner(ScriptRunner):
             outcome.error = control.policy_kill
             outcome.retryable = control.policy_kill == "watchdog" and not outcome.stopped
         self._write_outputs(run_dir, outcome)
+        offered_outline = isinstance(outcome.report, StuckReport) and outcome.report.need == "approval"
+        if outcome.error is None and (planning or outcome.attempted_delegation or (lead and offered_outline)):
+            try:
+                if approved:
+                    raise ValueError("This task's outline was already approved; continue without another outline")
+                lines = _outline_lines(outcome.report)
+                ignore = _WORKTREE_SNAPSHOT_IGNORE if is_coding else (
+                    _TASK_SNAPSHOT_IGNORE if is_task_root else frozenset())
+                if guarded:
+                    # Non-coding external adapters get a core-initialized .git after the snapshot.
+                    ignore |= _WORKTREE_SNAPSHOT_IGNORE
+                if outcome.reported_side_effect or not draft_matches_snapshot(workdir, snapshot, ignore_names=ignore):
+                    raise ValueError("The outline Run must not change the draft or perform side effects")
+                outcome.outline = lines
+            except ValueError as exc:
+                outcome.error, outcome.retryable = str(exc), False
         if outcome.error is None:
             if outcome.report is None:
                 outcome.error = "worker exited without report"
@@ -1345,6 +1406,8 @@ class WorkerRunner(ScriptRunner):
                 outcome.report, (DeliveredReport, StuckReport)):
             try:
                 checkpoint = dispatch.checkpoint(control, self._now())
+                if outcome.outline is not None and is_pi and not checkpoint.get("session_ref"):
+                    raise ValueError("outline requires a saved Pi session")
                 if outcome.context_tokens is not None:
                     checkpoint["context_tokens"] = outcome.context_tokens
                 outcome.finish_options = {"pi_checkpoint": checkpoint, "feedback_ids": dispatch.feedback_ids}
@@ -1522,6 +1585,7 @@ class WorkerRunner(ScriptRunner):
                     outcome.context_tokens = event.context_tokens
                     outcome.rotation = event.rotate
                 elif isinstance(event, SideEffectEvent):
+                    outcome.reported_side_effect = True
                     effect = self.repo.add(SideEffect(
                         conversation_id=task.conversation_id, run_id=run.id,
                         action=event.action, resource_key=event.resource_key,
@@ -1536,7 +1600,8 @@ class WorkerRunner(ScriptRunner):
                         await self._kill_tree(process)
                         break
                     try:
-                        self._handle_delegate_event(task, run, event)
+                        decision = self._handle_delegate_event(task, run, event)
+                        outcome.attempted_delegation |= decision.get("status") == "outline_required"
                     except DelegationError as exc:
                         LOG.warning("Rejected delegate request for task %s: %s", task.id, exc)
                 else:

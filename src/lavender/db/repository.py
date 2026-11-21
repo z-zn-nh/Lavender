@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
+from lavender.constants import OUTLINE_TOOL
 from lavender.models import (
     Approval, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
 )
@@ -987,6 +988,17 @@ class Repository:
             self._update(updated)
             self._event(updated.conversation_id, "approval.decided",
                         updated.model_dump(mode="json"), trust)
+            if (status == "denied" and trust == "user_typed"
+                    and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None):
+                task = self.get(Task, updated.task_id)
+                if task.conversation_id == updated.conversation_id and task.status in {"waiting_user", "open"}:
+                    # A denied outline is terminal. Preserve the paused Run as history.
+                    cancelled = task.model_copy(update={"status": "cancelled", "unarchived_at": None})
+                    self._update(cancelled)
+                    for run in self.list(Run, task_id=task.id, status="pending"):
+                        self._update(run.model_copy(update={"status": "cancelled", "lease_until": None}))
+                    self._event(task.conversation_id, "task.updated", cancelled.model_dump(mode="json"))
+                    self._event(task.conversation_id, "task.cancelled", {"task_id": task.id}, trust)
         self._notify()
         return updated
 
@@ -1183,7 +1195,8 @@ class Repository:
 
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
-                   feedback_ids: tuple[str, ...] | list[str] = ()) -> Run:
+                   feedback_ids: tuple[str, ...] | list[str] = (),
+                   outline: Approval | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -1192,6 +1205,17 @@ class Repository:
         finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
         with self.connection:
             self._update(finished)
+            if outline is not None:
+                task = self.get(Task, run.task_id)
+                if (status != "stuck" or outline.task_id != task.id
+                        or outline.conversation_id != task.conversation_id or outline.status != "pending"
+                        or task.status != "running"):
+                    raise ValueError("Cannot pause this Run for outline approval")
+                waiting = task.model_copy(update={"status": "waiting_user", "unarchived_at": None})
+                self._update(waiting)
+                self._event(task.conversation_id, "task.updated", waiting.model_dump(mode="json"))
+                self._insert(outline)
+                self._event(task.conversation_id, "approvals.created", outline.model_dump(mode="json"), "untrusted")
             if pi_checkpoint is not None or inbox_cursor is not None:
                 task = self.get(Task, run.task_id)
                 for feedback in self.unconsumed_feedback(task.id):

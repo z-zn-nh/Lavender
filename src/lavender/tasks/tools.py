@@ -12,6 +12,7 @@ from lavender.router.tools import Tool
 
 from lavender.worker.external import registry
 
+from .delegate import outline_approval, user_approved
 from .dossier import dossier_block_reason, dossier_state
 from .lifecycle import stage
 from .schedule import next_fire
@@ -455,6 +456,8 @@ async def _answer_task(context, arguments, trust: Trust = "untrusted"):
     runs = repo.list(Run, task_id=task.id)
     if not runs or runs[-1].status != "stuck":
         raise ValueError("Task is not stuck")
+    if (approval := outline_approval(repo, task)) is not None and approval.arguments.get("run_id") == runs[-1].id:
+        raise ValueError("Use the outline approval card to approve; send changes as feedback")
     brief = _current_brief(repo, task.id)
 
     question = None
@@ -651,6 +654,12 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         raise ValueError(f"Unknown task {task_id}") from exc
     if task.status == "cancelled":
         raise ValueError("Task is cancelled")
+    approval = outline_approval(repo, task)
+    if approval is not None and not user_approved(repo, approval):
+        if approval.status == "denied":
+            raise ValueError("The outline was rejected")
+        if level is None:
+            level = "tune"  # Even immediate feedback must not wake a Run before approval.
     if level is not None and task.conversation_id != context.conversation_id:
         raise ValueError("Task belongs to another conversation")
 
@@ -691,6 +700,10 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             }
             if text.strip() != verified_quote or trust != "user_typed":
                 payload["router_summary"] = {"text": text.strip(), "trust": "untrusted"}
+        elif trust == "user_typed":
+            verified_ids, verified_quote = [], text.strip()
+            quote_trust = "user_typed"
+            payload = {"task_id": task.id, "level": "tune", "quote": verified_quote, "source_message_ids": []}
         else:
             verified_ids = []
             verified_quote = None

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from lavender import constants
 from lavender.artifacts import public_artifacts
+from lavender.constants import OUTLINE_TOOL
 from lavender.db import Repository
 from lavender.models import Approval, Brief, Event, Result, Run, Task
 from lavender.models.common import Budget, Permissions
@@ -19,6 +20,24 @@ from .worktree import coding_config
 
 DELEGATE_STEP_PREFIX = "delegate:"
 OUTSOURCE_TOOL = "external_outsource"
+
+
+def outline_approval(repo: Repository, task: Task) -> Approval | None:
+    return next((row for row in repo.list(Approval, task_id=task.id)
+                 if row.tool_name == OUTLINE_TOOL and row.conversation_id == task.conversation_id), None)
+
+
+def resume_outline(repo: Repository, task: Task, approval: Approval, *, events=None) -> bool:
+    if (outline_approval(repo, task) != approval or not user_approved(repo, approval, events=events)
+            or task.status != "waiting_user" or task.archived_at is not None):
+        return False
+    runs = repo.list(Run, task_id=task.id)
+    brief = repo.current_brief(task.id)
+    if not runs or runs[-1].id != approval.arguments.get("run_id") or brief is None:
+        return False
+    return repo.wake_stuck_run(task, brief, fact_kind="pi.approval_applied", fact={
+        "approval_id": approval.id, "outcome": "outline_approved",
+    }) is not None
 
 
 def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, names: set[str], *, arguments: dict):
@@ -44,12 +63,14 @@ def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, name
     ))
 
 
-def user_approved(repo: Repository, approval: Approval) -> bool:
-    return approval.status == "approved" and any(
-        e.kind == "approval.decided" and e.trust == "user_typed"
-        and e.payload.get("id") == approval.id and e.payload.get("status") == "approved"
-        for e in repo.events(conversation_id=approval.conversation_id)
-    )
+def user_approved(repo: Repository, approval: Approval, *, events=None) -> bool:
+    if approval.status != "approved":
+        return False
+    source = repo.events(conversation_id=approval.conversation_id) if events is None else events
+    return any(e.kind == "approval.decided" and e.trust == "user_typed"
+               and e.conversation_id == approval.conversation_id
+               and e.payload.get("id") == approval.id and e.payload.get("status") == "approved"
+               for e in source)
 
 
 def apply_outsourcing_approval(repo: Repository, approval: Approval, *, workspace: Path) -> bool:
@@ -152,8 +173,9 @@ def delegate_tasks(
     request_id: str | None = None,
     parent_run_id: str | None = None,
     max_fanout: int | None = None,
+    worker_request: bool = False,
 ) -> dict:
-    """Create disposable one-shot child Tasks for a Lead Task (one layer only)."""
+    """Create one-shot children. Worker-origin requests need outline approval first."""
     cap = (
         constants.validate_max_delegate_fanout(max_fanout)
         if max_fanout is not None else constants.max_delegate_fanout()
@@ -216,6 +238,12 @@ def delegate_tasks(
         raise reject(str(exc)) from exc
     except ValueError as exc:
         raise reject(f"invalid delegate child specification: {exc}") from exc
+
+    if worker_request:
+        approval = outline_approval(repo, parent)
+        if approval is None or not user_approved(repo, approval):
+            return {"request_id": req_id, "parent_task_id": parent.id, "children": [],
+                    "status": "outline_required"}
 
     external_names = {spec.worker_cli for spec in specs if spec.worker_cli is not None}
     if external_names:

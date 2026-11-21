@@ -898,6 +898,8 @@ def _prompt(ticket: Ticket) -> str:
         lines = ["Continue the saved task. Apply only the new facts below and finish using the previous LAVENDER_REPORT contract."]
         if "pi_revised_goal" in context:
             lines.append(f"Revised goal: {context['pi_revised_goal']}")
+        if instruction := external.outline_instruction(ticket):
+            lines.append(instruction)
     else:
         lines = [external.build_prompt(ticket)]
         if context.get("pi_fresh_continuation"):

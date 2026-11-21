@@ -22,7 +22,10 @@ from .runner import KILL_TIMEOUT_S, ScriptRunner
 from .archive import archive_due
 from .schedule import next_fire
 from .cooldown_actions import is_paid, publish_cards
-from .delegate import active_delegated_children, is_delegated_child, on_child_finished, recover_delegate_results
+from .delegate import (
+    active_delegated_children, is_delegated_child, on_child_finished, outline_approval,
+    recover_delegate_results, resume_outline,
+)
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import pi_brief, unread_facts
@@ -255,6 +258,14 @@ class Scheduler:
             t_events = task_events_by_id.get(task.id, [])
             f_events = payload_events_by_id.get(task.id, [])
             t_runs = runs_by_task.get(task.id, [])
+            if task.status == "waiting_user" and t_runs and t_runs[-1].status == "stuck":
+                if ((approval := outline_approval(self.repo, task)) is not None
+                        and approval.arguments.get("run_id") == t_runs[-1].id):
+                    # Recover a decision committed immediately before shutdown; other inbox
+                    # facts must not wake an outline that still lacks trusted approval.
+                    if not self._busy(task.id) and not self.worker_runner.pi_owner_unconfirmed(task, events=f_events):
+                        resume_outline(self.repo, task, approval, events=events_by_conv.get(task.conversation_id, []))
+                    continue
             t_results = results_by_task.get(task.id, [])
             t_approvals = approvals_by_task.get(task.id, [])
             t_feedback = unconsumed_feedback_by_task.get(task.id, [])
@@ -386,6 +397,9 @@ class Scheduler:
         # Shutdown is resumable, unlike explicit user cancellation.
         parked = {e.payload["wait_run_id"] for e in self.repo.subscription_events()
                   if e.kind == "subscription.wait" and e.payload.get("wait_run_id")}
+        parked.update(e.payload.get("run_id") for e in self.repo.events()
+                      if e.kind == "pi.approval_applied" and e.trust == "core"
+                      and e.payload.get("outcome") == "outline_approved")
         for run in self.repo.list(Run):
             if run.task_id in unknown_owners or (run.id in parked and run.status == "pending"):
                 continue
@@ -412,6 +426,10 @@ class Scheduler:
             task = self.repo.get(Task, task_id)
         except KeyError:
             return False
+        if task.status == "waiting_user" and (approval := outline_approval(self.repo, task)) is not None:
+            runs = self.repo.list(Run, task_id=task.id)
+            if runs and approval.arguments.get("run_id") == runs[-1].id:
+                return False
         brief = self.repo.current_brief(task_id)
         if external_queues_tune(brief) and task.status != "cancelled":
             self.repo.append_event(task.conversation_id, "external.tune", {
@@ -435,6 +453,9 @@ class Scheduler:
             return False
         runs = self.repo.list(Run, task_id=task.id)
         if not runs or approval.created_at < runs[-1].created_at:
+            return False
+        outline = outline_approval(self.repo, task)
+        if outline is not None and outline.arguments.get("run_id") == runs[-1].id:
             return False
         if any(e.kind == "pi.approval_applied" and e.payload.get("approval_id") == approval.id
                for e in self.repo.events(conversation_id=task.conversation_id)):
@@ -631,7 +652,7 @@ class Scheduler:
         if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
                 brief, scheduler=True, run_id=run.id):
             return
-        if not self.worker_runner.external_admitted(task, run, brief):
+        if not self.worker_runner.outline_admitted(task) or not self.worker_runner.external_admitted(task, run, brief):
             return
         if task.kind != "multi_step" and len(self._active_slot_task_ids()) >= self.max_active_workers:
             return

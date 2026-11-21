@@ -23,10 +23,10 @@ from lavender.constants import (
     validate_max_delegate_fanout,
 )
 from lavender.model import ChatResponse, ToolCall
-from lavender.models import Brief, Result, Run, Task, Usage
+from lavender.models import Approval, Brief, Result, Run, Task, Usage
 from lavender.models.common import Budget, utcnow
 from lavender.tasks import DelegationError, Scheduler, delegate_tasks
-from lavender.tasks.delegate import active_delegated_children, is_delegated_child, on_child_finished
+from lavender.tasks.delegate import OUTLINE_TOOL, active_delegated_children, is_delegated_child, on_child_finished
 from lavender.tasks.snapshots import set_readonly
 from lavender.tasks.worker_runner import WorkerRunner, _Outcome
 from lavender.worker.pi_rpc import parse_control_command, parse_delegate_command
@@ -238,6 +238,14 @@ def _make_lead_task(repo, goal: str = "Coordinate split task", *, worker_kind: s
     return task, brief, run
 
 
+def _approve_outline(repo, lead):
+    # These W4k cases start after approval, not at the Run that paused for it.
+    approval = repo.add(Approval(conversation_id=lead.conversation_id, task_id=lead.id,
+                                 tool_name=OUTLINE_TOOL, action_tiers=[],
+                                 arguments={"draft": "Plan\nDelegate\nReview"}))
+    repo.decide_approval(approval.id, "approved")
+
+
 def test_pi_rpc_parse_delegate_control_commands():
     cmd, event = parse_control_command({
         "cmd": "delegate",
@@ -296,6 +304,7 @@ async def test_lead_delegates_children(repo, tmp_path, monkeypatch):
     monkeypatch.setenv("LAVENDER_WORKER_MODEL", f"fake:{single_child_script}")
 
     lead, _, lead_run = _make_lead_task(repo, "Split into two isolated sub-workers")
+    _approve_outline(repo, lead)
     scheduler = Scheduler(repo, workspace)
     try:
         scheduler.tick()
@@ -488,6 +497,7 @@ async def test_child_results_arrive_as_inbox_facts(repo, tmp_path, monkeypatch):
             return [sys.executable, "-B", str(child_script)]
 
     lead, _, _ = _make_lead_task(repo, "Lead waits for mixed children")
+    _approve_outline(repo, lead)
     scheduler = Scheduler(repo, workspace, worker_runner=MixedRunner(repo, workspace), interval=0.05)
     try:
         scheduler.tick()
@@ -675,6 +685,7 @@ async def test_delegate_parent_running_defers_shared_promotion_safely(repo, tmp_
             return [sys.executable, "-B", str(fast_child)]
 
     lead, _, _ = _make_lead_task(repo, "Concurrent Lead")
+    _approve_outline(repo, lead)
     # Pre-seed parent shared/ so _capture_shared_baseline creates a baseline snapshot for Lead.
     existing_shared = workspace / "tasks" / lead.id / "shared"
     existing_shared.mkdir(parents=True)
@@ -750,6 +761,7 @@ def test_delegate_control_uses_run_brief_verify_and_clamps_each_budget(repo, tmp
             runner._handle_delegate_event(lead, run, event)
     assert repo.list(Task, parent_task_id=lead.id) == []
 
+    _approve_outline(repo, lead)
     event = parse_delegate_command({"cmd": "delegate", "children": [
         {"goal": "empty", "budget": {}},
         {"goal": "clamped", "verify": [["checks.py"]],
