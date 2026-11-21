@@ -40,9 +40,34 @@ def resume_outline(repo: Repository, task: Task, approval: Approval, *, events=N
     }) is not None
 
 
-def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, names: set[str], *, arguments: dict):
+_NON_AUTHORIZING = re.compile(
+    r"别|莫|不|禁止|避免|拒绝|无需|假如|如果|是否|或者|[?？\"“”‘’「」『』`]|"
+    r"\b(?:no|not|never|without|avoid|stop|unless|except|instead of|rather than|if|whether|"
+    r"or|maybe|perhaps|might|could|should|consider)\b|"
+    r"\b\w+n['’]t\b",
+    re.IGNORECASE,
+)
+
+
+def _names_adapter(quote: str, name: str) -> bool:
+    # A negative/conditional qualifier can be on a different line than the name.
+    if _NON_AUTHORIZING.search(quote):
+        return False
+    adapter = rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])"
+    positive = re.compile(
+        rf"^\s*{adapter}\s*[.。!！]?\s*$|"
+        rf"^\s*(?:please\s+)?(?:use|pick|choose|ask|delegate to|hand (?:it|this) (?:off )?to)\s+{adapter}|"
+        rf"^\s*please\s+[^.!?\n]*\busing\s+{adapter}|"
+        rf"^\s*(?:请|麻烦|可以)?\s*(?:使用|用|让|交给|委托给|叫|找)\s*{adapter}",
+        re.IGNORECASE,
+    )
+    return any(positive.search(line) for line in quote.splitlines())
+
+
+def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, names: set[str], *,
+                         arguments: dict, allow_coding_auto: bool = True) -> Approval | None:
     """Return the dossier's single decision, or None for an authorized current turn."""
-    if brief is not None and coding_config(brief) and not brief.context.get("mixed_task"):
+    if allow_coding_auto and brief is not None and coding_config(brief) and not brief.context.get("mixed_task"):
         return None
     ids = brief.context.get("source_message_ids", []) if brief is not None else []
     if isinstance(ids, list) and all(isinstance(mid, str) for mid in ids):
@@ -52,10 +77,10 @@ def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, name
             ids, quote = [], ""
     else:
         ids, quote = [], ""
-    if all(re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", quote, re.I)
-           for name in names):
+    if names and all(_names_adapter(quote, name) for name in names):
         return None
-    existing = next((row for row in repo.list(Approval, task_id=task.id) if row.tool_name == OUTSOURCE_TOOL), None)
+    existing = next((row for row in repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id)
+                     if row.tool_name == OUTSOURCE_TOOL), None)
     return existing or repo.add(Approval(
         conversation_id=task.conversation_id, task_id=task.id, tool_name=OUTSOURCE_TOOL,
         action_tiers=["spend"], message_ids=ids,

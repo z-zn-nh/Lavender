@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,7 @@ from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.redaction import redact
 from lavender.tasks import Scheduler
+from lavender.tasks.cooldown_actions import apply_cooldown_switch
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL, apply_outsourcing_approval, resume_outline
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
@@ -34,6 +36,14 @@ from .workspace import router_workspace as default_router_workspace
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
+
+# Only a prefilter: the normal classify phase still decides intent and scope.
+_POSSIBLE_REVOKE = re.compile(
+    r"别|不要|不再|无需|不许|不能|停止|停用|禁用|禁止|取消|撤销|撤回|收回|关闭|不用|"
+    r"\b(?:do not|don['’]t|no longer|never|stop|cease|revoke|withdraw|disable|cancel|forbid|"
+    r"disallow|turn off|opt out|no more)\b",
+    re.IGNORECASE,
+)
 
 log = logging.getLogger(__name__)
 
@@ -314,6 +324,13 @@ class Router:
                 routed[message_id] = task_id
         return routed
 
+    def _user_message(self, message: Message) -> bool:
+        try:
+            self.repo.verify_user_messages(message.conversation_id, [message.id])
+        except ValueError:
+            return False
+        return True
+
     async def classify_unread(self, conversation_id: str) -> None:
         async with self._classification_lock:
             while True:
@@ -346,6 +363,9 @@ class Router:
                 for message in unread:
                     item = classifications[message.id]
                     kind = "correction" if item.kind == "ambiguous" else item.kind
+                    if kind == "revoke" and not self._user_message(message):
+                        decisions.append((message, item, "question", None, "fallback_question"))
+                        continue
                     if item.cancel_task_ids:
                         if kind not in {"new_work", "question"} or any(
                                 self._approval_task({"task_id": tid}, conversation_id) is None
@@ -588,6 +608,8 @@ class Router:
                 return False
             return resume_outline(self.repo, self.repo.get(Task, approval.task_id), approval)
         if approval.tool_name == OUTSOURCE_TOOL:
+            if "cooldown_episode" in approval.arguments:
+                return self.scheduler is not None and apply_cooldown_switch(self.scheduler, approval)
             return apply_outsourcing_approval(self.repo, approval, workspace=self.workspace)
         if approval.tool_name == EDIT_TOOL:
             applied = await self._apply_soul_edit(approval)
@@ -749,7 +771,10 @@ class Router:
             unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
             if unread:
                 non_empty_desk, _ = self._desk_status(conversation_id)
-                if non_empty_desk:
+                if non_empty_desk or any(
+                    _POSSIBLE_REVOKE.search(message.content) and self._user_message(message)
+                    for message in unread
+                ):
                     await self.classify_unread(conversation_id)
                 else:
                     async with self._classification_lock:

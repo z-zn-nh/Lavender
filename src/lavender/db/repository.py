@@ -1259,6 +1259,8 @@ class Repository:
         message = self.get(Message, message_id)
         if message.classification is not None:
             raise ValueError("Message is already classified")
+        if kind == "revoke":
+            self.verify_user_messages(message.conversation_id, [message.id])
         with self.connection:
             updated = self._message_update(message, classification=kind,
                                            target_handle_id=target_handle_id, revoke_scope=revoke_scope)

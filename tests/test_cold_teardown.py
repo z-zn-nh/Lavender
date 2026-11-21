@@ -437,6 +437,40 @@ async def test_nothing_hard_deleted(repo: Repository, tmp_path: Path, monkeypatc
     assert (wt.path / "kept.py").read_text(encoding="utf-8") == "SAFE = 1\n"
 
 
+def test_trash_api_lists_and_restores_cold_teardown(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from lavender.model import FakeModelClient
+    from lavender.server import create_app
+
+    monkeypatch.delenv("LAVENDER_ROUTER_WORKSPACE", raising=False)
+    workspace = tmp_path / "workspace"
+    db = tmp_path / "core.db"
+    app = create_app(db, FakeModelClient([]), workspace=workspace)
+    with TestClient(app) as client:
+        async def cold_teardown():
+            scheduler = app.state.scheduler
+            await scheduler.close()
+            task, _, run, _ = _make_completed_daily_task(scheduler.repo)
+            draft = workspace / "tasks" / task.id / "drafts" / run.id / "notes.md"
+            draft.parent.mkdir(parents=True)
+            draft.write_text("keep these notes\n", encoding="utf-8")
+            scheduler.tick(now=task.viewed_at + WARM_WINDOW + timedelta(minutes=5))
+            return draft
+
+        draft = client.portal.call(cold_teardown)
+        assert not draft.exists()
+        assert app.state.router.router_workspace != workspace
+        trash_response = client.get("/trash")
+        assert trash_response.status_code == 200
+        entry, = trash_response.json()["entries"]
+        assert entry["reason"] == "cold_teardown"
+        response = client.post(f"/trash/{entry['id']}/restore")
+        assert response.status_code == 200, response.text
+        assert draft.read_text(encoding="utf-8") == "keep these notes\n"
+        assert client.get("/trash").json()["entries"] == []
+
+
 def test_draft_in_router_workspace_counts_as_formal(repo: Repository, tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     router_ws = workspace / "router-workspace"

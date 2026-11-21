@@ -8,6 +8,7 @@ from pathlib import Path
 from lavender.model.openai_compat import OpenAICompatClient
 from lavender.models import Approval, Brief, Run, Task
 from lavender.worker.external import DEFAULT_CLIS, registry
+from .delegate import OUTSOURCE_TOOL, outsourcing_approval, user_approved
 
 SPEND_TOOL = "subscription_api_spend"
 CARD = "adapter.cooldown"
@@ -131,6 +132,12 @@ def choose(scheduler, task, episode, choice, adapter=None, *, trust):
         if scheduler.worker_runner.subscriptions.request_wait(state["identity"], queue=run):
             return {"run_id": run.id, "reset_at": state["reset_at"]}
     elif choice == "switch" and adapter in available["switch"]:
+        approval = outsourcing_approval(repo, task, brief, {adapter}, arguments={"cooldown_episode": episode},
+                                        allow_coding_auto=False)
+        if approval is not None and not user_approved(repo, approval):
+            if approval.status != "pending":
+                raise ValueError("External outsourcing was not approved")
+            return {"approval_id": approval.id}
         run = repo.queue_cooldown_handoff(task, brief, episode, choice, {"kind": "external", "cli": adapter})
         return {"run_id": run.id}
     elif choice == "api" and available["api"]:
@@ -140,6 +147,24 @@ def choose(scheduler, task, episode, choice, adapter=None, *, trust):
             "description": f"Continue once with the pay-as-you-go API (Run budget: ${brief.budget.max_cost_usd:g})."}))
         return {"approval_id": approval.id}
     raise ValueError("This cooldown choice is unavailable")
+
+
+def apply_cooldown_switch(scheduler, approval):
+    repo = scheduler.repo
+    episode = approval.arguments.get("cooldown_episode")
+    names = approval.arguments.get("adapters")
+    if (approval.tool_name != OUTSOURCE_TOOL or not approval.task_id or not isinstance(episode, str)
+            or not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str)
+            or repo.get(Approval, approval.id) != approval or not user_approved(repo, approval)):
+        return False
+    task = repo.get(Task, approval.task_id)
+    if task.conversation_id != approval.conversation_id:
+        return False
+    try:
+        result = choose(scheduler, task, episode, "switch", names[0], trust="user_typed")
+    except ValueError:
+        return False  # The cooldown episode or adapter availability can have changed.
+    return "run_id" in result
 
 
 def approve_spend(scheduler, task, approval, *, trust):

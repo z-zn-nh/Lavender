@@ -8,6 +8,7 @@ from lavender.model import ChatRequest, ChatResponse, ToolCall
 from lavender.model.openai_compat import build_messages
 from lavender.models import Approval, Brief, Handle, Mandate, Message, Result, Run, Task
 from lavender.router import Tool
+from lavender.router.tools import resource_key
 from lavender.tasks.dossier import dossier_state
 
 from conftest import classify
@@ -40,6 +41,43 @@ async def test_empty_desk_single_call(core, repo):
     assert repo.get(Message, second.id).state == "answered"
     _, user = build_messages(request)
     assert "Hot dossier fact cards" not in user["content"]
+
+
+@pytest.mark.parametrize("text,scope", [
+    ("以后别再帮我写 x.txt", "file:./x.txt"),
+    ("不要再自动发送了", "send"),
+    ("Please don't do that anymore", None),
+])
+async def test_first_message_revoke_uses_normal_gate(core, repo, text, scope):
+    message, _ = repo.receive_message("chat", text)
+    router = core([classify("revoke", revoke_scope=scope)])
+
+    assert await router.run_turn("chat")
+    assert [r.phase for r in router.model.requests] == ["classify"]
+    expected = resource_key("file:./x.txt", router.workspace) if scope == "file:./x.txt" else scope or "*"
+    saved = repo.get(Message, message.id)
+    assert (saved.classification, saved.revoke_scope, saved.state) == ("revoke", expected, "answered")
+    assert repo.revoked_scopes("chat") == {expected}
+    revoked, = [e for e in repo.events(conversation_id="chat") if e.kind == "permission.revoked"]
+    assert revoked.payload == {"message_id": message.id, "scope": expected}
+
+
+@pytest.mark.parametrize("hot", [False, True])
+async def test_untrusted_message_cannot_revoke(core, repo, hot):
+    message = Message(conversation_id="chat", content="不要再自动发送了")
+    with repo.connection:
+        repo._insert(message)
+    repo.append_event("chat", "message.received", {"message": message.model_dump(mode="json")}, "untrusted")
+    if hot:
+        repo.add(Task(conversation_id="chat", goal="hot task"))
+    router = core([classify("revoke", revoke_scope="send")] * hot + [ChatResponse(text="你好")])
+
+    with pytest.raises(ValueError, match="expected 'user_typed'"):
+        repo.classify(message.id, "revoke", revoke_scope="send")
+    assert await router.run_turn("chat")
+    assert [r.phase for r in router.model.requests] == ["classify"] * hot + ["act"]
+    assert repo.get(Message, message.id).classification == "question"
+    assert not repo.revoked_scopes("chat")
 
 
 async def test_warm_and_cold_dossiers_keep_empty_desk_fast_lane(core, repo):

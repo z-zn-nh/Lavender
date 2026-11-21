@@ -230,9 +230,23 @@ async def test_cooldown_handoff_evacuates_pi_sessions_before_launch(repo, tmp_pa
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(relative, encoding="utf-8")
     task = repo.get(Task, task.id)
+    from lavender.router import Router
+    from lavender.tasks.delegate import OUTSOURCE_TOOL
+    from lavender.model import FakeModelClient
+
     result = choose(scheduler, task, first.id, choice, "fallback", trust="user_typed")
     if choice == "api":
         result = approve_spend(scheduler, task, repo.get(Approval, result["approval_id"]), trust="user_typed")
+    else:
+        approval = repo.get(Approval, result["approval_id"])
+        assert approval.tool_name == OUTSOURCE_TOOL
+        assert len(repo.list(Run, task_id=task.id)) == 1
+        router = Router(repo, FakeModelClient([]), workspace=tmp_path, scheduler=scheduler)
+        decided = repo.decide_approval(approval.id, "approved", trust="user_typed")
+        assert await router.apply_approval(decided)
+        assert not await router.apply_approval(decided)
+        run, = [r for r in repo.list(Run, task_id=task.id) if r.id != first.id]
+        result = {"run_id": run.id}
     # Run the real workspace preparation and launch a local program instead of any provider.
     monkeypatch.setattr(scheduler.worker_runner, "_worker_argv", lambda brief: [sys.executable, "-B", str(stub)])
     scheduler.tick()

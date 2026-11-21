@@ -68,10 +68,12 @@ of the 7 states from repository rows only and asserts the cell;
 
 **Goal:** Immutable initial authorization per dossier.
 
-**Change:** New `mandates` table (task_id PK, original user quote, goal,
-read/write paths, account bounds, security level, version, created_by) with
-no-update/no-delete triggers; new versions are new rows. Create v1 in
-`create_worker_task`/`create_multi_step_task` from the user's messages in the
+**Change:** New `mandates` table with composite primary key `(task_id, version)`;
+no-update/no-delete triggers make each version immutable. Rows store `created_at`,
+`created_by` (`user_typed`), verified `source_message_ids`, `original_quote`, `goal`,
+`goal_summary`, `read_paths`, `write_paths`, `proposed_write_paths` (not write
+authorization), `account_bounds`, `security_level`, and per-field `field_trust`.
+Create v1 in `create_worker_task`/`create_multi_step_task` from the user's messages in the
 turn. `repository.version_mandate()` accepts only `user_typed`; `core`/`untrusted`
 or worker-origin input raises and logs `mandate.rejected`. Worker tickets carry
 the current Mandate read-only in `context.mandate`.

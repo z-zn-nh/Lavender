@@ -816,15 +816,18 @@ class WorkerRunner(ScriptRunner):
         return approval is None or user_approved(self.repo, approval)
 
     def external_admitted(self, task: Task, run: Run, brief: Brief) -> bool:
-        if not brief.context.get("external_outsource") or _worker_kind(brief) != "external":
+        handoff = bool(brief.context.get("cooldown_handoff"))
+        if _worker_kind(brief) != "external" or not (brief.context.get("external_outsource") or handoff):
             return True
         name, _ = external_adapter(brief)
-        approval = outsourcing_approval(self.repo, task, brief, {name}, arguments={"run_id": run.id})
+        approval = outsourcing_approval(self.repo, task, brief, {name}, arguments={"run_id": run.id},
+                                        allow_coding_auto=not handoff)
         if approval is None or user_approved(self.repo, approval):
             return True
         if approval.status != "pending" and self.repo.get(Run, run.id).status == "pending":
             self.repo.finish_run(run.id, "cancelled")
-            self.repo.update_task(task.id, status="cancelled")
+            if not handoff:
+                self.repo.update_task(task.id, status="cancelled")
         return False
 
     def subscription(self, brief):

@@ -18,6 +18,7 @@ from lavender.models import (
 )
 from lavender.tasks.worker_runner import _Outcome
 from lavender.tasks.cooldown_actions import choose
+from lavender.tasks.delegate import OUTSOURCE_TOOL
 from lavender.router.approvals import _approve_on_behalf
 from lavender.router import Router
 from lavender.router.tools import ToolContext, TurnState
@@ -295,7 +296,8 @@ def test_inbox_actions_success_and_user_typed_trust(tmp_path):
         assert repo.get(Approval, reject.id).status == "denied"
 
 
-@pytest.mark.parametrize("choice", ["wait", "switch", "api", "disabled"])
+@pytest.mark.parametrize("choice", ["wait", "switch", "switch_rejected", "switch_named", "switch_approved",
+                                    "api", "disabled"])
 def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
     from test_pi_subscription import use_subscription
     use_subscription(monkeypatch)
@@ -314,8 +316,20 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
     db = tmp_path / "core.db"
     repo = Repository(db)
     task = repo.add(Task(conversation_id="default", goal="draft", status="waiting_user"))
+    context = {"worker": {"kind": "pi_rpc"}}
+    if choice == "switch_named":
+        message, _ = repo.receive_message(task.conversation_id, "Use fallback for this task.")
+        repo.classify(message.id, "new_work")
+        repo.reply(task.conversation_id, "OK", [message.id])
+        context["source_message_ids"] = [message.id]
+    if choice == "switch_approved":
+        approval = repo.add(Approval(task_id=task.id, conversation_id=task.conversation_id,
+                                     tool_name=OUTSOURCE_TOOL, action_tiers=["spend"]))
+        repo.decide_approval(approval.id, "approved", trust="user_typed")
+    if choice == "switch":
+        context["coding"] = {"repo_path": str(tmp_path)}  # Cooldown is guarded even for pure coding.
     brief = repo.add(Brief(task_id=task.id, goal=task.goal, version=1, budget=Budget(max_cost_usd=0.25),
-                           context={"worker": {"kind": "pi_rpc"}}))
+                           context=context))
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="failed"))
     identity = ["pi_rpc", "fixture-provider", "fixture"]
     repo.subscription_event_once(task.conversation_id, "subscription.cooldown", run.id, {
@@ -339,10 +353,32 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
                 assert client.post(url, json={"action": "cooldown_wait", "episode": run.id}).status_code == 409
                 assert len(repo.list(Run, task_id=task.id)) == 1
                 return
-            request = {"action": f"cooldown_{choice}", "episode": run.id, "adapter": "fallback"}
+            action = "switch" if choice.startswith("switch") else choice
+            request = {"action": f"cooldown_{action}", "episode": run.id, "adapter": "fallback"}
             response = client.post(url, json=request)
             assert response.status_code == 200, response.text
             result = response.json()["result"]
+            if choice in {"switch", "switch_rejected"}:
+                approval = repo.get(Approval, result["approval_id"])
+                assert approval.tool_name == OUTSOURCE_TOOL and approval.status == "pending"
+                assert approval.arguments["adapters"] == ["fallback"] and approval.action_tiers == ["spend"]
+                assert client.get(f"/inbox/{task.id}").json()["approvals"][0]["id"] == approval.id
+                assert client.post(url, json=request).json()["result"] == result
+                assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
+                assert repo.current_brief(task.id) == brief
+                refused = client.portal.call(_approve_on_behalf,
+                    type("Context", (), {"router": app.state.router})(), {"approval_id": approval.id})
+                assert refused["refused"]
+                decision = "reject" if choice == "switch_rejected" else "approve"
+                response = client.post(url, json={"action": decision, "approval_id": approval.id})
+                assert response.status_code == 200, response.text
+                if choice == "switch_rejected":
+                    assert client.post(url, json=request).status_code == 409
+                    assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
+                    assert repo.current_brief(task.id) == brief
+                    return
+                switched, = [r for r in repo.list(Run, task_id=task.id) if r.id != run.id]
+                result = {"run_id": switched.id}
             assert client.post(url, json=request).status_code == 409
             if choice == "api":
                 assert len(repo.list(Run, task_id=task.id)) == 1 and not calls
@@ -363,7 +399,7 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
                 approved_brief = repo.get(Brief, approved.brief_id)
                 assert approved_brief.context["worker"] == {"kind": "builtin_api"}
                 assert approved_brief.budget == brief.budget
-            elif choice == "switch":
+            elif action == "switch":
                 switched = repo.get(Run, result["run_id"])
                 assert repo.get(Brief, switched.brief_id).context["worker"] == {"kind": "external", "cli": "fallback"}
             else:

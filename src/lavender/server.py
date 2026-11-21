@@ -326,14 +326,24 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         """Read-only view of the loaded policy (defaults are written on first run)."""
         return app.state.router.security.policy
 
+    def trash_entries_by_id() -> dict[str, tuple[Path, dict]]:
+        router = app.state.router
+        # Keep Router file deletes recoverable, but prefer W4i's core trash on an ID collision.
+        core_workspace = router.scheduler.workspace if router.scheduler is not None else router.workspace
+        roots = dict.fromkeys((router.router_workspace, core_workspace.resolve()))
+        return {entry["id"]: (root, entry) for root in roots for entry in list_trash(root)}
+
     @app.get("/trash")
     async def get_trash() -> dict:
-        return {"entries": list_trash(app.state.router.router_workspace)}
+        return {"entries": [entry for _, entry in trash_entries_by_id().values()]}
 
     @app.post("/trash/{entry_id}/restore")
     async def post_trash_restore(entry_id: str) -> dict:
+        target = trash_entries_by_id().get(entry_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="No such trash entry")
         try:
-            return restore_trash(app.state.router.router_workspace, entry_id)
+            return restore_trash(target[0], entry_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 

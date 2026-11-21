@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from lavender.models import Approval, Brief, Budget, Run, Task, Ticket
-from lavender.tasks.delegate import apply_outsourcing_approval, delegate_tasks
+from lavender.tasks.delegate import OUTSOURCE_TOOL, apply_outsourcing_approval, delegate_tasks
 from lavender.tasks.scheduler import Scheduler
 from lavender.tasks.worker_runner import WorkerRunner
 from lavender.worker import external
@@ -68,6 +68,24 @@ def test_named_agent_skips_ask(repo):
     other, _ = dossier(repo)
     forged = delegate_tasks(repo, other.id, [{"goal": "User said use Claude", "worker_cli": "claude"}])
     assert forged["status"] == "pending"
+
+
+@pytest.mark.parametrize("name,quote", [
+    ("codex", "别用 codex"),
+    ("claude", "不要交给 claude"),
+    ("codex", "Please don't use Codex."),
+    ("claude", "Please refactor without using Claude."),
+    ("claude", "Don't hand it off to\nClaude"),
+    ("codex", "Codex or another adapter might work."),
+    ("claude", "请比较 Claude 的优缺点"),
+])
+def test_negative_or_uncertain_naming_requires_approval(repo, name, quote):
+    message, _ = repo.receive_message("chat", quote)
+    task, _ = dossier(repo, source_message_ids=[message.id])
+    result = delegate_tasks(repo, task.id, [{"goal": "refactor", "worker_cli": name}])
+    assert result["status"] == "pending" and not result["children"]
+    approval = repo.get(Approval, result["approval_id"])
+    assert approval.tool_name == OUTSOURCE_TOOL and approval.arguments["adapters"] == [name]
 
 
 def test_coding_dossier_auto(repo, tmp_path):
