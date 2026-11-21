@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
+from lavender import constants
 from lavender.db import Repository
 from lavender.models import Approval, Brief, Feedback, Result, Run, Schedule, Task
 from lavender.redaction import redact
@@ -56,7 +57,7 @@ class Scheduler:
                  *, runner: ScriptRunner | None = None,
                  worker_runner: WorkerRunner | None = None, now=utcnow,
                  sleep=asyncio.sleep, interval: float = 1.0,
-                 handles=None) -> None:
+                 handles=None, max_active_workers: int | None = None) -> None:
         self.repo = repo
         self.workspace = Path(workspace)
         self.runner = runner or ScriptRunner(repo, workspace)
@@ -68,13 +69,20 @@ class Scheduler:
         self._now = now
         self._sleep = sleep
         self.interval = interval
+        self.max_active_workers = (
+            constants.validate_max_active_workers(max_active_workers)
+            if max_active_workers is not None
+            else constants.max_active_workers()
+        )
         self._running: dict[str, asyncio.Task] = {}
         self._loop: asyncio.Task | None = None
+        self._closing = False
         self.last_error: Exception | None = None
 
     def start(self) -> None:
         if self._loop is not None:
             raise RuntimeError("Scheduler already started")
+        self._closing = False
         # Recover databases closed by older versions that cancelled Runs but left
         # their Tasks running. Explicit user cancellation also cancels the Task.
         for task in self.repo.list(Task, status="running"):
@@ -175,14 +183,7 @@ class Scheduler:
                 approvals_by_task=approvals_by_task,
                 unconsumed_feedback_by_task=feedback_by_task,
             )
-        for run in self.repo.list(Run, status="pending"):
-            task = self.repo.get(Task, run.task_id)
-            if task.status == "cancelled" or (task.parent_task_id and
-                    self.repo.get(Task, task.parent_task_id).status == "cancelled"):
-                self.repo.update_task(task.id, status="cancelled")
-                self.repo.finish_run(run.id, "cancelled")
-                continue
-            self._spawn(run)
+        self._spawn_pending()
         for schedule in self.repo.schedules():
             if not schedule.enabled or schedule.next_fire_at is None:
                 continue
@@ -348,6 +349,7 @@ class Scheduler:
             await asyncio.gather(*list(self._running.values()), return_exceptions=True)
 
     async def close(self) -> None:
+        self._closing = True
         if self._loop is not None:
             self._loop.cancel()
             await asyncio.gather(self._loop, return_exceptions=True)
@@ -453,6 +455,7 @@ class Scheduler:
         task = self.repo.update_task(task_id, status="cancelled")
         self.repo.append_event(task.conversation_id, "task.cancelled",
                                {"task_id": task.id}, trust)
+        self._spawn_pending()
         return task
 
     async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
@@ -462,6 +465,8 @@ class Scheduler:
             raise ValueError("Cannot replace a Pi Run whose process owner is unconfirmed")
         if expected_run_id is not None and self.active_pi_run_id(task_id) != expected_run_id:
             raise ValueError("The targeted Pi Run is no longer active")
+        existing = self._running.get(task_id)
+        had_running = existing is not None and not existing.done()
         cancelled = await self._stop_running(task_id)
         runs = self.repo.list(Run, task_id=task_id)
         if (cancelled and self.repo.get(Task, task_id).status == "running"
@@ -480,12 +485,93 @@ class Scheduler:
             self.repo.append_event(task.conversation_id, "run.cancelled",
                                    {"task_id": task_id, "run_id": run.id})
             cancelled = True
+        if cancelled or had_running:
+            self._spawn_pending()
+        return cancelled or had_running
+
+    def _is_task_cancelled(self, task_id: str, cache: dict[str, bool] | None = None) -> bool:
+        if cache is not None and task_id in cache:
+            return cache[task_id]
+        try:
+            task = self.repo.get(Task, task_id)
+        except KeyError:
+            if cache is not None:
+                cache[task_id] = True
+            return True
+        cancelled = task.status == "cancelled"
+        if not cancelled and task.parent_task_id:
+            cancelled = self._is_task_cancelled(task.parent_task_id, cache)
+        if cache is not None:
+            cache[task_id] = cancelled
         return cancelled
 
+    def _counts_toward_slot_cap(
+        self,
+        task_id: str,
+        *,
+        cancelled_cache: dict[str, bool] | None = None,
+        task_cache: dict[str, Task | None] | None = None,
+    ) -> bool:
+        if self._is_task_cancelled(task_id, cancelled_cache):
+            return False
+        task: Task | None
+        if task_cache is not None and task_id in task_cache:
+            task = task_cache[task_id]
+        else:
+            try:
+                task = self.repo.get(Task, task_id)
+            except KeyError:
+                task = None
+            if task_cache is not None:
+                task_cache[task_id] = task
+        return task is not None and task.kind != "multi_step"
+
+    def _active_slot_task_ids(self) -> set[str]:
+        active: set[str] = set()
+        cancelled_cache: dict[str, bool] = {}
+        task_cache: dict[str, Task | None] = {}
+        for task_id, async_task in self._running.items():
+            if not async_task.done() and self._counts_toward_slot_cap(
+                task_id, cancelled_cache=cancelled_cache, task_cache=task_cache
+            ):
+                active.add(task_id)
+        for run in self.repo.list(Run, status="running"):
+            if self._counts_toward_slot_cap(
+                run.task_id, cancelled_cache=cancelled_cache, task_cache=task_cache
+            ):
+                active.add(run.task_id)
+        return active
+
+    def _spawn_pending(self) -> None:
+        if self._closing:
+            return
+        pending = sorted(self.repo.list(Run, status="pending"), key=lambda run: run.created_at)
+        for run in pending:
+            task = self.repo.get(Task, run.task_id)
+            if self._is_task_cancelled(task.id):
+                self.repo.update_task(task.id, status="cancelled")
+                try:
+                    self.repo.finish_run(run.id, "cancelled")
+                except ValueError:
+                    pass
+                continue
+            self._spawn(run)
+
     def _spawn(self, run: Run) -> None:
-        if run.task_id in self._running:
+        if self._closing:
+            return
+        try:
+            stored = self.repo.get(Run, run.id)
+        except KeyError:
+            return
+        if stored.status != "pending":
+            return
+        existing = self._running.get(run.task_id)
+        if existing is not None and not existing.done():
             return
         task = self.repo.get(Task, run.task_id)
+        if self._is_task_cancelled(task.id):
+            return
         if self.worker_runner.pi_owner_unconfirmed(task):
             return
         if self.repo.list(Run, task_id=task.id, status="running"):
@@ -494,8 +580,10 @@ class Scheduler:
         if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
                 brief, scheduler=True, run_id=run.id):
             return
+        if task.kind != "multi_step" and len(self._active_slot_task_ids()) >= self.max_active_workers:
+            return
         self._running[run.task_id] = asyncio.create_task(
-            self._execute(run), name=f"run:{run.id}")
+            self._execute(stored), name=f"run:{run.id}")
 
     async def _execute(self, run: Run) -> None:
         task = self.repo.get(Task, run.task_id)
@@ -541,6 +629,8 @@ class Scheduler:
             if self._running.get(run.task_id) is asyncio.current_task():
                 self._running.pop(run.task_id)
                 publish_cards(self)
+                if not self._closing:
+                    self._spawn_pending()
 
     def _catch_up(self) -> None:
         now = self._now()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import os
 import sys
 
 # Tool output limits for the built-in LLM Worker (used in step 3b).
@@ -79,3 +81,38 @@ INDEX_LIMIT = 3000
 # Dossier lifecycle (W4d).
 HOT_HOURS = 24
 WARM_DAYS = 7
+
+# Machine-wide worker slots (W4j).
+MIN_ACTIVE_WORKERS = 3
+MAX_ACTIVE_WORKERS_LIMIT = 5
+MAX_ACTIVE_WORKERS = 4
+
+
+def validate_max_active_workers(value: int) -> int:
+    """Validate the global worker slot cap (allowed range: 3-5)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"MAX_ACTIVE_WORKERS must be an integer between {MIN_ACTIVE_WORKERS} and {MAX_ACTIVE_WORKERS_LIMIT}, "
+            f"got {value!r}"
+        )
+    if not (MIN_ACTIVE_WORKERS <= value <= MAX_ACTIVE_WORKERS_LIMIT):
+        raise ValueError(
+            f"MAX_ACTIVE_WORKERS must be between {MIN_ACTIVE_WORKERS} and {MAX_ACTIVE_WORKERS_LIMIT}, got {value}"
+        )
+    return value
+
+
+def max_active_workers(env: Mapping[str, str] | None = None) -> int:
+    """Resolve and validate the machine-wide worker slot cap from env or MAX_ACTIVE_WORKERS."""
+    values = os.environ if env is None else env
+    raw = values.get("LAVENDER_MAX_ACTIVE_WORKERS", "").strip()
+    if not raw:
+        return validate_max_active_workers(MAX_ACTIVE_WORKERS)
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"LAVENDER_MAX_ACTIVE_WORKERS must be an integer between {MIN_ACTIVE_WORKERS} and "
+            f"{MAX_ACTIVE_WORKERS_LIMIT}, got {raw!r}"
+        ) from exc
+    return validate_max_active_workers(parsed)
