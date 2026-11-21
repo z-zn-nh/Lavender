@@ -12,6 +12,8 @@ import type { PanelContent } from "./RightPanel";
 import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
+import UsageGuardNotices from "./UsageGuardNotices";
+import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon, TaskBall } from "./ui";
 import { patchAutomation } from "./api";
@@ -259,6 +261,7 @@ export default function App() {
 		[data.details, selectedTaskId],
 	);
 	const selectedTask = selectedTaskDetail?.task ?? selectedTaskView?.task ?? null;
+	const usagePauses = useMemo(() => activeUsagePauses(data.events), [data.events]);
 	const route: AppRoute = view === "task" && selectedTaskId
 		? { kind: "task", taskId: selectedTaskId }
 		: { kind: view === "task" ? "chat" : view };
@@ -368,8 +371,9 @@ export default function App() {
 					</button>}
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
 						className="task-title-enter flex min-w-0 max-w-[260px] shrink items-center gap-2">
-						<TaskBall working={selectedTask.status === "running"} color={taskBallColor(selectedTask.id)} size={18} />
+						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={18} />
 						<h1 className="pageview-title truncate text-[15px] font-semibold leading-none text-ink">{selectedTask.goal}</h1>
+						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-warning">用量暂停</span>}
 					</div>}
 					{view !== "chat" && view !== "task" && <h1 className="pageview-title shrink-0 text-[15px] font-semibold leading-none text-ink">
 						{PAGE_TITLES[view]}
@@ -500,6 +504,7 @@ export default function App() {
 			</div>
 		</main>
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
+		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
 			automations={data.automations} events={data.events}

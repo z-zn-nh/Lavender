@@ -139,7 +139,7 @@ class InboxDetail(Model):
 
 class InboxActionRequest(Model):
     action: Literal["retry", "answer", "cancel", "feedback", "approve", "reject",
-                    "cooldown_wait", "cooldown_switch", "cooldown_api"]
+                    "cooldown_wait", "cooldown_switch", "cooldown_api", "usage_continue", "usage_stop"]
     episode: str | None = None
     adapter: str | None = None
     answer: str | None = None

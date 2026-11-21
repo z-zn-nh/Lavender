@@ -21,6 +21,8 @@ test("live queue snapshots replace stale rows and Chat cancels only the chosen w
   assert.match(stream, /frame.type === "provider_waits" && Array.isArray\(frame.waits\)/);
   assert.match(stream, /socket\.onclose[\s\S]*?listener\(\[\]\)/);
   assert.match(workspace, /onProviderWaits\(waits => \{\s*if \(!disposed\) setProviderWaits\(waits\)/);
+  assert.match(stream, /onProviderWaits[\s\S]*?return \(\) => \{ this\.providerWaitListeners\.delete\(listener\)/);
+  assert.match(workspace, /unsubscribeProviderWaits\(\);\s*stream\.close\(\)/);
   assert.match(read("App.tsx"), /providerWaits=\{data\.providerWaits\}/);
   assert.match(chat, /providerWaits.length > 0[\s\S]*?key=\{wait.id\}/);
   assert.match(chat, /await cancelProviderWait\(wait\.id\)/);

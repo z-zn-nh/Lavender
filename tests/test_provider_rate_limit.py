@@ -246,6 +246,25 @@ async def test_configuration_merges_defaults_and_supports_explicitly_unlimited()
     assert all(permit.settle() for permit in both)
 
 
+async def test_close_cancels_rpm_timers_and_waits_without_early_settlement():
+    clock = FakeClock()
+    limiter = clock.limiter(chatflowsai=ProviderLimits(concurrency=1, rpm=1))
+    holder = await start(limiter)
+    waiting = asyncio.create_task(limiter.acquire("chatflowsai"))
+    await asyncio.sleep(0)
+    assert clock.deadlines == [60]
+    limiter.close()
+    limiter.close()
+    assert clock.deadlines == [] and limiter.waits() == []
+    with pytest.raises(ProviderWaitCancelled):
+        await waiting
+    with pytest.raises(ProviderWaitCancelled):
+        await limiter.acquire("unlimited")
+    assert holder.settle()
+    clock.advance_to(60)
+    assert clock.deadlines == []
+
+
 def test_core_queue_snapshot_reconnect_and_cancel_with_control_routes(tmp_path, monkeypatch):
     limiter = FakeClock().limiter()  # Default chatflowsai concurrency 1, no assumed RPM.
     monkeypatch.setattr(ProviderRateLimiter, "from_env", lambda: limiter)
@@ -287,3 +306,5 @@ def test_core_queue_snapshot_reconnect_and_cancel_with_control_routes(tmp_path, 
         finally:
             queued.cancel()
             client.portal.call(holder.settle)
+    with pytest.raises(ProviderWaitCancelled):
+        asyncio.run(limiter.acquire("chatflowsai"))

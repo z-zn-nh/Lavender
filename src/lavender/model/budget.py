@@ -136,10 +136,13 @@ def _enrich(row: dict, facts: dict) -> None:
 
 class UsageLedger:
     def __init__(self, repo: Repository, limits: UsdLimits | None = None, *,
-                 clock: Callable[[], datetime] = utcnow):
+                 clock: Callable[[], datetime] = utcnow,
+                 on_record: Callable[[str | None, datetime], Callable[[], None] | None] | None = None):
         self.repo = repo
         self.limits = UsdLimits() if limits is None else limits
         self.clock = clock
+        # The observer writes with the receipt; wake waiters only after commit.
+        self._on_record = on_record
 
     def reserve(self, request: UsageRequest, *, bound: UsdUpperBound | None = None) -> datetime:
         """Call at dispatch, before sending. Never reuse an ID for a new transport attempt."""
@@ -192,8 +195,10 @@ class UsageLedger:
         """
         source = _SOURCE.validate_python(source)
         usage = RequestUsage() if usage is None else usage
+        after_commit = None
         with self.repo.model_usage_transaction():
-            now = _utc_iso(self.clock())
+            observed_at = self.clock()
+            now = _utc_iso(observed_at)
             row = self.repo.model_usage_request(request.request_id)
             at = _utc_iso(started_at) if started_at is not None else None
             if row is None:
@@ -222,6 +227,10 @@ class UsageLedger:
                 "started_at": row["started_at"],
                 "usage": usage.model_dump(mode="json", exclude_none=True),
             }, created_at=now)
+            if self._on_record is not None:
+                after_commit = self._on_record(row["task_id"], observed_at)
+        if after_commit is not None:
+            after_commit()
 
     def release_unsent(self, request_id: str) -> None:
         """Release only with proof of no send; cancellation/timeout is not proof."""

@@ -52,6 +52,13 @@ class ProviderWaitCancelled(RuntimeError):
     retryable = False
 
 
+class TaskUsagePaused(RuntimeError):
+    """A permit reserved before the pause cannot start a transport."""
+
+    code = "task_usage_paused"
+    retryable = False
+
+
 class Timer(Protocol):
     def cancel(self) -> None: ...
 
@@ -76,6 +83,7 @@ class _Pending:
     provider: str
     source: Origin
     ready: asyncio.Future[None]
+    task_id: str | None
 
 
 class ProviderPermit:
@@ -86,9 +94,12 @@ class ProviderPermit:
     away before dispatch, release_unsent returns the reservation without spending RPM.
     """
 
-    def __init__(self, limiter: ProviderRateLimiter, bucket: _Bucket | None):
+    def __init__(self, limiter: ProviderRateLimiter, bucket: _Bucket | None,
+                 task_id: str | None, before_send: Callable[[], None] | None):
         self._limiter = limiter
         self._bucket = bucket
+        self._task_id = task_id
+        self._before_send = before_send
         self._state = "reserved"
         if bucket is not None:
             bucket.active += 1
@@ -97,6 +108,17 @@ class ProviderPermit:
     def mark_sent(self) -> None:
         if self._state != "reserved":
             raise RuntimeError("Provider permit is no longer reserved")
+        if self._limiter._closed:
+            self.release_unsent()
+            raise ProviderWaitCancelled("Provider rate limiter is closed")
+        try:
+            if self._limiter._paused(self._task_id):
+                raise TaskUsagePaused("Task usage is paused")
+            if self._before_send is not None:
+                self._before_send()
+        except Exception:
+            self.release_unsent()
+            raise
         self._state = "sent"
         if self._bucket is not None:
             self._bucket.unsent -= 1
@@ -146,6 +168,36 @@ class ProviderRateLimiter:
         self._schedule = schedule if schedule is not None else self._call_later
         self._pending: dict[str, _Pending] = {}
         self._listeners: set[asyncio.Event] = set()
+        self._closed = False
+        self._task_paused: Callable[[str], bool] = lambda _task_id: False
+
+    def bind_task_usage_gate(self, paused: Callable[[str], bool]) -> None:
+        self._task_paused = paused
+
+    def _paused(self, task_id: str | None) -> bool:
+        return task_id is not None and self._task_paused(task_id)
+
+    def task_usage_changed(self) -> None:
+        self._notify()
+        for bucket in self._buckets.values():
+            self._wake(bucket)
+
+    def cancel_task_waits(self, task_id: str) -> None:
+        for wait_id, pending in list(self._pending.items()):
+            if pending.task_id == task_id:
+                self.cancel_wait(wait_id)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for bucket in self._buckets.values():
+            if bucket.timer is not None:
+                bucket.timer[1].cancel()
+                bucket.timer = None
+        for wait_id in list(self._pending):
+            self.cancel_wait(wait_id)
+        self._listeners.clear()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, clock: Callable[[], float] = monotonic,
@@ -184,34 +236,45 @@ class ProviderRateLimiter:
         return cls({provider: ProviderLimits(**entry) for provider, entry in merged.items()},
                    clock=clock, schedule=schedule)
 
-    async def acquire(self, provider: str, *, source: Origin = "core") -> ProviderPermit:
+    async def acquire(self, provider: str, *, source: Origin = "core", task_id: str | None = None,
+                      before_send: Callable[[], None] | None = None) -> ProviderPermit:
         """Reserve both caps without counting a start. Canonical aliases are resolved by adapters.
 
         Do not hold a scheduler/Router lock or serial dispatcher while awaiting this.
-        The caller owns the permit once acquired; release it if dispatch is abandoned.
+        Dispatch synchronously after acquisition or release the permit if abandoned.
         """
+        if self._closed:
+            raise ProviderWaitCancelled("Provider rate limiter is closed")
         key = _provider_key(provider)
         bucket = self._buckets.get(key)
-        if bucket is None or (not bucket.pending and not self._blocked(bucket)):
-            return ProviderPermit(self, bucket)
+        if not self._paused(task_id) and (bucket is None or (not self._head(bucket) and not self._blocked(bucket))):
+            return ProviderPermit(self, bucket, task_id, before_send)
+        if bucket is None:
+            bucket = self._buckets[key] = _Bucket(ProviderLimits())
 
         wait_id = uuid4().hex
-        pending = _Pending(bucket, key, source, asyncio.get_running_loop().create_future())
+        loop = asyncio.get_running_loop()
+        pending = _Pending(bucket, key, source, loop.create_future(), task_id)
         bucket.pending[wait_id] = self._pending[wait_id] = pending
         self._notify()
-        self._wake(bucket)
         try:
-            await pending.ready
-            if wait_id not in self._pending:
-                raise ProviderWaitCancelled("Provider wait cancelled")
-            return ProviderPermit(self, bucket)
+            while True:
+                self._wake(bucket)
+                await pending.ready
+                if wait_id not in self._pending:
+                    raise ProviderWaitCancelled("Provider wait cancelled")
+                # A pause or a different task's resumption may change the head
+                # after the wake but before this coroutine claims the reservation.
+                if self._head(bucket) is pending and not self._blocked(bucket):
+                    return ProviderPermit(self, bucket, task_id, before_send)
+                pending.ready = loop.create_future()
         finally:
             self._remove(wait_id)
 
     def waits(self) -> list[ProviderWait]:
         return [ProviderWait(id=wait_id, provider=pending.provider, source=pending.source,
                              reasons=pending.bucket.reasons or ("fifo",))
-                for wait_id, pending in self._pending.items()]
+                for wait_id, pending in self._pending.items() if not self._paused(pending.task_id)]
 
     def cancel_wait(self, wait_id: str) -> bool:
         """Cancel only pending acquisition, never a reserved or issued permit."""
@@ -257,17 +320,21 @@ class ProviderRateLimiter:
     def _call_later(delay: float, callback: Callable[[], None]) -> Timer:
         return asyncio.get_running_loop().call_later(delay, callback)
 
+    def _head(self, bucket: _Bucket) -> _Pending | None:
+        return next((pending for pending in bucket.pending.values() if not self._paused(pending.task_id)), None)
+
     def _wake(self, bucket: _Bucket) -> None:
-        reasons = self._blocked(bucket) if bucket.pending else ()
+        if self._closed:
+            return
+        head = self._head(bucket)
+        reasons = self._blocked(bucket) if head is not None else ()
         if reasons != bucket.reasons:
             bucket.reasons = reasons
-            if bucket.pending:
+            if head is not None:
                 self._notify()
-        # Only the head can claim capacity, and it stays cancellable until it does.
-        if bucket.pending and not reasons:
-            ready = next(iter(bucket.pending.values())).ready
-            if not ready.done():
-                ready.set_result(None)
+        # Only the eligible head can claim capacity.
+        if head is not None and not reasons and not head.ready.done():
+            head.ready.set_result(None)
 
         deadline = bucket.starts[0] + PROVIDER_RATE_WINDOW_S if "rpm" in reasons and bucket.starts else None
         if bucket.timer is not None:

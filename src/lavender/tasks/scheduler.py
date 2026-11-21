@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from lavender import constants
 from lavender.db import Repository
+from lavender.model.usage_guard import Decision, TaskUsageGuard
 from lavender.models import Approval, Brief, Feedback, Result, Run, Schedule, Task
 from lavender.redaction import redact
 from lavender.models.common import Model, Trust, utcnow
@@ -82,6 +83,26 @@ class Scheduler:
         self._loop: asyncio.Task | None = None
         self._closing = False
         self.last_error: Exception | None = None
+        self.usage_guard: TaskUsageGuard | None = None
+
+    async def recover_usage_stops(self) -> None:
+        if self.usage_guard is None:
+            return
+        self._closing = True  # Complete the durable decisions before starting any pending Run.
+        try:
+            for task_id in self.usage_guard.repo.task_usage_stops():
+                await self.cancel_task(task_id, trust="user_typed")
+        finally:
+            self._closing = False
+
+    async def decide_usage_pause(self, task: Task, episode: str, decision: Decision, *, trust: Trust) -> bool:
+        if self.usage_guard is None or not self.usage_guard.decide(task, episode, decision, trust=trust):
+            return False
+        if decision == "stop":
+            await self.cancel_task(task.id, trust=trust)
+        else:
+            self._spawn_pending()
+        return True
 
     def start(self) -> None:
         if self._loop is not None:
@@ -351,7 +372,7 @@ class Scheduler:
     def _expire_leases(self, current: datetime) -> None:
         """Fail running Runs whose lease expired; never touch the Task on shutdown."""
         for run in self.repo.list(Run, status="running"):
-            if run.task_id in self._running:
+            if run.task_id in self._running or self._usage_paused(run.task_id):
                 continue
             if run.lease_until is not None and run.lease_until > current:
                 continue
@@ -401,7 +422,8 @@ class Scheduler:
                       if e.kind == "pi.approval_applied" and e.trust == "core"
                       and e.payload.get("outcome") == "outline_approved")
         for run in self.repo.list(Run):
-            if run.task_id in unknown_owners or (run.id in parked and run.status == "pending"):
+            if run.task_id in unknown_owners or (run.status == "pending" and (
+                    run.id in parked or self._usage_paused(run.task_id))):
                 continue
             if run.status in {"pending", "running"}:
                 try:
@@ -486,6 +508,8 @@ class Scheduler:
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
         task = self.repo.get(Task, task_id)
         self.repo.update_task(task_id, status="cancelled")
+        if self.usage_guard is not None:
+            self.usage_guard.limiter.cancel_task_waits(task_id)
         await self._stop_running(task_id)
         for child in self.repo.list(Task, parent_task_id=task_id):
             if child.status not in {"completed", "cancelled"}:
@@ -518,6 +542,8 @@ class Scheduler:
                         reason="delegated child cancelled",
                     )
                 self._wake_unread_leads(target_task_ids={task.parent_task_id})
+        if self.usage_guard is not None:
+            self.usage_guard.finish_cancel(task)
         self._spawn_pending()
         return task
 
@@ -642,7 +668,7 @@ class Scheduler:
         if existing is not None and not existing.done():
             return
         task = self.repo.get(Task, run.task_id)
-        if self._is_task_cancelled(task.id):
+        if self._is_task_cancelled(task.id) or self._usage_paused(task.id):
             return
         if self.worker_runner.pi_owner_unconfirmed(task):
             return
@@ -659,6 +685,9 @@ class Scheduler:
         self._running[run.task_id] = asyncio.create_task(
             self._execute(stored), name=f"run:{run.id}")
 
+    def _usage_paused(self, task_id: str) -> bool:
+        return self.usage_guard is not None and self.usage_guard.is_paused(task_id)
+
     async def _execute(self, run: Run) -> None:
         task = self.repo.get(Task, run.task_id)
         try:
@@ -667,6 +696,8 @@ class Scheduler:
                 if self.repo.get(Run, run.id).status in {"pending", "running"}:
                     self.repo.finish_run(run.id, "cancelled")
                 self.repo.update_task(task.id, status="cancelled")
+                return
+            if self._usage_paused(task.id):
                 return
             if task.kind in {"single_step", "background"}:
                 brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)

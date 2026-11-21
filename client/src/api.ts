@@ -342,7 +342,8 @@ export function workspaceRawUrl(path: string): string {
 }
 
 export type CooldownAction = "cooldown_wait" | "cooldown_switch" | "cooldown_api";
-export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject" | CooldownAction;
+export type InboxAction = "retry" | "answer" | "cancel" | "feedback" | "approve" | "reject"
+  | "usage_continue" | "usage_stop" | CooldownAction;
 
 export interface InboxActionRequest {
   action: InboxAction;

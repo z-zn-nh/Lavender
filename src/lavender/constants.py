@@ -74,6 +74,13 @@ USAGE_TIMEZONE = "Asia/Shanghai"
 DEFAULT_DAILY_USD_LIMIT = None
 DEFAULT_WEEKLY_USD_LIMIT = None
 
+# Task usage guard (W5ad). Daily usage is advisory, never admission control.
+DEFAULT_TASK_TOKEN_WINDOW_S = 3600
+DEFAULT_TASK_TOKEN_LIMIT = 20_000_000
+DEFAULT_TASK_REQUEST_WINDOW_S = 3600
+DEFAULT_TASK_REQUEST_LIMIT = 300
+DEFAULT_DAILY_TOKEN_WARNING = 200_000_000
+
 # Provider admission (W5ac). No RPM is assumed without explicit configuration.
 PROVIDER_RATE_WINDOW_S = 60.0
 DEFAULT_PROVIDER_RATE_LIMITS = {"chatflowsai": {"concurrency": 1}}

@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 17.
+then regenerate this document. Schema version: 18.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -124,6 +124,18 @@ admission. Release without a receipt only when the caller can prove nothing was
 sent. Reaching a new period excludes old holds from that period's admission,
 but does not erase them. Existing holds and the evidence for their settlement
 or release survive restart. The core/Worker/Pi call sites are wired in W5t–v.
+
+Migration 18 adds W5ad decision state, not usage counters. Task windows read sent
+W5s requests by task ID and start time across Runs. A continuation excludes starts
+at or before that decision from both task windows without deleting ledger history.
+Pause episodes and daily reminder claims commit with their events and survive
+restart. A persisted stop in progress resumes normal Task cancellation on startup.
+Daily reminders use one row per Shanghai calendar day and never block admission.
+
+`LAVENDER_USAGE_GUARD` accepts a JSON object with positive integers: `task_tokens`
+(default 20000000), `task_token_window_s` (3600), `task_requests` (300),
+`task_request_window_s` (3600), and `daily_tokens` (200000000). `null` disables a
+threshold; omitted keys keep their defaults. USD is not used by the guard.
 
 ## Migration 1
 
@@ -580,4 +592,21 @@ CREATE TRIGGER model_usage_audit_no_update BEFORE UPDATE ON model_usage_audit
 BEGIN SELECT RAISE(ABORT, 'model usage audit is append-only'); END;
 CREATE TRIGGER model_usage_audit_no_delete BEFORE DELETE ON model_usage_audit
 BEGIN SELECT RAISE(ABORT, 'model usage audit is append-only'); END;
+```
+
+## Migration 18
+
+```sql
+-- W5ad: decision state only; usage still comes from the W5s ledger.
+CREATE INDEX model_usage_task_started ON model_usage_requests(task_id, started_at) WHERE sent = 1;
+CREATE TABLE task_usage_guard (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    state TEXT NOT NULL CHECK (state IN ('watching', 'paused', 'stopping')),
+    episode TEXT,
+    continued_at TEXT,
+    CHECK ((state = 'watching') = (episode IS NULL))
+);
+CREATE TABLE model_usage_daily_reminders (
+    day TEXT PRIMARY KEY NOT NULL
+);
 ```

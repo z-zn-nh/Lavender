@@ -108,7 +108,7 @@ export function useWorkspace() {
       if (disposed) return;
       setActivities(current => reduceActivity(current, frame));
     });
-    stream.onProviderWaits(waits => {
+    const unsubscribeProviderWaits = stream.onProviderWaits(waits => {
       if (!disposed) setProviderWaits(waits);
     });
     stream.onConnection(value => {
@@ -124,6 +124,7 @@ export function useWorkspace() {
       generation.current += 1;
       window.clearTimeout(timer);
       window.removeEventListener("focus", scheduleRefresh);
+      unsubscribeProviderWaits();
       stream.close();
     };
   }, [refresh]);

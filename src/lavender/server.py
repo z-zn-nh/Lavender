@@ -4,12 +4,13 @@ import asyncio
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from ipaddress import ip_address
 import os
 import urllib.parse
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
@@ -28,6 +29,7 @@ from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.openai_compat import OpenAICompatClient
 from lavender.model.rate_limit import ProviderRateLimiter
+from lavender.model.usage_guard import PAUSED, TaskUsageGuard, UsageGuardLimits
 from lavender.models import (
     Approval, Automation, Brief, Event, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
@@ -75,6 +77,24 @@ def _cors_origins() -> list[str]:
         return list(DEFAULT_CORS_ORIGINS)
     origins = [origin.strip() for origin in value.split(",") if origin.strip()]
     return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+def _is_loopback(host: str | None) -> bool:
+    try:
+        return host is not None and ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_local_user(request: Request) -> None:
+    # The desktop API has no remotely authenticated user. Check Host as well as
+    # the peer and Origin so browser requests cannot rely on DNS rebinding or CORS alone.
+    origin = request.headers.get("origin")
+    host = request.url.hostname
+    if (request.client is None or not _is_loopback(request.client.host)
+            or (host != "localhost" and not _is_loopback(host))
+            or (origin is not None and origin not in _cors_origins())):
+        raise HTTPException(status_code=403, detail="仅受信的本地用户可以处理用量暂停。")
 
 
 def _attention_minutes() -> float:
@@ -164,6 +184,7 @@ def _needs_user(repo: Repository, task: Task) -> bool:
 
 def _unhandled_cards(repo: Repository, task: Task) -> list:
     events = _task_events(repo, task)
+    guard = repo.task_usage_guard(task.id)
     decisions = {e.payload.get("episode") for e in events
                  if (e.kind == CHOSEN and e.trust == "user_typed")
                  or (e.kind in {"subscription.wait", "subscription.reset"} and e.trust == "core")}
@@ -175,6 +196,10 @@ def _unhandled_cards(repo: Repository, task: Task) -> list:
             if not any(event.id > card.id and event.kind in HANDLED_CARD_EVENTS for event in events)] + [
         e for e in events if e.kind == CARD and e.trust == "core" and e.payload.get("episode") not in decisions
         and task.status != "cancelled"
+    ] + [
+        e for e in events if e.kind == PAUSED and e.trust == "core"
+        and guard is not None and guard["state"] == "paused" and e.payload.get("episode") == guard["episode"]
+        and task.status != "cancelled"
     ]
 
 
@@ -184,9 +209,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # One admission authority for all transports; W5t/u/v wire individual attempts to it.
-        app.state.provider_rate_limiter = ProviderRateLimiter.from_env()
+        guard_limits = UsageGuardLimits.from_env()
+        limiter = app.state.provider_rate_limiter = ProviderRateLimiter.from_env()
         repo = Repository(db_path)
         task_scheduler = scheduler or Scheduler(repo, workspace)
+        usage_guard = TaskUsageGuard(repo, limiter, guard_limits)
+        task_scheduler.usage_guard = app.state.usage_guard = usage_guard
+        app.state.usage_ledger = usage_guard.ledger
         memory = MemoryStore.from_env(workspace)
         memory.ensure()
         # TASK-22: create the security policy on first core start, never overwrite.
@@ -206,16 +235,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         # TASK-28 E: the Coordinator owns events for enabled Tasks; without a
         # configured Flash model it ignores everything and costs nothing.
         app.state.coordinator = coordinator_from_env(repo)
-        task_scheduler.start()
-        router.start()
-        app.state.dreamer.start()
         try:
+            await task_scheduler.recover_usage_stops()
+            task_scheduler.start()
+            router.start()
+            app.state.dreamer.start()
             yield
         finally:
-            await app.state.dreamer.close()
-            await task_scheduler.close()
-            await router.close()
-            repo.close()
+            try:
+                await app.state.dreamer.close()
+                await task_scheduler.close()
+                await router.close()
+            finally:
+                limiter.close()
+                repo.close()
 
     app = FastAPI(title="Lavender core", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
@@ -615,9 +648,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         for task in repo.list(Task):
             events = _task_events(repo, task)
             cooldown = any(event.kind == CARD and event.trust == "core" for event in events)
-            if task.kind == "background" and not cooldown:
+            paused = task.status != "cancelled" and app.state.usage_guard.active_episode(task.id) is not None
+            if task.kind == "background" and not cooldown and not paused:
                 continue
-            needs_user = _needs_user(repo, task) or (cooldown and bool(_unhandled_cards(repo, task)))
+            needs_user = paused or _needs_user(repo, task) or (cooldown and bool(_unhandled_cards(repo, task)))
             if not all and not needs_user and not any(event.kind == "result.created" for event in events):
                 continue
             items.append(InboxItem(
@@ -665,8 +699,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         )
 
     @app.post("/inbox/{task_id}/actions", response_model=InboxActionResponse)
-    async def post_inbox_action(task_id: str,
-                                request: InboxActionRequest) -> InboxActionResponse:
+    async def post_inbox_action(task_id: str, request: InboxActionRequest,
+                                http_request: Request) -> InboxActionResponse:
+        if request.action in {"usage_continue", "usage_stop"}:
+            _require_local_user(http_request)
         repo = app.state.repo
         router = app.state.router
         try:
@@ -674,7 +710,15 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Task not found") from exc
         try:
-            if request.action in {"cooldown_wait", "cooldown_switch", "cooldown_api"}:
+            if request.action in {"usage_continue", "usage_stop"}:
+                if not request.episode:
+                    raise ValueError("episode is required")
+                applied = await app.state.scheduler.decide_usage_pause(
+                    task, request.episode, "continue" if request.action == "usage_continue" else "stop",
+                    trust="user_typed",
+                )
+                result = {"applied": applied}
+            elif request.action in {"cooldown_wait", "cooldown_switch", "cooldown_api"}:
                 result = choose(router.scheduler, task, request.episode, request.action.removeprefix("cooldown_"),
                                 request.adapter, trust="user_typed")
             elif request.action == "retry":

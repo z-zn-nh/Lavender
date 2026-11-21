@@ -237,6 +237,55 @@ class Repository:
             {group}
             """, (start, end))]
 
+    def usage_guard_totals(self, start: str, end: str, *, task_id: str | None = None) -> tuple[int, int | None]:
+        task_filter = " AND task_id = ?" if task_id is not None else ""
+        params = (start, end, task_id) if task_id is not None else (start, end)
+        row = self.connection.execute(f"""
+            SELECT COUNT(*), SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))
+                FILTER (WHERE input_tokens IS NOT NULL OR output_tokens IS NOT NULL)
+            FROM model_usage_requests
+            WHERE started_at >= ? AND started_at < ? AND sent = 1{task_filter}
+            """, params).fetchone()
+        return row[0], row[1]
+
+    def task_usage_guard(self, task_id: str) -> sqlite3.Row | None:
+        return self.connection.execute(
+            "SELECT * FROM task_usage_guard WHERE task_id = ?", (task_id,),
+        ).fetchone()
+
+    def task_usage_stops(self) -> list[str]:
+        return [row[0] for row in self.connection.execute(
+            "SELECT task_id FROM task_usage_guard WHERE state = 'stopping'",
+        )]
+
+    def save_task_usage_guard(self, task: Task, state: str, episode: str | None,
+                              continued_at: str | None, kind: str, payload: dict,
+                              *, trust: Trust = "core") -> None:
+        """Write the decision and its event within the caller's transaction."""
+        self.connection.execute("""
+            INSERT INTO task_usage_guard VALUES (?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET state = excluded.state,
+                episode = excluded.episode, continued_at = excluded.continued_at
+            """, (task.id, state, episode, continued_at))
+        self._event(task.conversation_id, kind, {**payload, "task_id": task.id}, trust)
+
+    def save_daily_usage_reminder(self, day: str, payload: dict) -> bool:
+        inserted = self.connection.execute(
+            "INSERT OR IGNORE INTO model_usage_daily_reminders(day) VALUES (?)", (day,),
+        )
+        if not inserted.rowcount:
+            return False
+        self._event("__usage_guard__", "usage_guard.daily_warning", {**payload, "day": day})
+        return True
+
+    def daily_usage_reminded(self, day: str) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM model_usage_daily_reminders WHERE day = ?", (day,),
+        ).fetchone() is not None
+
+    def publish_usage_guard_changes(self) -> None:
+        self._notify()
+
     def _values(self, row: Row) -> dict:
         return {key: json.dumps(value) if key in JSON_FIELDS else value
                 for key, value in row.model_dump(mode="json").items()}

@@ -64,8 +64,9 @@ export class EventStream {
     };
   }
 
-  onProviderWaits(listener: (waits: ProviderWait[]) => void): void {
+  onProviderWaits(listener: (waits: ProviderWait[]) => void): () => void {
     this.providerWaitListeners.add(listener);
+    return () => { this.providerWaitListeners.delete(listener); };
   }
 
   async start(): Promise<void> {
