@@ -69,6 +69,11 @@ ACTIVITY_TRUNCATED = "…(已截断)"
 # Layered security (TASK-22).
 TRASH_PURGE_INTERVAL_S = 3600.0   # hourly trash sweep; a startup purge runs first
 
+# Global model accounting (W5s). USD admission is opt-in per period.
+USAGE_TIMEZONE = "Asia/Shanghai"
+DEFAULT_DAILY_USD_LIMIT = None
+DEFAULT_WEEKLY_USD_LIMIT = None
+
 # Dreaming (TASK-06c).
 DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
 DREAM_TIMEZONE = "Asia/Shanghai"

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 import json
 import sqlite3
 from datetime import datetime
@@ -161,6 +162,80 @@ class Repository:
             row = self.connection.execute("SELECT * FROM events WHERE id = ?", (cursor.lastrowid,)).fetchone()
         self._notify()
         return Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+
+    @contextmanager
+    def model_usage_transaction(self) -> Iterator[None]:
+        """Lock before checking USD headroom, not only when inserting the hold."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        with self.connection:
+            yield
+
+    def model_usage_request(self, request_id: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM model_usage_requests WHERE request_id = ?", (request_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def save_model_usage(self, row: dict, kind: str, source: str, payload: dict,
+                         *, created_at: str) -> None:
+        """Update the projection and append its evidence inside the caller's transaction."""
+        request_id = row["request_id"]
+        self.connection.execute("""
+            INSERT INTO model_usage_requests (
+                request_id, started_at, provider, model, billing, conversation_id,
+                task_id, run_id, session_id, background, input_tokens, cached_tokens,
+                output_tokens, cost_nanos, price_version, prices, reserved_nanos, sent, released
+            ) VALUES (
+                :request_id, :started_at, :provider, :model, :billing, :conversation_id,
+                :task_id, :run_id, :session_id, :background, :input_tokens, :cached_tokens,
+                :output_tokens, :cost_nanos, :price_version, :prices, :reserved_nanos, :sent, :released
+            ) ON CONFLICT (request_id) DO UPDATE SET
+                provider = excluded.provider, model = excluded.model, billing = excluded.billing,
+                conversation_id = excluded.conversation_id, task_id = excluded.task_id,
+                run_id = excluded.run_id, session_id = excluded.session_id,
+                background = excluded.background, input_tokens = excluded.input_tokens,
+                cached_tokens = excluded.cached_tokens, output_tokens = excluded.output_tokens,
+                cost_nanos = excluded.cost_nanos, price_version = excluded.price_version,
+                prices = excluded.prices, sent = excluded.sent, released = excluded.released
+            """, row)
+        self.connection.execute("""
+            INSERT INTO model_usage_audit(request_id, kind, source, payload, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (request_id, kind, source, payload) DO NOTHING
+            """, (request_id, kind, source, json.dumps(payload, sort_keys=True), created_at))
+
+    def model_usage_commitments(self, start: str, end: str) -> tuple[int, int]:
+        row = self.connection.execute("""
+            SELECT COALESCE(SUM(COALESCE(cost_nanos, reserved_nanos)), 0),
+                   COUNT(*) - COUNT(COALESCE(cost_nanos, reserved_nanos))
+            FROM model_usage_requests
+            WHERE started_at >= ? AND started_at < ? AND billing = 'metered' AND released = 0
+            """, (start, end)).fetchone()
+        return row[0], row[1]
+
+    def model_usage_totals(self, start: str, end: str, *, group_by: str) -> list[dict]:
+        dimensions = {
+            "provider_model": "provider, model",
+            "provider": "provider",
+            "global": "",
+        }[group_by]
+        select = f"{dimensions}, " if dimensions else ""
+        group = f"GROUP BY {dimensions} ORDER BY {dimensions}" if dimensions else ""
+        return [dict(row) for row in self.connection.execute(f"""
+            SELECT {select} COUNT(*) AS requests,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(cached_tokens) AS cached_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   COUNT(*) - COUNT(input_tokens) AS unknown_input_requests,
+                   COUNT(*) - COUNT(cached_tokens) AS unknown_cache_requests,
+                   COUNT(*) - COUNT(output_tokens) AS unknown_output_requests,
+                   SUM(cost_nanos) AS cost_nanos,
+                   COUNT(CASE WHEN (billing IS NULL OR billing = 'metered') AND cost_nanos IS NULL
+                              THEN 1 END) AS unknown_cost_requests
+            FROM model_usage_requests
+            WHERE started_at >= ? AND started_at < ? AND sent = 1
+            {group}
+            """, (start, end))]
 
     def _values(self, row: Row) -> dict:
         return {key: json.dumps(value) if key in JSON_FIELDS else value

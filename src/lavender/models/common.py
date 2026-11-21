@@ -1,8 +1,9 @@
 from datetime import UTC, datetime
-from typing import Literal
+from decimal import Decimal
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Trust = Literal["user_typed", "core", "untrusted"]
 ActionTier = Literal["spend", "delete", "send", "write_outside_workspace"]
@@ -25,6 +26,31 @@ class Usage(Model):
     output_tokens: int = Field(default=0, ge=0)
     cached_tokens: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0, ge=0)
+
+
+# Per-transport accounting is separate from the legacy Run/JSONL Usage totals.
+UsdAmount = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=9, allow_inf_nan=False)]
+TokenCount = Annotated[int, Field(ge=0, le=2**63 - 1, strict=True)]
+BillingMode = Literal["metered", "subscription", "free"]
+UsageSource = Literal["transport", "model.usage", "worker.usage", "pi"]
+
+
+class RequestUsage(Model):
+    input_tokens: TokenCount | None = None  # Includes cached_tokens.
+    cached_tokens: TokenCount | None = None
+    output_tokens: TokenCount | None = None
+    cost_usd: UsdAmount | None = None
+    price_version: str | None = None
+    # Optional supplier tariff snapshot, in USD per million tokens. A
+    # snapshot need not describe every billing component and is not a quote.
+    prices: dict[str, UsdAmount] | None = None
+
+    @model_validator(mode="after")
+    def _check_cache_subset(self) -> "RequestUsage":
+        if (self.cached_tokens is not None and self.input_tokens is not None
+                and self.cached_tokens > self.input_tokens):
+            raise ValueError("cached_tokens must be a subset of input_tokens")
+        return self
 
 
 class Budget(Model):

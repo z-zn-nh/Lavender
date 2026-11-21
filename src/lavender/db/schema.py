@@ -398,6 +398,46 @@ INSERT OR IGNORE INTO archive_bigrams(term, archive_rowid)
 SELECT grams.value, archive_fts.rowid
 FROM archive_fts CROSS JOIN json_each(archive_han_bigrams(archive_fts.text)) AS grams;
 """,
+    """
+-- W5s: one projection per actual transport attempt or durable USD hold.
+CREATE TABLE model_usage_requests (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    started_at TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    billing TEXT CHECK (billing IN ('metered', 'subscription', 'free')),
+    conversation_id TEXT,
+    task_id TEXT,
+    run_id TEXT,
+    session_id TEXT,
+    background INTEGER CHECK (background IN (0, 1)),
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    cached_tokens INTEGER CHECK (cached_tokens >= 0 AND cached_tokens <= input_tokens),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    cost_nanos INTEGER CHECK (cost_nanos IS NULL OR (cost_nanos >= 0 AND billing IS 'metered')),
+    price_version TEXT,
+    prices TEXT CHECK (prices IS NULL OR json_valid(prices)),
+    reserved_nanos INTEGER CHECK (reserved_nanos IS NULL OR (reserved_nanos >= 0 AND billing IS 'metered')),
+    sent INTEGER NOT NULL CHECK (sent IN (0, 1)),
+    released INTEGER NOT NULL CHECK (released IN (0, 1)),
+    CHECK (released = 0 OR (sent = 0 AND reserved_nanos IS NOT NULL))
+);
+CREATE INDEX model_usage_started ON model_usage_requests(started_at);
+
+CREATE TABLE model_usage_audit (
+    id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES model_usage_requests(request_id),
+    kind TEXT NOT NULL CHECK (kind IN ('reserved', 'receipt', 'released_unsent')),
+    source TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    created_at TEXT NOT NULL,
+    UNIQUE (request_id, kind, source, payload)
+);
+CREATE TRIGGER model_usage_audit_no_update BEFORE UPDATE ON model_usage_audit
+BEGIN SELECT RAISE(ABORT, 'model usage audit is append-only'); END;
+CREATE TRIGGER model_usage_audit_no_delete BEFORE DELETE ON model_usage_audit
+BEGIN SELECT RAISE(ABORT, 'model usage audit is append-only'); END;
+""",
 ]
 
 
@@ -523,6 +563,36 @@ keep trigram FTS or escaped LIKE. To rebuild the postings on the core writer
 connection, clear `archive_bigrams` and rerun the backfill below in one
 transaction. To revert just the search path, use LIKE and leave the derived
 table and event history intact.
+
+Migration 17 adds the W5s `model_usage_requests` ledger and append-only
+`model_usage_audit`. Receipts from core, Workers and Pi share a globally unique
+ID per actual transport attempt; a real retry needs a new ID. The first known
+value wins: later receipts can fill NULLs, but contradictory evidence is
+rejected rather than double-counted or silently overwritten. Legacy events
+without reliable request identity or attribution are not backfilled. IDs for
+optional attribution are historical labels, not foreign keys to live Tasks.
+
+Only sent requests contribute to usage totals. Input includes cache hits, so
+total tokens add input and output only. Aggregates report observed subtotals and
+missing-field counts. Unknown data stays NULL; subscription/free usage has no
+API dollar amount. Optional tariffs and their versions are evidence, not a
+substitute for a verified amount. USD amounts are stored as integer billionths
+of a dollar, and periods use request start (not receipt arrival) with Shanghai
+midnight daily and Monday midnight weekly.
+
+USD hard limits are off unless a daily or weekly limit is explicitly passed to
+the core ledger. With a limit active, the dispatch caller must declare the
+billing mode. For metered transport, reserve immediately before dispatch using
+a verified USD upper bound and use the returned start time for receipts.
+Validate/price the bound in the trusted caller; a price estimate is not a bound.
+Admission checks all enabled periods and writes the hold in one transaction;
+a request ID never grants a second reservation. Known final cost replaces the
+hold in the budget calculation. A sent request with unknown cost keeps the full
+hold; an in-period metered request with neither a cost nor a hold blocks USD
+admission. Release without a receipt only when the caller can prove nothing was
+sent. Reaching a new period excludes old holds from that period's admission,
+but does not erase them. Existing holds and the evidence for their settlement
+or release survive restart. The core/Worker/Pi call sites are wired in W5t–v.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
