@@ -70,6 +70,32 @@ class Brief(Row):
     parent_version: int | None = None
 
 
+class Mandate(Model):
+    task_id: str
+    version: int = Field(default=1, ge=1)
+    created_at: AwareDatetime = Field(default_factory=utcnow)
+    source_message_ids: list[str] = Field(default_factory=list)
+    original_quote: str = ""
+    goal: str = ""
+    goal_summary: str = ""
+    read_paths: list[str] = Field(default_factory=list)
+    write_paths: list[str] = Field(default_factory=list)
+    proposed_write_paths: list[str] = Field(default_factory=list)
+    account_bounds: list[str] = Field(default_factory=list)
+    security_level: str = Field(default="standard", min_length=1)
+    field_trust: dict[str, Trust] = Field(default_factory=lambda: {
+        "original_quote": "user_typed",
+        "goal": "user_typed",
+        "read_paths": "core",
+        "write_paths": "core",
+        "account_bounds": "core",
+        "security_level": "core",
+        "goal_summary": "untrusted",
+        "proposed_write_paths": "untrusted",
+    })
+    created_by: Literal["user_typed"] = "user_typed"
+
+
 class Feedback(Row):
     task_id: str
     text: str

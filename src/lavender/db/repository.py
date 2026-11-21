@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from lavender.models import (
-    Approval, Automation, Brief, Event, Feedback, Handle, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
 )
 from lavender.events.models import EventOwner, SourceEvent, SourceEventRecord
 from lavender.models.common import Trust, lowest_trust, new_id, utcnow
@@ -254,6 +254,418 @@ class Repository:
             self._insert(updated)
             self._event(conversation_id, "brief.versioned", updated.model_dump(mode="json"),
                         lowest_trust(created_by, source_trust))
+        self._notify()
+        return updated
+
+    @staticmethod
+    def _decode_mandate(row: sqlite3.Row) -> Mandate:
+        data = dict(row)
+        for field in ("source_message_ids", "read_paths", "write_paths",
+                      "proposed_write_paths", "account_bounds", "field_trust"):
+            data[field] = json.loads(data[field])
+        return Mandate.model_validate(data)
+
+    def _insert_mandate(self, mandate: Mandate) -> None:
+        self.connection.execute(
+            "INSERT INTO mandates(task_id, version, created_at, source_message_ids, original_quote,"
+            " goal, goal_summary, read_paths, write_paths, proposed_write_paths,"
+            " account_bounds, security_level, field_trust, created_by)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                mandate.task_id,
+                mandate.version,
+                mandate.created_at.isoformat(),
+                json.dumps(mandate.source_message_ids),
+                mandate.original_quote,
+                mandate.goal,
+                mandate.goal_summary,
+                json.dumps(mandate.read_paths),
+                json.dumps(mandate.write_paths),
+                json.dumps(mandate.proposed_write_paths),
+                json.dumps(mandate.account_bounds),
+                mandate.security_level,
+                json.dumps(mandate.field_trust),
+                mandate.created_by,
+            ),
+        )
+
+    def _reject_mandate(
+        self,
+        task: Task,
+        *,
+        reason: str,
+        event_trust: Trust,
+        created_by: str,
+        effective_trust: str,
+        effective_origin: str,
+        source_message_ids: list[str],
+        source_event_id: int | None,
+        attempted_goal: str | None = None,
+    ) -> None:
+        payload: dict = {
+            "task_id": task.id,
+            "created_by": created_by,
+            "source_trust": effective_trust,
+            "origin": effective_origin,
+            "source_message_ids": source_message_ids,
+            "reason": reason,
+        }
+        if source_event_id is not None:
+            payload["source_event_id"] = source_event_id
+        if attempted_goal is not None:
+            payload["goal"] = attempted_goal
+        self.append_event(task.conversation_id, "mandate.rejected", payload, trust=event_trust)
+        raise ValueError(reason)
+
+    def _verify_user_anchor(
+        self,
+        task: Task,
+        *,
+        source_message_ids,
+        source_event_id: int | None,
+        created_by: str,
+        effective_trust: str,
+        effective_origin: str,
+        attempted_goal: str | None = None,
+    ) -> tuple[list[str], str, list[int]]:
+        raw_ids = [mid for mid in dict.fromkeys(source_message_ids or ())]
+
+        def fail(reason: str, event_trust: Trust = "untrusted") -> None:
+            self._reject_mandate(
+                task,
+                reason=reason,
+                event_trust=event_trust,
+                created_by=created_by,
+                effective_trust=effective_trust,
+                effective_origin=effective_origin,
+                source_message_ids=[str(m) for m in raw_ids],
+                source_event_id=source_event_id,
+                attempted_goal=attempted_goal,
+            )
+
+        verified: dict[str, tuple[str, int]] = {}
+
+        if source_event_id is not None:
+            if isinstance(source_event_id, bool) or not isinstance(source_event_id, int):
+                fail("source_event_id must be an integer event id")
+            ev_row = self.connection.execute(
+                "SELECT id, conversation_id, kind, trust, payload FROM events WHERE id = ?",
+                (source_event_id,),
+            ).fetchone()
+            if ev_row is None:
+                fail(f"source_event_id {source_event_id!r} does not exist")
+            if ev_row["conversation_id"] != task.conversation_id:
+                fail(f"source_event_id {source_event_id!r} belongs to another conversation")
+            if ev_row["kind"] != "message.received":
+                fail(
+                    f"source_event_id {source_event_id!r} has kind {ev_row['kind']!r}, expected 'message.received'",
+                    event_trust="core" if ev_row["trust"] == "core" else "untrusted",
+                )
+            if ev_row["trust"] != "user_typed":
+                fail(
+                    f"source_event_id {source_event_id!r} has trust {ev_row['trust']!r}, expected 'user_typed'",
+                    event_trust="core" if ev_row["trust"] == "core" else "untrusted",
+                )
+            payload = json.loads(ev_row["payload"])
+            ev_msg = payload.get("message") if isinstance(payload, dict) else None
+            if (not isinstance(ev_msg, dict) or not isinstance(ev_msg.get("id"), str)
+                    or ev_msg.get("conversation_id") != task.conversation_id
+                    or not isinstance(ev_msg.get("content"), str)):
+                fail(f"source_event_id {source_event_id!r} has invalid message payload")
+            msg_row = self.connection.execute(
+                "SELECT id, conversation_id, content, classification FROM messages WHERE id = ?",
+                (ev_msg["id"],),
+            ).fetchone()
+            if (msg_row is None or msg_row["conversation_id"] != task.conversation_id
+                    or msg_row["content"] != ev_msg["content"]):
+                fail(f"source_event_id {source_event_id!r} message record mismatch")
+            if msg_row["classification"] == "revoke":
+                fail(f"source_message_id {ev_msg['id']!r} is classified as 'revoke' and cannot authorize a Mandate")
+            verified[ev_msg["id"]] = (ev_msg["content"], int(ev_row["id"]))
+
+        for mid in raw_ids:
+            if not isinstance(mid, str) or not mid:
+                fail(f"Invalid source_message_id {mid!r}")
+            msg_row = self.connection.execute(
+                "SELECT id, conversation_id, content, classification FROM messages WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if msg_row is None:
+                fail(f"source_message_id {mid!r} does not exist")
+            if msg_row["conversation_id"] != task.conversation_id:
+                fail(f"source_message_id {mid!r} belongs to another conversation")
+            if msg_row["classification"] == "revoke":
+                fail(f"source_message_id {mid!r} is classified as 'revoke' and cannot authorize a Mandate")
+            ev_row = self.connection.execute(
+                "SELECT id, conversation_id, trust, payload FROM events"
+                " WHERE kind = 'message.received' AND json_extract(payload, '$.message.id') = ?"
+                " ORDER BY id ASC LIMIT 1",
+                (mid,),
+            ).fetchone()
+            if ev_row is None:
+                fail(f"source_message_id {mid!r} was not recorded by receive_message")
+            if ev_row["conversation_id"] != task.conversation_id:
+                fail(f"source_message_id {mid!r} event belongs to another conversation")
+            if ev_row["trust"] != "user_typed":
+                fail(
+                    f"source_message_id {mid!r} has trust {ev_row['trust']!r}, expected 'user_typed'",
+                    event_trust="core" if ev_row["trust"] == "core" else "untrusted",
+                )
+            payload = json.loads(ev_row["payload"])
+            ev_msg = payload.get("message") if isinstance(payload, dict) else None
+            if (not isinstance(ev_msg, dict) or ev_msg.get("id") != mid
+                    or ev_msg.get("conversation_id") != task.conversation_id
+                    or not isinstance(ev_msg.get("content"), str)
+                    or ev_msg["content"] != msg_row["content"]):
+                fail(f"source_message_id {mid!r} failed message ledger verification")
+            verified[mid] = (ev_msg["content"], int(ev_row["id"]))
+
+        if not verified:
+            anchor_trust: Trust = (
+                "core"
+                if (created_by == "core" and effective_trust in {"core", "user_typed"}
+                    and effective_origin in {"user", "user_typed", "core"})
+                else "untrusted"
+            )
+            fail("Mandate requires at least one verified user_typed source message", event_trust=anchor_trust)
+
+        ids = list(verified.keys())
+        quote = "\n".join(item[0] for item in verified.values())
+        event_ids = [item[1] for item in verified.values()]
+        return ids, quote, event_ids
+
+    def _validate_mandate_source(
+        self,
+        task: Task,
+        *,
+        source_message_ids,
+        source_event_id: int | None,
+        created_by: str,
+        source_trust: str | None,
+        origin: str,
+        worker_origin: bool,
+        attempted_goal: str | None = None,
+    ) -> tuple[list[str], str, list[int]]:
+        effective_trust = created_by if source_trust is None else source_trust
+        effective_origin = "worker" if worker_origin else origin
+        if (created_by != "user_typed" or effective_trust != "user_typed"
+                or effective_origin not in {"user", "user_typed"}):
+            reason = (
+                f"Mandate changes require user_typed input "
+                f"(got created_by={created_by!r}, source_trust={effective_trust!r}, origin={effective_origin!r})"
+            )
+            event_trust: Trust = (
+                "untrusted"
+                if (created_by not in {"user_typed", "core"}
+                    or effective_trust not in {"user_typed", "core"}
+                    or effective_origin not in {"user", "user_typed", "core"})
+                else "core"
+            )
+            self._reject_mandate(
+                task,
+                reason=reason,
+                event_trust=event_trust,
+                created_by=created_by,
+                effective_trust=effective_trust,
+                effective_origin=effective_origin,
+                source_message_ids=[str(m) for m in (source_message_ids or ())],
+                source_event_id=source_event_id,
+                attempted_goal=attempted_goal,
+            )
+        return self._verify_user_anchor(
+            task,
+            source_message_ids=source_message_ids,
+            source_event_id=source_event_id,
+            created_by=created_by,
+            effective_trust=effective_trust,
+            effective_origin=effective_origin,
+            attempted_goal=attempted_goal,
+        )
+
+    def current_mandate(self, task_id: str) -> Mandate | None:
+        row = self.connection.execute(
+            "SELECT * FROM mandates WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return None if row is None else self._decode_mandate(row)
+
+    def mandates(self, task_id: str) -> list[Mandate]:
+        rows = self.connection.execute(
+            "SELECT * FROM mandates WHERE task_id = ? ORDER BY version ASC",
+            (task_id,),
+        ).fetchall()
+        return [self._decode_mandate(row) for row in rows]
+
+    def pin_mandate(
+        self,
+        task_id: str,
+        *,
+        source_message_ids: list[str] | tuple[str, ...] = (),
+        source_event_id: int | None = None,
+        goal: str | None = None,
+        goal_summary: str = "",
+        read_paths: list[str] | tuple[str, ...] | None = None,
+        write_paths: list[str] | tuple[str, ...] | None = None,
+        proposed_write_paths: list[str] | tuple[str, ...] = (),
+        account_bounds: list[str] | tuple[str, ...] | None = None,
+        security_level: str | None = None,
+        created_by: str = "core",
+        source_trust: str | None = None,
+        origin: str = "user",
+        worker_origin: bool = False,
+    ) -> Mandate:
+        task = self.get(Task, task_id)
+        verified_ids, verified_quote, _verified_event_ids = self._validate_mandate_source(
+            task,
+            source_message_ids=source_message_ids,
+            source_event_id=source_event_id,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+            attempted_goal=goal if goal is not None else goal_summary or None,
+        )
+        if self.current_mandate(task.id) is not None:
+            raise ValueError(f"Mandate already exists for task {task.id}")
+        field_trust: dict[str, Trust] = {
+            "original_quote": "user_typed",
+            "goal": "user_typed",
+            "read_paths": "core" if read_paths is None else "user_typed",
+            "write_paths": "core" if write_paths is None else "user_typed",
+            "account_bounds": "core" if account_bounds is None else "user_typed",
+            "security_level": "core" if security_level is None else "user_typed",
+            "goal_summary": "untrusted",
+            "proposed_write_paths": "untrusted",
+        }
+        mandate = Mandate(
+            task_id=task.id,
+            version=1,
+            source_message_ids=verified_ids,
+            original_quote=verified_quote,
+            goal=verified_quote if goal is None else goal,
+            goal_summary=goal_summary,
+            read_paths=[] if read_paths is None else list(read_paths),
+            write_paths=[] if write_paths is None else list(write_paths),
+            proposed_write_paths=list(dict.fromkeys(proposed_write_paths)),
+            account_bounds=[] if account_bounds is None else list(account_bounds),
+            security_level="standard" if security_level is None else security_level,
+            field_trust=field_trust,
+            created_by="user_typed",
+        )
+        with self.connection:
+            self._insert_mandate(mandate)
+            self._event(task.conversation_id, "mandates.created",
+                        mandate.model_dump(mode="json"), "user_typed")
+        self._notify()
+        return mandate
+
+    def version_mandate(
+        self,
+        target: Mandate | str,
+        *,
+        source_message_ids: list[str] | tuple[str, ...] = (),
+        source_event_id: int | None = None,
+        goal: str | None = None,
+        goal_summary: str | None = None,
+        read_paths: list[str] | tuple[str, ...] | None = None,
+        write_paths: list[str] | tuple[str, ...] | None = None,
+        proposed_write_paths: list[str] | tuple[str, ...] | None = None,
+        account_bounds: list[str] | tuple[str, ...] | None = None,
+        security_level: str | None = None,
+        created_by: str = "core",
+        source_trust: str | None = None,
+        origin: str = "user",
+        worker_origin: bool = False,
+    ) -> Mandate:
+        task_id = target.task_id if isinstance(target, Mandate) else target
+        task = self.get(Task, task_id)
+        verified_ids, verified_quote, verified_event_ids = self._validate_mandate_source(
+            task,
+            source_message_ids=source_message_ids,
+            source_event_id=source_event_id,
+            created_by=created_by,
+            source_trust=source_trust,
+            origin=origin,
+            worker_origin=worker_origin,
+            attempted_goal=goal,
+        )
+        history = self.mandates(task.id)
+        if not history:
+            raise ValueError(f"Task {task.id} has no Mandate")
+        current = history[-1]
+
+        used_message_ids = {mid for row in history for mid in row.source_message_ids}
+        max_prior_event_id = 0
+        for prior_mid in used_message_ids:
+            ev_row = self.connection.execute(
+                "SELECT id FROM events WHERE kind = 'message.received'"
+                " AND json_extract(payload, '$.message.id') = ? ORDER BY id ASC LIMIT 1",
+                (prior_mid,),
+            ).fetchone()
+            if ev_row is not None and int(ev_row["id"]) > max_prior_event_id:
+                max_prior_event_id = int(ev_row["id"])
+
+        for mid, ev_id in zip(verified_ids, verified_event_ids):
+            if mid in used_message_ids or ev_id <= max_prior_event_id:
+                self._reject_mandate(
+                    task,
+                    reason=(
+                        f"Mandate anchor {mid!r} (event {ev_id}) already used or not newer than "
+                        f"prior watermark {max_prior_event_id}"
+                    ),
+                    event_trust="untrusted",
+                    created_by=created_by,
+                    effective_trust=created_by if source_trust is None else source_trust,
+                    effective_origin="worker" if worker_origin else origin,
+                    source_message_ids=verified_ids,
+                    source_event_id=source_event_id,
+                    attempted_goal=goal,
+                )
+
+        if isinstance(target, Mandate) and target.version != current.version:
+            raise ValueError(f"Stale mandate version {target.version}; current is {current.version}")
+
+        field_trust = dict(current.field_trust)
+        field_trust["original_quote"] = "user_typed"
+        if goal is not None:
+            field_trust["goal"] = "user_typed"
+        if read_paths is not None:
+            field_trust["read_paths"] = "user_typed"
+        if write_paths is not None:
+            field_trust["write_paths"] = "user_typed"
+        if account_bounds is not None:
+            field_trust["account_bounds"] = "user_typed"
+        if security_level is not None:
+            field_trust["security_level"] = "user_typed"
+        field_trust["goal_summary"] = "untrusted"
+        field_trust["proposed_write_paths"] = "untrusted"
+        updated = Mandate(
+            task_id=task.id,
+            version=current.version + 1,
+            source_message_ids=verified_ids,
+            original_quote=verified_quote,
+            goal=current.goal if goal is None else goal,
+            goal_summary=current.goal_summary if goal_summary is None else goal_summary,
+            read_paths=list(current.read_paths if read_paths is None else read_paths),
+            write_paths=list(current.write_paths if write_paths is None else write_paths),
+            proposed_write_paths=(
+                list(current.proposed_write_paths)
+                if proposed_write_paths is None
+                else list(dict.fromkeys(proposed_write_paths))
+            ),
+            account_bounds=list(current.account_bounds if account_bounds is None else account_bounds),
+            security_level=current.security_level if security_level is None else security_level,
+            field_trust=field_trust,
+            created_by="user_typed",
+        )
+        event_payload = {
+            **updated.model_dump(mode="json"),
+            "initial_original_quote": history[0].original_quote,
+        }
+        with self.connection:
+            self._insert_mandate(updated)
+            self._event(task.conversation_id, "mandate.versioned",
+                        event_payload, "user_typed")
         self._notify()
         return updated
 

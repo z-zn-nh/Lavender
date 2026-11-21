@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 14.
+then regenerate this document. Schema version: 15.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -79,6 +79,11 @@ the Task's ledger, or version that Task's own Brief — never approvals or Tasks
 
 Migration 14 adds `unarchived_at` to Tasks (TASK-30): manually unarchived Tasks
 skip automatic archiving until their next status change clears `unarchived_at`.
+
+Migration 15 adds `mandates` (W4b): immutable versioned initial authorization
+per dossier keyed by `(task_id, version)` with no-update/no-delete triggers;
+only `user_typed` versions are permitted, and existing Tasks receive no fake
+Mandate on migration.
 
 ## Migration 1
 
@@ -429,4 +434,32 @@ CREATE TABLE event_owners (
 -- TASK-30: remember manual unarchive so archive_due leaves the Task alone
 -- until its next status change.
 ALTER TABLE tasks ADD COLUMN unarchived_at TEXT;
+```
+
+## Migration 15
+
+```sql
+-- W4b: immutable initial Mandate per dossier; new versions are new rows,
+-- writable only from verified user_typed messages (never updated or deleted).
+CREATE TABLE mandates (
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    created_at TEXT NOT NULL,
+    source_message_ids TEXT NOT NULL CHECK (json_valid(source_message_ids)),
+    original_quote TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    goal_summary TEXT NOT NULL DEFAULT '',
+    read_paths TEXT NOT NULL CHECK (json_valid(read_paths)),
+    write_paths TEXT NOT NULL CHECK (json_valid(write_paths)),
+    proposed_write_paths TEXT NOT NULL CHECK (json_valid(proposed_write_paths)),
+    account_bounds TEXT NOT NULL CHECK (json_valid(account_bounds)),
+    security_level TEXT NOT NULL CHECK (length(security_level) > 0),
+    field_trust TEXT NOT NULL CHECK (json_valid(field_trust)),
+    created_by TEXT NOT NULL CHECK (created_by = 'user_typed'),
+    PRIMARY KEY (task_id, version)
+);
+CREATE TRIGGER mandates_no_update BEFORE UPDATE ON mandates
+BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
+CREATE TRIGGER mandates_no_delete BEFORE DELETE ON mandates
+BEGIN SELECT RAISE(ABORT, 'mandate versions are immutable'); END;
 ```

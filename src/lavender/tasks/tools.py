@@ -322,6 +322,16 @@ async def create_worker_task(context, arguments):
         task_id=task.id, version=1, goal=task.goal, verify=verify,
         budget=budget, context=context_fields,
     ))
+    try:
+        repo.pin_mandate(
+            task.id,
+            source_message_ids=list(context.message_ids or ()),
+            goal_summary=task.goal,
+            created_by="user_typed",
+            source_trust="user_typed",
+        )
+    except ValueError:
+        pass
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
 
@@ -378,6 +388,20 @@ async def create_multi_step_task(context, arguments):
                          kind="multi_step", one_shot=True))
     brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, budget=budget,
                            context=table.model_dump(mode="json")))
+    proposed_write_paths = list(dict.fromkeys(
+        glob for step in table.steps for glob in step.write_globs
+    ))
+    try:
+        repo.pin_mandate(
+            task.id,
+            source_message_ids=list(context.message_ids or ()),
+            goal_summary=task.goal,
+            proposed_write_paths=proposed_write_paths,
+            created_by="user_typed",
+            source_trust="user_typed",
+        )
+    except ValueError:
+        pass
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": table.order()}
 

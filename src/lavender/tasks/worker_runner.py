@@ -1001,6 +1001,12 @@ class WorkerRunner(ScriptRunner):
                        for message in self.repo.list(
                            Message, conversation_id=task.conversation_id))
 
+    def _current_mandate(self, task: Task):
+        mandate = self.repo.current_mandate(task.id)
+        if mandate is None and task.parent_task_id is not None:
+            mandate = self.repo.current_mandate(task.parent_task_id)
+        return mandate
+
     def _context(self, task: Task, run: Run, brief: Brief) -> dict:
         previous = [item for item in self.repo.list(Run, task_id=task.id) if item.id != run.id]
         results = self.repo.list(Result, task_id=task.id)
@@ -1043,6 +1049,9 @@ class WorkerRunner(ScriptRunner):
             "feedback": [item.text for item in feedback],
             "feedback_records": [item.model_dump(mode="json") for item in feedback],
         }
+        mandate = self._current_mandate(task)
+        if mandate is not None:
+            context["mandate"] = {**mandate.model_dump(mode="json"), "read_only": True}
         if "step" in brief.context:
             context["step"] = brief.context["step"]
         if dead_ends or side_effects:

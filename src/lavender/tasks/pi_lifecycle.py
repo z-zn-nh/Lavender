@@ -173,6 +173,8 @@ class PiDispatch:
                 raise ValueError("Missing private Pi session archive")
             archive_pi_sessions(workdir, archive)
         self.context = {"pi_session_ref": self.session_ref, "pi_facts": facts}
+        if "mandate" in original_context:
+            self.context["mandate"] = original_context["mandate"]
         if resume:
             if repo.get(Brief, checkpoint["brief_id"]).goal != brief.goal:
                 self.context["pi_revised_goal"] = brief.goal

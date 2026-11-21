@@ -116,6 +116,8 @@ def build_prompt(ticket: Ticket) -> str:
     if ctx.get("epitaph"):
         lines += ["", "## Earlier failed runs (do not repeat; side effects already happened)",
                   json.dumps(ctx["epitaph"], ensure_ascii=False)]
+    if ctx.get("mandate"):
+        lines += ["", "## Mandate (read-only)", json.dumps(ctx["mandate"], ensure_ascii=False)]
     if ctx.get("step"):
         lines += ["", "## Step", json.dumps(ctx["step"], ensure_ascii=False)]
     lines += ["", "## Finishing",
