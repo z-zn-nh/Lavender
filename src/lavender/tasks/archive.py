@@ -21,6 +21,12 @@ _TERMINAL_IGNORED_CORE_KINDS = frozenset({
     "pi.approval_applied",
     "pi.steer",
     "feedback.created",
+    "dossier.blocked",
+    "dossier.unblocked",
+    "router.reminder",
+    "dossier.stage",
+    "dossier.cold_teardown",
+    "worktree.merged",
 })
 _METADATA_ONLY_FIELDS = ("archived_at", "viewed_at", "unarchived_at")
 

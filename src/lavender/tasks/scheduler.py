@@ -148,6 +148,8 @@ class Scheduler:
                 approvals_by_task=approvals_by_task,
                 unconsumed_feedback_by_task=feedback_by_task,
                 unarchived_ids=unarchived_ids,
+                workspace=self.workspace,
+                handles=self.handles,
             )
             if unarchived_ids:
                 tasks = [

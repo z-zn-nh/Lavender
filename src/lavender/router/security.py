@@ -32,6 +32,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
 import time
 import uuid
 
@@ -391,6 +392,71 @@ def list_trash(workspace: str | Path) -> list[dict]:
     return entries
 
 
+_GIT_ENV_STRIP_TRASH = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+})
+
+
+def _restore_worktree_via_git(source: Path, destination: Path, wt_meta: dict) -> bool:
+    raw_repo = wt_meta.get("repo_path")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        return False
+    repo_root = Path(raw_repo)
+    if not repo_root.is_dir() or repo_root.is_symlink() or not (source / ".git").exists():
+        return False
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _GIT_ENV_STRIP_TRASH}
+    kwargs: dict = {
+        "cwd": str(repo_root),
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 30,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "move", str(source), str(destination)],
+            **kwargs,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _repair_worktree_via_git(destination: Path, wt_meta: dict) -> None:
+    raw_repo = wt_meta.get("repo_path")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        return
+    repo_root = Path(raw_repo)
+    if not repo_root.is_dir() or repo_root.is_symlink() or not (destination / ".git").exists():
+        return
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _GIT_ENV_STRIP_TRASH}
+    kwargs: dict = {
+        "cwd": str(repo_root),
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 30,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with _suppress_oserror():
+        subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "repair", str(destination)],
+            **kwargs,
+        )
+
+
 def restore_trash(workspace: str | Path, entry_id: str) -> dict:
     """Restore one trash entry; a colliding target becomes ``name.restored-<ts>``."""
     workspace = Path(workspace)
@@ -402,6 +468,13 @@ def restore_trash(workspace: str | Path, entry_id: str) -> dict:
     if not _within(str(entry.resolve()), str(root.resolve())):
         raise ValueError("trash entry escapes the trash root")
     manifest = _read_manifest(workspace, entry_id) or {"id": entry_id, "files": []}
+    wt_meta = manifest.get("worktree") if isinstance(manifest.get("worktree"), dict) else None
+    wt_trash_rel: str | None = None
+    if wt_meta and isinstance(wt_meta.get("trash_rel"), str) and wt_meta["trash_rel"].strip():
+        try:
+            wt_trash_rel = safe_rel(wt_meta["trash_rel"])
+        except ValueError:
+            wt_trash_rel = None
     stamp = _stamp()
     restored: list[str] = []
     for item in manifest.get("files") or []:
@@ -413,7 +486,12 @@ def restore_trash(workspace: str | Path, entry_id: str) -> dict:
         if destination.exists():
             destination = destination.with_name(f"{destination.name}.restored-{stamp}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(destination))
+        if wt_meta is not None and wt_trash_rel == rel:
+            if not _restore_worktree_via_git(source, destination, wt_meta):
+                shutil.move(str(source), str(destination))
+                _repair_worktree_via_git(destination, wt_meta)
+        else:
+            shutil.move(str(source), str(destination))
         restored.append(destination.relative_to(workspace).as_posix())
     _safe_rmtree(entry, root)
     with _suppress_oserror():

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+import errno
 import hashlib
 import ntpath
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from lavender.constants import VERIFY_TIMEOUT_S
 from lavender.db import Repository
@@ -24,6 +26,7 @@ from .dossier import dossier_block_reason
 from .processes import kill_process_tree, spawn_process
 from .snapshots import (
     _lstat_if_present, is_link_or_reparse, safe_task_path, validate_relative_subpath,
+    walk_plain_tree,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +50,10 @@ _WIN_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 class WorktreeError(ValueError):
     """Raised when coding worktree setup, validation, or git invariants fail."""
+
+
+class WorktreeBusyError(WorktreeError):
+    """Raised when the repo:<path> lock is held during a synchronous cold check."""
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,27 @@ class MergeResult:
     conflicts: tuple[str, ...] = ()
     question: str | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class WorktreeColdState:
+    task_id: str
+    repo_path: Path
+    worktree_path: Path | None
+    branch: str
+    target_branch: str | None
+    resource_key: str
+    dirty: bool = False
+    unmerged: bool = False
+    unmerged_count: int = 0
+    head_sha: str | None = None
+    target_sha: str | None = None
+    reasons: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def hold_required(self) -> bool:
+        return bool(self.dirty or self.unmerged or self.error or self.reasons)
 
 
 def validate_task_id(task: Task | str) -> str:
@@ -375,6 +403,16 @@ def _resolve_target_worktree(
     return wt_root, wt_path
 
 
+def _is_inside_trash(path: Path, workspace: Path | None) -> bool:
+    if workspace is None:
+        return False
+    trash_root = (workspace / ".trash").resolve()
+    try:
+        return path.resolve().is_relative_to(trash_root)
+    except OSError:
+        return False
+
+
 def find_worktree(
     repo_path: str | Path,
     task: Task | str,
@@ -386,9 +424,12 @@ def find_worktree(
     ws_root = Path(workspace).resolve() if workspace is not None else None
     repo_root = validate_repo_path(repo_path, workspace=ws_root)
     target_ref = f"refs/heads/{branch_name(task_id)}"
-    for entry in _list_git_worktrees(repo_root):
+    entries = _list_git_worktrees(repo_root)
+    for entry in entries:
         if entry.get("branch") == target_ref and entry.get("worktree"):
             wt_path = Path(entry["worktree"])
+            if _is_inside_trash(wt_path, ws_root):
+                continue
             if worktree_dir is not None:
                 wt_root, expected = _resolve_target_worktree(
                     repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir,
@@ -399,6 +440,20 @@ def find_worktree(
                     )
                 return _validate_existing_worktree_entry(repo_root, wt_path, workspace=ws_root, worktree_root=wt_root)
             return _validate_existing_worktree_entry(repo_root, wt_path, workspace=ws_root)
+
+    wt_root, expected = _resolve_target_worktree(
+        repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir,
+    )
+    expected_resolved = expected.resolve()
+    for entry in entries:
+        raw_wt = entry.get("worktree")
+        if not raw_wt:
+            continue
+        wt_path = Path(raw_wt)
+        if _is_inside_trash(wt_path, ws_root):
+            continue
+        if wt_path.resolve() == expected_resolved:
+            return _validate_existing_worktree_entry(repo_root, wt_path, workspace=ws_root, worktree_root=wt_root)
     return None
 
 
@@ -518,6 +573,8 @@ _CLEARABLE_MERGE_BLOCKS = frozenset({
     "dirty_target_repo",
     "dirty_worktree",
     "verify_side_effect",
+    "warm_unmerged",
+    "unmerged_commits",
 })
 
 
@@ -1134,3 +1191,535 @@ async def merge(
 
         detail = (merge_err or merge_out).strip()
         raise WorktreeError(f"git merge {branch} failed: {detail}")
+
+
+_SYNC_FALLBACK_LOCKS: ResourceLocks | None = None
+
+
+def _get_sync_fallback_locks() -> ResourceLocks:
+    global _SYNC_FALLBACK_LOCKS
+    if _SYNC_FALLBACK_LOCKS is None:
+        from lavender.router.handles import ResourceLocks
+
+        _SYNC_FALLBACK_LOCKS = ResourceLocks()
+    return _SYNC_FALLBACK_LOCKS
+
+
+def _resolve_lock_manager(
+    handles: HandleManager | ResourceLocks | None,
+) -> HandleManager | ResourceLocks:
+    from lavender.router.handles import HandleManager, ResourceLocks, default_resource_locks
+
+    if isinstance(handles, (HandleManager, ResourceLocks)):
+        return handles
+    try:
+        return default_resource_locks()
+    except RuntimeError:
+        return _get_sync_fallback_locks()
+
+
+@contextmanager
+def acquire_repo_lock_sync(
+    repo_path: str | Path,
+    *,
+    workspace: str | Path | None = None,
+    handles: HandleManager | ResourceLocks | None = None,
+    owner_id: str = "worktree-cold",
+):
+    """Acquire ``repo:<path>`` lock synchronously without deadlocking; raises WorktreeBusyError if held."""
+    from lavender.router.handles import HandleManager
+
+    ws_root = Path(workspace).resolve() if workspace is not None else None
+    lock_key = repo_resource_key(repo_path, workspace=ws_root)
+    lock_manager = _resolve_lock_manager(handles)
+    if isinstance(lock_manager, HandleManager):
+        rl = lock_manager._resource_locks
+        blocked = lock_manager._queued_keys()
+    else:
+        rl = lock_manager
+        blocked = ()
+    token = f"{owner_id}:{uuid4().hex}"
+    if not rl.try_acquire(token, [lock_key], blocked_keys=blocked):
+        raise WorktreeBusyError(f"repository lock {lock_key} is currently held")
+    try:
+        yield lock_key
+    finally:
+        rl.release(token, [lock_key])
+
+
+def _is_ancestor_sync(repo_root: Path, commit_or_ref: str, target_branch: str) -> bool:
+    proc = _run_git_sync(
+        repo_root,
+        "merge-base",
+        "--is-ancestor",
+        commit_or_ref,
+        f"refs/heads/{target_branch}",
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _unmerged_commit_count_sync(repo_root: Path, ref: str, target_branch: str) -> int:
+    proc = _run_git_sync(
+        repo_root,
+        "rev-list",
+        "--count",
+        f"refs/heads/{target_branch}..{ref}",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return 1
+    try:
+        return max(0, int(proc.stdout.strip() or "0"))
+    except ValueError:
+        return 1
+
+
+def _find_worktree_for_cold(
+    repo_root: Path,
+    task_id: str,
+    *,
+    workspace: Path | None,
+    worktree_dir: str | Path | None,
+) -> Path | None:
+    wt_path = find_worktree(repo_root, task_id, workspace=workspace, worktree_dir=worktree_dir)
+    if wt_path is not None:
+        return wt_path
+    wt_root, expected = _resolve_target_worktree(
+        repo_root, task_id, workspace=workspace, worktree_dir=worktree_dir,
+    )
+    if _lstat_if_present(expected) is None:
+        return None
+    return _validate_existing_worktree_entry(
+        repo_root, expected, workspace=workspace, worktree_root=wt_root,
+    )
+
+
+def _existing_ancestor(path: Path) -> Path | None:
+    cur = path
+    while True:
+        if _lstat_if_present(cur) is not None:
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _stash_holds_sync(
+    repo_root: Path,
+    branch: str,
+    wt_path: Path | None,
+    wt_head: str | None,
+) -> tuple[bool, str | None]:
+    has_stash = _run_git_sync(repo_root, "rev-parse", "--verify", "--quiet", "refs/stash", check=False)
+    if has_stash.returncode != 0:
+        return False, None
+    proc = _run_git_sync(
+        repo_root,
+        "stash",
+        "list",
+        "--format=%gd%x09%H%x09%s%x09%gs",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "git stash list failed").strip()
+        return True, detail
+    branch_re = re.compile(rf"(?:^|[\s:]){re.escape(branch)}(?:$|[:\s])")
+    wt_markers: tuple[str, ...] = (
+        (str(wt_path), wt_path.as_posix()) if wt_path is not None else ()
+    )
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) < 3:
+            continue
+        sha = parts[1].strip()
+        subject = parts[2]
+        reflog_subject = parts[3] if len(parts) > 3 else ""
+        if branch_re.search(subject) or branch_re.search(reflog_subject):
+            return True, None
+        if wt_markers and any(m in subject or m in reflog_subject for m in wt_markers):
+            return True, None
+        if wt_head and sha and "(no branch)" in subject:
+            base_proc = _run_git_sync(repo_root, "rev-parse", "--verify", f"{sha}^1", check=False)
+            if base_proc.returncode == 0 and base_proc.stdout.strip() == wt_head:
+                return True, None
+    return False, None
+
+
+def _inspect_worktree_cold_unlocked(
+    repo_root: Path,
+    task_id: str,
+    *,
+    ws_root: Path | None,
+    worktree_dir: str | Path | None,
+    target_branch: str | None,
+    lock_key: str,
+) -> WorktreeColdState:
+    branch = branch_name(task_id)
+    reasons: list[str] = []
+    errors: list[str] = []
+    dirty = False
+    unmerged = False
+    unmerged_count = 0
+    head_sha: str | None = None
+    target_sha: str | None = None
+    wt_path: Path | None = None
+    wt_head: str | None = None
+
+    try:
+        wt_path = _find_worktree_for_cold(
+            repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir,
+        )
+    except WorktreeError as exc:
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=None,
+            branch=branch,
+            target_branch=target_branch,
+            resource_key=lock_key,
+            reasons=("unsafe_worktree_path",),
+            error=str(exc),
+        )
+
+    has_branch = _branch_exists(repo_root, branch)
+    if wt_path is not None and ws_root is not None:
+        try:
+            is_within_ws = wt_path.resolve().is_relative_to(ws_root.resolve())
+        except OSError:
+            is_within_ws = False
+        if not is_within_ws:
+            reasons.append("external_worktree")
+            errors.append(f"worktree is outside workspace: {wt_path}")
+
+    resolved_target = target_branch or _current_branch(repo_root)
+    if not resolved_target:
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=wt_path,
+            branch=branch,
+            target_branch=None,
+            resource_key=lock_key,
+            unmerged=True,
+            reasons=tuple(dict.fromkeys([*reasons, "missing_target_branch"])),
+            error="cannot determine target branch for cold teardown check",
+        )
+    try:
+        _validate_branch_ref(resolved_target)
+    except WorktreeError as exc:
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=wt_path,
+            branch=branch,
+            target_branch=resolved_target,
+            resource_key=lock_key,
+            unmerged=True,
+            reasons=tuple(dict.fromkeys([*reasons, "invalid_target_branch"])),
+            error=str(exc),
+        )
+
+    if not _branch_exists(repo_root, resolved_target):
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=wt_path,
+            branch=branch,
+            target_branch=resolved_target,
+            resource_key=lock_key,
+            unmerged=True,
+            reasons=tuple(dict.fromkeys([*reasons, "missing_target_branch"])),
+            error=f"missing target branch: {resolved_target}",
+        )
+    target_proc = _run_git_sync(repo_root, "rev-parse", "--verify", f"refs/heads/{resolved_target}", check=False)
+    if target_proc.returncode != 0:
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=wt_path,
+            branch=branch,
+            target_branch=resolved_target,
+            resource_key=lock_key,
+            unmerged=True,
+            reasons=tuple(dict.fromkeys([*reasons, "missing_target_branch"])),
+            error=(target_proc.stderr or target_proc.stdout or "cannot resolve target branch").strip(),
+        )
+    target_sha = target_proc.stdout.strip()
+
+    if wt_path is not None:
+        try:
+            walk_plain_tree(wt_path, include_internal=True)
+        except (OSError, ValueError) as exc:
+            return WorktreeColdState(
+                task_id=task_id,
+                repo_path=repo_root,
+                worktree_path=wt_path,
+                branch=branch,
+                target_branch=resolved_target,
+                resource_key=lock_key,
+                target_sha=target_sha,
+                reasons=tuple(dict.fromkeys([*reasons, "unsafe_worktree_link"])),
+                error=str(exc),
+            )
+        sym_proc = _run_git_sync(wt_path, "symbolic-ref", "-q", "HEAD", check=False)
+        if sym_proc.returncode != 0 or not sym_proc.stdout.strip():
+            reasons.append("detached_head")
+        elif sym_proc.stdout.strip() != f"refs/heads/{branch}":
+            reasons.append("wrong_branch")
+            errors.append(f"worktree HEAD is {sym_proc.stdout.strip()}, expected refs/heads/{branch}")
+
+        status_proc = _run_git_sync(
+            wt_path,
+            "-c", "status.showUntrackedFiles=all",
+            "-c", "diff.ignoreSubmodules=none",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            dirty = True
+            reasons.append("git_status_failed")
+            errors.append((status_proc.stderr or status_proc.stdout or "git status failed").strip())
+        elif status_proc.stdout.strip():
+            dirty = True
+            reasons.append("dirty_worktree")
+
+        wt_head_proc = _run_git_sync(wt_path, "rev-parse", "--verify", "HEAD", check=False)
+        if wt_head_proc.returncode != 0:
+            unmerged = True
+            reasons.append("unmerged_commits")
+        else:
+            wt_head = wt_head_proc.stdout.strip()
+            head_sha = wt_head
+            if not _is_ancestor_sync(repo_root, wt_head, resolved_target):
+                unmerged = True
+                unmerged_count = max(unmerged_count, _unmerged_commit_count_sync(repo_root, wt_head, resolved_target))
+                if "unmerged_commits" not in reasons:
+                    reasons.append("unmerged_commits")
+
+    if has_branch:
+        branch_proc = _run_git_sync(repo_root, "rev-parse", "--verify", f"refs/heads/{branch}", check=False)
+        if branch_proc.returncode != 0:
+            unmerged = True
+            reasons.append("unmerged_commits")
+            errors.append((branch_proc.stderr or branch_proc.stdout or "branch rev-parse failed").strip())
+        else:
+            branch_sha = branch_proc.stdout.strip()
+            head_sha = head_sha or branch_sha
+            if not _is_ancestor_sync(repo_root, branch_sha, resolved_target):
+                unmerged = True
+                unmerged_count = max(
+                    unmerged_count,
+                    _unmerged_commit_count_sync(repo_root, f"refs/heads/{branch}", resolved_target),
+                )
+                if "unmerged_commits" not in reasons:
+                    reasons.append("unmerged_commits")
+
+    stash_held, stash_err = _stash_holds_sync(repo_root, branch, wt_path, wt_head)
+    if stash_held:
+        reasons.append("stash_present")
+        if stash_err:
+            errors.append(stash_err)
+
+    if wt_path is None and not has_branch and not reasons:
+        return WorktreeColdState(
+            task_id=task_id,
+            repo_path=repo_root,
+            worktree_path=None,
+            branch=branch,
+            target_branch=resolved_target,
+            resource_key=lock_key,
+            target_sha=target_sha,
+        )
+
+    return WorktreeColdState(
+        task_id=task_id,
+        repo_path=repo_root,
+        worktree_path=wt_path,
+        branch=branch,
+        target_branch=resolved_target,
+        resource_key=lock_key,
+        dirty=dirty,
+        unmerged=unmerged,
+        unmerged_count=unmerged_count,
+        head_sha=head_sha,
+        target_sha=target_sha,
+        reasons=tuple(dict.fromkeys(reasons)),
+        error="; ".join(errors) if errors else None,
+    )
+
+
+def inspect_worktree_cold_state(
+    repo_path: str | Path,
+    task: Task | str,
+    *,
+    workspace: str | Path | None = None,
+    worktree_dir: str | Path | None = None,
+    target_branch: str | None = None,
+    brief: Brief | None = None,
+    handles: HandleManager | ResourceLocks | None = None,
+) -> WorktreeColdState:
+    """Check coding worktree dirty/unmerged state under the ``repo:<path>`` lock."""
+    task_id = validate_task_id(task)
+    ws_root = Path(workspace).resolve() if workspace is not None else None
+    repo_root = validate_repo_path(repo_path, workspace=ws_root)
+    wt_dir_cfg = worktree_dir if worktree_dir is not None else coding_worktree_dir(brief)
+    resolved_target = target_branch or coding_base_branch(brief)
+    with acquire_repo_lock_sync(
+        repo_root, workspace=ws_root, handles=handles, owner_id=f"worktree-cold-check:{task_id}",
+    ) as lock_key:
+        return _inspect_worktree_cold_unlocked(
+            repo_root,
+            task_id,
+            ws_root=ws_root,
+            worktree_dir=wt_dir_cfg,
+            target_branch=resolved_target,
+            lock_key=lock_key,
+        )
+
+
+async def async_inspect_worktree_cold_state(
+    repo_path: str | Path,
+    task: Task | str,
+    *,
+    workspace: str | Path | None = None,
+    worktree_dir: str | Path | None = None,
+    target_branch: str | None = None,
+    brief: Brief | None = None,
+    handles: HandleManager | ResourceLocks | None = None,
+) -> WorktreeColdState:
+    """Async ``repo:<path>``-locked worktree inspection."""
+    task_id = validate_task_id(task)
+    ws_root = Path(workspace).resolve() if workspace is not None else None
+    repo_root = validate_repo_path(repo_path, workspace=ws_root)
+    lock_key = repo_resource_key(repo_root, workspace=ws_root)
+    lock_manager = _resolve_lock_manager(handles)
+    wt_dir_cfg = worktree_dir if worktree_dir is not None else coding_worktree_dir(brief)
+    resolved_target = target_branch or coding_base_branch(brief)
+    async with lock_manager.acquire([lock_key], owner_id=f"worktree-cold-check:{task_id}"):
+        return _inspect_worktree_cold_unlocked(
+            repo_root,
+            task_id,
+            ws_root=ws_root,
+            worktree_dir=wt_dir_cfg,
+            target_branch=resolved_target,
+            lock_key=lock_key,
+        )
+
+
+def _teardown_worktree_to_trash_unlocked(
+    repo_root: Path,
+    task_id: str,
+    *,
+    trash_dest: Path,
+    ws_root: Path | None,
+    worktree_dir: str | Path | None,
+    target_branch: str | None,
+    lock_key: str,
+) -> Path | None:
+    state = _inspect_worktree_cold_unlocked(
+        repo_root,
+        task_id,
+        ws_root=ws_root,
+        worktree_dir=worktree_dir,
+        target_branch=target_branch,
+        lock_key=lock_key,
+    )
+    if state.hold_required:
+        raise WorktreeError(
+            f"refusing cold teardown of {state.branch}: {', '.join(state.reasons) or state.error}"
+        )
+    wt_path = state.worktree_path
+    if wt_path is None:
+        return None
+    if ws_root is not None and not wt_path.resolve().is_relative_to(ws_root.resolve()):
+        raise WorktreeError(f"refusing cold teardown of external worktree outside workspace: {wt_path}")
+    walk_plain_tree(wt_path, include_internal=True)
+    if ws_root is not None and trash_dest.absolute().is_relative_to(ws_root):
+        safe_task_path(ws_root, trash_dest, allow_missing=True, expect_file=False)
+    if _lstat_if_present(trash_dest) is not None:
+        raise WorktreeError(f"trash destination already exists: {trash_dest}")
+    # Never fall back to copy+delete across volumes (EXDEV): git worktree move would
+    # copy and unlink across filesystems, violating zero hard-delete; hold instead.
+    dest_anchor = _existing_ancestor(trash_dest)
+    if dest_anchor is not None and wt_path.lstat().st_dev != dest_anchor.lstat().st_dev:
+        raise OSError(errno.EXDEV, f"cross-device worktree move refused: {wt_path} -> {trash_dest}")
+    wt_resolved = wt_path.resolve()
+    registered = any(
+        Path(entry["worktree"]).resolve() == wt_resolved
+        for entry in _list_git_worktrees(repo_root)
+        if entry.get("worktree")
+    )
+    if not registered:
+        raise WorktreeError(f"worktree is not registered in git worktree list: {wt_path}")
+    trash_dest.parent.mkdir(parents=True, exist_ok=True)
+    # Move via git worktree move (no --force, no branch -D, no immediate prune) so
+    # .git/worktrees pointers remain valid and recoverable in trash.
+    _run_git_sync(repo_root, "worktree", "move", str(wt_path), str(trash_dest), check=True)
+    return trash_dest
+
+
+def teardown_worktree_to_trash(
+    repo_path: str | Path,
+    task: Task | str,
+    *,
+    trash_dest: Path,
+    workspace: str | Path | None = None,
+    worktree_dir: str | Path | None = None,
+    target_branch: str | None = None,
+    brief: Brief | None = None,
+    handles: HandleManager | ResourceLocks | None = None,
+) -> Path | None:
+    """Move a clean, merged coding worktree into recoverable trash under ``repo:<path>`` lock."""
+    task_id = validate_task_id(task)
+    ws_root = Path(workspace).resolve() if workspace is not None else None
+    repo_root = validate_repo_path(repo_path, workspace=ws_root)
+    wt_dir_cfg = worktree_dir if worktree_dir is not None else coding_worktree_dir(brief)
+    resolved_target = target_branch or coding_base_branch(brief)
+    with acquire_repo_lock_sync(
+        repo_root, workspace=ws_root, handles=handles, owner_id=f"worktree-teardown:{task_id}",
+    ) as lock_key:
+        return _teardown_worktree_to_trash_unlocked(
+            repo_root,
+            task_id,
+            trash_dest=trash_dest,
+            ws_root=ws_root,
+            worktree_dir=wt_dir_cfg,
+            target_branch=resolved_target,
+            lock_key=lock_key,
+        )
+
+
+async def async_teardown_worktree_to_trash(
+    repo_path: str | Path,
+    task: Task | str,
+    *,
+    trash_dest: Path,
+    workspace: str | Path | None = None,
+    worktree_dir: str | Path | None = None,
+    target_branch: str | None = None,
+    brief: Brief | None = None,
+    handles: HandleManager | ResourceLocks | None = None,
+) -> Path | None:
+    """Async ``repo:<path>``-locked worktree teardown to recoverable trash."""
+    task_id = validate_task_id(task)
+    ws_root = Path(workspace).resolve() if workspace is not None else None
+    repo_root = validate_repo_path(repo_path, workspace=ws_root)
+    lock_key = repo_resource_key(repo_root, workspace=ws_root)
+    lock_manager = _resolve_lock_manager(handles)
+    wt_dir_cfg = worktree_dir if worktree_dir is not None else coding_worktree_dir(brief)
+    resolved_target = target_branch or coding_base_branch(brief)
+    async with lock_manager.acquire([lock_key], owner_id=f"worktree-teardown:{task_id}"):
+        return _teardown_worktree_to_trash_unlocked(
+            repo_root,
+            task_id,
+            trash_dest=trash_dest,
+            ws_root=ws_root,
+            worktree_dir=wt_dir_cfg,
+            target_branch=resolved_target,
+            lock_key=lock_key,
+        )
+

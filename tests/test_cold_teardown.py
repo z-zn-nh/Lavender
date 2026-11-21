@@ -1,0 +1,897 @@
+"""Tests for W4i: cold teardown guard, warm_unmerged hold, once-only reminder, recoverable trash, and thin ledger."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+import pytest
+
+from lavender.db import Repository
+from lavender.models import Brief, Budget, Permissions, Result, Run, Task
+from lavender.models.common import utcnow
+from lavender.router.handles import ResourceLocks
+from lavender.router.security import list_trash, restore_trash
+from lavender.tasks import Scheduler, promote
+from lavender.tasks.archive import ARCHIVE_AFTER, archive_due
+from lavender.tasks.dossier import dossier_state
+from lavender.tasks.lifecycle import HOT_WINDOW, WARM_WINDOW, evaluate_cold_teardown, stage, sync_dossier_stages
+from lavender.tasks.worktree import (
+    _branch_exists,
+    branch_name,
+    find_worktree,
+    merge,
+    prepare,
+    repo_resource_key,
+)
+
+
+_GIT_STRIP = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+}
+
+
+def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _GIT_STRIP}
+    kwargs: dict = {
+        "cwd": str(repo_dir),
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 20,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(["git", "-C", str(repo_dir), *args], **kwargs)
+    if check and proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+    return proc
+
+
+def _init_temp_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.name", "Test User")
+    _git(path, "config", "user.email", "test@example.com")
+    (path / "app.py").write_text("value = 1\n", encoding="utf-8")
+    _git(path, "add", "app.py")
+    _git(path, "commit", "-m", "initial commit")
+    return path
+
+
+def _next_utc(after=None):
+    now = utcnow()
+    if after is not None:
+        while now <= after:
+            time.sleep(0.001)
+            now = utcnow()
+    return now
+
+
+def _make_completed_coding_task(
+    repo: Repository,
+    repo_path: Path,
+    *,
+    goal: str = "coding-cold-task",
+    summary: str = "coding result summary",
+) -> tuple[Task, Brief, Run, Result]:
+    task = repo.add(Task(conversation_id="chat", goal=goal, kind="single_step", one_shot=True))
+    brief = repo.add(Brief(
+        task_id=task.id,
+        version=1,
+        goal=goal,
+        permissions=Permissions(tools=["read_file", "write_file", "finish"]),
+        budget=Budget(),
+        context={"coding": {"repo_path": str(repo_path), "base_branch": "main"}},
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run.id, "delivered")
+    res = repo.add(Result(task_id=task.id, run_id=run.id, summary=summary, artifacts=[]))
+    viewed_at = _next_utc(res.created_at)
+    repo.update_task(task.id, status="completed", viewed_at=viewed_at)
+    return repo.get(Task, task.id), brief, repo.get(Run, run.id), res
+
+
+def _make_completed_daily_task(
+    repo: Repository,
+    *,
+    goal: str = "daily-cold-task",
+    summary: str = "daily report ready",
+    artifacts: list[str] | None = None,
+    context: dict | None = None,
+) -> tuple[Task, Brief, Run, Result]:
+    task = repo.add(Task(conversation_id="chat", goal=goal, kind="single_step", one_shot=True))
+    brief = repo.add(Brief(
+        task_id=task.id,
+        version=1,
+        goal=goal,
+        context=context or {},
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run.id, "delivered")
+    res = repo.add(Result(
+        task_id=task.id,
+        run_id=run.id,
+        summary=summary,
+        artifacts=artifacts if artifacts is not None else [],
+    ))
+    viewed_at = _next_utc(res.created_at)
+    repo.update_task(task.id, status="completed", viewed_at=viewed_at)
+    return repo.get(Task, task.id), brief, repo.get(Run, run.id), res
+
+
+async def test_unmerged_commit_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="unmerged feature")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "feature.py").write_text("feature = True\n", encoding="utf-8")
+    _git(wt.path, "add", "feature.py")
+    _git(wt.path, "commit", "-m", "unmerged feature commit")
+
+    scheduler = Scheduler(repo, workspace)
+    assert task.viewed_at is not None
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=5)
+    scheduler.tick(now=t_cold)
+
+    # Unmerged commit must hold in warm_unmerged (W4a blocked) and keep worktree intact.
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    cell = dossier_state(repo, repo.get(Task, task.id))
+    assert cell.state == "blocked"
+    assert cell.reason == "warm_unmerged"
+    assert wt.path.exists()
+    assert (wt.path / "feature.py").exists()
+    assert list_trash(workspace) == []
+
+    stage_events = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.stage" and ev.payload.get("task_id") == task.id
+    ]
+    assert [ev.payload["stage"] for ev in stage_events] == ["warm_unmerged"]
+    assert "unmerged_commits" in stage_events[-1].payload["hold_reasons"]
+
+    # After lock-serialized merge clears the hold, next tick tears down to cold cleanly.
+    merged = await merge(origin_repo, repo.get(Task, task.id), repo=repo, workspace=workspace)
+    assert merged.merged is True
+    scheduler.tick(now=t_cold + timedelta(seconds=10))
+    assert stage(repo, repo.get(Task, task.id), t_cold + timedelta(seconds=10)) == "cold"
+    assert dossier_state(repo, repo.get(Task, task.id)).state != "blocked"
+    assert not wt.path.exists()
+    assert (origin_repo / "feature.py").exists()
+
+
+def test_dirty_worktree_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="dirty worktree")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    # No unmerged commit yet, only uncommitted modification and untracked scratch.
+    (wt.path / "app.py").write_text("value = 999\n", encoding="utf-8")
+    (wt.path / "wip.txt").write_text("uncommitted work\n", encoding="utf-8")
+
+    scheduler = Scheduler(repo, workspace)
+    assert task.viewed_at is not None
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    cell = dossier_state(repo, repo.get(Task, task.id))
+    assert cell.state == "blocked"
+    assert cell.reason == "warm_unmerged"
+    assert (wt.path / "wip.txt").read_text(encoding="utf-8") == "uncommitted work\n"
+    assert list_trash(workspace) == []
+
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert len(blocked) == 1
+    assert "dirty_worktree" in blocked[0].payload["hold_reasons"]
+
+
+def test_unarchived_daily_draft_holds(repo: Repository, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(
+        repo,
+        goal="unpromoted daily report",
+        artifacts=["reports/summary.md"],
+    )
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "reports" / "summary.md"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("# Delivered draft not yet promoted\n", encoding="utf-8")
+
+    scheduler = Scheduler(repo, workspace)
+    assert task.viewed_at is not None
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    cell = dossier_state(repo, repo.get(Task, task.id))
+    assert cell.state == "blocked"
+    assert cell.reason == "warm_unmerged"
+    assert draft_file.exists()
+    assert list_trash(workspace) == []
+
+
+async def test_clean_goes_cold_with_thin_ledger(repo: Repository, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    # 1. Daily dossier with delivered artifact promoted to shared/ + scratch + failed_runs + .lavender run dir.
+    daily_task, _, daily_run, daily_res = _make_completed_daily_task(
+        repo,
+        goal="clean daily task",
+        summary="Daily KPI report finalized",
+        artifacts=["report.md"],
+    )
+    draft_dir = workspace / "tasks" / daily_task.id / "drafts" / daily_run.id
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    (draft_dir / "report.md").write_text("# KPI Report\nOK\n", encoding="utf-8")
+    (draft_dir / "scratch.tmp").write_text("intermediate notes\n", encoding="utf-8")
+    promote(repo, workspace, daily_task, daily_run, ["report.md"], source_dir=draft_dir)
+
+    failed_dir = workspace / "tasks" / daily_task.id / ".failed_runs" / "run_old"
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    (failed_dir / "trace.log").write_text("old failure\n", encoding="utf-8")
+    snapshots_dir = workspace / "tasks" / daily_task.id / "snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    (snapshots_dir / "snap.txt").write_text("snapshot\n", encoding="utf-8")
+    runtime_run_dir = workspace / ".lavender" / "runs" / daily_run.id
+    runtime_run_dir.mkdir(parents=True, exist_ok=True)
+    (runtime_run_dir / "ticket.json").write_text("{}", encoding="utf-8")
+
+    # 2. Coding dossier committed & merged cleanly.
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    coding_task, _, coding_run, coding_res = _make_completed_coding_task(
+        repo, origin_repo, goal="clean coding task", summary="Merged feature module",
+    )
+    wt = prepare(origin_repo, coding_task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "module.py").write_text("READY = True\n", encoding="utf-8")
+    _git(wt.path, "add", "module.py")
+    _git(wt.path, "commit", "-m", "add module")
+    merge_res = await merge(origin_repo, coding_task, repo=repo, workspace=workspace)
+    assert merge_res.merged is True
+
+    scheduler = Scheduler(repo, workspace)
+    later = max(daily_task.viewed_at, coding_task.viewed_at) + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=later)
+
+    # Both dossiers transitioned to cold and left thin ledgers + recoverable trash.
+    assert stage(repo, repo.get(Task, daily_task.id), later) == "cold"
+    assert stage(repo, repo.get(Task, coding_task.id), later) == "cold"
+
+    # Daily drafts, .failed_runs, snapshots, and .lavender run state were moved out; shared/ remains.
+    assert not (workspace / "tasks" / daily_task.id / "drafts").exists()
+    assert not failed_dir.exists()
+    assert not snapshots_dir.exists()
+    assert not runtime_run_dir.exists()
+    assert (workspace / "tasks" / daily_task.id / "shared" / "report.md").read_text(encoding="utf-8") == "# KPI Report\nOK\n"
+
+    # Thin ledger exists on disk and in events with result pointer + summary.
+    daily_ledger_path = workspace / "tasks" / daily_task.id / "ledger.json"
+    assert daily_ledger_path.is_file()
+    daily_ledger = json.loads(daily_ledger_path.read_text(encoding="utf-8"))
+    assert daily_ledger["result_id"] == daily_res.id
+    assert daily_ledger["run_id"] == daily_run.id
+    assert daily_ledger["summary"] == "Daily KPI report finalized"
+    assert daily_ledger["artifacts"] == ["report.md"]
+    assert daily_ledger["shared_artifacts"] == ["report.md"]
+    assert daily_ledger["trash_entry_id"] is not None
+
+    # Coding worktree moved to trash cleanly; thin ledger keeps coding/result pointers.
+    assert not wt.path.exists()
+    coding_ledger_path = workspace / "tasks" / coding_task.id / "ledger.json"
+    coding_ledger = json.loads(coding_ledger_path.read_text(encoding="utf-8"))
+    assert coding_ledger["result_id"] == coding_res.id
+    assert coding_ledger["summary"] == "Merged feature module"
+    assert coding_ledger["coding"]["branch"] == branch_name(coding_task.id)
+    assert coding_ledger["coding"]["target_branch"] == "main"
+    assert coding_ledger["trash_entry_id"] is not None
+
+    teardown_events = [
+        ev for ev in repo.events(conversation_id="chat") if ev.kind == "dossier.cold_teardown"
+    ]
+    assert {ev.payload["task_id"] for ev in teardown_events} == {daily_task.id, coding_task.id}
+
+    trash_entries = {entry["id"]: entry for entry in list_trash(workspace)}
+    assert daily_ledger["trash_entry_id"] in trash_entries
+    assert coding_ledger["trash_entry_id"] in trash_entries
+
+
+def test_reminder_once(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="remind once feature")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    (wt.path / "dirty.txt").write_text("unsaved\n", encoding="utf-8")
+
+    scheduler = Scheduler(repo, workspace)
+    base_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+
+    # First check triggers hold + exactly one Router reminder.
+    scheduler.tick(now=base_cold)
+    # Repeated ticks & direct sync_dossier_stages calls must NOT emit duplicate reminders.
+    for day_offset in range(1, 5):
+        scheduler.tick(now=base_cold + timedelta(days=day_offset))
+    sync_dossier_stages(repo, base_cold + timedelta(days=6), workspace=workspace)
+
+    events = repo.events(conversation_id="chat")
+    reminders = [
+        ev for ev in events
+        if ev.kind == "router.reminder" and ev.payload.get("task_id") == task.id
+    ]
+    replies = [ev for ev in events if ev.kind == "reply.created" and ev.trust == "core"]
+    blocked = [
+        ev for ev in events
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    stage_events = [
+        ev for ev in events
+        if ev.kind == "dossier.stage" and ev.payload.get("task_id") == task.id
+    ]
+
+    assert len(reminders) == 1
+    assert len(replies) == 1
+    assert reminders[0].payload["reply_event_id"] == replies[0].id
+    assert "warm_unmerged" in replies[0].payload["text"]
+    assert len(blocked) == 1
+    assert [ev.payload["stage"] for ev in stage_events] == ["warm_unmerged"]
+
+
+async def test_nothing_hard_deleted(repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_coding_task(repo, origin_repo, goal="zero hard delete")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "kept.py").write_text("SAFE = 1\n", encoding="utf-8")
+    _git(wt.path, "add", "kept.py")
+    _git(wt.path, "commit", "-m", "kept commit")
+    await merge(origin_repo, task, repo=repo, workspace=workspace)
+
+    # Also leave drafts and failed runs on disk to verify all of them move without unlink/rmtree.
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "notes.md"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("important draft notes\n", encoding="utf-8")
+    failed_file = workspace / "tasks" / task.id / ".failed_runs" / "r0" / "stderr.log"
+    failed_file.parent.mkdir(parents=True, exist_ok=True)
+    failed_file.write_text("prior trace\n", encoding="utf-8")
+
+    # Guard against any Python hard-deletion primitives and destructive git flags.
+    from lavender.tasks import worktree as worktree_mod
+
+    git_invocations: list[tuple[str, ...]] = []
+    orig_git_sync = worktree_mod._run_git_sync
+
+    def spy_git_sync(repo_arg: Path, *args: str, check: bool = True):
+        git_invocations.append(tuple(args))
+        if ("worktree" in args and "remove" in args and "--force" in args) or (
+            "branch" in args and ("-D" in args or "-d" in args)
+        ):
+            raise AssertionError(f"destructive git command forbidden: {args}")
+        return orig_git_sync(repo_arg, *args, check=check)
+
+    def forbid_rmtree(*args, **kwargs):
+        raise AssertionError(f"shutil.rmtree must never be called during cold teardown: {args}")
+
+    def forbid_unlink(*args, **kwargs):
+        raise AssertionError(f"unlink must never be called during cold teardown: {args}")
+
+    monkeypatch.setattr(worktree_mod, "_run_git_sync", spy_git_sync)
+    monkeypatch.setattr(shutil, "rmtree", forbid_rmtree)
+    monkeypatch.setattr(os, "unlink", forbid_unlink)
+    monkeypatch.setattr(Path, "unlink", forbid_unlink)
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=5)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "cold"
+    # Branch must NOT be deleted with branch -D.
+    assert _branch_exists(origin_repo, branch_name(task.id))
+    assert not any("remove" in args and "--force" in args for args in git_invocations)
+
+    # Every file must survive inside recoverable trash and be restorable.
+    entries = list_trash(workspace)
+    assert len(entries) == 1
+    entry_id = entries[0]["id"]
+    trash_entry_dir = workspace / ".trash" / entry_id
+    assert (trash_entry_dir / "tasks" / task.id / "drafts" / run.id / "notes.md").read_text(encoding="utf-8") == "important draft notes\n"
+    assert (trash_entry_dir / "tasks" / task.id / ".failed_runs" / "r0" / "stderr.log").read_text(encoding="utf-8") == "prior trace\n"
+    assert (trash_entry_dir / "tasks" / task.id / "worktree" / "kept.py").read_text(encoding="utf-8") == "SAFE = 1\n"
+
+    # Restore monkeypatches before calling restore_trash (which cleans the .trash container after moving back).
+    monkeypatch.undo()
+    restored = restore_trash(workspace, entry_id)
+    assert f"tasks/{task.id}/drafts" in restored["restored"]
+    assert draft_file.read_text(encoding="utf-8") == "important draft notes\n"
+    assert (wt.path / "kept.py").read_text(encoding="utf-8") == "SAFE = 1\n"
+
+
+def test_draft_in_router_workspace_counts_as_formal(repo: Repository, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    router_ws = workspace / "router-workspace"
+    router_ws.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(
+        repo, goal="exported to formal dir", artifacts=["briefing.md"],
+    )
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "briefing.md"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("final briefing v2\n", encoding="utf-8")
+
+    # Initially router-workspace has stale bytes -> must hold.
+    formal_file = router_ws / "briefing.md"
+    formal_file.write_text("stale briefing v1\n", encoding="utf-8")
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    scheduler.tick(now=t_cold)
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+
+    # Once formal dir matches delivered draft and hold is unblocked -> goes cold.
+    formal_file.write_text("final briefing v2\n", encoding="utf-8")
+    repo.append_event("chat", "dossier.unblocked", {"task_id": task.id}, "core")
+    scheduler.tick(now=t_cold + timedelta(seconds=5))
+    assert stage(repo, repo.get(Task, task.id), t_cold + timedelta(seconds=5)) == "cold"
+    assert not draft_file.exists()
+    assert formal_file.read_text(encoding="utf-8") == "final briefing v2\n"
+
+
+def test_repo_lock_held_defers_cold_teardown(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="locked repo defer")
+    wt = prepare(origin_repo, task, workspace=workspace)
+
+    locks = ResourceLocks()
+    lock_key = repo_resource_key(origin_repo, workspace=workspace)
+    assert locks.try_acquire("active-merge", [lock_key]) is True
+
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    emitted = sync_dossier_stages(repo, t_cold, workspace=workspace, handles=locks)
+    assert emitted == []
+    assert wt.path.exists()
+    assert dossier_state(repo, repo.get(Task, task.id)).state != "blocked"
+
+    locks.release("active-merge", [lock_key])
+    emitted_after = sync_dossier_stages(
+        repo, t_cold + timedelta(seconds=1), workspace=workspace, handles=locks,
+    )
+    assert [ev.payload["stage"] for ev in emitted_after] == ["cold"]
+    assert not wt.path.exists()
+
+
+def test_reparse_or_link_in_draft_refused_and_holds(
+    repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(
+        repo, goal="link poisoned draft", artifacts=["note.txt"],
+    )
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "note.txt"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("safe\n", encoding="utf-8")
+
+    # Simulate a Windows reparse/link on the draft directory via snapshots.is_link_or_reparse.
+    from lavender.tasks import snapshots as snapshots_mod
+
+    orig_is_link = snapshots_mod.is_link_or_reparse
+    poisoned_resolved = str(draft_file.parent.resolve())
+    real_lstat = draft_file.parent.lstat()
+
+    def fake_is_link(info):
+        if getattr(info, "st_ino", None) == real_lstat.st_ino and getattr(info, "st_dev", None) == real_lstat.st_dev:
+            return True
+        return orig_is_link(info)
+
+    monkeypatch.setattr(snapshots_mod, "is_link_or_reparse", fake_is_link)
+    monkeypatch.setattr("lavender.tasks.lifecycle.is_link_or_reparse", fake_is_link)
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    assert draft_file.exists()
+    assert list_trash(workspace) == []
+    assert poisoned_resolved
+
+
+def test_stash_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="stashed wip feature")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "app.py").write_text("value = 42\n", encoding="utf-8")
+    _git(wt.path, "stash", "push", "-m", "saved work in progress")
+    assert _git(wt.path, "status", "--porcelain").stdout.strip() == ""
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "stash_present" in blocked[-1].payload["hold_reasons"]
+    assert wt.path.exists()
+    assert list_trash(workspace) == []
+
+    # After clearing stash and unblocking, cold teardown proceeds.
+    _git(origin_repo, "stash", "drop")
+    repo.append_event("chat", "dossier.unblocked", {"task_id": task.id}, "core")
+    scheduler.tick(now=t_cold + timedelta(seconds=5))
+    assert stage(repo, repo.get(Task, task.id), t_cold + timedelta(seconds=5)) == "cold"
+    assert not wt.path.exists()
+
+
+async def test_detached_head_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="detached worktree")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "feature.py").write_text("FEATURE = 1\n", encoding="utf-8")
+    _git(wt.path, "add", "feature.py")
+    _git(wt.path, "commit", "-m", "feature commit")
+    assert (await merge(origin_repo, task, repo=repo, workspace=workspace)).merged is True
+
+    # Detach HEAD inside the coding worktree; find_worktree must still match it by path.
+    _git(wt.path, "checkout", "--detach", "HEAD")
+    found = find_worktree(origin_repo, task, workspace=workspace)
+    assert found is not None and found.resolve() == wt.path.resolve()
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "detached_head" in blocked[-1].payload["hold_reasons"]
+    assert wt.path.exists()
+    assert list_trash(workspace) == []
+
+
+def test_show_untracked_files_no_config_still_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="untracked ignored by config")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    # Hide untracked files in git config; cold teardown check must override this config.
+    _git(origin_repo, "config", "status.showUntrackedFiles", "no")
+    _git(wt.path, "config", "status.showUntrackedFiles", "no")
+    (wt.path / "untracked_notes.txt").write_text("do not lose me\n", encoding="utf-8")
+    assert _git(wt.path, "status", "--porcelain").stdout.strip() == ""
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "dirty_worktree" in blocked[-1].payload["hold_reasons"]
+    assert (wt.path / "untracked_notes.txt").read_text(encoding="utf-8") == "do not lose me\n"
+    assert list_trash(workspace) == []
+
+
+async def test_external_worktree_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, _, _ = _make_completed_coding_task(repo, origin_repo, goal="external wt")
+
+    # Prepare outside workspace (under repo_root.parent/.lavender-worktrees/<slug>/<task_id>).
+    wt = prepare(origin_repo, task)
+    assert not wt.path.resolve().is_relative_to(workspace.resolve())
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "ext.py").write_text("EXT = 1\n", encoding="utf-8")
+    _git(wt.path, "add", "ext.py")
+    _git(wt.path, "commit", "-m", "ext commit")
+    assert (await merge(origin_repo, task, repo=repo)).merged is True
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "external_worktree" in blocked[-1].payload["hold_reasons"]
+    assert wt.path.exists()
+    assert list_trash(workspace) == []
+
+
+async def test_manifest_write_failure_rolls_back_all_and_removes_empty_shell(
+    repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_coding_task(repo, origin_repo, goal="atomic manifest rollback")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "kept.py").write_text("KEEP = True\n", encoding="utf-8")
+    _git(wt.path, "add", "kept.py")
+    _git(wt.path, "commit", "-m", "kept")
+    assert (await merge(origin_repo, task, repo=repo, workspace=workspace)).merged is True
+
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "note.txt"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("must stay intact\n", encoding="utf-8")
+
+    orig_replace = os.replace
+
+    def fail_manifest_replace(src, dst):
+        if Path(dst).parent.name == ".manifest" and Path(dst).suffix == ".json":
+            raise OSError("simulated disk full during manifest replace")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_manifest_replace)
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    # All moves (drafts + git worktree) must roll back cleanly, leaving no manifestless trash entry.
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    assert draft_file.read_text(encoding="utf-8") == "must stay intact\n"
+    assert (wt.path / "kept.py").read_text(encoding="utf-8") == "KEEP = True\n"
+    assert _git(wt.path, "status", "--porcelain").stdout.strip() == ""
+    assert list_trash(workspace) == []
+    trash_root = workspace / ".trash"
+    if trash_root.exists():
+        leftovers = [p for p in trash_root.iterdir() if p.name != ".manifest"]
+        assert leftovers == []
+    manifest_dir = trash_root / ".manifest"
+    if manifest_dir.exists():
+        assert list(manifest_dir.iterdir()) == []
+
+
+async def test_restore_trash_preserves_working_git_status(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_coding_task(repo, origin_repo, goal="restore git status")
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "mod.py").write_text("MOD = 1\n", encoding="utf-8")
+    _git(wt.path, "add", "mod.py")
+    _git(wt.path, "commit", "-m", "add mod")
+    assert (await merge(origin_repo, task, repo=repo, workspace=workspace)).merged is True
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "cold"
+    assert not wt.path.exists()
+
+    # While in trash, git worktree list remains valid and points to the trash path (not pruned).
+    entries = list_trash(workspace)
+    assert len(entries) == 1
+    entry_id = entries[0]["id"]
+    wt_in_trash = workspace / ".trash" / entry_id / "tasks" / task.id / "worktree"
+    assert _git(wt_in_trash, "status", "--porcelain").stdout.strip() == ""
+    wt_list_in_trash = _git(origin_repo, "worktree", "list", "--porcelain").stdout
+    assert "prunable" not in wt_list_in_trash
+
+    # After restore_trash, wt.path is back and `git status` + `git worktree list` both work cleanly.
+    restored = restore_trash(workspace, entry_id)
+    assert f"tasks/{task.id}/worktree" in restored["restored"]
+    assert (wt.path / "mod.py").read_text(encoding="utf-8") == "MOD = 1\n"
+    assert _git(wt.path, "status", "--porcelain").stdout.strip() == ""
+    wt_list_after = _git(origin_repo, "worktree", "list", "--porcelain").stdout
+    assert "prunable" not in wt_list_after
+    assert str(wt.path.resolve()).replace("\\", "/") in wt_list_after.replace("\\", "/")
+
+
+async def test_unblock_does_not_bounce_back_to_hot(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    # Case A: Completed task without viewed_at, archived via 24h quiet window, held in warm_unmerged, then merged.
+    task = repo.add(Task(conversation_id="chat", goal="unviewed coding", kind="single_step", one_shot=True))
+    brief = repo.add(Brief(
+        task_id=task.id,
+        version=1,
+        goal="unviewed coding",
+        permissions=Permissions(tools=["read_file", "write_file", "finish"]),
+        budget=Budget(),
+        context={"coding": {"repo_path": str(origin_repo), "base_branch": "main"}},
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run.id, "delivered")
+    res = repo.add(Result(task_id=task.id, run_id=run.id, summary="unviewed done", artifacts=[]))
+    repo.update_task(task.id, status="completed")
+
+    wt = prepare(origin_repo, task, workspace=workspace)
+    _git(wt.path, "config", "user.name", "Worker")
+    _git(wt.path, "config", "user.email", "worker@example.com")
+    (wt.path / "feat.py").write_text("FEAT = 1\n", encoding="utf-8")
+    _git(wt.path, "add", "feat.py")
+    _git(wt.path, "commit", "-m", "feat")
+
+    t_archive = res.created_at + ARCHIVE_AFTER + timedelta(minutes=5)
+    assert archive_due(repo, t_archive) == [task.id]
+    scheduler = Scheduler(repo, workspace)
+    t_cold = t_archive + WARM_WINDOW + timedelta(minutes=5)
+    scheduler.tick(now=t_cold)
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+
+    # Merge resolves the hold (emits dossier.unblocked + worktree.merged at utcnow()).
+    t_unblock = t_cold + timedelta(seconds=10)
+    assert (await merge(origin_repo, repo.get(Task, task.id), repo=repo, workspace=workspace)).merged is True
+    # Must NOT bounce back to hot!
+    assert stage(repo, repo.get(Task, task.id), t_unblock) == "cold"
+    scheduler.tick(now=t_unblock)
+    assert stage(repo, repo.get(Task, task.id), t_unblock) == "cold"
+    assert repo.get(Task, task.id).archived_at is not None
+
+    # Case B: persisted_stage == "warm_unmerged" inside WARM_WINDOW must return "warm" (not "hot") after unblock.
+    task2, _, _, res2 = _make_completed_daily_task(repo, goal="early warm_unmerged")
+    repo.update_task(task2.id, viewed_at=None, archived_at=None)
+    t_warm = res2.created_at + HOT_WINDOW + timedelta(hours=1)
+    repo.append_event("chat", "dossier.blocked", {"task_id": task2.id, "reason": "warm_unmerged"}, "core")
+    repo.append_event(
+        "chat",
+        "dossier.stage",
+        {"task_id": task2.id, "stage": "warm_unmerged", "previous_stage": "warm", "at": t_warm.isoformat()},
+        "core",
+    )
+    repo.append_event("chat", "dossier.unblocked", {"task_id": task2.id, "reason": "warm_unmerged"}, "core")
+    assert stage(repo, repo.get(Task, task2.id), t_warm + timedelta(minutes=5)) == "warm"
+
+
+def test_cross_volume_exdev_holds(
+    repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(repo, goal="exdev task", artifacts=[])
+    draft_file = workspace / "tasks" / task.id / "drafts" / run.id / "scratch.txt"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text("cross volume draft\n", encoding="utf-8")
+
+    orig_replace = os.replace
+
+    def raise_exdev(src, dst):
+        if ".trash" in Path(dst).parts and Path(dst).parent.name != ".manifest":
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", raise_exdev)
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "cross_device_exdev" in blocked[-1].payload["hold_reasons"]
+    assert draft_file.read_text(encoding="utf-8") == "cross volume draft\n"
+    assert list_trash(workspace) == []
+
+
+def test_missing_target_branch_holds(repo: Repository, tmp_path: Path) -> None:
+    origin_repo = _init_temp_repo(tmp_path / "repo")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task = repo.add(Task(conversation_id="chat", goal="missing target", kind="single_step", one_shot=True))
+    brief = repo.add(Brief(
+        task_id=task.id,
+        version=1,
+        goal="missing target",
+        permissions=Permissions(tools=["read_file", "write_file", "finish"]),
+        budget=Budget(),
+        context={"coding": {"repo_path": str(origin_repo), "base_branch": "deleted-branch"}},
+    ))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run.id, "delivered")
+    res = repo.add(Result(task_id=task.id, run_id=run.id, summary="done", artifacts=[]))
+    viewed_at = _next_utc(res.created_at)
+    repo.update_task(task.id, status="completed", viewed_at=viewed_at)
+    task = repo.get(Task, task.id)
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=1)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "warm"
+    assert dossier_state(repo, repo.get(Task, task.id)).reason == "warm_unmerged"
+    blocked = [
+        ev for ev in repo.events(conversation_id="chat")
+        if ev.kind == "dossier.blocked" and ev.payload.get("task_id") == task.id
+    ]
+    assert blocked and "missing_target_branch" in blocked[-1].payload["hold_reasons"]
+
+
+def test_evaluate_cold_teardown_checks_active_task_and_run(repo: Repository, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    active_task = repo.add(Task(conversation_id="chat", goal="still running", kind="single_step", one_shot=True))
+    brief = repo.add(Brief(task_id=active_task.id, version=1, goal="still running", context={}))
+    repo.add(Run(task_id=active_task.id, brief_id=brief.id, status="running"))
+
+    report = evaluate_cold_teardown(repo, active_task, workspace=workspace)
+    assert report.hold is True
+    assert "active_task" in report.reasons
+    assert "active_run" in report.reasons
+
+    # Completed task with a lingering pending/running run must also hold.
+    repo.update_task(active_task.id, status="completed", viewed_at=utcnow())
+    report2 = evaluate_cold_teardown(repo, repo.get(Task, active_task.id), workspace=workspace)
+    assert report2.hold is True
+    assert "active_run" in report2.reasons
+
