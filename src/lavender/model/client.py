@@ -43,9 +43,12 @@ class ToolExchange(Model):
 
 
 class ChatRequest(Model):
-    phase: Literal["classify", "act", "summarize", "dream"]
+    phase: Literal["classify", "act", "summarize", "dream", "flash"]
     role: Literal["router", "worker"] = "router"
     conversation_id: str
+    # Trusted attribution supplied by core callers, never inferred from prompt text.
+    task_id: str | None = None
+    run_id: str | None = None
     messages: list[Message]
     handles: list[Handle] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
@@ -63,6 +66,7 @@ class ChatResponse(Model):
     message_ids: list[str] = Field(default_factory=list)
     waiting_user: bool = False
     usage: Usage = Field(default_factory=Usage)
+    request_id: str | None = None  # Last transport attempt, for legacy model.usage correlation.
 
 
 class ModelClient(Protocol):

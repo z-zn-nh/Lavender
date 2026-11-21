@@ -18,12 +18,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from lavender.models import Event, Usage
+from lavender.models.common import BillingMode, RequestUsage, new_id
 from lavender.redaction import redact
 
+from .budget import UsageRequest, UsdUpperBound
 from .client import ChatRequest, ChatResponse, Classification, ToolCall
+
+if TYPE_CHECKING:
+    from .usage_guard import TaskUsageGuard
 
 log = logging.getLogger(__name__)
 
@@ -158,6 +163,8 @@ def render_event(event: Event) -> str | None:
 
 
 def build_messages(request: ChatRequest) -> list[dict[str, Any]]:
+    if request.phase == "flash":
+        return [{"role": "user", "content": message.content} for message in request.messages]
     if request.role == "worker":
         messages = [{"role": "system", "content": WORKER_SYSTEM},
                     {"role": "user", "content": "\n\n".join(m.content for m in request.messages)}]
@@ -246,7 +253,7 @@ def build_tools(request: ChatRequest) -> tuple[list[dict], Any]:
         tool = {"type": "function", "function": {"name": CLASSIFY_TOOL, "description": "Classify unread messages.",
                                                   "parameters": schema}}
         return [tool], {"type": "function", "function": {"name": CLASSIFY_TOOL}}
-    if request.phase == "summarize":
+    if request.phase in {"summarize", "flash"}:
         return [], None
     if request.phase == "dream":
         schema = {"type": "object", "properties": {
@@ -323,9 +330,35 @@ def _response_events(lines):
         yield event, "\n".join(data)
 
 
-def parse_responses_sse(lines, *, api_key: str = "") -> dict:
+def _capture_usage(observed: dict, raw: Any, *, responses: bool = False) -> None:
+    if not isinstance(raw, dict):
+        return
+    if responses:
+        raw = {"prompt_tokens": raw.get("input_tokens"),
+               "completion_tokens": raw.get("output_tokens"),
+               "prompt_tokens_details": raw.get("input_tokens_details")}
+    observed.update({key: value for key, value in raw.items() if value is not None})
+
+
+def _request_usage(raw: dict) -> RequestUsage:
+    def count(value):
+        return value if type(value) is int and 0 <= value < 2**63 else None
+
+    input_tokens = count(raw.get("prompt_tokens"))
+    details = raw.get("prompt_tokens_details")
+    cached = count(details.get("cached_tokens")) if isinstance(details, dict) else None
+    if cached is None:
+        cached = count(raw.get("prompt_cache_hit_tokens"))  # DeepSeek Chat Completions
+    if input_tokens is not None and cached is not None and cached > input_tokens:
+        cached = None
+    return RequestUsage(input_tokens=input_tokens, output_tokens=count(raw.get("completion_tokens")),
+                        cached_tokens=cached)
+
+
+def parse_responses_sse(lines, *, api_key: str = "", observed: dict | None = None) -> dict:
     """Fold Responses events into the same text/calls/usage shape as parse_sse."""
     texts, calls = {}, {}
+    usage = {} if observed is None else observed
 
     def record_item(index, item):
         if item.get("type") == "function_call":
@@ -346,6 +379,9 @@ def parse_responses_sse(lines, *, api_key: str = "") -> dict:
         except json.JSONDecodeError:
             raise ModelError("invalid JSON in model stream") from None
         kind = chunk.get("type") or event
+        response = chunk.get("response")
+        if isinstance(response, dict):
+            _capture_usage(usage, response.get("usage"), responses=True)
         if kind == "response.failed":
             response = chunk.get("response") or {}
             raise _api_error(response.get("error"), label=kind,
@@ -376,19 +412,16 @@ def parse_responses_sse(lines, *, api_key: str = "") -> dict:
                 record_item(index, item)
             if any(not call["name"] for call in calls.values()):
                 raise ModelError("model returned a function call without a name")
-            usage = response.get("usage") or {}
             return {"text": "".join(texts[key] for key in sorted(texts)),
-                    "calls": [calls[index] for index in sorted(calls)],
-                    "usage": {"prompt_tokens": usage.get("input_tokens", 0),
-                              "completion_tokens": usage.get("output_tokens", 0),
-                              "prompt_tokens_details": usage.get("input_tokens_details") or {}}}
+                    "calls": [calls[index] for index in sorted(calls)], "usage": usage}
     # Output-item/argument completion alone does not authorize tool execution.
     raise ModelError("model stream ended before response.completed")
 
 
-def parse_sse(lines, *, api_key: str = "") -> dict:
+def parse_sse(lines, *, api_key: str = "", observed: dict | None = None) -> dict:
     """Fold OpenAI chat.completion.chunk lines into text, tool calls and usage."""
-    text, calls, usage = [], {}, {}
+    text, calls = [], {}
+    usage = {} if observed is None else observed
     done, finish_reason = False, None
     for raw in lines:
         line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
@@ -402,9 +435,9 @@ def parse_sse(lines, *, api_key: str = "") -> dict:
             chunk = json.loads(data)
         except json.JSONDecodeError:
             raise ModelError("invalid JSON in model stream") from None
+        _capture_usage(usage, chunk.get("usage"))
         if "error" in chunk:
             raise _api_error(chunk["error"], label="model stream error", api_key=api_key)
-        usage = chunk.get("usage") or usage
         for choice in chunk.get("choices") or []:
             if choice.get("index", 0) != 0:
                 continue
@@ -448,7 +481,7 @@ def to_response(request: ChatRequest, folded: dict) -> ChatResponse:
             {k: v for k, v in item.items() if k in fields and v not in (None, "")})
             for item in items if isinstance(item, dict)]
         return result
-    if request.phase == "summarize":
+    if request.phase in {"summarize", "flash"}:
         result.text = text
         return result
     if request.phase == "dream":
@@ -471,7 +504,9 @@ def to_response(request: ChatRequest, folded: dict) -> ChatResponse:
 class OpenAICompatClient:
     def __init__(self, base_url: str, api_key: str, model: str, *, timeout: float = 300,
                  retries: int = 3, extra_body: dict | None = None, api: str = "chat",
-                 user_agent: str = DEFAULT_USER_AGENT) -> None:
+                 user_agent: str = DEFAULT_USER_AGENT, provider: str | None = None,
+                 billing: BillingMode = "metered", usage_guard: TaskUsageGuard | None = None,
+                 usd_bound: UsdUpperBound | None = None) -> None:
         if api not in {"chat", "responses"}:
             raise ModelConfigError("LAVENDER_MODEL_API must be 'chat' or 'responses'")
         if not api_key or not api_key.strip():
@@ -499,10 +534,20 @@ class OpenAICompatClient:
         self.retries = retries
         self.extra_body = extra_body or {}
         self.user_agent = user_agent if user_agent.strip() else DEFAULT_USER_AGENT
+        hostname = parsed.hostname.rstrip(".")
+        aliases = {"ai.chatflowsai.com": "chatflowsai", "api.deepseek.com": "deepseek"}
+        self.provider = (aliases.get(hostname, hostname) if provider is None else provider).strip().casefold()
+        if not self.provider or billing not in {"metered", "subscription", "free"}:
+            raise ModelConfigError("Invalid LAVENDER_MODEL_PROVIDER or LAVENDER_MODEL_BILLING")
+        self.billing = billing
+        self.usage_guard = usage_guard
+        self.usd_bound = usd_bound
+        self._inflight: set[asyncio.Task] = set()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *,
-                 model: str | None = None, required: bool = False) -> "OpenAICompatClient | None":
+                 model: str | None = None, required: bool = False,
+                 usage_guard: TaskUsageGuard | None = None) -> OpenAICompatClient | None:
         values = os.environ if env is None else env
         key = values.get("LAVENDER_MODEL_API_KEY")
         if not key:
@@ -512,7 +557,9 @@ class OpenAICompatClient:
         return cls(values.get("LAVENDER_MODEL_BASE_URL", "https://api.deepseek.com/v1"), key,
                    values.get("LAVENDER_MODEL", "deepseek-v4.1-flash") if model is None else model,
                    api=values.get("LAVENDER_MODEL_API", "chat"),
-                   user_agent=values.get("LAVENDER_MODEL_USER_AGENT", DEFAULT_USER_AGENT))
+                   user_agent=values.get("LAVENDER_MODEL_USER_AGENT", DEFAULT_USER_AGENT),
+                   provider=values.get("LAVENDER_MODEL_PROVIDER"),
+                   billing=values.get("LAVENDER_MODEL_BILLING", "metered"), usage_guard=usage_guard)
 
     def _body(self, request: ChatRequest) -> dict:
         tools, choice = build_tools(request)
@@ -523,49 +570,123 @@ class OpenAICompatClient:
             body["tool_choice"] = choice
         return responses_body(body) if self.api == "responses" else body
 
+    def _post_once(self, request: urllib.request.Request, observed: dict) -> tuple[dict | ModelError, bool]:
+        """Return the attempt outcome and whether the legacy retry policy permits a retry."""
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                parser = parse_responses_sse if self.api == "responses" else parse_sse
+                return parser(response, api_key=self.api_key, observed=observed), False
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(65537)
+                detail = raw.decode("utf-8", "replace") if len(raw) <= 65536 else "error body too large"
+                try:
+                    payload = json.loads(detail)
+                    if isinstance(payload, dict):
+                        _capture_usage(observed, payload.get("usage"), responses=self.api == "responses")
+                        detail = payload.get("error", payload)
+                except ValueError:
+                    pass
+                error = _api_error(detail, label=f"HTTP {exc.code}", status=exc.code, api_key=self.api_key)
+            except (OSError, http.client.HTTPException):
+                error = _api_error("could not read error body", label=f"HTTP {exc.code}",
+                                   status=exc.code, api_key=self.api_key)
+            finally:
+                exc.close()
+            return error, error.retryable
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            return RetryableModelError(f"model connection failed ({type(exc).__name__})"), True
+        except ModelError as exc:
+            return type(exc)(_safe_message(str(exc), self.api_key), status=exc.status), True
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return ModelError("invalid model stream response"), True
+
+    def _wire_request(self, body: dict) -> urllib.request.Request:
+        return urllib.request.Request(self.url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                      method="POST", headers={
+            "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json",
+            "Accept": "text/event-stream", "User-Agent": self.user_agent})
+
+    @staticmethod
+    def _backoff(attempt: int) -> float:
+        return min(30, 2 ** attempt) + random.random()
+
     def _post(self, body: dict) -> dict:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        last: Exception | None = None
+        # Unmanaged callers (the standalone Worker) keep their existing retry path.
+        request = self._wire_request(body)
         for attempt in range(self.retries + 1):
             if attempt:
-                time.sleep(min(30, 2 ** attempt) + random.random())
-            request = urllib.request.Request(self.url, data=data, method="POST", headers={
-                "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json",
-                "Accept": "text/event-stream", "User-Agent": self.user_agent})
-            try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    parser = parse_responses_sse if self.api == "responses" else parse_sse
-                    return parser(response, api_key=self.api_key)
-            except urllib.error.HTTPError as exc:
+                time.sleep(self._backoff(attempt))
+            outcome, retry = self._post_once(request, {})
+            if not isinstance(outcome, ModelError):
+                return outcome
+            log.warning("model request failed (attempt %d): %s", attempt + 1, outcome)
+            if not retry or attempt == self.retries:
+                raise outcome
+        raise ModelError("model request failed")
+
+    async def _post_managed(self, chat: ChatRequest, body: dict, guard: TaskUsageGuard) -> tuple[dict, str]:
+        request = self._wire_request(body)  # Serialization failure is not a send.
+        source = {"flash": "flash", "dream": "dreaming"}.get(chat.phase, "router")
+        for attempt in range(self.retries + 1):
+            if attempt:
+                await asyncio.sleep(self._backoff(attempt))
+            receipt = UsageRequest(request_id=new_id(), provider=self.provider, model=body["model"],
+                                   billing=self.billing, conversation_id=chat.conversation_id,
+                                   task_id=chat.task_id, run_id=chat.run_id,
+                                   background=source in {"flash", "dreaming"})
+            permit = await guard.acquire(self.provider, source=source, task_id=chat.task_id)
+            started_at = None
+
+            def reserve():
+                nonlocal started_at
+                started_at = guard.ledger.reserve(receipt, bound=self.usd_bound)
+
+            permit.mark_sent(reserve=reserve)
+
+            async def transport():
+                observed = {}
                 try:
-                    raw = exc.read(65537)
-                    detail = raw.decode("utf-8", "replace") if len(raw) <= 65536 else "error body too large"
-                    try:
-                        payload = json.loads(detail)
-                        detail = payload.get("error", payload) if isinstance(payload, dict) else detail
-                    except ValueError:
-                        pass
-                    last = _api_error(detail, label=f"HTTP {exc.code}", status=exc.code, api_key=self.api_key)
-                except (OSError, http.client.HTTPException):
-                    last = _api_error("could not read error body", label=f"HTTP {exc.code}",
-                                      status=exc.code, api_key=self.api_key)
+                    return await asyncio.to_thread(self._post_once, request, observed)
                 finally:
-                    exc.close()
-                if not last.retryable:
-                    break
-            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-                last = RetryableModelError(f"model connection failed ({type(exc).__name__})")
-            except ModelError as exc:
-                last = type(exc)(_safe_message(str(exc), self.api_key), status=exc.status)
-            except (ValueError, TypeError, KeyError, AttributeError):
-                last = ModelError("invalid model stream response")
-            log.warning("model request failed (attempt %d): %s", attempt + 1, last)
-        raise last or ModelError("model request failed")
+                    try:
+                        guard.ledger.record(receipt, source="transport", usage=_request_usage(observed),
+                                            started_at=started_at)
+                    finally:
+                        permit.settle()
+
+            owner = asyncio.create_task(transport(), name=f"model-transport:{receipt.request_id}")
+            self._inflight.add(owner)
+            owner.add_done_callback(self._settled)
+            # The waiter may leave now; only the transport owner settles the request.
+            outcome, retry = await asyncio.shield(owner)
+            if not isinstance(outcome, ModelError):
+                return outcome, receipt.request_id
+            log.warning("model request failed (attempt %d): %s", attempt + 1, outcome)
+            if not retry or attempt == self.retries:
+                raise outcome
+        raise ModelError("model request failed")
+
+    def _settled(self, owner: asyncio.Task) -> None:
+        self._inflight.discard(owner)
+        if not owner.cancelled() and (error := owner.exception()) is not None:
+            log.error("model transport settlement failed: %s", error)
+
+    async def drain(self) -> None:
+        if self._inflight:
+            await asyncio.shield(asyncio.gather(*self._inflight, return_exceptions=True))
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
-        folded = await asyncio.to_thread(self._post, self._body(request))
+        body = self._body(request)
+        request_id = None
+        if self.usage_guard is None:
+            folded = await asyncio.to_thread(self._post, body)
+        else:
+            folded, request_id = await self._post_managed(request, body, self.usage_guard)
         try:
-            return to_response(request, folded)
+            response = to_response(request, folded)
+            response.request_id = request_id
+            return response
         except ModelError as exc:
             raise type(exc)(_safe_message(str(exc), self.api_key), status=exc.status) from None
         except (ValueError, TypeError, KeyError, AttributeError):

@@ -105,7 +105,7 @@ class ProviderPermit:
             bucket.active += 1
             bucket.unsent += 1
 
-    def mark_sent(self) -> None:
+    def mark_sent(self, *, reserve: Callable[[], None] | None = None) -> None:
         if self._state != "reserved":
             raise RuntimeError("Provider permit is no longer reserved")
         if self._limiter._closed:
@@ -116,6 +116,8 @@ class ProviderPermit:
                 raise TaskUsagePaused("Task usage is paused")
             if self._before_send is not None:
                 self._before_send()
+            if reserve is not None:
+                reserve()
         except Exception:
             self.release_unsent()
             raise

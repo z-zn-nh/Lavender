@@ -41,14 +41,17 @@ async def ingest(repo: Repository, event: SourceEvent, *,
     judge = judge if judge is not None else PassJudge()
     now = now or utcnow()
 
-    existing = repo.find_source_event(event.source, event.external_id)
-    if existing is not None:
-        # Dedupe: the UNIQUE(source, external_id) row stays the single record;
-        # the duplicate is reported as dropped without touching the database.
+    def duplicate() -> SourceEventRecord | None:
+        existing = repo.find_source_event(event.source, event.external_id)
+        if existing is None:
+            return None
         return SourceEventRecord(
             id=existing.id, source=event.source, external_id=event.external_id,
             received_at=event.received_at, payload=event.model_dump(mode="json"),
             stage="dropped", verdict=f"duplicate of source_events row {existing.id}")
+
+    if (existing := duplicate()) is not None:
+        return existing
 
     if owner_handler is not None:
         owner_task_id = await owner_handler(repo, event)
@@ -59,7 +62,7 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                 owner_task_id=owner_task_id)
 
     matched = 0
-    routed: list[str] = []
+    approved: list[Automation] = []
     rejections: list[str] = []
     for automation in repo.automations():
         if (not automation.enabled or automation.archived_at is not None
@@ -74,17 +77,23 @@ async def ingest(repo: Repository, event: SourceEvent, *,
         if not handle:
             rejections.append(reason)
             continue
+        approved.append(automation)
+
+    # Complete all decisions before any action. An admission block must not
+    # leave partial side effects to replay on the next explicit poll.
+    if (existing := duplicate()) is not None:
+        return existing
+    for automation in approved:
         execute_action(repo, automation)
-        routed.append(automation.id)
         repo.save_automation(Automation.model_validate(
             {**automation.model_dump(), "last_fired_at": now}))
 
-    if routed:
-        verdict = f"routed to {len(routed)} automation(s)"
+    if approved:
+        verdict = f"routed to {len(approved)} automation(s)"
         if rejections:
             verdict += f"; judge ignored {len(rejections)}: " + " | ".join(rejections)
         return repo.record_source_event(event, stage="routed", verdict=verdict,
-                                        automation_id=routed[0])
+                                        automation_id=approved[0].id)
     if matched:
         return repo.record_source_event(
             event, stage="ignored", verdict="judge ignored: " + " | ".join(rejections))

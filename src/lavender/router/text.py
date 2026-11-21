@@ -2,6 +2,9 @@
 
 import re
 
+from lavender.model.budget import BudgetBlocked
+from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
+
 
 _LITERAL_REQUEST = re.compile(
     r"原样|逐字|源码|代码|脚本|命令|正则|markdown|"
@@ -78,7 +81,15 @@ def _format_reset_duration(raw: str) -> str | None:
 
 
 def format_router_error(exc: BaseException) -> str:
-    """Return a unified Chinese error reply, surfacing 429 quota/reset info safely."""
+    """Surface local admission decisions separately from real supplier failures."""
+    if isinstance(exc, BudgetBlocked):
+        if exc.reset_at is not None:
+            return f"已达到美元用量上限，本次没有发送模型请求。额度将在 {exc.reset_at:%m 月 %d 日 %H:%M}（北京时间）重置。"
+        return "已启用美元用量上限，但无法核实本次费用上界，因此没有发送模型请求。"
+    if isinstance(exc, ProviderWaitCancelled):
+        return "已取消这次模型排队，没有发送排队中的请求。"
+    if isinstance(exc, TaskUsagePaused):
+        return "这项任务因用量异常已暂停，请在用量卡片上选择继续或停止。"
     raw = str(exc)
     status = getattr(exc, "status", None)
     is_429 = status == 429 or str(status) == "429" or re.search(r"\b429\b", raw) is not None

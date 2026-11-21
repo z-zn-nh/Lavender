@@ -96,7 +96,7 @@ class TaskUsageGuard:
             task = self.repo.get(Task, task_id)
         except KeyError:
             return False
-        if task.status in {"cancelled", "completed"}:
+        if task.status in {"cancelled", "completed", "failed"}:
             return False
         continued_at = state["continued_at"] if state is not None else None
         # Ledger starts have microsecond precision. The sliding bounds are

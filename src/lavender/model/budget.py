@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -78,6 +79,14 @@ class UsdLimits(Model):
     daily_usd: UsdAmount | None = DEFAULT_DAILY_USD_LIMIT
     weekly_usd: UsdAmount | None = DEFAULT_WEEKLY_USD_LIMIT
 
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> UsdLimits:
+        raw = (os.environ if env is None else env).get("LAVENDER_USD_LIMITS", "").strip()
+        try:
+            return cls.model_validate_json(raw) if raw else cls()
+        except ValueError:
+            raise ValueError("Invalid LAVENDER_USD_LIMITS: expected daily_usd and/or weekly_usd") from None
+
 
 class UsdUpperBound(Model):
     """Trusted caller's verified maximum charge, including all billing components."""
@@ -96,6 +105,10 @@ class BudgetBlocked(RuntimeError):
         super().__init__(reason)
         self.periods = periods
         self.reset_at = reset_at
+
+    def details(self) -> dict:
+        return {"code": self.code, "retryable": self.retryable, "reason": str(self), "periods": list(self.periods),
+                **({"reset_at": self.reset_at.isoformat()} if self.reset_at is not None else {})}
 
 
 class UsageTotals(Model):

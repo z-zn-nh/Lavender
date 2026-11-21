@@ -10,10 +10,13 @@ text is wrapped in untrusted markers so the model treats it as data.
 from __future__ import annotations
 
 import os
-from typing import Mapping, Protocol
+from typing import TYPE_CHECKING, Mapping, Protocol
 
 from lavender.model import ChatRequest, ModelClient
 from lavender.models import Message
+
+if TYPE_CHECKING:
+    from lavender.model.usage_guard import TaskUsageGuard
 
 from .models import SourceEvent
 
@@ -45,14 +48,26 @@ def _safe(text: str) -> str:
     return text.replace(f"</{UNTRUSTED_TAG}>", "").replace(f"<{UNTRUSTED_TAG}>", "")
 
 
-def parse_verdict(text: str | None) -> tuple[bool, str]:
-    """Parse "HANDLE/IGNORE <reason>"; unparsable answers conservatively ignore."""
-    line = (text or "").strip().splitlines()[0].strip() if (text or "").strip() else ""
+def _verdict(line: str) -> tuple[bool, str] | None:
     upper = line.upper()
     for keyword, handle in (("HANDLE", True), ("IGNORE", False)):
-        if upper.startswith(keyword):
+        if upper == keyword or (upper.startswith(keyword) and line[len(keyword)] in " \t:.-"):
             reason = line[len(keyword):].strip(" :.-") or f"flash said {keyword.lower()}"
             return handle, reason
+    return None
+
+
+def parse_verdict(text: str | None, *, strict: bool = False) -> tuple[bool, str]:
+    """Parse a verdict; a live Flash call must not commit an invalid reply as ignored."""
+    lines = (text or "").strip().splitlines()
+    line = lines[0].strip() if lines else ""
+    verdict = _verdict(line)
+    if verdict is not None and (not strict or len(lines) == 1):
+        return verdict
+    if strict:
+        from lavender.model.openai_compat import ModelError
+
+        raise ModelError("invalid Flash verdict")
     return False, f"unparsable flash verdict ({line[:80]!r}); conservatively ignored"
 
 
@@ -80,17 +95,18 @@ class FlashJudge:
                                 title=_safe(event.title), url=_safe(event.url),
                                 body=_safe(event.body))
         request = ChatRequest(
-            phase="classify",
+            phase="flash",
             conversation_id="events",
             messages=[Message(conversation_id="events", content=prompt)],
             context={"judge_model": self.model, "source": event.source,
                      "external_id": event.external_id},
         )
         response = await self.client.chat(request)
-        return parse_verdict(response.text)
+        return parse_verdict(response.text, strict=True)
 
 
-def judge_from_env(env: Mapping[str, str] | None = None) -> Judge:
+def judge_from_env(env: Mapping[str, str] | None = None, *,
+                   usage_guard: TaskUsageGuard | None = None) -> Judge:
     """FlashJudge when LAVENDER_FLASH_MODEL (plus the usual model API key) is
     configured, otherwise the free PassJudge."""
     from lavender.model.openai_compat import OpenAICompatClient
@@ -99,5 +115,5 @@ def judge_from_env(env: Mapping[str, str] | None = None) -> Judge:
     model = values.get("LAVENDER_FLASH_MODEL")
     if not model or not model.strip():
         return PassJudge()
-    client = OpenAICompatClient.from_env(values, model=model.strip())
+    client = OpenAICompatClient.from_env(values, model=model.strip(), usage_guard=usage_guard)
     return FlashJudge(client, model.strip()) if client is not None else PassJudge()

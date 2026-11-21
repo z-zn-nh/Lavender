@@ -169,8 +169,9 @@ class Coordinator:
             source=_safe(event.source), author=_safe(event.author),
             title=_safe(event.title), url=_safe(event.url), body=_safe(event.body))
         response = await self.model.chat(ChatRequest(
-            phase="classify",
+            phase="flash",
             conversation_id=task.conversation_id,
+            task_id=task.id,
             messages=[Message(conversation_id=task.conversation_id, content=prompt)],
             context={"coordinator": True, "task_id": task.id,
                      "source": event.source, "external_id": event.external_id,

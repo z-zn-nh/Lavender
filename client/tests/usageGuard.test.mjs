@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { activeUsagePauses, dailyUsageWarning } from "../src/usageGuardModel.ts";
+import { buildCards } from "../src/workspaceModel.ts";
 
 function event(id, kind, payload, trust = "core", conversation_id = "chat") {
   return { id, kind, payload, trust, conversation_id, created_at: "2026-11-22T15:00:00Z" };
@@ -39,6 +40,17 @@ test("a daily advisory is shown at most once per Shanghai date and is not a paus
   assert.equal(dailyUsageWarning([e], midnight, "2026-11-23"), null);
   assert.equal(dailyUsageWarning([{ ...e, trust: "untrusted" }], midnight), null);
   assert.equal(activeUsagePauses([e]).size, 0);
+});
+
+test("guard pause has one dedicated notice and refreshes inbox data without a generic stuck card", () => {
+  const paused = pause(1, "a", "episode");
+  const stuck = event(2, "card.inserted", { task_id: "a", kind: "task_stuck", question: "Which folder?" });
+  const detail = { task: { id: "a", goal: "测试任务", status: "open" }, approvals: [], cards: [paused] };
+  assert.deepEqual(buildCards([paused], [], [detail], new Set()), []);
+  assert.equal(activeUsagePauses([paused]).get("a").episode, "episode");
+  assert.equal(buildCards([], [], [{ ...detail, cards: [stuck, paused] }], new Set())[0].body, "Which folder?");
+  const refresh = readFileSync(new URL("../src/useWorkspace.ts", import.meta.url), "utf8");
+  assert.match(refresh, /if \(\/\^\([^\n]*\busage_guard\b[^\n]*\.test\(event\.kind\)\) scheduleRefresh\(\)/);
 });
 
 test("the workspace renders one action card per episode and binds both actions to that episode", () => {

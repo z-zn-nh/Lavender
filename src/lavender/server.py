@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
-from ipaddress import ip_address
+from ipaddress import IPv6Address, ip_address
 import os
 import urllib.parse
 from pathlib import Path
@@ -19,16 +19,17 @@ from lavender.automations import (
     build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
     parse_time_trigger, validate_action, validate_event_trigger,
 )
-from lavender.coordinator import coordinator_from_env
+from lavender.coordinator import Coordinator
 from lavender.db import Repository
-from lavender.events.judge import judge_from_env
+from lavender.events.judge import FlashJudge, judge_from_env
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
+from lavender.model.budget import BudgetBlocked, UsdLimits
 from lavender.model.openai_compat import OpenAICompatClient
-from lavender.model.rate_limit import ProviderRateLimiter
+from lavender.model.rate_limit import ProviderRateLimiter, ProviderWaitCancelled, TaskUsagePaused
 from lavender.model.usage_guard import PAUSED, TaskUsageGuard, UsageGuardLimits
 from lavender.models import (
     Approval, Automation, Brief, Event, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
@@ -81,7 +82,12 @@ def _cors_origins() -> list[str]:
 
 def _is_loopback(host: str | None) -> bool:
     try:
-        return host is not None and ip_address(host).is_loopback
+        if host is None:
+            return False
+        address = ip_address(host)
+        if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+            return address.ipv4_mapped.is_loopback
+        return address.is_loopback
     except ValueError:
         return False
 
@@ -95,6 +101,11 @@ def _require_local_user(request: Request) -> None:
             or (host != "localhost" and not _is_loopback(host))
             or (origin is not None and origin not in _cors_origins())):
         raise HTTPException(status_code=403, detail="仅受信的本地用户可以处理用量暂停。")
+
+
+def _admission_http_error(exc: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused) -> HTTPException:
+    details = exc.details() if isinstance(exc, BudgetBlocked) else {"code": exc.code, "retryable": False}
+    return HTTPException(status_code=409, detail=details)
 
 
 def _attention_minutes() -> float:
@@ -208,12 +219,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                scheduler: Scheduler | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # One admission authority for all transports; W5t/u/v wire individual attempts to it.
+        # The same admission authority also serves the adapter integrations in W5u/v.
         guard_limits = UsageGuardLimits.from_env()
+        usd_limits = UsdLimits.from_env()
         limiter = app.state.provider_rate_limiter = ProviderRateLimiter.from_env()
         repo = Repository(db_path)
         task_scheduler = scheduler or Scheduler(repo, workspace)
-        usage_guard = TaskUsageGuard(repo, limiter, guard_limits)
+        usage_guard = TaskUsageGuard(repo, limiter, guard_limits, usd_limits=usd_limits)
         task_scheduler.usage_guard = app.state.usage_guard = usage_guard
         app.state.usage_ledger = usage_guard.ledger
         memory = MemoryStore.from_env(workspace)
@@ -221,6 +233,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         # TASK-22: create the security policy on first core start, never overwrite.
         load_policy(workspace)
         chosen = model if model is not None else (OpenAICompatClient.from_env() or _OfflineModel())
+        if isinstance(chosen, OpenAICompatClient):
+            chosen.usage_guard = usage_guard
+        app.state.flash_judge = flash_judge = judge_from_env(usage_guard=usage_guard)
+        flash_client = flash_judge.client if isinstance(flash_judge, FlashJudge) else None
         router_home = resolve_router_workspace(workspace)
         ensure_workspace(router_home)
         router = Router(repo, chosen,
@@ -232,9 +248,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.router = router
         app.state.scheduler = task_scheduler
         app.state.dreamer = Dreamer(repo, chosen, memory)
-        # TASK-28 E: the Coordinator owns events for enabled Tasks; without a
-        # configured Flash model it ignores everything and costs nothing.
-        app.state.coordinator = coordinator_from_env(repo)
+        # Older databases can still contain owner registrations. They must not
+        # use a separate unmanaged Flash client while W5n is not yet present.
+        app.state.coordinator = Coordinator(repo, flash_client)
         try:
             await task_scheduler.recover_usage_stops()
             task_scheduler.start()
@@ -248,6 +264,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 await router.close()
             finally:
                 limiter.close()
+                for client in (chosen, flash_client):
+                    if isinstance(client, OpenAICompatClient):
+                        await client.drain()
                 repo.close()
 
     app = FastAPI(title="Lavender core", version="0.1.0", lifespan=lifespan)
@@ -321,6 +340,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def post_dream() -> dict:
         try:
             return await app.state.dreamer.run("manual")
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            raise _admission_http_error(exc) from None
         except DreamError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from None
 
@@ -632,8 +653,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         try:
             records = await poll_rss_feed(app.state.repo, url,
                                           fetch=getattr(app.state, "rss_fetch", None),
-                                          judge=judge_from_env(),
+                                          judge=app.state.flash_judge,
                                           owner_handler=app.state.coordinator.owner_handler)
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            raise _admission_http_error(exc) from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except Exception as exc:

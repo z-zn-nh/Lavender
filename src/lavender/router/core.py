@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 from datetime import datetime
 import json
 import logging
@@ -13,6 +14,8 @@ from lavender import constants
 from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
+from lavender.model.budget import BudgetBlocked
+from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.models import Approval, Handle, Message, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
@@ -76,9 +79,9 @@ class Router:
         self.soul = SoulStore(self.memory.root)
         self.soul.ensure()
         self.epoch_high_water_tokens = constants.EPOCH_HIGH_WATER_TOKENS
-        self._classification_lock = asyncio.Lock()
-        self._model_lock = asyncio.Lock()
-        self._turn_lock = asyncio.Lock()
+        self._classification_locks = defaultdict(asyncio.Lock)
+        self._turn_locks = defaultdict(asyncio.Lock)
+        self._turns: dict[str, asyncio.Task] = {}
         self._runner: asyncio.Task | None = None
         # TASK-20: transient, in-memory live activity (never the Ledger).
         self.activity = ActivityStream()
@@ -245,6 +248,10 @@ class Router:
             if not summary:
                 raise ValueError("Model returned an empty summary")
             self.repo.add_epoch_summary(conversation_id, batch[0].id, batch[-1].id, summary)
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            details = exc.details() if isinstance(exc, BudgetBlocked) else {"code": exc.code}
+            self.repo.append_event(conversation_id, "epoch.deferred", details)
+            return False
         except Exception as exc:
             self.repo.append_event(conversation_id, "epoch.failed",
                                    {"reason": str(exc), "first_event_id": batch[0].id,
@@ -278,10 +285,11 @@ class Router:
         return self._clip_output(value, context.turn)
 
     async def _chat(self, request: ChatRequest) -> ChatResponse:
-        async with self._model_lock:
-            response = await self.model.chat(request)
-        self.repo.append_event(request.conversation_id, "model.usage",
-                               response.usage.model_dump(mode="json"), "untrusted")
+        response = await self.model.chat(request)
+        receipt = response.usage.model_dump(mode="json")
+        if response.request_id is not None:
+            receipt["request_id"] = response.request_id
+        self.repo.append_event(request.conversation_id, "model.usage", receipt, "untrusted")
         return response
 
     def _clarify_hot_dossiers_text(self, conversation_id: str, hot_candidates: list[Task]) -> str:
@@ -332,7 +340,7 @@ class Router:
         return True
 
     async def classify_unread(self, conversation_id: str) -> None:
-        async with self._classification_lock:
+        async with self._classification_locks[conversation_id]:
             while True:
                 unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
                 if not unread:
@@ -765,7 +773,7 @@ class Router:
 
     async def run_turn(self, conversation_id: str) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
-        async with self._turn_lock:
+        async with self._turn_locks[conversation_id]:
             if not self.has_work(conversation_id):
                 return False
             unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
@@ -777,7 +785,7 @@ class Router:
                 ):
                     await self.classify_unread(conversation_id)
                 else:
-                    async with self._classification_lock:
+                    async with self._classification_locks[conversation_id]:
                         for message in self.repo.list(
                             Message, conversation_id=conversation_id, classification=None
                         ):
@@ -935,8 +943,36 @@ class Router:
                             "You’ve withdrawn permission for this step, so I’ll stop here.")
                     self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
                     return
+                except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+                    raise
                 except Exception as exc:
                     results.append(ToolResult(name=call.name, error=str(exc)))
+
+    async def _run_served_turn(self, conversation_id: str, listener: asyncio.Event) -> None:
+        try:
+            open_ids = {m.id for m in self.repo.list(Message, conversation_id=conversation_id, state="open")}
+            await self.run_turn(conversation_id)
+        except Exception as exc:
+            ids = [m.id for m in self.repo.list(Message, conversation_id=conversation_id, state="open")
+                   if m.id in open_ids]
+            details = {"reason": str(exc)}
+            if isinstance(exc, BudgetBlocked):
+                details.update(exc.details())
+            elif isinstance(exc, (ProviderWaitCancelled, TaskUsagePaused)):
+                details.update(code=exc.code, retryable=False)
+            self.repo.append_event(conversation_id, "router.error", details)
+            if ids:
+                self.repo.reply(conversation_id, format_router_error(exc), ids, waiting_user=True, trust="core")
+            pending = self.repo.pending_completions(conversation_id)
+            if pending:
+                self.repo.append_event(conversation_id, "turn.finished", {
+                    "message_ids": ids,
+                    "completion_event_ids": [event.id for event in pending],
+                    "error": str(exc),
+                })
+        finally:
+            self._turns.pop(conversation_id, None)
+            listener.set()
 
     async def _serve(self) -> None:
         listener = self.repo.subscribe()
@@ -950,27 +986,18 @@ class Router:
                 listener.clear()
                 self._sync_task_activities()
                 for conversation_id in self.repo.conversations():
-                    if self.has_work(conversation_id):
-                        try:
-                            await self.run_turn(conversation_id)
-                        except Exception as exc:
-                            ids = [message.id for message in self.repo.list(
-                                Message, conversation_id=conversation_id, state="open")]
-                            self.repo.append_event(conversation_id, "router.error", {"reason": str(exc)})
-                            if ids:
-                                self.repo.reply(conversation_id, format_router_error(exc), ids,
-                                                waiting_user=True, trust="core")
-                            pending = self.repo.pending_completions(conversation_id)
-                            if pending:
-                                self.repo.append_event(conversation_id, "turn.finished", {
-                                    "message_ids": ids,
-                                    "completion_event_ids": [event.id for event in pending],
-                                    "error": str(exc),
-                                })
-                if not any(self.has_work(cid) for cid in self.repo.conversations()):
-                    await listener.wait()
+                    if conversation_id not in self._turns and self.has_work(conversation_id):
+                        self._turns[conversation_id] = asyncio.create_task(
+                            self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
+                # Work already assigned to a turn may be queued for a permit.
+                await listener.wait()
         finally:
             self.repo.unsubscribe(listener)
+            turns = list(self._turns.values())
+            for turn in turns:
+                turn.cancel()
+            await asyncio.gather(*turns, return_exceptions=True)
+            self._turns.clear()
 
     def start(self) -> None:
         if self._runner is not None:

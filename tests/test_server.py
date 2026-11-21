@@ -2,9 +2,15 @@ from fastapi.testclient import TestClient
 
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import EventsResponse, PostMessageResponse, WebSocketEvent
-from lavender.server import create_app
+from lavender.server import _is_loopback, create_app
 
 from conftest import classify
+
+
+def test_ipv4_mapped_ipv6_loopback():
+    assert _is_loopback("::ffff:127.0.0.1")
+    assert _is_loopback("::ffff:127.1.2.3")
+    assert not _is_loopback("::ffff:192.0.2.1")
 
 
 def test_http_and_websocket_live_events_and_reconnect(tmp_path):

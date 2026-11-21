@@ -309,6 +309,15 @@ def test_startup_recovers_durable_stop_before_pending_dispatch(tmp_path):
         assert len([item for item in detail["events"] if item["kind"] == DECIDED]) == 1
 
 
+def test_failed_task_late_receipt_is_counted_without_emitting_a_pause(repo):
+    guard = guard_for(repo, WallClock(), task_tokens=1, daily_tokens=1)
+    task = task_in(repo, status="failed")
+    receipt(guard, "late", task=task, usage=RequestUsage(input_tokens=2))
+    assert guard.ledger.totals("day")[0].input_tokens == 2
+    assert not guard.is_paused(task.id) and not events_of(repo, PAUSED)
+    assert len(events_of(repo, "usage_guard.daily_warning")) == 1
+
+
 def test_config_defaults_and_overrides():
     defaults = UsageGuardLimits.from_env({})
     assert defaults.task_tokens == 20_000_000 and defaults.task_token_window_s == 3600

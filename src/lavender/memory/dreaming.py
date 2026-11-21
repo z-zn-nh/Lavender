@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo
 from lavender import constants
 from lavender.db import Repository
 from lavender.model import ChatRequest, ModelClient
+from lavender.model.budget import BudgetBlocked
+from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.models.common import new_id, utcnow
 
 from .store import MemoryStore
@@ -49,6 +51,7 @@ class Dreamer:
         self.memory = memory
         self._lock = asyncio.Lock()
         self._runner: asyncio.Task | None = None
+        self._auto_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | None = None
 
     # Inputs -----------------------------------------------------------------
 
@@ -163,7 +166,8 @@ class Dreamer:
         }
         if feedback:
             dream["feedback"] = feedback
-        return ChatRequest(phase="dream", conversation_id="dreaming", messages=[], context={"dream": dream})
+        return ChatRequest(phase="dream", conversation_id="dreaming", run_id=run_id,
+                           messages=[], context={"dream": dream})
 
     def _parse(self, response) -> dict:
         call = next((c for c in response.tool_calls if c.name == SUBMIT), None)
@@ -218,7 +222,13 @@ class Dreamer:
 
     async def run(self, reason: str = "manual") -> dict:
         async with self._lock:
-            return await self._run(reason)
+            try:
+                result = await self._run(reason)
+            except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                self._auto_block = exc
+                raise
+            self._auto_block = None
+            return result
 
     def profile_revert_target(self):
         events = self.repo.events(conversation_id="dreaming")
@@ -285,11 +295,17 @@ class Dreamer:
                         result = self._parse(response)
                         files, dropped = self._prepare(result, messages)
                         break
+                    except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+                        raise
                     except Exception as exc:
                         feedback = f"Previous attempt rejected: {exc}"
                         if attempt == constants.DREAM_ATTEMPTS - 1:
                             raise
             return self._finish(run_id, reason, watermark, result, files, dropped, summaries)
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            details = exc.details() if isinstance(exc, BudgetBlocked) else {"code": exc.code}
+            self.repo.append_event("dreaming", "dream.deferred", {"run_id": run_id, **details})
+            raise
         except Exception as exc:
             self.repo.append_event("dreaming", "dream.failed", {"run_id": run_id, "reason": str(exc)})
             raise DreamError(str(exc)) from exc
@@ -400,9 +416,16 @@ class Dreamer:
         while True:
             await asyncio.sleep(constants.DREAM_CHECK_S)
             try:
+                blocked = self._auto_block
+                if blocked is not None:
+                    reset = blocked.reset_at if isinstance(blocked, BudgetBlocked) else None
+                    if reset is None or utcnow() < reset:
+                        continue  # Explicit manual run can still try again.
                 reason = self.due()
                 if reason:
                     await self.run(reason)
+            except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+                pass  # run() recorded the defer outcome and set the backoff.
             except Exception as exc:  # never let Dreaming take the core down
                 log.warning("dreaming failed: %s", exc)
 

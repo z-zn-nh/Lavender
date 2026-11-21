@@ -228,7 +228,9 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
     taskNames.set(detail.task.id, detail.task.goal);
     taskStates.set(detail.task.id, detail.task.status);
     detail.approvals.forEach(approval => approvals.set(approval.id, { ...approval, task_id: detail.task.id }));
-    detail.cards.forEach(event => pauses.set(detail.task.id, event));
+    detail.cards.forEach(event => {
+      if (event.kind !== "usage_guard.task_paused") pauses.set(detail.task.id, event);
+    });
   }
   let failure: LavenderEvent | null = null;
   for (const event of events) {
