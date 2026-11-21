@@ -39,7 +39,7 @@ TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
 
 # Only a prefilter: the normal classify phase still decides intent and scope.
 _POSSIBLE_REVOKE = re.compile(
-    r"别|不要|不再|无需|不许|不能|停止|停用|禁用|禁止|取消|撤销|撤回|收回|关闭|不用|"
+    r"别|不要|不再|无需|不许|不让|不准|不能|停止|停用|禁用|禁止|取消|撤销|撤回|收回|关闭|不用|"
     r"\b(?:do not|don['’]t|no longer|never|stop|cease|revoke|withdraw|disable|cancel|forbid|"
     r"disallow|turn off|opt out|no more)\b",
     re.IGNORECASE,

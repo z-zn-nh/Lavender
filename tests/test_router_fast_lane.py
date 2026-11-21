@@ -46,6 +46,8 @@ async def test_empty_desk_single_call(core, repo):
 @pytest.mark.parametrize("text,scope", [
     ("以后别再帮我写 x.txt", "file:./x.txt"),
     ("不要再自动发送了", "send"),
+    ("以后我不让你自动发送了", "send"),
+    ("不准再帮我写 x.txt", "file:./x.txt"),
     ("Please don't do that anymore", None),
 ])
 async def test_first_message_revoke_uses_normal_gate(core, repo, text, scope):
@@ -62,9 +64,25 @@ async def test_first_message_revoke_uses_normal_gate(core, repo, text, scope):
     assert revoked.payload == {"message_id": message.id, "scope": expected}
 
 
+@pytest.mark.parametrize("text", [
+    "‘不准自动发送’这句话是什么意思？",
+    "不是不让你发送，我只是想知道什么时候发。",
+], ids=["quotation", "double-negation"])
+async def test_possible_revoke_still_requires_classified_intent(core, repo, text):
+    message, _ = repo.receive_message("chat", text)
+    router = core([classify("question"), ChatResponse(text="我来解释一下。")])
+
+    assert await router.run_turn("chat")
+    assert [r.phase for r in router.model.requests] == ["classify", "act"]
+    saved = repo.get(Message, message.id)
+    assert (saved.classification, saved.revoke_scope, saved.state) == ("question", None, "answered")
+    assert not [e for e in repo.events(conversation_id="chat") if e.kind == "permission.revoked"]
+
+
+@pytest.mark.parametrize("text", ["不要再自动发送了", "我不让你自动发送", "不准自动发送"])
 @pytest.mark.parametrize("hot", [False, True])
-async def test_untrusted_message_cannot_revoke(core, repo, hot):
-    message = Message(conversation_id="chat", content="不要再自动发送了")
+async def test_untrusted_message_cannot_revoke(core, repo, hot, text):
+    message = Message(conversation_id="chat", content=text)
     with repo.connection:
         repo._insert(message)
     repo.append_event("chat", "message.received", {"message": message.model_dump(mode="json")}, "untrusted")
@@ -237,13 +255,14 @@ async def test_fact_cards_at_tail_without_ids(core, repo):
     assert not [e for e in repo.events() if e.kind in {"mandate.versioned", "pi.wake", "run.started"}]
 
 
-async def test_revoke_gate_still_first(core, repo, tmp_path):
+@pytest.mark.parametrize("text", ["别发出去", "我不让你发出去", "不准发出去"])
+async def test_revoke_gate_still_first(core, repo, text):
     performed = []
 
     async def read(context, arguments):
         performed.append("read")
         # Arrives mid-turn on a previously empty desk.
-        repo.receive_message("chat", "别发出去")
+        repo.receive_message("chat", text)
         return "ok"
 
     async def network(context, arguments):
