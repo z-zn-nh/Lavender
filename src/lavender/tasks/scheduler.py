@@ -55,11 +55,15 @@ class Scheduler:
     def __init__(self, repo: Repository, workspace: str | Path = ".",
                  *, runner: ScriptRunner | None = None,
                  worker_runner: WorkerRunner | None = None, now=utcnow,
-                 sleep=asyncio.sleep, interval: float = 1.0) -> None:
+                 sleep=asyncio.sleep, interval: float = 1.0,
+                 handles=None) -> None:
         self.repo = repo
         self.workspace = Path(workspace)
         self.runner = runner or ScriptRunner(repo, workspace)
         self.worker_runner = worker_runner or WorkerRunner(repo, workspace, now=now)
+        self.handles = handles
+        if handles is not None and self.worker_runner.handles is None:
+            self.worker_runner.handles = handles
         self.multistep = MultiStepRunner(repo, workspace, self.worker_runner)
         self._now = now
         self._sleep = sleep

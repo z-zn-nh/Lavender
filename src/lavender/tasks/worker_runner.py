@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -50,6 +51,11 @@ from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
+from .worktree import (
+    coding_base_branch, coding_config, coding_repo_path, coding_worktree_dir,
+    merge as merge_coding_worktree, prepare as prepare_coding_worktree,
+    resolve_worktree_path, validate_existing_worktree,
+)
 
 # How long a Worker may keep running after it closed stdout before we kill it.
 EOF_GRACE_S = 1.0
@@ -59,6 +65,7 @@ _TASK_RESERVED_ROOTS = frozenset({
     "drafts", "shared", ".lavender", "snapshots", ".failed_runs", ".lavender-cli-tmp",
 })
 _TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts"})
+_WORKTREE_SNAPSHOT_IGNORE = frozenset({".git"})
 _HARD_FAIL_EVENT_KINDS = frozenset({
     "run.failed", "background.failed", "run.cancelled", "pi.owner_unconfirmed",
 })
@@ -172,6 +179,15 @@ def _uses_task_root(
     return False
 
 
+def _is_coding_task(task: Task, brief: Brief | None) -> bool:
+    return task.kind != "background" and coding_repo_path(brief) is not None
+
+
+def _coding_auto_merge(brief: Brief | None) -> bool:
+    cfg = coding_config(brief)
+    return bool(cfg and cfg.get("auto_merge") is True)
+
+
 def _authoritative_workdir(
     repo: Repository,
     workspace: Path,
@@ -191,6 +207,14 @@ def _authoritative_workdir(
         if not resolved.is_relative_to(workspace.resolve()):
             raise ValueError("background workdir must stay inside the workspace")
         return resolved
+    coding_repo = coding_repo_path(brief) if task.kind != "background" else None
+    if coding_repo is not None:
+        return resolve_worktree_path(
+            coding_repo,
+            task,
+            workspace=workspace,
+            worktree_dir=coding_worktree_dir(brief),
+        )
     if run is not None and task.kind != "background" and not _uses_task_root(
         repo, task, brief, run, allow_pi=allow_pi,
     ):
@@ -262,6 +286,7 @@ def _promote_artifacts(
     task_dir = workspace_root / "tasks" / task.id
     safe_task_path(workspace_root, task_dir)
     brief = repo.get(Brief, stored_run.brief_id)
+    coding_repo = coding_repo_path(brief) if task.kind != "background" else None
     if source_dir is not None:
         resolved_source = Path(source_dir)
         if not resolved_source.is_absolute():
@@ -270,7 +295,16 @@ def _promote_artifacts(
         resolved_source = _authoritative_workdir(
             repo, workspace_root, task, brief, stored_run, allow_pi=True,
         )
-    safe_task_path(task_dir, resolved_source, allow_missing=False, expect_file=False)
+    if coding_repo is not None:
+        resolved_source = validate_existing_worktree(
+            coding_repo,
+            task,
+            resolved_source,
+            workspace=workspace_root,
+            worktree_dir=coding_worktree_dir(brief),
+        )
+    else:
+        safe_task_path(task_dir, resolved_source, allow_missing=False, expect_file=False)
 
     shared_dir = task_dir / "shared"
     safe_task_path(task_dir, shared_dir, allow_missing=True, expect_file=False)
@@ -285,6 +319,11 @@ def _promote_artifacts(
         src_path, rel = validate_relative_subpath(
             resolved_source, raw, allow_missing=False, expect_file=True, reject_internal=True,
         )
+        if coding_repo is not None and any(
+            part.split(":", 1)[0].rstrip(" .").casefold() == ".git"
+            for part in rel.split("/")
+        ):
+            raise ValueError(f"refusing git metadata artifact: {raw!r}")
         src_lstat = src_path.lstat()
         if not _plain_file(src_lstat):
             raise ValueError(f"unsafe source artifact: {src_path}")
@@ -617,6 +656,7 @@ class WorkerRunner(ScriptRunner):
         self._verify_timeout_override = verify_timeout_s
         self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
         self._now = now
+        self.handles = None
         self.subscriptions = SubscriptionLedger(repo, now, monotonic)
         self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
@@ -707,7 +747,10 @@ class WorkerRunner(ScriptRunner):
                                  owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
             if outcome.error is None and isinstance(report, DeliveredReport):
-                return self._deliver(current, task, report, **outcome.finish_options)
+                delivered = self._deliver(current, task, report, **outcome.finish_options)
+                if delivered.status == "delivered" and _coding_auto_merge(brief):
+                    await self.merge_worktree(task, handles=self.handles)
+                return delivered
             if outcome.error is None and isinstance(report, StuckReport):
                 return self._stuck(current, task, report, **outcome.finish_options)
             reason = outcome.error
@@ -725,6 +768,30 @@ class WorkerRunner(ScriptRunner):
                 return failed
             current = self._next_run(current, task)
             brief = self.repo.get(Brief, current.brief_id)
+
+    async def merge_worktree(
+        self,
+        task: Task,
+        *,
+        verify: list[list[str]] | None = None,
+        target_branch: str | None = None,
+        handles=None,
+    ):
+        """Run lock-serialized read-only verify + merge for a coding dossier."""
+        brief = self.repo.current_brief(task.id)
+        repo_path = coding_repo_path(brief)
+        if repo_path is None:
+            raise ValueError(f"task {task.id} is not a coding dossier")
+        return await merge_coding_worktree(
+            repo_path,
+            task,
+            repo=self.repo,
+            workspace=self.workspace,
+            verify=verify if verify is not None else (list(brief.verify) if brief is not None else None),
+            target_branch=target_branch or coding_base_branch(brief),
+            handles=handles if handles is not None else self.handles,
+            verify_timeout_s=self._verify_timeout(brief) if brief is not None else VERIFY_TIMEOUT_S,
+        )
 
     def promote(
         self,
@@ -883,11 +950,24 @@ class WorkerRunner(ScriptRunner):
                     rmtree_writable(shared_snapshot)
 
     async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
-        workdir = self._workdir(task, brief, run)
         is_bg = self._is_background_workdir(task, brief)
+        coding_repo = coding_repo_path(brief) if not is_bg else None
+        is_coding = coding_repo is not None
+        worktree_info = None
+        if is_coding:
+            worktree_info = prepare_coding_worktree(
+                coding_repo,
+                task,
+                workspace=self.workspace,
+                worktree_dir=coding_worktree_dir(brief),
+                base_branch=coding_base_branch(brief),
+            )
+            workdir = worktree_info.path
+        else:
+            workdir = self._workdir(task, brief, run)
         task_dir = self._task_dir(task)
         is_task_root = workdir == task_dir
-        if not is_task_root and not is_bg:
+        if not is_task_root and not is_bg and not is_coding:
             self._seed_draft_from_task(task, workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
@@ -895,7 +975,9 @@ class WorkerRunner(ScriptRunner):
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         if not is_pi and brief.context.get("cooldown_handoff"):
             archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
-        if is_task_root and not is_bg:
+        if is_coding:
+            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_WORKTREE_SNAPSHOT_IGNORE)
+        elif is_task_root and not is_bg:
             snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_TASK_SNAPSHOT_IGNORE)
         else:
             snapshot_directory(workdir, snapshot, pi_session=is_pi)
@@ -919,6 +1001,14 @@ class WorkerRunner(ScriptRunner):
         try:
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
             original_context = self._context(task, run, brief)
+            if worktree_info is not None:
+                original_context["coding"] = {
+                    "repo_path": str(worktree_info.repo_path),
+                    "worktree_path": str(worktree_info.path),
+                    "branch": worktree_info.branch,
+                    "base_branch": worktree_info.base_branch,
+                    "resource_key": worktree_info.resource_key,
+                }
             permissions = brief.permissions
             if not is_bg:
                 shared_state = self._capture_shared_baseline(task, run)
@@ -928,7 +1018,10 @@ class WorkerRunner(ScriptRunner):
                     read_paths.append("shared/")
                 permissions = permissions.model_copy(update={"read_paths": read_paths})
                 if shared_present:
-                    rel_shared = os.path.relpath(shared_dir, workdir).replace("\\", "/")
+                    try:
+                        rel_shared = os.path.relpath(shared_dir, workdir).replace("\\", "/")
+                    except ValueError:
+                        rel_shared = str(shared_dir).replace("\\", "/")
                     original_context["shared"] = {
                         "path": rel_shared,
                         "task_path": "shared/",
@@ -1045,7 +1138,7 @@ class WorkerRunner(ScriptRunner):
                         timeout = min(timeout, remaining)
                 if outcome.error is None:
                     try:
-                        passed, error = await self._verify(brief, workdir, timeout)
+                        passed, error = await self._verify(brief, workdir, timeout, is_coding=is_coding)
                     except asyncio.CancelledError:
                         await self._cancel_run(started, task)
                         self._verify_and_restore_shared(task, shared_state)
@@ -1064,9 +1157,14 @@ class WorkerRunner(ScriptRunner):
                 and task.kind == "single_step" and not is_bg):
             try:
                 for raw_artifact in public_artifacts(outcome.report.artifacts):
-                    validate_relative_subpath(
+                    _, rel = validate_relative_subpath(
                         workdir, raw_artifact, allow_missing=False, expect_file=True, reject_internal=True,
                     )
+                    if is_coding and any(
+                        part.split(":", 1)[0].rstrip(" .").casefold() == ".git"
+                        for part in rel.split("/")
+                    ):
+                        raise ValueError(f"refusing git metadata artifact: {raw_artifact!r}")
             except ValueError as exc:
                 outcome.error = f"invalid delivered artifact: {exc}"
                 outcome.retryable = False
@@ -1301,47 +1399,73 @@ class WorkerRunner(ScriptRunner):
         return outcome
 
     async def _verify(self, brief: Brief, workdir: Path,
-                      timeout_s: float) -> tuple[bool, str | None]:
-        options = {} if os.name == "nt" else {"start_new_session": True}
-        for command in brief.verify:
-            try:
-                argv = self._verify_argv(command)
-            except ValueError as exc:
-                return False, str(exc)
-            try:
-                process = await spawn_process(
-                    *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, **options,
-                )
-            except Exception as exc:
-                return False, f"verify could not start: {argv[0]}: {exc}"
-            communicate = asyncio.ensure_future(process.communicate())
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    asyncio.shield(communicate), timeout_s)
-            except TimeoutError:
-                await self._kill_tree(process)
-                with suppress(Exception):
-                    await communicate
-                return False, f"verify timed out: {argv[0]}"
-            except asyncio.CancelledError:
-                await self._kill_tree(process)
-                with suppress(Exception):
-                    await communicate
-                raise
-            finally:
-                await self._kill_tree(process)
-            if process.returncode != 0:
-                tail = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")[-1000:]
-                return False, f"verify failed ({process.returncode}): {argv[0]}\n{tail}".strip()
+                      timeout_s: float, *, is_coding: bool = False) -> tuple[bool, str | None]:
+        options: dict = {} if os.name == "nt" else {"start_new_session": True}
+        if is_coding:
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            options["env"] = env
+        with (tempfile.TemporaryDirectory(prefix="lavender-verify-") if is_coding else suppress()) as tmp_cache:
+            cache_dir = Path(tmp_cache) if is_coding and tmp_cache else None
+            for command in brief.verify:
+                try:
+                    argv = self._verify_argv(
+                        command,
+                        workdir=workdir if is_coding else None,
+                        cache_dir=cache_dir,
+                    )
+                except ValueError as exc:
+                    return False, str(exc)
+                try:
+                    process = await spawn_process(
+                        *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, **options,
+                    )
+                except Exception as exc:
+                    return False, f"verify could not start: {argv[0]}: {exc}"
+                communicate = asyncio.ensure_future(process.communicate())
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        asyncio.shield(communicate), timeout_s)
+                except TimeoutError:
+                    await self._kill_tree(process)
+                    with suppress(Exception):
+                        await communicate
+                    return False, f"verify timed out: {argv[0]}"
+                except asyncio.CancelledError:
+                    await self._kill_tree(process)
+                    with suppress(Exception):
+                        await communicate
+                    raise
+                finally:
+                    await self._kill_tree(process)
+                if process.returncode != 0:
+                    tail = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")[-1000:]
+                    return False, f"verify failed ({process.returncode}): {argv[0]}\n{tail}".strip()
         return True, None
 
-    def _verify_argv(self, command) -> list[str]:
+    def _verify_argv(
+        self,
+        command,
+        *,
+        workdir: Path | None = None,
+        cache_dir: Path | None = None,
+    ) -> list[str]:
         if (not isinstance(command, list) or not command
                 or any(not isinstance(part, str) or not part for part in command)):
             raise ValueError("verify must be a list of argv lists")
         if command[0] == "pytest":
-            return [sys.executable, "-m", "pytest", *command[1:]]
+            args = list(command[1:])
+            if cache_dir is not None and not any(part.startswith("cache_dir=") for part in args):
+                args.extend(["-o", f"cache_dir={cache_dir}"])
+            return [sys.executable, "-m", "pytest", *args]
+        if workdir is not None:
+            validated, _ = validate_relative_subpath(
+                workdir, command[0], allow_missing=True, expect_file=False, reject_internal=True,
+            )
+            if _lstat_if_present(validated) is not None:
+                safe_task_path(workdir, validated, allow_missing=False, expect_file=True)
+                return [sys.executable, str(validated), *command[1:]]
         script = self._path(command[0])
         if not script.is_relative_to(self.workspace):
             raise ValueError("verify script must stay inside the workspace")
@@ -1504,7 +1628,9 @@ class WorkerRunner(ScriptRunner):
         brief = self.repo.get(Brief, run.brief_id)
         workdir = self._workdir(task, brief, run)
         ignore_names = (
-            _TASK_SNAPSHOT_IGNORE
+            _WORKTREE_SNAPSHOT_IGNORE
+            if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
+            else _TASK_SNAPSHOT_IGNORE
             if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
             else frozenset()
         )
@@ -1687,7 +1813,9 @@ class WorkerRunner(ScriptRunner):
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         archive = self.workspace / ".lavender" / "runs" / run.id / "failed-pi-session"
         ignore_names = (
-            _TASK_SNAPSHOT_IGNORE
+            _WORKTREE_SNAPSHOT_IGNORE
+            if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
+            else _TASK_SNAPSHOT_IGNORE
             if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
             else frozenset()
         )

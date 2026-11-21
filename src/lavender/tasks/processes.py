@@ -136,6 +136,41 @@ async def spawn_process(*argv: str, shell: bool = False,
     return process
 
 
+async def kill_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float = 5.0,
+    graceful: bool = True,
+) -> None:
+    """Terminate a spawned process and any descendants using Windows Job / POSIX pgid."""
+    from contextlib import suppress
+    import signal
+
+    if getattr(process, "_lavender_reaped", False) is True:
+        return
+    if os.name == "nt":
+        job = getattr(process, "_lavender_job", None)
+        if job is not None:
+            await job.kill(timeout)
+        else:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/T", "/F", "/PID", str(process.pid),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await killer.wait()
+    else:
+        if graceful and process.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout)
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout)
+    process._lavender_reaped = True
+
+
 def _bootstrap():
     import ctypes
 

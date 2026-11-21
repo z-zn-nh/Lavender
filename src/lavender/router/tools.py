@@ -37,13 +37,14 @@ class Tool:
 
 
 def resource_key(key: str, workspace: Path) -> str:
-    """Account keys are opaque; file keys resolve against the workspace."""
-    if key.startswith("file:"):
-        path = Path(key[5:])
-        if not path.is_absolute():
-            path = workspace / path
-        resolved = str(path.resolve())
-        return "file:" + (resolved.casefold() if os.name == "nt" else resolved)
+    """Account keys are opaque; file and repo keys resolve against the workspace."""
+    for prefix in ("file:", "repo:"):
+        if key.startswith(prefix):
+            path = Path(key[len(prefix):])
+            if not path.is_absolute():
+                path = workspace / path
+            resolved = str(path.resolve())
+            return prefix + (resolved.casefold() if os.name == "nt" else resolved)
     return key
 
 

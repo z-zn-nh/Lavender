@@ -54,8 +54,9 @@ class Router:
                                  else default_router_workspace(self.workspace))
         # Task tools refuse to run without an attached Scheduler; never invent an
         # unstarted one here, it would silently diverge from the running processes.
-        self.scheduler = scheduler
         self.handles = HandleManager(self)
+        self._scheduler: Scheduler | None = None
+        self.scheduler = scheduler
         # TASK-22: policy file, trash/versions, breaker window and audit ids.
         self.security = SecurityGuard(self.workspace, self.router_workspace)
         # Read-only here; the store is created and versioned by the server (ensure()).
@@ -74,6 +75,20 @@ class Router:
         self._activity_ready = False
         self._task_activities: dict[str, Activity] = {}
         self._purge_task: asyncio.Task | None = None
+
+    @property
+    def scheduler(self) -> Scheduler | None:
+        return self._scheduler
+
+    @scheduler.setter
+    def scheduler(self, value: Scheduler | None) -> None:
+        self._scheduler = value
+        if value is not None:
+            if getattr(value, "handles", None) is None:
+                value.handles = self.handles
+            worker_runner = getattr(value, "worker_runner", None)
+            if worker_runner is not None and getattr(worker_runner, "handles", None) is None:
+                worker_runner.handles = value.handles
 
     def _epoch_events(self, conversation_id: str) -> list:
         return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)

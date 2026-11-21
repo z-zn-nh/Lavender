@@ -93,6 +93,37 @@ def _hold_reason(task_events: list[Event]) -> str | None:
     return explicit_hold or stage_hold
 
 
+def _hold_question(task_events: list[Event]) -> str | None:
+    if any(
+        event.kind == "pi.owner_unconfirmed" and event.trust == "core"
+        for event in task_events
+    ):
+        return None
+    explicit_question: str | None = None
+    stage_question: str | None = None
+    for event in task_events:
+        if event.trust != "core":
+            continue
+        if event.kind == "dossier.stage":
+            stage = event.payload.get("stage")
+            if (
+                stage == "warm_unmerged"
+                or event.payload.get("hold") == "warm_unmerged"
+                or event.payload.get("blocked") is True
+            ):
+                raw_q = event.payload.get("question")
+                stage_question = raw_q if isinstance(raw_q, str) and raw_q else None
+            else:
+                stage_question = None
+        elif event.kind in {"dossier.blocked", "dossier.hold", "warm_unmerged"}:
+            raw_q = event.payload.get("question")
+            explicit_question = raw_q if isinstance(raw_q, str) and raw_q else None
+        elif event.kind == "dossier.unblocked":
+            explicit_question = None
+            stage_question = None
+    return explicit_question or stage_question
+
+
 def _stuck_question(task_events: list[Event], run_id: str | None) -> tuple[bool, str | None]:
     answered_after = max(
         (event.id for event in task_events if event.kind == "task.answer"),
@@ -215,7 +246,7 @@ def dossier_state(
         repo, task, task_events, subscription_events,
     )
     if hold_reason is not None:
-        return DossierCell(state="blocked", reason=hold_reason)
+        return DossierCell(state="blocked", reason=hold_reason, question=_hold_question(task_events))
 
     if task.status == "waiting_user":
         if latest_run is not None and latest_run.status == "stuck":
