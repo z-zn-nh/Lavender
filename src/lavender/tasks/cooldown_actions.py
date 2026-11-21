@@ -22,8 +22,9 @@ def adapters(workspace):
     except ValueError:
         return []
     available = []
-    for name, argv in configured.items():
-        if name == "pi" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) or DEFAULT_CLIS.get(name) == argv:
+    for name, adapter in configured.items():
+        argv = adapter.argv
+        if name == "pi" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) or DEFAULT_CLIS.get(name) == list(argv):
             continue
         # Explicit overrides only. Do not resolve a command from the task cwd.
         path = Path(argv[0])

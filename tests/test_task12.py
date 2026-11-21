@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from conftest import external_cli_config
+
 from lavender import constants
 from lavender.model import ChatResponse, FakeModelClient, ToolCall, ToolResult
 from lavender.model.openai_compat import MODEL_ENV_VARS, OpenAICompatClient, build_messages
@@ -180,7 +182,7 @@ async def test_external_adapter_and_custom_worker_never_receive_model_config(
         "report = {'type': 'report', 'status': 'delivered', 'summary': 'clean environment'}\n"
         f"print({'LAVENDER_REPORT ' if kind == 'external' else ''!r} + json.dumps(report), flush=True)\n",
         encoding="utf-8")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, str(script)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, str(script)))
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
     context = {"worker": {"kind": "external", "cli": "fixture"}} if kind == "external" else {}
     task, _, run = make_task(repo, context_extra=context)

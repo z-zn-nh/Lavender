@@ -11,6 +11,8 @@ import sys
 from unittest.mock import Mock
 
 import pytest
+
+from conftest import external_cli_config
 from pydantic import ValidationError
 
 from lavender.memory import MemoryStore
@@ -209,7 +211,7 @@ async def test_cli_secrets_redacted_before_logs_events_and_result(repo, tmp_path
                     f"print('LAVENDER_REPORT '+json.dumps({report!r}))\n")
     monkeypatch.setattr(worker_runner, "MAX_RETRIES", 0)
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, str(stub)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, str(stub)))
     task = repo.add(Task(conversation_id="chat", goal="fixture"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="fixture",
                           context={"worker": {"kind": "external", "cli": "fixture"}}))

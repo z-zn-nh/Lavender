@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from conftest import external_cli_config
+
 from lavender.models import Brief, Budget, DeliveredReport, FailedReport, Run, Task, Ticket
 from lavender.tasks.processes import spawn_process
 from lavender.tasks.runner import ScriptRunner
@@ -111,7 +113,7 @@ async def test_setup_failure_is_failed_report_without_fallback(tmp_path, monkeyp
     monkeypatch.setattr(external, "spawn_process", spawn)
     events = []
     report = await external.external_main(["fake", str(path)], write=events.append,
-        env={"LAVENDER_EXTERNAL_CLIS": '{"fake":["fake"]}', "LAVENDER_EXTERNAL_SANDBOX": "1"})
+        env={"LAVENDER_EXTERNAL_CLIS": external_cli_config("fake", "fake"), "LAVENDER_EXTERNAL_SANDBOX": "1"})
     assert isinstance(report, FailedReport)
     assert "CreateRestrictedToken denied" in report.reason
     assert events[-1] is report
@@ -416,8 +418,8 @@ async def test_actual_setup_failure_fails_run_closed(repo, tmp_path, monkeypatch
     original.write_text("untouched")
     (workspace / "hardlink.txt").hardlink_to(original)
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-c",
-        "from pathlib import Path; Path('started').write_text('unsafe')"]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fake", sys.executable, "-c",
+        "from pathlib import Path; Path('started').write_text('unsafe')"))
     finished = await asyncio.wait_for(WorkerRunner(repo, tmp_path / "work").run(run), 30)
     assert finished.status == "failed"
     assert not (workspace / "started").exists()
@@ -884,8 +886,8 @@ async def test_native_adapter_ignores_task_modules(repo, native_windows, tmp_pat
     (workdir / "sitecustomize.py").write_text(payload)
     monkeypatch.setenv("PYTHONPATH", str(workdir))
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-I", "-c",
-        "import sys; sys.stdin.read(); print('trusted adapter loaded')"]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fake", sys.executable, "-I", "-c",
+        "import sys; sys.stdin.read(); print('trusted adapter loaded')"))
     result = await asyncio.wait_for(WorkerRunner(repo, root).run(run), 20)
     assert result.status == "delivered", [e.payload for e in repo.events() if e.kind == "run.failed"]
     assert not marker.exists()
@@ -1004,8 +1006,8 @@ async def test_native_terminating_adapter_closes_job(native_windows, tmp_path):
                f"sys.argv=['external','fake',{str(ticket)!r}]; "
                "runpy.run_module('lavender.worker.external',run_name='__main__')")
     env = {**os.environ, "LAVENDER_EXTERNAL_SANDBOX": "1", "LAVENDER_TASKS_ROOT": str(tmp_path.parent),
-           "LAVENDER_EXTERNAL_CLIS": json.dumps({"fake": [sys.executable, "-I", "-c",
-               lingering_child_source() + "time.sleep(30)\n"]})}
+           "LAVENDER_EXTERNAL_CLIS": external_cli_config("fake", sys.executable, "-I", "-c",
+               lingering_child_source() + "time.sleep(30)\n")}
     adapter = await asyncio.create_subprocess_exec(sys._base_executable, "-I", "-c", wrapper,
         cwd=tmp_path, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     output = asyncio.create_task(adapter.communicate())
@@ -1038,8 +1040,8 @@ async def test_native_core_timeout_with_sandbox_on(repo, native_windows, tmp_pat
     task_dir = root / "tasks" / task.id
     workspace = task_dir / "drafts" / run.id
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-I", "-c",
-        lingering_child_source() + "time.sleep(30)\n"]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fake", sys.executable, "-I", "-c",
+        lingering_child_source() + "time.sleep(30)\n"))
     running = asyncio.create_task(WorkerRunner(repo, root).run(run))
     try:
         await wait_for_marker(workspace / "heartbeat", running)

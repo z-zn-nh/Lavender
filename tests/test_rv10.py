@@ -6,6 +6,8 @@ import sys
 
 import pytest
 
+from conftest import external_cli_config
+
 from lavender.models import Brief, DeliveredReport, FailedReport, Result, Run, Task
 from lavender.redaction import redact
 from lavender.tasks import worker_runner
@@ -82,7 +84,7 @@ async def test_cli_credentials_absent_from_reasons_summaries_logs_and_events(rep
                     + f"sys.exit({7 if mode == 'failure' else 0})\n")
     monkeypatch.setattr(worker_runner, "MAX_RETRIES", 0)
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, str(stub)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, str(stub)))
     task = repo.add(Task(conversation_id="chat", goal="fixture"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="fixture",
                           context={"worker": {"kind": "external", "cli": "fixture"}}))

@@ -17,6 +17,7 @@ from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.redaction import redact
 from lavender.tasks import Scheduler
+from lavender.tasks.delegate import OUTSOURCE_TOOL, apply_outsourcing_approval
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
 
@@ -582,6 +583,8 @@ class Router:
         """
         if approval.status != "approved":
             return False
+        if approval.tool_name == OUTSOURCE_TOOL:
+            return apply_outsourcing_approval(self.repo, approval, workspace=self.workspace)
         if approval.tool_name == EDIT_TOOL:
             applied = await self._apply_soul_edit(approval)
         elif isinstance(approval.arguments, dict) and isinstance(approval.arguments.get("security"), dict):

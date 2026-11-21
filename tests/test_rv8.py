@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+from conftest import external_cli_config
 from pydantic import ValidationError
 
 from lavender.artifacts import internal_path, public_artifacts
@@ -291,7 +293,7 @@ async def test_artifact_filename_survives_cli_report_logs_and_card(repo, tmp_pat
                     "print('LAVENDER_REPORT '+json.dumps({'status':'delivered',"
                     "'summary':'Created sk-utils.py','artifacts':['sk-utils.py']}))\n")
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, str(stub)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, str(stub)))
     task = repo.add(Task(conversation_id="chat", goal="fixture"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="fixture",
                           context={"worker": {"kind": "external", "cli": "fixture"}}))

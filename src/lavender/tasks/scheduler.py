@@ -26,7 +26,7 @@ from .delegate import active_delegated_children, is_delegated_child, on_child_fi
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import pi_brief, unread_facts
-from .worker_runner import PI_STOP_GRACE_S, WorkerRunner
+from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
 LOG = logging.getLogger(__name__)
 
@@ -250,9 +250,7 @@ class Scheduler:
         for task in task_list:
             if target_task_ids is not None and task.id not in target_task_ids:
                 continue
-            if (task.archived_at is not None
-                    or task.parent_task_id is not None
-                    or task.kind in {"script", "background"}):
+            if task.archived_at is not None or task.kind in {"script", "background"}:
                 continue
             t_events = task_events_by_id.get(task.id, [])
             f_events = payload_events_by_id.get(task.id, [])
@@ -274,7 +272,8 @@ class Scheduler:
             ) == "cold":
                 continue
             brief = self.repo.current_brief(task.id)
-            if not pi_brief(brief):
+            external_tune = external_queues_tune(brief)
+            if (task.parent_task_id is not None and not external_tune) or (not pi_brief(brief) and not external_tune):
                 continue
             conv_events = events_by_conv.get(task.conversation_id, [])
             if self._busy(task.id) or self.worker_runner.pi_owner_unconfirmed(task, events=f_events):
@@ -330,6 +329,8 @@ class Scheduler:
                 )
             else:
                 eligible = has_delegate_result or any(fact.get("trust") == "user_typed" for fact in facts)
+            if external_tune and any(fact["kind"] == "external.tune" and fact["trust"] == "core" for fact in facts):
+                eligible = True
             if not eligible:
                 continue
             self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
@@ -404,9 +405,7 @@ class Scheduler:
         return self.worker_runner.active_pi_run_id(task_id)
 
     def steer_run(self, task_id: str, text: str) -> bool:
-        """Queue live Pi steer, or wake a normally paused Pi Run with that fact."""
-        if task_id in self._running:
-            return self.worker_runner.steer(task_id, text)
+        """Queue a tune for opaque adapters; otherwise use Pi's live control."""
         if not isinstance(text, str) or not text.strip():
             raise ValueError("steer text must not be empty")
         try:
@@ -414,6 +413,13 @@ class Scheduler:
         except KeyError:
             return False
         brief = self.repo.current_brief(task_id)
+        if external_queues_tune(brief) and task.status != "cancelled":
+            self.repo.append_event(task.conversation_id, "external.tune", {
+                "task_id": task.id, "text": redact(text.strip()),
+            }, "core")
+            return True
+        if task_id in self._running:
+            return self.worker_runner.steer(task_id, text)
         return bool(pi_brief(brief) and self.repo.wake_stuck_run(
             task, brief, fact_kind="pi.steer", fact={"text": redact(text)}))
 
@@ -624,6 +630,8 @@ class Scheduler:
         brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
         if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
                 brief, scheduler=True, run_id=run.id):
+            return
+        if not self.worker_runner.external_admitted(task, run, brief):
             return
         if task.kind != "multi_step" and len(self._active_slot_task_ids()) >= self.max_active_workers:
             return

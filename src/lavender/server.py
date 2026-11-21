@@ -50,6 +50,7 @@ from lavender.router.workspace import (
 )
 from lavender.tasks import Scheduler
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
+from lavender.tasks.delegate import OUTSOURCE_TOOL
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
@@ -698,7 +699,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                     approval_id, "approved" if request.action == "approve" else "denied",
                     trust="user_typed",
                 )
-                if approval.status == "approved" and pi_brief(repo.current_brief(task.id)):
+                if approval.status == "approved" and (
+                    approval.tool_name == OUTSOURCE_TOOL or pi_brief(repo.current_brief(task.id))
+                ):
                     await router.apply_approval(approval)
                 result = approval.model_dump(mode="json")
         except KeyError as exc:

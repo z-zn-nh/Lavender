@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+from conftest import external_cli_config
+
 from lavender.models import Brief, Result, Run, Task
 from lavender.redaction import redact
 from lavender.tasks.worker_runner import WorkerRunner
@@ -55,7 +57,7 @@ async def test_escaped_stdout_credential_absent_from_summary_events_and_logs(rep
     stub.write_text("import sys\nsys.stdin.read()\n"
                     f"print({JSON_DIAGNOSTIC!r}, flush=True)\n")
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, str(stub)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, str(stub)))
     task = repo.add(Task(conversation_id="chat", goal="fixture"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="fixture",
                           context={"worker": {"kind": "external", "cli": "fixture"}}))

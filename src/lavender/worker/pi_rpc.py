@@ -309,7 +309,7 @@ def parse_delegate_command(command: dict) -> DelegateEvent:
                     break
         specs.append(DelegateChildSpec.model_validate({
             key: normalized[key]
-            for key in ("goal", "key", "verify", "budget", "handoff_note")
+            for key in ("goal", "key", "verify", "budget", "handoff_note", "worker_cli")
             if key in normalized
         }))
     return DelegateEvent(

@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import external_cli_config
+
 from conftest import until
 from test_pi_rpc_worker import FAKE_PI, pid_is_running, records
 from lavender.constants import MAX_RETRIES
@@ -358,7 +360,7 @@ async def test_non_resuming_adapter_checkpoints_pi_handoff(repo, tmp_path, monke
                    'assert "SWITCH-FACT" in prompt and "shared/" in prompt\n'
                    'print(\'LAVENDER_REPORT {"status":"delivered","summary":"handoff accepted"}\')\n',
                    encoding="utf-8")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fixture": [sys.executable, "-B", str(cli)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fixture", sys.executable, "-B", str(cli)))
     scheduler.tick()
     await asyncio.wait_for(scheduler.drain(), 15)
     assert repo.get(Run, switched.id).status == "delivered"

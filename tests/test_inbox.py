@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+from conftest import external_cli_config
 from fastapi.testclient import TestClient
 
 from lavender.db import Repository
@@ -300,7 +302,7 @@ def test_subscription_cooldown_inbox_choices(tmp_path, monkeypatch, choice):
     monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "fixture-credential-never-used")
     cli = tmp_path / "fallback.py"
     cli.write_text("import sys\nsys.stdin.read()\nprint('handoff complete')\n", encoding="utf-8")
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fallback": [sys.executable, str(cli)]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fallback", sys.executable, str(cli)))
     calls = []
 
     async def offline_attempt(self, run, task, brief):

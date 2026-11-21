@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+from conftest import external_cli_config
 from fastapi.testclient import TestClient
 
 from lavender.db import Repository
@@ -170,7 +172,7 @@ async def test_external_main_posix_term_cancels_cli(tmp_path, monkeypatch):
 
     monkeypatch.setattr(external, "run_cli", cli)
     task = asyncio.create_task(external.external_main(
-        ["fake", str(path)], env={"LAVENDER_EXTERNAL_CLIS": '{"fake":["fake"]}'}, write=lambda e: None))
+        ["fake", str(path)], env={"LAVENDER_EXTERNAL_CLIS": external_cli_config("fake", "fake")}, write=lambda e: None))
     with pytest.raises(asyncio.CancelledError):
         await task
     assert removed == [signal.SIGTERM]
@@ -193,7 +195,7 @@ async def test_core_stops_external_cli_writes(repo, tmp_path, monkeypatch, mode)
         " print('working', flush=True)\n"
         " time.sleep(0.02)\n"
     )
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", json.dumps({"fake": [sys.executable, "-c", source]}))
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fake", sys.executable, "-c", source))
     task = repo.add(Task(conversation_id="default", goal="g", kind="single_step"))
     brief = repo.add(Brief(task_id=task.id, version=1, goal="g", budget=Budget(max_seconds=3),
                            context={"worker": {"kind": "external", "cli": "fake"}}))

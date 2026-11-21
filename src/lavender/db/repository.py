@@ -906,7 +906,7 @@ class Repository:
                 if event.trust != "core":
                     continue
                 item["scheduled_for"] = event.payload.get("scheduled_for")
-            elif event.kind == "pi.steer":
+            elif event.kind in {"pi.steer", "external.tune"}:
                 if event.trust != "core":
                     continue
                 item["text"] = event.payload.get("text")
@@ -1182,6 +1182,7 @@ class Repository:
         return updated
 
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
+                   inbox_cursor: int | None = None,
                    feedback_ids: tuple[str, ...] | list[str] = ()) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
@@ -1191,12 +1192,17 @@ class Repository:
         finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
         with self.connection:
             self._update(finished)
-            if pi_checkpoint is not None:
+            if pi_checkpoint is not None or inbox_cursor is not None:
                 task = self.get(Task, run.task_id)
                 for feedback in self.unconsumed_feedback(task.id):
                     if feedback.id in feedback_ids:
                         self._update(feedback.model_copy(update={"consumed_by_run_id": run.id}))
-                self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
+                if pi_checkpoint is not None:
+                    self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
+                if inbox_cursor is not None:
+                    self._event(task.conversation_id, "dossier.inbox_checkpoint", {
+                        "task_id": task.id, "run_id": run.id, "read_through": inbox_cursor,
+                    })
         self._notify()
         return finished
 

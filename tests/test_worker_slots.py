@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+
+from conftest import external_cli_config
 
 from lavender import constants
 from lavender.constants import (
@@ -25,6 +28,20 @@ from lavender.tasks.worker_runner import WorkerRunner
 from conftest import until
 from test_pi_rpc_runner import configure as configure_pi, make_run as make_pi_run
 from test_pi_subscription import use_subscription
+
+@pytest.fixture(autouse=True)
+def pass_fixture_signals(monkeypatch):
+    worker_env = WorkerRunner._worker_env
+
+    def fixture_env(self, brief, **kwargs):
+        env = worker_env(self, brief, **kwargs)
+        for key in ("LAVENDER_SLOT_MARKERS", "LAVENDER_EXT_TAG"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        return env
+
+    monkeypatch.setattr(WorkerRunner, "_worker_env", fixture_env)
+
 
 GATE_WORKER = textwrap.dedent("""\
     import json, os, pathlib, sys, time
@@ -275,7 +292,7 @@ async def test_subworkers_and_external_adapters_share_global_cap(repo, tmp_path,
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
     monkeypatch.setenv(
         "LAVENDER_EXTERNAL_CLIS",
-        json.dumps({"fake": [sys.executable, "-B", str(ext_script)]}),
+        external_cli_config("fake", sys.executable, "-B", str(ext_script)),
     )
 
     gate_script = tmp_path / "gate_worker.py"

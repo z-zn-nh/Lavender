@@ -5,6 +5,7 @@ import textwrap
 
 import pytest
 
+from conftest import external_cli_config
 from lavender.models import (
     Brief, Budget, DeliveredReport, FailedReport, Permissions, Result, Run, StuckReport, Task, Ticket,
 )
@@ -40,7 +41,7 @@ def env_for(tmp_path, mode):
     script.write_text(textwrap.dedent(FAKE_CLI), encoding="utf-8")
     # Protocol tests also run inside restricted CI hosts; native isolation is
     # exercised separately in test_sandbox.py with the default-on setting.
-    return {"LAVENDER_EXTERNAL_CLIS": json.dumps({"fake": [sys.executable, str(script), mode]}),
+    return {"LAVENDER_EXTERNAL_CLIS": external_cli_config("fake", sys.executable, str(script), mode),
             "LAVENDER_EXTERNAL_SANDBOX": "0"}
 
 
@@ -76,14 +77,15 @@ async def test_unknown_cli_and_missing_binary(tmp_path, monkeypatch):
     events = []
     report = await external_main(["nope", str(path)], write=events.append, env={})
     assert isinstance(report, FailedReport) and "unknown external CLI" in report.reason
-    env = {"LAVENDER_EXTERNAL_CLIS": json.dumps({"ghost": ["definitely-not-a-cli-xyz"]})}
+    env = {"LAVENDER_EXTERNAL_CLIS": external_cli_config("ghost", "definitely-not-a-cli-xyz")}
     report = await external_main(["ghost", str(path)], write=events.append, env=env)
     assert isinstance(report, FailedReport) and "not found" in report.reason
 
 
 def test_registry_and_parse():
     assert {"codex", "claude", "pi"} <= set(registry({}))
-    assert registry({"LAVENDER_EXTERNAL_CLIS": '{"x": ["x", "-p"]}'})["x"] == ["x", "-p"]
+    assert registry({"LAVENDER_EXTERNAL_CLIS": external_cli_config("x", "x", "-p")})["x"].argv == ("x", "-p")
+    assert registry({"LAVENDER_EXTERNAL_CLIS": '{"codex": ["x", "-p"]}'})["codex"].argv == ("x", "-p")
     with pytest.raises(ValueError):
         registry({"LAVENDER_EXTERNAL_CLIS": '{"x": []}'})
     assert isinstance(parse_report('LAVENDER_REPORT {"status": "failed", "reason": "no"}'), FailedReport)

@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from conftest import external_cli_config
+
 from lavender.models import Approval, Brief, FailedReport, Run, Schedule, Task, Usage
 from lavender.models.worker import PiProviderFailure
 from lavender.tasks.cooldown_actions import approve_spend, choose
@@ -209,7 +211,7 @@ async def test_cooldown_handoff_evacuates_pi_sessions_before_launch(repo, tmp_pa
         "print('{\"type\":\"report\",\"status\":\"delivered\",\"summary\":\"checked workspace\"}', flush=True)\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", '{"fallback":["' + sys.executable.replace('\\', '/') + '"]}')
+    monkeypatch.setenv("LAVENDER_EXTERNAL_CLIS", external_cli_config("fallback", sys.executable))
     task, first, workdir = make_run(repo, tmp_path)
     initial = repo.get(Brief, first.brief_id)
     repo.version_brief(initial, budget=initial.budget.model_copy(update={"max_cost_usd": 0.25}))

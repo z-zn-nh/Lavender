@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,11 +37,11 @@ from lavender.models import (
 )
 from lavender.models.common import utcnow
 from lavender.models.worker import DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent
-from lavender.worker import pi_rpc
+from lavender.worker import external, pi_rpc
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
 
-from .delegate import DelegationError, delegate_tasks, on_child_finished
+from .delegate import DelegationError, delegate_tasks, on_child_finished, outsourcing_approval, user_approved
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import (
@@ -49,7 +50,7 @@ from .snapshots import (
     snapshot_directory, validate_relative_subpath, walk_plain_files, walk_plain_tree,
 )
 from .cooldown_actions import is_paid, paid_run_authorized
-from .pi_lifecycle import PiDispatch, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir
+from .pi_lifecycle import PiDispatch, fallback_note, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir, unread_facts
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
 from .worktree import (
@@ -553,6 +554,33 @@ def _worker_kind(brief: Brief | None) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
+def external_adapter(brief: Brief | None) -> tuple[str, external.Adapter] | None:
+    if _worker_kind(brief) != "external":
+        return None
+    name = brief.context["worker"].get("cli")
+    configured = external.registry()
+    if not isinstance(name, str) or name not in configured:
+        raise ValueError(f"Unknown external adapter {name!r}")
+    return name, configured[name]
+
+
+def external_queues_tune(brief: Brief | None) -> bool:
+    try:
+        adapter = external_adapter(brief)
+        return adapter is not None and not adapter[1].supports_steer
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class _ExternalSubscription:
+    name: str
+
+    @property
+    def identity(self):
+        return ["external", self.name]
+
+
 def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
@@ -766,9 +794,25 @@ class WorkerRunner(ScriptRunner):
         await self._kill_tree(process)
         return True
 
+    def external_admitted(self, task: Task, run: Run, brief: Brief) -> bool:
+        if not brief.context.get("external_outsource") or _worker_kind(brief) != "external":
+            return True
+        name, _ = external_adapter(brief)
+        approval = outsourcing_approval(self.repo, task, brief, {name}, arguments={"run_id": run.id})
+        if approval is None or user_approved(self.repo, approval):
+            return True
+        if approval.status != "pending" and self.repo.get(Run, run.id).status == "pending":
+            self.repo.finish_run(run.id, "cancelled")
+            self.repo.update_task(task.id, status="cancelled")
+        return False
+
     def subscription(self, brief):
-        if self._worker_argv_override is None and pi_brief(brief):
-            return subscription_from_env(os.environ)
+        if self._worker_argv_override is None:
+            if pi_brief(brief):
+                return subscription_from_env(os.environ)
+            adapter = external_adapter(brief)
+            if adapter is not None and not adapter[1].supports_usage:
+                return _ExternalSubscription(adapter[0])
         return None
 
     def subscription_allows(self, brief, *, scheduler=False, run_id=None):
@@ -784,6 +828,8 @@ class WorkerRunner(ScriptRunner):
         if current is not None and current.id != run.brief_id:
             run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
+        if not self.external_admitted(task, run, brief):
+            return self.repo.get(Run, run.id)
         current = run
         while True:
             meter = outcome = None
@@ -793,7 +839,13 @@ class WorkerRunner(ScriptRunner):
                 else:
                     outcome = None
                 subscription = self.subscription(brief)
-                if subscription is not None:
+                if isinstance(subscription, _ExternalSubscription):
+                    starts = self.repo.subscription_events(identity=subscription.identity)
+                    count = sum(e.kind == "subscription.started" and e.payload.get("task_id") == task.id for e in starts)
+                    if count >= external.MAX_OPAQUE_ROUNDS:
+                        outcome = _Outcome(error="external subscription round budget exceeded", retryable=False)
+                        subscription = None
+                if subscription is not None and outcome is None:
                     meter = self.subscriptions.begin(subscription, task, current, scheduler=scheduler)
                     if meter is None:
                         return self.repo.get(Run, current.id)
@@ -947,6 +999,25 @@ class WorkerRunner(ScriptRunner):
         shutil.copytree(shared_dir, shared_snapshot)
         return shared_dir, True, hashes, dirs, shared_snapshot
 
+    def _copy_parent_shared(self, task: Task, destination: Path) -> list[str] | None:
+        """Borrow a point-in-time view, never a rollback target, from the parent."""
+        parent = self.repo.get(Task, task.parent_task_id)
+        parent_dir = self._task_dir(parent)
+        safe_task_path(self.workspace, parent_dir, allow_missing=True)
+        source = self.shared_dir(parent)
+        if _lstat_if_present(source) is None:
+            return None
+        safe_task_path(parent_dir, source, expect_file=False)
+        files, dirs = walk_plain_tree(source)
+        destination.mkdir()
+        for rel in sorted(dirs):
+            (destination / rel).mkdir(parents=True, exist_ok=True)
+        for rel, src in sorted(files.items()):
+            target = destination / rel
+            _stream_nofollow_to_temp(src, src.lstat(), target)
+            set_readonly(target)
+        return sorted(files)
+
     def _verify_and_restore_shared(
         self,
         task: Task,
@@ -1019,6 +1090,14 @@ class WorkerRunner(ScriptRunner):
         is_bg = self._is_background_workdir(task, brief)
         coding_repo = coding_repo_path(brief) if not is_bg else None
         is_coding = coding_repo is not None
+        selected = external_adapter(brief) if self._worker_argv_override is None else None
+        adapter = selected[1] if selected else None
+        fresh = adapter is not None and not adapter.supports_resume
+        opaque = adapter is not None and not adapter.supports_usage
+        managed = bool(brief.context.get("delegate") or brief.context.get("external_outsource"))
+        guarded = managed and adapter is not None and not adapter.supports_pre_tool_hook
+        if guarded and os.name != "nt":
+            return _Outcome(error="This external adapter requires the Windows sandbox", retryable=False)
         worktree_info = None
         if is_coding:
             worktree_info = prepare_coding_worktree(
@@ -1050,6 +1129,8 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
+        if opaque:
+            max_seconds = min(max_seconds or external.MAX_OPAQUE_SECONDS, external.MAX_OPAQUE_SECONDS)
         lease_s = (max_seconds if max_seconds is not None else HEARTBEAT_S * 2) + LEASE_GRACE_S
         started = self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
@@ -1060,11 +1141,19 @@ class WorkerRunner(ScriptRunner):
         control = None
         dispatch = None
         shared_state = None
+        shared_input = None
         shared_violation: str | None = None
+        facts_cursor = None
+        feedback_ids = []
         meter = self._subscription_runs.get(run.id)
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
+            if guarded and not is_coding:
+                # Give mixed dossiers without a source repo their own Git worktree.
+                subprocess.run(["git", "init", "--template=", str(workdir)], cwd=self.workspace,
+                               env=self._worker_env(brief, credentials=False), check=True,
+                               capture_output=True, timeout=15)
             argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
             original_context = self._context(task, run, brief)
             if worktree_info is not None:
@@ -1079,11 +1168,16 @@ class WorkerRunner(ScriptRunner):
             if not is_bg:
                 shared_state = self._capture_shared_baseline(task, run)
                 shared_dir, shared_present, shared_hashes, _, _ = shared_state
+                shared_files = sorted(shared_hashes) if shared_present else None
+                if shared_files is None and selected and task.parent_task_id is not None:
+                    shared_input = run_dir / "shared-input"
+                    shared_files = self._copy_parent_shared(task, shared_input)
+                    shared_dir = shared_input
                 read_paths = list(permissions.read_paths)
                 if "shared/" not in read_paths:
                     read_paths.append("shared/")
                 permissions = permissions.model_copy(update={"read_paths": read_paths})
-                if shared_present:
+                if shared_files is not None:
                     try:
                         rel_shared = os.path.relpath(shared_dir, workdir).replace("\\", "/")
                     except ValueError:
@@ -1092,16 +1186,27 @@ class WorkerRunner(ScriptRunner):
                         "path": rel_shared,
                         "task_path": "shared/",
                         "read_only": True,
-                        "files": sorted(shared_hashes),
+                        "files": shared_files,
                     }
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context,
                                       archive=run_dir / "previous-pi-session")
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
+            if fresh and dispatch is None:
+                _, facts_cursor, original_context["inbox"], feedback_ids = unread_facts(self.repo, task)
+                note = fallback_note(self.repo, task, prior_run(self.repo, run), workdir, original_context)
+                for key in ("answer", "user_answer", "feedback", "feedback_records", "last_result", "last_result_summary"):
+                    original_context.pop(key, None)
+                original_context["handoff_note"] = note
+            if guarded:
+                original_context["external_sandbox_required"] = True
+                # Never launch in a repo worktree outside the sandbox scope.
+                if not workdir.resolve().is_relative_to((self.workspace / "tasks").resolve()):
+                    raise ValueError("External adapter worktree must be inside the tasks sandbox")
             ticket = Ticket(
-                goal=brief.goal, verify=list(brief.verify),
-                permissions=permissions, budget=brief.budget,
+                goal=brief.goal, verify=list(brief.verify), permissions=permissions,
+                budget=brief.budget.model_copy(update={"max_seconds": max_seconds}),
                 context=dispatch.context if dispatch is not None else original_context,
             )
             options = {} if os.name == "nt" else {"start_new_session": True}
@@ -1113,7 +1218,7 @@ class WorkerRunner(ScriptRunner):
                 control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
                 if rotation_policy(options["env"]).enabled:
                     ticket.context["pi_rotation"] = self._rotation_settings(task, dispatch)
-            if meter is not None:
+            if meter is not None and is_pi:
                 ticket.context["pi_subscription"] = True
             for phase in range(2):
                 if phase and meter is not None and not meter.can_continue():
@@ -1131,7 +1236,7 @@ class WorkerRunner(ScriptRunner):
                 self._processes[run.id] = process
                 if meter is not None:
                     meter.launched()
-                if dispatch is None:
+                if dispatch is None and facts_cursor is None:
                     self.repo.consume_feedback(task.id, run.id)
                 current = await self._read_process(
                     process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
@@ -1160,7 +1265,6 @@ class WorkerRunner(ScriptRunner):
         except asyncio.CancelledError:
             await self._cancel_run(started, task, process)
             self._verify_and_restore_shared(task, shared_state)
-            shared_state = None
             raise
         except Exception as exc:
             outcome.error = str(exc) or type(exc).__name__
@@ -1173,6 +1277,9 @@ class WorkerRunner(ScriptRunner):
                 if process is not None:
                     await self._drain_owner(run.id, process)
                     cleanup_cli_state(workdir)
+                if shared_input is not None and shared_input.is_dir():
+                    with suppress(OSError, shutil.Error, ValueError):
+                        rmtree_writable(shared_input)
             finally:
                 if control is not None and self._pi_controls.get(task.id) is control:
                     self._pi_controls.pop(task.id)
@@ -1204,7 +1311,7 @@ class WorkerRunner(ScriptRunner):
                         timeout = min(timeout, remaining)
                 if outcome.error is None:
                     try:
-                        passed, error = await self._verify(brief, workdir, timeout, is_coding=is_coding)
+                        passed, error = await self._verify(brief, workdir, timeout, is_coding=is_coding or guarded)
                     except asyncio.CancelledError:
                         await self._cancel_run(started, task)
                         self._verify_and_restore_shared(task, shared_state)
@@ -1226,7 +1333,7 @@ class WorkerRunner(ScriptRunner):
                     _, rel = validate_relative_subpath(
                         workdir, raw_artifact, allow_missing=False, expect_file=True, reject_internal=True,
                     )
-                    if is_coding and any(
+                    if (is_coding or guarded) and any(
                         part.split(":", 1)[0].rstrip(" .").casefold() == ".git"
                         for part in rel.split("/")
                     ):
@@ -1244,6 +1351,9 @@ class WorkerRunner(ScriptRunner):
             except (ValueError, OSError) as exc:
                 outcome.error = f"unsafe Pi session checkpoint: {exc}"
                 outcome.retryable = False
+        if (facts_cursor is not None and outcome.error is None
+                and isinstance(outcome.report, (DeliveredReport, StuckReport))):
+            outcome.finish_options = {"inbox_cursor": facts_cursor, "feedback_ids": feedback_ids}
         return outcome
 
     def _rotation_settings(self, task, dispatch):
@@ -1464,7 +1574,8 @@ class WorkerRunner(ScriptRunner):
                 raise
         outcome.exit_code = process.returncode
         outcome.report = report
-        if meter is not None and outcome.error is None and (outcome.rotation is not None or report is not None):
+        if (meter is not None and not isinstance(meter.subscription, _ExternalSubscription)
+                and outcome.error is None and (outcome.rotation is not None or report is not None)):
             meter.stream_complete = True
         if outcome.error is None and isinstance(report, FailedReport):
             outcome.retryable = report.retryable
@@ -1476,8 +1587,8 @@ class WorkerRunner(ScriptRunner):
     async def _verify(self, brief: Brief, workdir: Path,
                       timeout_s: float, *, is_coding: bool = False) -> tuple[bool, str | None]:
         options: dict = {} if os.name == "nt" else {"start_new_session": True}
-        if is_coding:
-            env = dict(os.environ)
+        if is_coding or _worker_kind(brief) == "external":
+            env = self._worker_env(brief, credentials=False) if _worker_kind(brief) == "external" else dict(os.environ)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             options["env"] = env
         with (tempfile.TemporaryDirectory(prefix="lavender-verify-") if is_coding else suppress()) as tmp_cache:
@@ -1995,24 +2106,46 @@ class WorkerRunner(ScriptRunner):
             context["side_effects"] = side_effects
         return context
 
-    def _worker_env(self, brief: Brief) -> dict[str, str]:
-        # Only the built-in Worker needs Router credentials. Never persist this
-        # environment or forward model settings to custom workers/CLI adapters.
+    def _worker_env(self, brief: Brief, *, credentials: bool = True) -> dict[str, str]:
+        runtime = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                   "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "LANG", "LC_ALL",
+                   "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH", "OS", "USER", "USERNAME",
+                   "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                   "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+                   "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+                   "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "ALLUSERSPROFILE", "PUBLIC",
+                   "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"}
+        if self._worker_argv_override is not None and credentials:
+            # A host-supplied command may need application-specific variables.
+            # Strip adapter declarations (including any other argv) and credentials.
+            adapters = (*external.DEFAULT_ADAPTERS.values(), *external.registry().values())
+            private = {key for adapter in adapters for key in adapter.credential_env}
+            private.update({external.ENV_CONFIG, "LAVENDER_MODEL", "LAVENDER_PI_RPC_ARGV"})
+            return {key: value for key, value in os.environ.items()
+                    if key.upper() not in private and not key.upper().startswith("LAVENDER_MODEL_")}
+
+        # Managed workers use an allowlist; custom adapters can declare arbitrary credential names.
         kind = _worker_kind(brief) if self._worker_argv_override is None else None
-        values = {key: value for key, value in os.environ.items()
-                  if key.upper() != "LAVENDER_MODEL" and not key.upper().startswith("LAVENDER_MODEL_")
-                  and (kind != "pi_rpc" or key.upper() not in {"PYTHONPATH", "PYTHONHOME"})}
-        builtin = self._worker_argv_override is None and kind not in {"external", "pi_rpc"}
-        if brief.context.get("cooldown_handoff"):
-            runtime = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                       "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "LANG", "LC_ALL"}
-            cli = {"LAVENDER_EXTERNAL_CLIS", "LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"}
-            values = {key: value for key, value in values.items()
-                      if key.upper() in runtime or (not builtin and key.upper() in cli)}
-        if builtin and not values.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
-            if is_paid(brief) and "LAVENDER_WORKER_MODEL" in os.environ:
-                values["LAVENDER_WORKER_MODEL"] = os.environ["LAVENDER_WORKER_MODEL"]
-            values.update({key: os.environ[key] for key in MODEL_ENV_VARS if key in os.environ})
+        selected = external_adapter(brief) if kind == "external" else None
+        allowed = set(runtime)
+        if selected and credentials:
+            allowed.update(selected[1].credential_env)
+            allowed.update({"LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"})
+        elif kind == "pi_rpc":
+            allowed.update({"LAVENDER_PI_RPC_ARGV", "LAVENDER_PI_PROVIDER", "LAVENDER_PI_MODEL",
+                            "LAVENDER_PI_PRICES", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "LAVENDER_EXTERNAL_SANDBOX",
+                            "LAVENDER_PI_SEED_HOME", "PI_CODING_AGENT_DIR",
+                            "LAVENDER_PI_SESSION_SOFT_TOKENS", "LAVENDER_PI_SESSION_LONG_HISTORY_TOKENS",
+                            "LAVENDER_PI_SESSION_IDLE_S", "LAVENDER_PI_COMPACT_TIMEOUT_S"})
+        elif self._worker_argv_override is None and credentials:
+            allowed.add("LAVENDER_WORKER_MODEL")
+            if not os.environ.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
+                allowed.update(MODEL_ENV_VARS)
+        values = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+        if selected and credentials:
+            overrides = json.loads(os.environ.get(external.ENV_CONFIG) or "{}")
+            if selected[0] in overrides:
+                values[external.ENV_CONFIG] = json.dumps({selected[0]: overrides[selected[0]]})
         return values
 
     def _worker_argv(self, brief: Brief | None = None) -> list[str]:

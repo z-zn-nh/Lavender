@@ -95,6 +95,7 @@ class DelegateChildSpec(Model):
     verify: list[list[str]] = Field(default_factory=list)
     budget: Budget | None = None
     handoff_note: str | None = None
+    worker_cli: str | None = Field(default=None, min_length=1, max_length=64, exclude_if=lambda value: value is None)
 
     @field_validator("goal")
     @classmethod

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -23,6 +24,13 @@ def repo(tmp_path):
     repository = Repository(tmp_path / "core.db")
     yield repository
     repository.close()
+
+
+def external_cli_config(name, *argv):
+    return json.dumps({name: {
+        "argv": argv, "supports_resume": False, "supports_steer": False,
+        "supports_usage": False, "supports_pre_tool_hook": False,
+    }})
 
 
 @pytest.fixture

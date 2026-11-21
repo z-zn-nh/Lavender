@@ -4,17 +4,67 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+import re
 from uuid import uuid4
 
 from lavender import constants
 from lavender.artifacts import public_artifacts
 from lavender.db import Repository
-from lavender.models import Brief, Event, Result, Run, Task
+from lavender.models import Approval, Brief, Event, Result, Run, Task
 from lavender.models.common import Budget, Permissions
 from lavender.models.worker import DelegateChildSpec
 from lavender.redaction import redact
+from lavender.worker.external import registry
+from .worktree import coding_config
 
 DELEGATE_STEP_PREFIX = "delegate:"
+OUTSOURCE_TOOL = "external_outsource"
+
+
+def outsourcing_approval(repo: Repository, task: Task, brief: Brief | None, names: set[str], *, arguments: dict):
+    """Return the dossier's single decision, or None for an authorized current turn."""
+    if brief is not None and coding_config(brief) and not brief.context.get("mixed_task"):
+        return None
+    ids = brief.context.get("source_message_ids", []) if brief is not None else []
+    if isinstance(ids, list) and all(isinstance(mid, str) for mid in ids):
+        try:
+            ids, quote = repo.verify_user_messages(task.conversation_id, ids)
+        except ValueError:
+            ids, quote = [], ""
+    else:
+        ids, quote = [], ""
+    if all(re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", quote, re.I)
+           for name in names):
+        return None
+    existing = next((row for row in repo.list(Approval, task_id=task.id) if row.tool_name == OUTSOURCE_TOOL), None)
+    return existing or repo.add(Approval(
+        conversation_id=task.conversation_id, task_id=task.id, tool_name=OUTSOURCE_TOOL,
+        action_tiers=["spend"], message_ids=ids,
+        arguments={**arguments, "adapters": sorted(names)},
+    ))
+
+
+def user_approved(repo: Repository, approval: Approval) -> bool:
+    return approval.status == "approved" and any(
+        e.kind == "approval.decided" and e.trust == "user_typed"
+        and e.payload.get("id") == approval.id and e.payload.get("status") == "approved"
+        for e in repo.events(conversation_id=approval.conversation_id)
+    )
+
+
+def apply_outsourcing_approval(repo: Repository, approval: Approval, *, workspace: Path) -> bool:
+    if (approval.tool_name != OUTSOURCE_TOOL or not approval.task_id
+            or repo.get(Approval, approval.id) != approval or not user_approved(repo, approval)):
+        return False
+    args = approval.arguments
+    if "children" not in args:
+        return True  # The pending direct Worker is admitted by the scheduler.
+    try:
+        result = delegate_tasks(repo, approval.task_id, args["children"], workspace=workspace,
+                                request_id=args["request_id"], parent_run_id=args.get("parent_run_id"))
+    except DelegationError:
+        return False
+    return bool(result.get("children"))
 
 
 class DelegationError(ValueError):
@@ -167,6 +217,22 @@ def delegate_tasks(
     except ValueError as exc:
         raise reject(f"invalid delegate child specification: {exc}") from exc
 
+    external_names = {spec.worker_cli for spec in specs if spec.worker_cli is not None}
+    if external_names:
+        try:
+            unknown = external_names - registry().keys()
+        except ValueError as exc:
+            raise reject(str(exc)) from exc
+        if unknown:
+            raise reject(f"Unknown external adapters: {sorted(unknown)}")
+        approval = outsourcing_approval(repo, parent, parent_brief, external_names, arguments={
+            "children": [spec.model_dump(mode="json") for spec in specs],
+            "request_id": req_id, "parent_run_id": parent_run_id,
+        })
+        if approval is not None and not user_approved(repo, approval):
+            return {"task_id": parent.id, "request_id": req_id, "children": [],
+                    "approval_id": approval.id, "status": approval.status}
+
     created_summary: list[dict] = []
     with repo.connection:
         for idx, (spec, verify) in enumerate(zip(specs, verifies, strict=True)):
@@ -180,6 +246,12 @@ def delegate_tasks(
                 "parent_task_id": parent.id, "parent_run_id": parent_run_id,
                 "request_id": req_id, "index": idx, "key": child_key,
             }}
+            if spec.worker_cli is not None:
+                child_context["worker"] = {"kind": "external", "cli": spec.worker_cli}
+                coding = coding_config(parent_brief)
+                if coding:
+                    child_context["coding"] = {k: v for k, v in coding.items()
+                                               if k in {"repo_path", "base_branch", "target_branch"}}
             if spec.handoff_note and spec.handoff_note.strip():
                 child_context["handoff_note"] = redact(spec.handoff_note.strip())[:1500]
             child_brief = Brief(

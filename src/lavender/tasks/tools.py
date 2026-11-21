@@ -16,6 +16,7 @@ from .dossier import dossier_block_reason, dossier_state
 from .lifecycle import stage
 from .schedule import next_fire
 from .pi_lifecycle import pi_brief, pi_owner_unconfirmed
+from .worker_runner import external_queues_tune
 
 PI_STOP_RUN_ARG = "_pi_stop_run_id"
 
@@ -343,6 +344,7 @@ async def create_worker_task(context, arguments):
         if not isinstance(cli, str) or cli not in known:
             raise ValueError(f"unknown worker_cli {cli!r}; known: {sorted(known)}")
         context_fields["worker"] = {"kind": "external", "cli": cli}
+        context_fields["external_outsource"] = True
 
     task = repo.add(Task(
         conversation_id=context.conversation_id, goal=goal.strip(),
@@ -592,9 +594,9 @@ def _validate_overturn_preconditions(repo, task: Task) -> None:
     queue = list(repo.list(Task, parent_task_id=task.id))
     while queue:
         child = queue.pop(0)
-        if child.status == "running" or any(
+        if not external_queues_tune(repo.current_brief(child.id)) and (child.status == "running" or any(
             run.status in {"pending", "running"} for run in repo.list(Run, task_id=child.id)
-        ):
+        )):
             raise ValueError("Cannot overturn a dossier while a child task is running")
         if pi_owner_unconfirmed(repo, child):
             raise ValueError("Cannot overturn a dossier while a child task owner is unconfirmed")
@@ -841,6 +843,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             "run_id": new_run.id,
         }
 
+    if external_queues_tune(brief) and mode == "immediate":
+        mode = "next_run"
     pi_run_id = None
     if mode == "immediate" and task.kind != "script":
         if pi_owner_unconfirmed(repo, task):

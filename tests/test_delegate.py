@@ -32,6 +32,20 @@ from lavender.tasks.worker_runner import WorkerRunner, _Outcome
 from lavender.worker.pi_rpc import parse_control_command, parse_delegate_command
 
 
+@pytest.fixture(autouse=True)
+def pass_fixture_signals(monkeypatch):
+    worker_env = WorkerRunner._worker_env
+
+    def fixture_env(self, brief, **kwargs):
+        env = worker_env(self, brief, **kwargs)
+        for key in ("LAVENDER_DELEGATE_MARKERS", "LAVENDER_SLOW_PARENT_SIGNAL"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        return env
+
+    monkeypatch.setattr(WorkerRunner, "_worker_env", fixture_env)
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -594,7 +608,7 @@ async def test_children_respect_global_slots(repo, tmp_path, monkeypatch):
                 return [sys.executable, "-B", str(gate_worker)]
             return [sys.executable, "-B", str(other_worker)]
 
-    runner = SlotRunner(repo, workspace)
+    runner = SlotRunner(repo, workspace, worker_argv=[sys.executable])
     scheduler = Scheduler(repo, workspace, worker_runner=runner, max_active_workers=3)
     try:
         lead, _, lead_run = _make_lead_task(repo, "Lead slot test", worker_kind="")

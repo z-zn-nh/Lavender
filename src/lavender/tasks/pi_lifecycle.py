@@ -15,6 +15,7 @@ FACT_FIELDS = {
     "pi.approval_applied": ("approval_id", "outcome"),
     "pi.steer": ("text", "steer_id"),
     "pi.subscription_update": ("scheduled_for",),
+    "external.tune": ("text",),
     "router.quote": ("level", "quote", "source_message_ids", "mandate_version", "goal", "router_summary"),
     "delegate.result": (
         "request_id",
