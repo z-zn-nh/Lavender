@@ -178,6 +178,8 @@ async def test_core_replies_do_not_expose_internals(core, repo, chinese, mode):
     script = [fail if mode == "error" else ChatResponse(tool_calls=[ToolCall(name=tool.name)])]
     if mode in {"revoke", "correction"}:
         repo.add(Task(conversation_id="chat", goal="active", status="running"))
+        if mode == "correction":
+            repo.add(Task(conversation_id="chat", goal="second", status="running"))
         script = [classify(mode, revoke_scope="file:D:/fixture/private.txt")]
     router = core(script, [tool])
     message, _ = repo.receive_message("chat", "帮我处理一下。" if chinese else "Please handle this.")

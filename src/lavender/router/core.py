@@ -143,11 +143,12 @@ class Router:
     def _request(self, conversation_id: str, phase: str, messages: list[Message],
                  results: list[ToolResult] = ()) -> ChatRequest:
         non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
+        hot_ids = {task.id for task in hot_dossiers}
         context: dict = {
             "memory": self._memory_context(conversation_id),
             "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
                       for task in self.repo.list(Task, conversation_id=conversation_id)
-                      if task.status not in {"completed", "cancelled"}],
+                      if task.status not in {"completed", "cancelled"} or task.id in hot_ids],
             "created_tasks": self._created_tasks(conversation_id, results),
             "clock": {
                 "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
@@ -257,6 +258,46 @@ class Router:
                                response.usage.model_dump(mode="json"), "untrusted")
         return response
 
+    def _clarify_hot_dossiers_text(self, conversation_id: str, hot_candidates: list[Task]) -> str:
+        titles: list[str] = []
+        for task in hot_candidates:
+            title = self._compact_card_text(task.goal, 120)
+            if title:
+                titles.append(title)
+        listed = "\n".join(f"({index}) {title}" for index, title in enumerate(titles, 1))
+        chinese = f"你想改的是哪件事？\n{listed}" if listed else "你想改的是哪件事？"
+        english = (f"Which piece of work would you like to change?\n{listed}"
+                   if listed else "Which piece of work would you like to change?")
+        return self._say(conversation_id, chinese, english)
+
+    def _forwarded_correction_ids(self, conversation_id: str, messages: list[Message]) -> set[str]:
+        present = {message.id: message for message in messages}
+        forwarded: set[str] = set()
+        for event in self.repo.events(conversation_id=conversation_id):
+            if event.trust != "core" or event.kind != "correction.forwarded":
+                continue
+            original_id = event.payload.get("message_id")
+            answer_id = event.payload.get("answer_message_id")
+            if (isinstance(original_id, str) and isinstance(answer_id, str)
+                    and original_id in present and answer_id in present):
+                original = present[original_id]
+                if (original.state == "waiting_user" and original.classification == "correction"
+                        and original.target_handle_id is None):
+                    forwarded.add(original_id)
+        return forwarded
+
+    def _routed_correction_targets(self, conversation_id: str, messages: list[Message]) -> dict[str, str]:
+        present = {message.id for message in messages}
+        routed: dict[str, str] = {}
+        for event in self.repo.events(conversation_id=conversation_id):
+            if event.trust != "core" or event.kind != "correction.routed":
+                continue
+            message_id = event.payload.get("message_id")
+            task_id = event.payload.get("task_id")
+            if isinstance(message_id, str) and isinstance(task_id, str) and message_id in present:
+                routed[message_id] = task_id
+        return routed
+
     async def classify_unread(self, conversation_id: str) -> None:
         async with self._classification_lock:
             while True:
@@ -268,6 +309,22 @@ class Router:
                 if (set(classifications) != {message.id for message in unread}
                         or len(classifications) != len(response.classifications)):
                     raise ValueError("Model must classify every unread message exactly once")
+                active = [handle for handle in self.repo.list(Handle, conversation_id=conversation_id)
+                          if handle.status in {"queued", "running"}]
+                hot_candidates = self.repo.hot_dossiers(conversation_id, now=self._now())
+                hot_ids = {task.id for task in hot_candidates}
+                unbound_active = [
+                    handle for handle in active
+                    if handle.arguments.get("task_id") not in hot_ids
+                ]
+                already_forwarded = {
+                    event.payload.get("message_id")
+                    for event in self.repo.events(conversation_id=conversation_id)
+                    if event.trust == "core"
+                    and event.kind == "correction.forwarded"
+                    and isinstance(event.payload.get("message_id"), str)
+                }
+                seen_forward_ids: set[str] = set()
                 # Validate the entire batch before applying any decision.
                 decisions = []
                 for message in unread:
@@ -278,49 +335,124 @@ class Router:
                                 self._approval_task({"task_id": tid}, conversation_id) is None
                                 for tid in item.cancel_task_ids):
                             raise ValueError("Cancellation requests must name Tasks in this conversation on an actionable message")
-                    target = None
-                    if kind == "correction":
-                        active = [handle for handle in self.repo.list(Handle, conversation_id=conversation_id)
-                                  if handle.status in {"queued", "running"}]
-                        if item.target_handle_id:
-                            target = next((handle.id for handle in active if handle.id == item.target_handle_id), None)
-                        elif len(active) == 1:
-                            target = active[0].id
                     if item.forward_message_id is not None:
+                        if item.forward_message_id in seen_forward_ids or item.forward_message_id in already_forwarded:
+                            raise ValueError("forward_message_id has already been forwarded")
                         original = self.repo.get(Message, item.forward_message_id)
-                        if (kind != "correction" or original.conversation_id != conversation_id
+                        if (kind not in {"correction", "new_work", "question"}
+                                or original.conversation_id != conversation_id
                                 or original.state != "waiting_user" or original.classification != "correction"
                                 or original.target_handle_id is not None):
                             raise ValueError("forward_message_id must name a pending ambiguous correction")
-                    decisions.append((message, item, kind, target))
-                # Apply revokes before correction acknowledgments or any tool action.
-                for message, item, kind, target in decisions:
-                    if kind == "revoke":
-                        self.repo.classify(message.id, kind, revoke_scope=self._revoke_scope(item.revoke_scope))
-                for message, item, kind, target in decisions:
-                    if kind != "revoke":
-                        self.repo.classify(message.id, kind,
-                                           target_handle_id=None if item.forward_message_id else target)
-                    if item.cancel_task_ids:
-                        self.repo.append_event(conversation_id, "task.cancel_requested", {
-                            "message_id": message.id, "task_ids": list(dict.fromkeys(item.cancel_task_ids)),
-                        }, "untrusted")
-                    if kind == "correction" and item.forward_message_id and target is not None:
-                        original = self.repo.get(Message, item.forward_message_id)
-                        self.repo.append_event(conversation_id, "handle.correction",
-                                               {"handle_id": target, "message_id": original.id,
-                                                "content": original.content}, "user_typed")
-                        self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."),
-                                        [message.id, original.id], trust="core")
-                    elif kind == "correction":
-                        if target is not None:
-                            self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."), [message.id], trust="core")
+                        seen_forward_ids.add(item.forward_message_id)
+                    target = None
+                    route_mode = kind
+                    if kind == "correction":
+                        if item.target_handle_id:
+                            target = next((handle.id for handle in active if handle.id == item.target_handle_id), None)
+                            if target is not None:
+                                route_mode = "handle_correction"
+                            else:
+                                route_mode = "ask_handle"
+                        elif (
+                            (len(unbound_active) == 1 and not hot_candidates)
+                            or (
+                                len(active) == 1
+                                and len(hot_candidates) == 1
+                                and active[0].arguments.get("task_id") == hot_candidates[0].id
+                            )
+                        ):
+                            target = active[0].id
+                            route_mode = "handle_correction"
+                        elif item.forward_message_id is not None and len(active) < 2:
+                            route_mode = "forward_to_act"
+                        elif len(hot_candidates) >= 2:
+                            route_mode = "clarify_dossier"
+                        elif len(unbound_active) + len(hot_candidates) >= 2:
+                            route_mode = "ask_handle"
+                        elif len(active) >= 2:
+                            route_mode = "ask_handle"
+                        elif len(hot_candidates) == 1:
+                            route_mode = "silent_dossier"
                         else:
-                            self.repo.reply(conversation_id, self._say(conversation_id, "你想改的是哪件事？", "Which piece of work would you like to change?"),
-                                            [message.id], waiting_user=True, trust="core")
-                    elif kind == "revoke":
+                            route_mode = "fallback_question"
+                    elif item.forward_message_id is not None:
+                        if len(active) >= 2 and not hot_candidates:
+                            route_mode = "ask_handle"
+                        else:
+                            route_mode = "forward_to_act"
+                    decisions.append((message, item, kind, target, route_mode))
+                # Apply revokes before correction acknowledgments or any tool action.
+                for message, item, kind, target, route_mode in decisions:
+                    if route_mode == "revoke":
+                        self.repo.classify(message.id, kind, revoke_scope=self._revoke_scope(item.revoke_scope))
+                clarify_dossier_ids: list[str] = []
+                ask_handle_ids: list[str] = []
+                for message, item, kind, target, route_mode in decisions:
+                    if route_mode == "revoke":
                         self.repo.reply(conversation_id, self._say(conversation_id, "好，你不允许的操作我会停下。", "Got it, I’ll stop the actions you no longer allow."),
                                         [message.id], trust="core")
+                    elif route_mode == "handle_correction":
+                        self.repo.classify(message.id, "correction",
+                                           target_handle_id=None if item.forward_message_id else target)
+                        if item.forward_message_id:
+                            original = self.repo.get(Message, item.forward_message_id)
+                            self.repo.append_event(conversation_id, "handle.correction",
+                                                   {"handle_id": target, "message_id": original.id,
+                                                    "content": original.content}, "user_typed")
+                            self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."),
+                                            [message.id, original.id], trust="core")
+                        else:
+                            self.repo.reply(conversation_id, self._say(conversation_id, "好，接下来按你刚说的改。", "Got it, I’ll use your correction from here."),
+                                            [message.id], trust="core")
+                    elif route_mode == "forward_to_act":
+                        classified_kind = "new_work" if kind == "correction" else kind
+                        self.repo.classify(message.id, classified_kind, target_handle_id=None)
+                        if item.cancel_task_ids:
+                            self.repo.append_event(conversation_id, "task.cancel_requested", {
+                                "message_id": message.id, "task_ids": list(dict.fromkeys(item.cancel_task_ids)),
+                            }, "untrusted")
+                        original = self.repo.get(Message, item.forward_message_id)
+                        self.repo.append_event(conversation_id, "correction.forwarded",
+                                               {"message_id": original.id, "answer_message_id": message.id}, "core")
+                    elif route_mode == "clarify_dossier":
+                        self.repo.classify(message.id, "correction", target_handle_id=None)
+                        clarify_dossier_ids.append(message.id)
+                    elif route_mode == "ask_handle":
+                        self.repo.classify(message.id, "correction", target_handle_id=None)
+                        ask_handle_ids.append(message.id)
+                    elif route_mode == "silent_dossier":
+                        self.repo.classify(message.id, "new_work", target_handle_id=None)
+                        self.repo.append_event(
+                            conversation_id,
+                            "correction.routed",
+                            {"message_id": message.id, "task_id": hot_candidates[0].id},
+                            "core",
+                        )
+                    elif route_mode == "fallback_question":
+                        self.repo.classify(message.id, "question", target_handle_id=None)
+                    else:
+                        self.repo.classify(message.id, kind, target_handle_id=None)
+                        if item.cancel_task_ids:
+                            self.repo.append_event(conversation_id, "task.cancel_requested", {
+                                "message_id": message.id, "task_ids": list(dict.fromkeys(item.cancel_task_ids)),
+                            }, "untrusted")
+                if clarify_dossier_ids:
+                    self.repo.reply(
+                        conversation_id,
+                        self._clarify_hot_dossiers_text(conversation_id, hot_candidates),
+                        clarify_dossier_ids,
+                        waiting_user=True,
+                        trust="core",
+                    )
+                if ask_handle_ids:
+                    self.repo.reply(
+                        conversation_id,
+                        self._say(conversation_id, "你想改的是哪件事？", "Which piece of work would you like to change?"),
+                        ask_handle_ids,
+                        waiting_user=True,
+                        trust="core",
+                    )
                 # Messages arriving during classification are read before proceeding.
 
     def _path(self, value: str) -> Path:
@@ -624,7 +756,21 @@ class Router:
 
     async def _act(self, conversation_id: str, messages: list[Message],
                    results: list[ToolResult], turn: TurnState) -> None:
+        forwarded_ids = self._forwarded_correction_ids(conversation_id, messages)
+        routed_targets = self._routed_correction_targets(conversation_id, messages)
+        if forwarded_ids:
+            by_id = {message.id: message for message in messages}
+            messages = [
+                by_id[message.id]
+                for message in self.repo.list(Message, conversation_id=conversation_id)
+                if message.id in by_id
+            ]
         available = {message.id for message in messages}
+        prior_waiting_routed = {
+            message.id for message in messages
+            if message.id in routed_targets and message.state == "waiting_user"
+        }
+        applied_routed: set[str] = set()
         while True:
             request = self._request(conversation_id, "act", messages, results)
             response = await self._chat(request)
@@ -632,7 +778,13 @@ class Router:
                 ids = response.message_ids or list(available)
                 if not set(ids) <= available:
                     raise ValueError("Reply references messages outside this turn")
-                if response.text:
+                unapplied_routed = (
+                    set()
+                    if response.waiting_user
+                    else {mid for mid in available if mid in routed_targets and mid not in applied_routed}
+                )
+                reply_ids = [mid for mid in ids if mid not in unapplied_routed]
+                if response.text and reply_ids:
                     text = plain_reply(response.text, "\n".join(m.content for m in messages)
                                        or self._user_text(conversation_id))
                     # No await between this read and reply: a task can finish while
@@ -640,20 +792,55 @@ class Router:
                     updates = self._task_status_updates(request, results)
                     if updates:
                         text += "\n\n" + updates
-                    self.repo.reply(conversation_id, text, ids, waiting_user=response.waiting_user)
-                    available.difference_update(ids)
-                # Keep an omitted message visible and avoid a silent retry loop.
-                if available:
+                    self.repo.reply(conversation_id, text, reply_ids, waiting_user=response.waiting_user)
+                    available.difference_update(reply_ids)
+                # Keep omitted or unapplied newly-routed messages waiting without overwriting prior waits.
+                follow_up_ids = [mid for mid in available if mid not in prior_waiting_routed]
+                if follow_up_ids:
                     self.repo.reply(conversation_id, self._say(conversation_id, "还差一点信息，能再说具体些吗？", "Could you give me a little more detail?"),
-                                    list(available), waiting_user=True, trust="core")
+                                    follow_up_ids, waiting_user=True, trust="core")
                 return
             for call in response.tool_calls:
-                ids = call.message_ids or [message.id for message in messages
-                                          if message.classification not in {"correction", "ambiguous", "revoke"}]
+                if call.message_ids:
+                    ids = call.message_ids
+                else:
+                    actionable = [
+                        message.id for message in messages
+                        if message.id in available
+                        and (
+                            message.classification not in {"correction", "ambiguous", "revoke"}
+                            or message.id in forwarded_ids
+                        )
+                    ]
+                    target_task_id = call.arguments.get("task_id") if call.name == "give_feedback" else None
+                    matched_routed = [
+                        mid for mid in actionable
+                        if target_task_id is not None and routed_targets.get(mid) == target_task_id
+                    ]
+                    non_routed = [mid for mid in actionable if mid not in routed_targets]
+                    if matched_routed:
+                        ids = matched_routed
+                    elif non_routed:
+                        ids = non_routed
+                    else:
+                        ids = actionable
                 if (not set(ids) <= available or not ids
-                        or any(self.repo.get(Message, mid).classification in {"correction", "ambiguous", "revoke"}
-                               for mid in ids)):
+                        or any(
+                            self.repo.get(Message, mid).classification in {"correction", "ambiguous", "revoke"}
+                            and mid not in forwarded_ids
+                            for mid in ids
+                        )):
                     raise ValueError("Tool calls must target this turn's actionable messages")
+                routed_task_ids = {routed_targets[mid] for mid in ids if mid in routed_targets}
+                if routed_task_ids:
+                    if (len(routed_task_ids) != 1
+                            or call.name != "give_feedback"
+                            or call.arguments.get("task_id") not in routed_task_ids
+                            or call.arguments.get("level") not in {"tune", "turn", "overturn"}):
+                        raise ValueError(
+                            "Silently routed corrections must only call give_feedback "
+                            "(tune/turn/overturn) on the routed target dossier"
+                        )
                 tool = self.tools.get(call.name)
                 if tool is None:
                     results.append(ToolResult(name=call.name, error="Unknown tool"))
@@ -678,6 +865,8 @@ class Router:
                             arguments=arguments, message_ids=ids,
                             resource_keys=self.resource_keys(tool, call.arguments),
                         ))
+                        if call.name == "give_feedback":
+                            applied_routed.update(mid for mid in ids if mid in routed_targets)
                         text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
                             conversation_id, "好，我来处理，有结果就告诉你。", "I’ll take care of it and let you know how it goes.")
                         self.repo.reply(conversation_id, text,
@@ -685,6 +874,8 @@ class Router:
                         return
                     value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
                     results.append(ToolResult(name=call.name, value=value))
+                    if call.name == "give_feedback":
+                        applied_routed.update(mid for mid in ids if mid in routed_targets)
                 except (PermissionRevoked, ApprovalRequired) as exc:
                     if isinstance(exc, ApprovalRequired) and exc.notice:
                         text = exc.notice
