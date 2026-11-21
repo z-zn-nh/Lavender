@@ -1,4 +1,4 @@
-import type { LavenderEvent } from "./api";
+import type { LavenderEvent, ProviderWait } from "./api";
 import { getActivity, getEvents, websocketUrl } from "./api";
 import type { ActivityEvent } from "./activity";
 
@@ -31,6 +31,7 @@ export type ActivityListener = (event: ActivityEvent) => void;
 export class EventStream {
   private readonly listeners = new Set<EventListener>();
   private readonly activityListeners = new Set<ActivityListener>();
+  private readonly providerWaitListeners = new Set<(waits: ProviderWait[]) => void>();
   private readonly seen = new Set<number>();
   private cursor: number;
   // Transient: deliberately not persisted, so a core restart simply starts over.
@@ -61,6 +62,10 @@ export class EventStream {
     return () => {
       this.activityListeners.delete(listener);
     };
+  }
+
+  onProviderWaits(listener: (waits: ProviderWait[]) => void): void {
+    this.providerWaitListeners.add(listener);
   }
 
   async start(): Promise<void> {
@@ -98,6 +103,7 @@ export class EventStream {
     }
     this.listeners.clear();
     this.activityListeners.clear();
+    this.providerWaitListeners.clear();
     this.connectionListener = null;
   }
 
@@ -148,9 +154,13 @@ export class EventStream {
           type?: string;
           event?: LavenderEvent;
           activity?: ActivityEvent;
+          waits?: ProviderWait[];
         };
         if (frame.type === "event" && frame.event !== undefined) this.deliver(frame.event);
         if (frame.type === "activity" && frame.activity !== undefined) this.deliverActivity(frame.activity);
+        if (frame.type === "provider_waits" && Array.isArray(frame.waits)) {
+          for (const listener of this.providerWaitListeners) listener(frame.waits);
+        }
       } catch {
         // Ignore frames that are not Lavender events.
       }
@@ -165,6 +175,7 @@ export class EventStream {
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.socket = null;
+      for (const listener of this.providerWaitListeners) listener([]);
       this.connectionListener?.(false);
       this.scheduleReconnect();
     };

@@ -1,9 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import type { Approval, CooldownAction, LavenderEvent } from "./api";
-import { chatWallpaperSrc, errorText, record, text } from "./workspaceModel";
+import type { Approval, CooldownAction, LavenderEvent, ProviderWait } from "./api";
+import { chatWallpaperSrc, errorText, providerWaitLabel, record, text } from "./workspaceModel";
 import type { ChatBgPreset } from "./workspaceModel";
-import { postInboxAction, postMessage, workspaceRawUrl } from "./api";
+import { cancelProviderWait, postInboxAction, postMessage, workspaceRawUrl } from "./api";
 import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
 import type { ActivityItem } from "./activity";
@@ -233,9 +233,32 @@ const MessageList = memo(function MessageList({ entries, approvalByEntry, leftov
 	</>;
 });
 
+function ProviderWaitRow({ wait }: { wait: ProviderWait }) {
+	const [state, setState] = useState<"idle" | "busy" | "cancelled" | "gone" | "error">("idle");
+	const label = providerWaitLabel(wait);
+	async function cancel() {
+		setState("busy");
+		try {
+			const { cancelled } = await cancelProviderWait(wait.id);
+			setState(cancelled ? "cancelled" : "gone");
+		} catch {
+			setState("error");
+		}
+	}
+	return <li className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-dim">
+		<span className="min-w-0 break-all" role="status">{label}
+			{state === "cancelled" && " · 已取消等待"}{state === "gone" && " · 已不在队列"}</span>
+		<Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs"
+			disabled={state === "busy" || state === "cancelled" || state === "gone"}
+			aria-label={`取消等待：${label}`} onClick={() => void cancel()}>取消等待</Button>
+		{state === "error" && <span role="alert" className="w-full">未能取消等待，请重试。</span>}
+	</li>;
+}
+
 export default function Chat({
 	events,
 	activities,
+	providerWaits,
 	thinking,
 	draftRequest,
 	decisions,
@@ -249,6 +272,7 @@ export default function Chat({
 }: {
 	events: LavenderEvent[];
 	activities: ActivityItem[];
+	providerWaits: ProviderWait[];
 	thinking: boolean;
 	draftRequest: DraftRequest | null;
 	decisions: Record<string, string>;
@@ -399,6 +423,13 @@ export default function Chat({
 
 		<div className="shrink-0 min-w-0 pb-5 pt-2">
 			<div className="chat-column">
+				{providerWaits.length > 0 && <section className="mb-2 rounded-md border border-border bg-background px-3 py-2"
+					aria-label="供应商排队">
+					<h3 className="text-xs font-medium text-ink">供应商排队中</h3>
+					<ul className="mt-1 max-h-32 overflow-y-auto">
+						{providerWaits.map(wait => <ProviderWaitRow key={wait.id} wait={wait} />)}
+					</ul>
+				</section>}
 				{error && <div className="mb-2 rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs text-ink" role="alert">{error}</div>}
 				{/* TASK-31: single-line full-radius pill composer without execution mode
 				    and without button hover tooltips. */}

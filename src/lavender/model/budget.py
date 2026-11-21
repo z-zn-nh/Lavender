@@ -225,6 +225,7 @@ class UsageLedger:
 
     def release_unsent(self, request_id: str) -> None:
         """Release only with proof of no send; cancellation/timeout is not proof."""
+        request_id = request_id.strip()
         with self.repo.model_usage_transaction():
             row = self.repo.model_usage_request(request_id)
             if row is None or row["released"]:

@@ -116,7 +116,15 @@ def test_shanghai_day_and_week_boundaries_late_receipts_and_restart(tmp_path):
         sunday = MONDAY - timedelta(microseconds=1)
         assert ledger.totals("week", at=sunday)[0].requests == 1
         assert ledger.totals("day", at=sunday)[0].requests == 1
-        assert ledger.totals("week", at=MONDAY + timedelta(days=7)) == []
+        empty_week = MONDAY + timedelta(days=7)
+        assert ledger.totals("week", at=empty_week) == []
+        empty, = ledger.totals("week", at=empty_week, group_by="global")
+        assert empty.model_dump() == {
+            "provider": None, "model": None, "requests": 0,
+            "input_tokens": None, "cached_tokens": None, "output_tokens": None,
+            "unknown_input_requests": 0, "unknown_cache_requests": 0, "unknown_output_requests": 0,
+            "cost_usd": None, "unknown_cost_requests": 0,
+        }
         ledger.record(metered("sunday"), source="pi", usage=RequestUsage(output_tokens=12))
         assert ledger.totals("day", at=sunday)[0].output_tokens == 12
         assert ledger.totals("week")[0].output_tokens is None
@@ -217,7 +225,8 @@ def test_unsent_release_and_unverified_bound(repo):
         UsdUpperBound(amount_usd=0, evidence="  ")
 
     ledger.reserve(request, bound=bound("0.5"))
-    ledger.release_unsent(request.request_id)
+    ledger.release_unsent(f" \t{request.request_id}\n ")
+    assert repo.model_usage_request(request.request_id)["released"] == 1
     ledger.release_unsent(request.request_id)
     with pytest.raises(ValueError, match="released as unsent"):
         ledger.record(request, source="transport")

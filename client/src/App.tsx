@@ -486,7 +486,7 @@ export default function App() {
 							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
 						</div>
 					</div>}
-					<Chat events={data.events} activities={data.activities} thinking={thinking} draftRequest={draftRequest}
+					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits} thinking={thinking} draftRequest={draftRequest}
 						decisions={data.decisions} chatBg={chatBg} wallpaperSrc={wallpaperSrc}
 						onDecide={data.decide} onDraftConsumed={() => setDraftRequest(null)}
 						onOpenArtifact={openArtifact} onSending={setSending} onEvent={data.ingest} />

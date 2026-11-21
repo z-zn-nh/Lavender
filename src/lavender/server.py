@@ -27,6 +27,7 @@ from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.openai_compat import OpenAICompatClient
+from lavender.model.rate_limit import ProviderRateLimiter
 from lavender.models import (
     Approval, Automation, Brief, Event, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
     InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
@@ -182,6 +183,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                scheduler: Scheduler | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # One admission authority for all transports; W5t/u/v wire individual attempts to it.
+        app.state.provider_rate_limiter = ProviderRateLimiter.from_env()
         repo = Repository(db_path)
         task_scheduler = scheduler or Scheduler(repo, workspace)
         memory = MemoryStore.from_env(workspace)
@@ -221,6 +224,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["*"],
     )
+
+    @app.post("/model/rate-limit/waits/{wait_id}/cancel")
+    async def cancel_provider_wait(wait_id: str) -> dict[str, bool]:
+        # A click may race a grant. Never cancel or release an already claimed permit.
+        return {"cancelled": app.state.provider_rate_limiter.cancel_wait(wait_id)}
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
@@ -722,7 +730,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
 
     @app.websocket("/ws")
     async def websocket_events(websocket: WebSocket, after: Annotated[int, Query(ge=0)] = 0,
-                               activity_after: Annotated[int, Query(ge=0)] = 0) -> None:
+                               activity_after: Annotated[int, Query(ge=0)] = 0,
+                               provider_waits: bool = False) -> None:
         # CORS does not cover WebSocket handshakes; browsers always send Origin, so check it here.
         origin = websocket.headers.get("origin")
         if origin is not None and origin not in _cors_origins():
@@ -733,9 +742,14 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         activity = app.state.router.activity.bus
         listener = repo.subscribe()
         activity_listener = activity.subscribe()
+        limiter = app.state.provider_rate_limiter
+        wait_listener = limiter.subscribe() if provider_waits else None
+        listeners = [listener, activity_listener]
+        if wait_listener is not None:
+            listeners.append(wait_listener)
         receive = asyncio.create_task(websocket.receive())
-        changed: asyncio.Task | None = None
-        activity_changed: asyncio.Task | None = None
+        changes: list[asyncio.Task] = []
+        last_waits = None
         try:
             # Only a reconnecting client has a cursor; a fresh client wants live only.
             if activity_after > 0:
@@ -745,8 +759,15 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             else:
                 activity_after = activity.last_seq
             while True:
-                listener.clear()
-                activity_listener.clear()
+                for signal in listeners:
+                    signal.clear()
+                if wait_listener is not None:
+                    waits = limiter.waits()
+                    if waits != last_waits:
+                        await websocket.send_json({"type": "provider_waits", "waits": [
+                            wait.model_dump(mode="json") for wait in waits
+                        ]})
+                        last_waits = waits
                 events = repo.events(after, limit=1000)
                 for event in events:
                     await websocket.send_json(WebSocketEvent(event=event).model_dump(mode="json"))
@@ -762,31 +783,29 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                             return
                         receive = asyncio.create_task(websocket.receive())
                     continue
-                changed = asyncio.create_task(listener.wait())
-                activity_changed = asyncio.create_task(activity_listener.wait())
-                done, _ = await asyncio.wait({receive, changed, activity_changed},
-                                             return_when=asyncio.FIRST_COMPLETED)
+                changes = [asyncio.create_task(signal.wait()) for signal in listeners]
+                done, _ = await asyncio.wait([receive, *changes], return_when=asyncio.FIRST_COMPLETED)
                 if receive in done:
                     incoming = receive.result()
                     if incoming["type"] == "websocket.disconnect":
                         return
                     receive = asyncio.create_task(websocket.receive())
-                for pending in (changed, activity_changed):
-                    pending.cancel()
+                for change in changes:
+                    change.cancel()
                     with suppress(asyncio.CancelledError):
-                        await pending
-                changed = None
-                activity_changed = None
+                        await change
+                changes.clear()
         except WebSocketDisconnect:
             pass
         finally:
             repo.unsubscribe(listener)
             activity.unsubscribe(activity_listener)
-            for pending in (receive, changed, activity_changed):
-                if pending is not None:
-                    pending.cancel()
-                    with suppress(asyncio.CancelledError, WebSocketDisconnect):
-                        await pending
+            if wait_listener is not None:
+                limiter.unsubscribe(wait_listener)
+            for pending in (receive, *changes):
+                pending.cancel()
+                with suppress(asyncio.CancelledError, WebSocketDisconnect):
+                    await pending
 
     return app
 

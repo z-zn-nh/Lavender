@@ -62,6 +62,13 @@ export interface Permissions {
   actions: ActionTier[];
 }
 
+export interface ProviderWait {
+  id: string;
+  provider: string;
+  source: "core" | "router" | "dreaming" | "flash" | "worker" | "pi";
+  reasons: ("concurrency" | "rpm" | "fifo")[];
+}
+
 export interface LavenderEvent {
   id: number;
   conversation_id: string;
@@ -391,8 +398,12 @@ export function postInboxAction(taskId: string,
   });
 }
 
+export function cancelProviderWait(id: string): Promise<{ cancelled: boolean }> {
+  return request(`/model/rate-limit/waits/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+}
+
 export function websocketUrl(after: number, activityAfter = 0): string {
-  return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}&activity_after=${activityAfter}`;
+  return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}&activity_after=${activityAfter}&provider_waits=true`;
 }
 
 export function postConversationApproval(conversationId: string, approvalId: string,

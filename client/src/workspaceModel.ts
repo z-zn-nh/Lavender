@@ -1,4 +1,4 @@
-import type { Approval, InboxDetail, LavenderEvent, TaskView } from "./api";
+import type { Approval, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
 
 export type BotState = "idle" | "thinking" | "working" | "waiting" | "stuck";
 export const stateLabels: Record<BotState, string> = {
@@ -13,6 +13,20 @@ export const taskStatusLabels: Record<string, string> = {
   failed: "失败",
   cancelled: "已取消",
 };
+
+const providerWaitReasons: Record<ProviderWait["reasons"][number], string> = {
+  concurrency: "并发已满",
+  rpm: "每分钟请求数已达上限",
+  fifo: "等候前序请求",
+};
+const providerWaitSources: Record<ProviderWait["source"], string> = {
+  core: "核心", router: "对话", dreaming: "记忆整理", flash: "事件判定", worker: "内建 Worker", pi: "Pi",
+};
+
+export function providerWaitLabel(wait: ProviderWait): string {
+  const reasons = wait.reasons.map(reason => providerWaitReasons[reason]).filter(Boolean);
+  return `${wait.provider} · ${providerWaitSources[wait.source] ?? "模型请求"} · ${reasons.join("、") || "等待供应商许可"}`;
+}
 
 export interface AttentionCard {
   id: string;

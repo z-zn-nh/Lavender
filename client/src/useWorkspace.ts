@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Approval, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, TaskView } from "./api";
+import type { Approval, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
 import { API_BASE, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
 import { EventStream } from "./events";
 import { reduceActivity } from "./activity";
@@ -19,6 +19,7 @@ function readReviewed(): Set<string> {
 export function useWorkspace() {
   const [events, setEvents] = useState<LavenderEvent[]>([]);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
+  const [providerWaits, setProviderWaits] = useState<ProviderWait[]>([]);
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [archivedTasks, setArchivedTasks] = useState<TaskView[]>([]);
   const [automations, setAutomations] = useState<AutomationItem[]>([]);
@@ -106,6 +107,9 @@ export function useWorkspace() {
     stream.onActivity(frame => {
       if (disposed) return;
       setActivities(current => reduceActivity(current, frame));
+    });
+    stream.onProviderWaits(waits => {
+      if (!disposed) setProviderWaits(waits);
     });
     stream.onConnection(value => {
       if (disposed) return;
@@ -213,6 +217,6 @@ export function useWorkspace() {
     await Promise.all([refresh(), loadTaskDetail(taskId)]);
   }, [loadTaskDetail, refresh, visibleTasks]);
 
-  return { events: visibleEvents, activities, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, conversation, loading, connected, error,
+  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, conversation, loading, connected, error,
     decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction };
 }

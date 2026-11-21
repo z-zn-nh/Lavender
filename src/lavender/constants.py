@@ -74,6 +74,10 @@ USAGE_TIMEZONE = "Asia/Shanghai"
 DEFAULT_DAILY_USD_LIMIT = None
 DEFAULT_WEEKLY_USD_LIMIT = None
 
+# Provider admission (W5ac). No RPM is assumed without explicit configuration.
+PROVIDER_RATE_WINDOW_S = 60.0
+DEFAULT_PROVIDER_RATE_LIMITS = {"chatflowsai": {"concurrency": 1}}
+
 # Dreaming (TASK-06c).
 DREAM_SUMMARY_THRESHOLD = 5      # undigested Epoch summaries that trigger an early run
 DREAM_TIMEZONE = "Asia/Shanghai"
