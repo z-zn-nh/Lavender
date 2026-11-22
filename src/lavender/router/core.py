@@ -34,9 +34,11 @@ from .tools import (
     ApprovalRequired, PermissionRevoked, SecurityDenied, Tool, ToolContext,
     TurnState, resource_key,
 )
+from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint
 from .workspace import router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
+WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
 
@@ -105,8 +107,10 @@ class Router:
                 worker_runner.handles = value.handles
 
     def _epoch_events(self, conversation_id: str) -> list:
+        # Denials are security audit, not completed effects or reusable tool context.
         return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
-                if event.kind not in INBOX_ONLY_EVENTS]
+                if event.kind not in INBOX_ONLY_EVENTS
+                and not (event.kind == "security.action" and event.payload.get("decision") == "deny")]
 
     def _memory_context(self, conversation_id: str) -> dict:
         return {
@@ -545,7 +549,8 @@ class Router:
         if outcome.decision == "deny":
             self.security.record_denied(context, outcome)
             hit = ", ".join(outcome.matches) or ", ".join(outcome.paths)
-            raise SecurityDenied(f"Refused by the security policy ({hit})")
+            severe_kind = "protected_path" if outcome.reason == "protected" else None
+            raise SecurityDenied(f"Refused by the security policy ({hit})", severe_kind=severe_kind)
         if outcome.decision == "approve":
             approval = self.repo.add(Approval(
                 conversation_id=context.conversation_id, tool_name=context.tool.name,
@@ -693,6 +698,8 @@ class Router:
             raw = await context.tool.execute(context, context.arguments)
             result = self._tool_output(raw, context)
             self.security.after(context, raw)
+            if context.observe_result:
+                context.result_fingerprint = fingerprint(raw)
         except BaseException:
             self.activity.finish(activity, False)
             raise
@@ -771,6 +778,11 @@ class Router:
         return bool(self.repo.list(Message, conversation_id=conversation_id, state="open")
                     or self.repo.pending_completions(conversation_id))
 
+    def _watchdog_reply_ids(self, conversation_id: str) -> set[int]:
+        return {event.payload["abort"]["reply_event_id"]
+                for event in self.repo.events(conversation_id=conversation_id)
+                if event.kind == "turn.finished" and event.trust == "core" and "abort" in event.payload}
+
     async def run_turn(self, conversation_id: str) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
         async with self._turn_locks[conversation_id]:
@@ -792,21 +804,29 @@ class Router:
                             self.repo.classify(message.id, "question")
             completions = self.repo.pending_completions(conversation_id)
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
-            # A new message can answer a previous question. Waiting alone never spins.
+            # Ordinary clarifications can resume with any new message, but a
+            # tripped intent requires a fresh request, not implicit replay.
             if messages:
-                messages += self.repo.list(Message, conversation_id=conversation_id, state="waiting_user")
+                waiting = self.repo.list(Message, conversation_id=conversation_id, state="waiting_user")
+                if waiting:
+                    paused_by = self._watchdog_reply_ids(conversation_id)
+                    messages += [message for message in waiting if message.covered_by not in paused_by]
             turn = TurnState()
             results = []
+            finished = {"message_ids": [message.id for message in messages],
+                        "completion_event_ids": [event.id for event in completions]}
             try:
                 if messages or completions:
                     await self._act(conversation_id, messages, results, turn)
+            except TurnAborted as exc:
+                ids = [message.id for message in messages
+                       if self.repo.get(Message, message.id).state in {"open", "waiting_user"}]
+                reply = self.repo.reply(conversation_id, WATCHDOG_NOTICE, ids, waiting_user=True, trust="core")
+                finished["abort"] = {"code": exc.reason.value, "reply_event_id": reply.id}
             finally:
-                self.repo.append_event(conversation_id, "turn.finished", {
-                    "message_ids": [message.id for message in messages],
-                    "completion_event_ids": [event.id for event in completions],
-                    "tool_results": len(results),
-                })
-            await self.maybe_roll_epoch(conversation_id)
+                self.repo.append_event(conversation_id, "turn.finished", {**finished, "tool_results": len(results)})
+            if "abort" not in finished:
+                await self.maybe_roll_epoch(conversation_id)
             return True
 
     async def _act(self, conversation_id: str, messages: list[Message],
@@ -826,6 +846,7 @@ class Router:
             if message.id in routed_targets and message.state == "waiting_user"
         }
         applied_routed: set[str] = set()
+        watchdog = TurnWatchdog()
         while True:
             request = self._request(conversation_id, "act", messages, results)
             response = await self._chat(request)
@@ -896,11 +917,14 @@ class Router:
                             "Silently routed corrections must only call give_feedback "
                             "(tune/turn/overturn) on the routed target dossier"
                         )
+                signature = watchdog.before_call(call.name, call.arguments)
                 tool = self.tools.get(call.name)
                 if tool is None:
+                    watchdog.observe(Observation(signature, error=fingerprint("Unknown tool")))
                     results.append(ToolResult(name=call.name, error="Unknown tool"))
                     continue
                 context = ToolContext(self, conversation_id, tool, call.arguments, ids, turn)
+                context.observe_result = True
                 try:
                     stop_tool = can_wait_for_pi_stop(context)
                     target_run_id = pi_stop_target(context) if stop_tool else None
@@ -928,9 +952,6 @@ class Router:
                                         ids, preserve_wait=True)
                         return
                     value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
-                    results.append(ToolResult(name=call.name, value=value))
-                    if call.name == "give_feedback":
-                        applied_routed.update(mid for mid in ids if mid in routed_targets)
                 except (PermissionRevoked, ApprovalRequired) as exc:
                     if isinstance(exc, ApprovalRequired) and exc.notice:
                         text = exc.notice
@@ -943,10 +964,21 @@ class Router:
                             "You’ve withdrawn permission for this step, so I’ll stop here.")
                     self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
                     return
-                except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+                except (TurnAborted, BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
                     raise
-                except Exception as exc:
+                except SecurityDenied as exc:
+                    watchdog.observe(Observation(signature, severe_kind=exc.severe_kind))
                     results.append(ToolResult(name=call.name, error=str(exc)))
+                except Exception as exc:
+                    error = str(exc)
+                    watchdog.observe(Observation(signature, error=fingerprint([type(exc).__name__, error])))
+                    results.append(ToolResult(name=call.name, error=error))
+                else:
+                    watchdog.observe(Observation(signature, state=context.result_fingerprint))
+                    results.append(ToolResult(name=call.name, value=value))
+                    if call.name == "give_feedback":
+                        applied_routed.update(mid for mid in ids if mid in routed_targets)
+            watchdog.finish_response()
 
     async def _run_served_turn(self, conversation_id: str, listener: asyncio.Event) -> None:
         try:

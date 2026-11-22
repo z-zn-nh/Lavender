@@ -65,7 +65,11 @@ class ApprovalRequired(Exception):
 
 
 class SecurityDenied(Exception):
-    """A protected path or a ``deny`` policy decision: refused without an approval."""
+    """A hard security denial; only the trusted gate marks severe categories."""
+
+    def __init__(self, message: str = "", *, severe_kind: str | None = None) -> None:
+        super().__init__(message)
+        self.severe_kind = severe_kind
 
 
 @dataclass
@@ -91,6 +95,9 @@ class ToolContext:
         self.activity = None  # set by the Router while an activity is live (TASK-20)
         # TASK-22: filled in by ``SecurityGuard.inspect`` before execution.
         self.security: dict | None = None
+        # W5h: fingerprint the unclipped result only for observed Router calls.
+        self.observe_result = False
+        self.result_fingerprint: bytes | None = None
         self._correction_cursor = 0
 
     def activity_output(self, stream: str, chunk) -> None:
