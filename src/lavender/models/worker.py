@@ -6,7 +6,7 @@ from pydantic import Field, JsonValue, TypeAdapter, field_validator
 
 from lavender.artifacts import internal_path
 
-from .common import Budget, Model, Permissions, Usage
+from .common import Budget, Model, Permissions, RequestUsage, Usage
 
 
 class Ticket(Model):
@@ -45,6 +45,16 @@ class WorkerModelReply(Model):
     response: dict[str, JsonValue] | None = None
     error: str | None = None
     retryable: bool = False
+
+
+class AdapterAttempt(Model):
+    """Private transport frame, never parsed out of model text."""
+
+    type: Literal["adapter_attempt", "adapter_started", "adapter_settled", "adapter_unsent", "adapter_observed"]
+    attempt_id: str = Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_.:/-]+$")
+    provider: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
+    model: str | None = Field(default=None, min_length=1, max_length=256, pattern=r"^\S+$")
+    usage: RequestUsage | None = None
 
 
 class PiSessionEvent(Model):

@@ -172,6 +172,15 @@ class ProviderRateLimiter:
         self._listeners: set[asyncio.Event] = set()
         self._closed = False
         self._task_paused: Callable[[str], bool] = lambda _task_id: False
+        self._limited_providers = frozenset(self._buckets)
+
+    @property
+    def limited_providers(self) -> frozenset[str]:
+        return self._limited_providers
+
+    def limits_for(self, provider: str) -> ProviderLimits | None:
+        key = _provider_key(provider)
+        return self._buckets[key].limits if key in self._limited_providers else None
 
     def bind_task_usage_gate(self, paused: Callable[[str], bool]) -> None:
         self._task_paused = paused

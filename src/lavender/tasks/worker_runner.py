@@ -42,7 +42,7 @@ from lavender.models import (
 )
 from lavender.models.common import utcnow
 from lavender.models.worker import (
-    DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
+    AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
 from lavender.worker import external, pi_rpc
 from lavender.worker.cli import load_model
@@ -50,6 +50,7 @@ from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
 
+from .adapter_usage import AdapterRouteBlocked, AdapterUsage
 from .delegate import (
     OUTLINE_TOOL, DelegationError, delegate_tasks, on_child_finished, outline_approval,
     outsourcing_approval, user_approved,
@@ -624,6 +625,7 @@ class _PiControl:
         self.ready = False
         self.pending: list[dict] = []
         self.stop_deadline: float | None = None
+        self.stopping = asyncio.Event()
         self.clock: asyncio.Timeout | None = None
         self.clock_limit: float | None = None
 
@@ -662,6 +664,7 @@ class _PiControl:
         if self.stop_deadline is not None:
             return
         self.stop_deadline = asyncio.get_running_loop().time() + PI_STOP_GRACE_S
+        self.stopping.set()
         if self.clock is not None:
             self.clock.reschedule(self._stop_wait_deadline(self.clock_limit))
         self.pending.clear()  # A stop supersedes all not-yet-forwarded steer commands.
@@ -701,7 +704,8 @@ class _Outcome:
     attempted_delegation: bool = False
     reported_side_effect: bool = False
     outline: list[str] | None = None
-    model_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | None = None
+    model_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | AdapterRouteBlocked | None = None
+    usage_interrupted: bool = False
     planning: bool = False
 
 
@@ -921,6 +925,19 @@ class WorkerRunner(ScriptRunner):
             return True  # Let run() report invalid configuration without launching.
         return subscription is None or self.subscriptions.can_start(subscription, scheduler=scheduler, run_id=run_id)
 
+    def _adapter_usage(self, task: Task, run: Run, brief: Brief) -> AdapterUsage | None:
+        if self.usage_guard is None or self._worker_argv_override is not None:
+            return None
+        if pi_brief(brief):
+            billing, provider = pi_rpc.usage_route(os.environ)
+            return AdapterUsage(self.usage_guard, task, run, pi=True, adapter_name="pi_rpc",
+                                billing=billing, provider=provider, controlled=pi_rpc.transport_enabled(os.environ))
+        selected = external_adapter(brief)
+        if selected is None:
+            return None
+        name, adapter = selected
+        return AdapterUsage(self.usage_guard, task, run, pi=False, adapter_name=name, provider=adapter.provider)
+
     async def run(self, run: Run, *, scheduler=False) -> Run:
         task = self.repo.get(Task, run.task_id)
         current = self.repo.current_brief(task.id)
@@ -934,7 +951,8 @@ class WorkerRunner(ScriptRunner):
             task = self.repo.get(Task, task.id)
             if task.status == "cancelled" or (self.usage_guard is not None and self.usage_guard.is_paused(task.id)):
                 return self.repo.get(Run, current.id)
-            meter = outcome = None
+            meter = outcome = adapter_usage = None
+            run_buckets = ()
             try:
                 if is_paid(brief) and not paid_run_authorized(self.repo, current, brief):
                     outcome = _Outcome(error="User spend approval is required for this Run", retryable=False)
@@ -947,25 +965,51 @@ class WorkerRunner(ScriptRunner):
                     if count >= external.MAX_OPAQUE_ROUNDS:
                         outcome = _Outcome(error="external subscription round budget exceeded", retryable=False)
                         subscription = None
+                if outcome is None:
+                    adapter_usage = self._adapter_usage(task, current, brief)
+                    if adapter_usage is not None:
+                        try:
+                            run_buckets = adapter_usage.check_route()
+                            await adapter_usage.acquire_run(run_buckets)
+                        except (BudgetBlocked, AdapterRouteBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                            if self.repo.get(Task, task.id).status == "cancelled":
+                                return self.repo.get(Run, current.id)
+                            _, _, planning = self._outline_state(current, task, brief)
+                            outcome = _Outcome(model_block=exc, planning=planning, retryable=False)
                 if subscription is not None and outcome is None:
+                    # Waiting or failing closed is not a subscription probe. Recheck
+                    # cooldown admission now that the Run has its provider slot.
                     meter = self.subscriptions.begin(subscription, task, current, scheduler=scheduler)
                     if meter is None:
                         return self.repo.get(Run, current.id)
                     self._subscription_runs[current.id] = meter
                 if outcome is None:
-                    outcome = await self._attempt(current, task, brief)
+                    options = {} if adapter_usage is None else {"adapter_usage": adapter_usage, "run_buckets": run_buckets}
+                    outcome = await self._attempt(current, task, brief, **options)
             except Exception as exc:
                 if not self.is_pi_run(current):
                     raise
                 # Retries have their own Run IDs, not the scheduler's original ID.
                 return self.expire(current, task, str(exc), owner_gone=self.local_pi_owner_gone(current.id))
             finally:
+                if adapter_usage is not None:
+                    adapter_usage.release_run()
                 if meter is not None:
                     self._subscription_runs.pop(current.id, None)
                     meter.finish(clean=outcome is not None and outcome.error is None and not outcome.stopped
                                  and isinstance(outcome.report, (DeliveredReport, StuckReport)),
                                  owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
+            if outcome.usage_interrupted:
+                # The existing usage card is the only decision. Continue does not
+                # relaunch an adapter that could not pause at a request boundary.
+                finished = self.repo.finish_run(current.id, "stuck")
+                self.repo.append_event(task.conversation_id, "worker.usage_interrupted", {
+                    "task_id": task.id, "run_id": current.id, "planning": outcome.planning,
+                }, "core")
+                if self.repo.get(Task, task.id).status != "cancelled":
+                    self.repo.update_task(task.id, status="waiting_user")
+                return finished
             if outcome.model_block is not None:
                 from lavender.router.text import format_router_error
 
@@ -976,8 +1020,8 @@ class WorkerRunner(ScriptRunner):
                 self.repo.append_event(task.conversation_id, "worker.model_blocked", {
                     **details, "task_id": task.id, "run_id": current.id, "planning": outcome.planning,
                 }, "core")
-                return self._stuck(current, task, StuckReport(question=format_router_error(exc), need="blocked"),
-                                   model_blocked=True)
+                question = str(exc) if isinstance(exc, AdapterRouteBlocked) else format_router_error(exc)
+                return self._stuck(current, task, StuckReport(question=question, need="blocked"), model_blocked=True)
             if outcome.error is None and isinstance(report, DeliveredReport):
                 delivered = self._deliver(current, task, report, **outcome.finish_options)
                 if delivered.status == "delivered" and _coding_auto_merge(brief):
@@ -1205,26 +1249,34 @@ class WorkerRunner(ScriptRunner):
                 with suppress(OSError, shutil.Error, ValueError):
                     rmtree_writable(shared_snapshot)
 
-    async def _attempt(self, run: Run, task: Task, brief: Brief) -> _Outcome:
-        is_bg = self._is_background_workdir(task, brief)
-        lead = task.kind == "single_step" and task.parent_task_id is None and not is_bg
-        approved = lead and (approval := outline_approval(self.repo, task)) is not None and user_approved(
-            self.repo, approval)
-        planning = lead and not approved and (brief.budget.max_seconds or 0) > constants.OUTLINE_SECONDS
+    def _outline_state(self, run: Run, task: Task, brief: Brief) -> tuple[bool, Approval | None, bool]:
+        lead = task.kind == "single_step" and task.parent_task_id is None and not self._is_background_workdir(task, brief)
+        approval = outline_approval(self.repo, task) if lead else None
+        if approval is not None and not user_approved(self.repo, approval):
+            approval = None
+        planning = lead and approval is None and (brief.budget.max_seconds or 0) > constants.OUTLINE_SECONDS
         if planning:
             prior_runs = [r for r in self.repo.list(Run, task_id=task.id) if r.id != run.id]
             # A blocked planning Run never reached outline approval; it does not count as first work.
             blocked_plans = {
                 e.payload.get("run_id") for e in self.repo.events(conversation_id=task.conversation_id)
-                if e.trust == "core" and e.kind == "worker.model_blocked"
+                if e.trust == "core" and e.kind in {"worker.model_blocked", "worker.usage_interrupted"}
                 and e.payload.get("task_id") == task.id and e.payload.get("planning") is True
             } if any(r.status == "stuck" for r in prior_runs) else set()
             planning = not any(r.status == "delivered" or (r.status == "stuck" and r.id not in blocked_plans)
                                for r in prior_runs)
+        return lead, approval, planning
+
+    async def _attempt(self, run: Run, task: Task, brief: Brief, *, adapter_usage: AdapterUsage | None = None,
+                       run_buckets: tuple[str, ...] = ()) -> _Outcome:
+        is_bg = self._is_background_workdir(task, brief)
+        lead, approval, planning = self._outline_state(run, task, brief)
+        approved = approval is not None
         coding_repo = coding_repo_path(brief) if not is_bg else None
         is_coding = coding_repo is not None
         selected = external_adapter(brief) if self._worker_argv_override is None else None
         adapter = selected[1] if selected else None
+        is_pi = self._worker_argv_override is None and pi_brief(brief)
         fresh = adapter is not None and not adapter.supports_resume
         opaque = adapter is not None and not adapter.supports_usage
         managed = bool(brief.context.get("delegate") or brief.context.get("external_outsource"))
@@ -1250,7 +1302,6 @@ class WorkerRunner(ScriptRunner):
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         run_dir = self.workspace / ".lavender" / "runs" / run.id
-        is_pi = self._worker_argv_override is None and pi_brief(brief)
         if not is_pi and brief.context.get("cooldown_handoff"):
             archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
         if is_coding:
@@ -1290,6 +1341,7 @@ class WorkerRunner(ScriptRunner):
         known_builtin = self._worker_argv_override is None and _worker_kind(brief) not in {"pi_rpc", "external"}
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
+        launched = False
         try:
             if guarded and not is_coding:
                 # Give mixed dossiers without a source repo their own Git worktree.
@@ -1368,7 +1420,15 @@ class WorkerRunner(ScriptRunner):
                 ticket.context["outline_policy"] = "approved"
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief, credentials=model_session is None)
-            if model_session is not None:
+            # These are core-owned, not Brief context parameters.
+            ticket.context.pop("pi_usage_mode", None)
+            ticket.context.pop("external_usage_observe", None)
+            if adapter_usage is not None:
+                if is_pi:
+                    ticket.context["pi_usage_mode"] = "gate_v1" if adapter_usage.controlled else "observe"
+                elif adapter.supports_usage:
+                    ticket.context["external_usage_observe"] = True
+            if model_session is not None or (adapter_usage is not None and adapter_usage.controlled):
                 options.update(stdin=asyncio.subprocess.PIPE, limit=WORKER_MODEL_FRAME_LIMIT)
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
             if kind in {"external", "pi_rpc"}:
@@ -1387,12 +1447,16 @@ class WorkerRunner(ScriptRunner):
                     outcome.error, outcome.retryable = "Pi subscription in cooldown before rotation launch", False
                     break
                 if "pi_rotation" in ticket.context and deadline is not None:
-                    ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic())
+                    ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic() + (
+                        adapter_usage.waited_s if adapter_usage is not None else 0))
                 (run_dir / "ticket.json").write_text(ticket.model_dump_json(indent=2), encoding="utf-8")
                 process = await spawn_process(
                     *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, **options,
                 )
+                launched = True
+                if adapter_usage is not None:
+                    adapter_usage.owner_gone = False
                 if is_pi:
                     self._pi_owners.add(run.id)
                 self._processes[run.id] = process
@@ -1404,15 +1468,21 @@ class WorkerRunner(ScriptRunner):
                 model_options = {} if model_session is None else {
                     "model_session": model_session, "planning_draft_changed": draft_changed if planning else None,
                 }
+                if adapter_usage is not None:
+                    model_options.update(adapter_usage=adapter_usage,
+                                         planning_draft_changed=draft_changed if planning else None)
                 current = await self._read_process(*args, **model_options)
                 current.stdout = outcome.stdout + current.stdout
                 current.stderr = outcome.stderr + current.stderr
                 current.attempted_delegation |= outcome.attempted_delegation
                 current.reported_side_effect |= outcome.reported_side_effect
                 outcome = current
-                if outcome.rotation is None or outcome.error is not None:
+                if outcome.rotation is None or outcome.error is not None or outcome.usage_interrupted:
                     break
                 await self._drain_owner(run.id, process)
+                if adapter_usage is not None:
+                    adapter_usage.owner_gone = True
+                    adapter_usage.close(owner_gone=True)
                 process = None
                 if not cleanup_cli_state(workdir):
                     raise ValueError("Pi rotation cleanup incomplete")
@@ -1420,7 +1490,7 @@ class WorkerRunner(ScriptRunner):
                     break
                 if phase or not dispatch.session_ref or "pi_rotation" not in ticket.context:
                     raise ValueError("Unexpected Pi rotation request")
-                if deadline is not None and deadline <= time.monotonic():
+                if deadline is not None and deadline + (adapter_usage.waited_s if adapter_usage else 0) <= time.monotonic():
                     outcome.error, outcome.retryable, outcome.timed_out = "wall-clock budget exceeded", False, True
                     break
                 self._rotate_session(task, run, brief, dispatch, ticket, run_dir, outcome.rotation, original_context)
@@ -1436,7 +1506,9 @@ class WorkerRunner(ScriptRunner):
         except Exception as exc:
             outcome.error = str(exc) or type(exc).__name__
             outcome.retryable = False
-            if process is not None and not is_pi:
+            # A failed Job drain can close its handle. Let _drain_owner check
+            # that state before another kill can incorrectly mark it reaped.
+            if process is not None and not is_pi and not run_buckets:
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
@@ -1444,17 +1516,33 @@ class WorkerRunner(ScriptRunner):
                 self._drain_model_later(model_session.model)
             try:
                 if process is not None:
-                    await self._drain_owner(run.id, process)
+                    await self._drain_owner(run.id, process, confirm_tree=bool(run_buckets))
+                    if adapter_usage is not None:
+                        adapter_usage.owner_gone = True
+                        await self._drain_adapter_receipts(process, adapter_usage)
                     cleanup_cli_state(workdir)
                 if shared_input is not None and shared_input.is_dir():
                     with suppress(OSError, shutil.Error, ValueError):
                         rmtree_writable(shared_input)
             finally:
+                if adapter_usage is not None:
+                    adapter_usage.release_run()
+                    adapter_usage.close(owner_gone=adapter_usage.owner_gone)
+                    if launched and (not adapter_usage.controlled or adapter_usage.coverage_gap):
+                        self.repo.append_event(task.conversation_id, "worker.usage_unobserved", {
+                            "task_id": task.id, "run_id": run.id, "adapter": adapter_usage.adapter_name,
+                            "unobserved_requests": None, "observed_reports": adapter_usage.observed,
+                            "admission": "run_concurrency" if run_buckets else (
+                                "per_request" if adapter_usage.controlled else "observe_only"),
+                            "run_concurrency_providers": list(run_buckets),
+                        }, "core")
                 if control is not None and self._pi_controls.get(task.id) is control:
                     self._pi_controls.pop(task.id)
 
         if control is not None and control.stop_deadline is not None:
             outcome.stopped = True
+            outcome.model_block = None
+            outcome.usage_interrupted = False
             outcome.retryable = False
             if not (isinstance(outcome.report, FailedReport) and not outcome.report.retryable
                     and outcome.error is None):
@@ -1466,7 +1554,11 @@ class WorkerRunner(ScriptRunner):
         self._write_outputs(run_dir, outcome)
         if deadline is not None and model_session is not None:
             deadline += model_session.waited_s
-        if outcome.model_block is not None:
+        if deadline is not None and adapter_usage is not None:
+            deadline += adapter_usage.waited_s
+        if outcome.error is not None:
+            outcome.usage_interrupted = False  # A real failure still follows W4 rollback.
+        if outcome.model_block is not None or outcome.usage_interrupted:
             # Preserve valid drafts, but do not bypass W4 planning/shared policy.
             shared_violation = self._verify_and_restore_shared(task, shared_state) if shared_state is not None else None
             violations = [shared_violation] if shared_violation is not None else []
@@ -1474,6 +1566,7 @@ class WorkerRunner(ScriptRunner):
                 violations.append(_OUTLINE_SIDE_EFFECT_ERROR)
             if violations:
                 outcome.model_block = None
+                outcome.usage_interrupted = False
                 outcome.error, outcome.retryable = "; ".join(violations), False
             outcome.planning = planning
             return outcome
@@ -1616,11 +1709,53 @@ class WorkerRunner(ScriptRunner):
         process.stdin.write(reply.model_dump_json().encode("utf-8") + b"\n")
         await process.stdin.drain()
 
+    async def _drain_adapter_receipts(self, process, session):
+        # On cancellation the last transport receipt may already be in the
+        # pipe. Only settle existing work; never grant from the teardown path.
+        try:
+            async with asyncio.timeout(EOF_GRACE_S):
+                while line := await process.stdout.readline():
+                    try:
+                        frame = json.loads(line)
+                        if isinstance(frame, dict) and frame.get("type") in {
+                            "adapter_started", "adapter_settled", "adapter_unsent", "adapter_observed",
+                        }:
+                            session.consume(AdapterAttempt.model_validate(frame))
+                    except ValueError:
+                        session.coverage_gap = True
+        except (OSError, TimeoutError, ValueError):
+            session.coverage_gap = True
+
+    async def _answer_adapter_call(self, process, session, frame, control, lease_s):
+        began = time.monotonic()
+        admit = asyncio.create_task(session.acquire(frame))
+        stdout = asyncio.create_task(process.stdout.readline())
+        stop = asyncio.create_task(control.stopping.wait())
+        lease = asyncio.create_task(self._renew_lease(session.run.id, lease_s))
+        try:
+            done, _ = await asyncio.wait((admit, stdout, stop), return_when=asyncio.FIRST_COMPLETED)
+            if stop in done:
+                raise ProviderWaitCancelled("Pi stopped during admission")
+            if stdout in done:
+                raise ValueError("Pi left the model call before its reply")
+            request, permit = admit.result()
+            session.grant(frame, request, permit)
+            process.stdin.write(b'{"admitted":true}\n')
+            await asyncio.wait_for(process.stdin.drain(), EOF_GRACE_S)
+        finally:
+            for waiter in (admit, stdout, stop, lease):
+                waiter.cancel()
+            await asyncio.gather(admit, stdout, stop, lease, return_exceptions=True)
+            if not admit.cancelled() and admit.exception() is None:
+                admit.result()[1].release_unsent()
+            session.waited_s += time.monotonic() - began
+
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
                             task: Task, brief: Brief, heartbeat_s: float,
                             deadline: float | None, lease_s: float,
                             control: _PiControl | None = None, *,
                             model_session: _WorkerModelSession | None = None,
+                            adapter_usage: AdapterUsage | None = None,
                             planning_draft_changed: Callable[[], bool] | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
@@ -1632,7 +1767,8 @@ class WorkerRunner(ScriptRunner):
         try:
             while True:
                 timeout = heartbeat_s
-                waited = model_session.waited_s if model_session is not None else 0
+                waited = (model_session.waited_s if model_session is not None else
+                          adapter_usage.waited_s if adapter_usage is not None else 0)
                 if deadline is not None and (control is None or control.stop_deadline is None):
                     remaining = deadline + waited - time.monotonic()
                     if remaining <= 0:
@@ -1679,12 +1815,41 @@ class WorkerRunner(ScriptRunner):
                     outcome.retryable = True
                     await self._kill_tree(process)
                     break
-                if model_session is not None:
+                private_delta = None
+                adapter_frame = False
+                if model_session is not None or adapter_usage is not None:
                     try:
                         frame = json.loads(line)
                     except ValueError:
                         frame = None
-                    if isinstance(frame, dict) and frame.get("type") == "model_call":
+                    if adapter_usage is not None and isinstance(frame, dict) and str(frame.get("type", "")).startswith("adapter_"):
+                        try:
+                            attempt = AdapterAttempt.model_validate(frame)
+                            if attempt.type == "adapter_attempt":
+                                if (planning_draft_changed is not None and self.usage_guard.is_paused(task.id)
+                                        and (outcome.reported_side_effect or planning_draft_changed())):
+                                    outcome.error, outcome.retryable = _OUTLINE_SIDE_EFFECT_ERROR, False
+                                else:
+                                    await self._answer_adapter_call(process, adapter_usage, attempt, control, lease_s)
+                            else:
+                                private_delta = adapter_usage.consume(attempt)
+                                if (not adapter_usage.controlled and self.usage_guard.is_paused(task.id)
+                                        and (control is None or control.stop_deadline is None)):
+                                    outcome.usage_interrupted = True
+                        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                            outcome.model_block = exc
+                        except (ValueError, OSError, TimeoutError):
+                            outcome.error, outcome.retryable = "invalid adapter model exchange", False
+                        if outcome.error is not None or outcome.model_block is not None:
+                            await self._kill_tree(process)
+                            break
+                        if private_delta is None:
+                            if outcome.usage_interrupted:
+                                await self._kill_tree(process)
+                                break
+                            continue
+                        adapter_frame = True
+                    if model_session is not None and isinstance(frame, dict) and frame.get("type") == "model_call":
                         # A usage pause waits for the user instead of raising a model block.
                         if (planning_draft_changed is not None and self.usage_guard is not None
                                 and self.usage_guard.is_paused(task.id)
@@ -1705,16 +1870,19 @@ class WorkerRunner(ScriptRunner):
                             await self._kill_tree(process)
                             break
                         continue  # Model frames can contain private tool output; never persist them.
-                text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
-                outcome.stdout += (text + "\n").encode("utf-8")
-                try:
-                    event = worker_event_adapter.validate_json(text)
-                except ValidationError as exc:
-                    detail = exc.errors()[0].get("msg", "invalid JSON") if exc.errors() else "invalid JSON"
-                    outcome.error = f"invalid worker event: {detail}"
-                    outcome.retryable = True
-                    await self._kill_tree(process)
-                    break
+                if adapter_frame:
+                    event = UsageEvent(usage=private_delta)
+                else:
+                    text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+                    outcome.stdout += (text + "\n").encode("utf-8")
+                    try:
+                        event = worker_event_adapter.validate_json(text)
+                    except ValidationError as exc:
+                        detail = exc.errors()[0].get("msg", "invalid JSON") if exc.errors() else "invalid JSON"
+                        outcome.error = f"invalid worker event: {detail}"
+                        outcome.retryable = True
+                        await self._kill_tree(process)
+                        break
 
                 if isinstance(event, ProgressEvent):
                     if control is not None and not control.ready and event.message == pi_rpc.CONTROL_READY:
@@ -1755,6 +1923,9 @@ class WorkerRunner(ScriptRunner):
                         outcome.error = (
                             f"cost budget exceeded: {usage.cost_usd} > {brief.budget.max_cost_usd}")
                         outcome.retryable = False
+                        await self._kill_tree(process)
+                        break
+                    if outcome.usage_interrupted:
                         await self._kill_tree(process)
                         break
                 elif isinstance(event, (PiProviderEvent, PiSubscriptionEvent)):
@@ -1833,7 +2004,8 @@ class WorkerRunner(ScriptRunner):
             meter.stream_complete = True
         if outcome.error is None and isinstance(report, FailedReport):
             outcome.retryable = report.retryable
-        if report is None and outcome.rotation is None and outcome.error is None and outcome.model_block is None:
+        if (report is None and outcome.rotation is None and outcome.error is None
+                and outcome.model_block is None and not outcome.usage_interrupted):
             outcome.error = "worker exited without report"
             outcome.retryable = True
         return outcome
@@ -2138,17 +2310,17 @@ class WorkerRunner(ScriptRunner):
     def is_pi_run(self, run: Run) -> bool:
         return self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))
 
-    async def _drain_owner(self, run_id: str, process) -> None:
-        if run_id in self._pi_owners:
+    async def _drain_owner(self, run_id: str, process, *, confirm_tree: bool = False) -> None:
+        is_pi_owner = run_id in self._pi_owners
+        if is_pi_owner or confirm_tree:
             job = getattr(process, "_lavender_job", None)
             # An unsuccessful Win32 drain can close the Job handle in its finally block.
             if job is not None and not job.handle and not getattr(process, "_lavender_reaped", False):
-                raise RuntimeError("Pi Job drain is unconfirmed")
+                raise RuntimeError(f"{'Pi' if is_pi_owner else 'Worker'} Job drain is unconfirmed")
         await self._kill_tree(process)
-        if run_id in self._pi_owners:
-            if process.returncode is None:
-                raise RuntimeError("Pi process exit is unconfirmed")
-            self._pi_owners.discard(run_id)
+        if (is_pi_owner or confirm_tree) and process.returncode is None:
+            raise RuntimeError(f"{'Pi' if is_pi_owner else 'Worker'} process exit is unconfirmed")
+        self._pi_owners.discard(run_id)
         meter = self._subscription_runs.get(run_id)
         if meter is not None:
             meter.drained()

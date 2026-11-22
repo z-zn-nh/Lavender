@@ -287,6 +287,9 @@ class Scheduler:
             f_events = payload_events_by_id.get(task.id, [])
             t_runs = runs_by_task.get(task.id, [])
             if task.status == "waiting_user" and t_runs and t_runs[-1].status == "stuck":
+                if any(e.trust == "core" and e.kind == "worker.usage_interrupted"
+                       and e.payload.get("run_id") == t_runs[-1].id for e in f_events):
+                    continue  # No automatic replay of an opaque, stopped adapter.
                 if ((approval := outline_approval(self.repo, task)) is not None
                         and approval.arguments.get("run_id") == t_runs[-1].id):
                     # Recover a decision committed immediately before shutdown; other inbox

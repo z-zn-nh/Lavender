@@ -28,10 +28,8 @@ def utc_time(value):
         return None
 
 
-def subscription_from_env(env):
-    profile = env.get("LAVENDER_PI_SUBSCRIPTION_PROFILE", "").strip()
-    if not profile:
-        return None
+def model_selection_from_env(env) -> tuple[str, str]:
+    """Read the explicit Pi route; trusted argv flags override env defaults."""
     flags = {flag: env.get(key, "").strip() for flag, key in (
         ("--provider", "LAVENDER_PI_PROVIDER"), ("--model", "LAVENDER_PI_MODEL"),
     )}
@@ -39,16 +37,23 @@ def subscription_from_env(env):
     if raw is not None:
         args = json.loads(raw)
         if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
-            raise ValueError("Invalid LAVENDER_PI_RPC_ARGV for subscription")
+            raise ValueError("Invalid LAVENDER_PI_RPC_ARGV")
         for index, arg in enumerate(args[1:], start=1):
             flag, equal, value = arg.partition("=")
             if flag in flags:
                 flags[flag] = value if equal else args[index + 1] if index + 1 < len(args) else ""
-    provider, model = flags["--provider"], flags["--model"]
+    return flags["--provider"], flags["--model"]
+
+
+def subscription_from_env(env):
+    profile = env.get("LAVENDER_PI_SUBSCRIPTION_PROFILE", "").strip()
+    if not profile:
+        return None
+    provider, model = model_selection_from_env(env)
     if not all(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", value) for value in (provider, profile)):
         raise ValueError("Pi subscription requires a trusted profile name and explicit provider")
     if (not model or model.startswith("-") or any(c.isspace() or c in "*?" for c in model)
-            or ("/" in model and not model.startswith(provider + "/"))):
+            or ("/" in model and model.partition("/")[0].casefold() != provider.casefold())):
         raise ValueError("Pi subscription requires an explicit model for its provider")
     reset = env.get("LAVENDER_PI_SUBSCRIPTION_RESET_AT", "").strip()
     reset_at = utc_time(reset)

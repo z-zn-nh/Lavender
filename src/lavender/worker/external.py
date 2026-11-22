@@ -19,6 +19,7 @@ import locale
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -31,6 +32,7 @@ from lavender.models import (
     DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket,
 )
 
+from lavender.models.worker import AdapterAttempt
 from .loop import emit_event
 from lavender.tasks.runner import ScriptRunner
 from lavender.tasks.processes import _WindowsJob, spawn_process
@@ -81,8 +83,13 @@ class Adapter:
     supports_usage: bool
     supports_pre_tool_hook: bool
     credential_env: tuple[str, ...] = ()
+    provider: str | None = None
 
     def __post_init__(self):
+        if self.provider is not None:
+            if not isinstance(self.provider, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", self.provider.strip()):
+                raise ValueError("Adapter provider must be a canonical provider ID")
+            object.__setattr__(self, "provider", self.provider.strip().casefold())
         for name in CAPABILITY_FIELDS:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -124,6 +131,7 @@ def registry(env=None) -> dict[str, Adapter]:
         if not name or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for ch in name):
             raise ValueError("Invalid external adapter name")
         credentials = DEFAULT_ADAPTERS[name].credential_env if name in DEFAULT_ADAPTERS else ()
+        provider = None
         if isinstance(config, list) and name in DEFAULT_ADAPTERS:
             argv = config
             flags = {key: getattr(DEFAULT_ADAPTERS[name], key) for key in CAPABILITY_FIELDS}
@@ -135,6 +143,7 @@ def registry(env=None) -> dict[str, Adapter]:
                 raise ValueError(f"Adapter {name!r} must declare all four capabilities")
             flags = {key: config[key] for key in CAPABILITY_FIELDS}
             credentials = config.get("credential_env", credentials)
+            provider = config.get("provider")
         else:
             raise ValueError(f"Invalid declaration for adapter {name!r}")
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) and arg for arg in argv):
@@ -143,7 +152,8 @@ def registry(env=None) -> dict[str, Adapter]:
             isinstance(key, str) and key.isascii() and key.isidentifier() for key in credentials
         ):
             raise ValueError(f"Invalid credential_env for adapter {name!r}")
-        clis[name] = Adapter(tuple(argv), **flags, credential_env=tuple(key.upper() for key in credentials))
+        clis[name] = Adapter(tuple(argv), **flags, credential_env=tuple(key.upper() for key in credentials),
+                             provider=provider)
     return clis
 
 
@@ -269,7 +279,7 @@ def decode_stderr(data: bytes) -> str:
 
 async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
                   sandbox: bool | None = None, tasks_root: str | Path | None = None,
-                  exit_idle_s: float | None = None) -> object:
+                  exit_idle_s: float | None = None, usage_receipts: bool = False) -> object:
     idle_grace = exit_idle_grace() if exit_idle_s is None else exit_idle_grace(
         {"LAVENDER_EXTERNAL_EXIT_IDLE_S": exit_idle_s})
     options = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -333,15 +343,46 @@ async def run_cli(argv: list[str], prompt: str, write, *, progress_s: float,
 
     async def read_stderr():
         nonlocal activity
+        pending = bytearray()
+        overlong = False
+        prefix = b"LAVENDER_USAGE_V1 "
+
+        def diagnostic(data):
+            stderr_tail.extend(data)
+            del stderr_tail[:-STDERR_TAIL]
+
         if process.stderr is not None:
             while chunk := await process.stderr.read(8192):
                 activity = time.monotonic()
-                stderr_tail.extend(chunk)
-                del stderr_tail[:-STDERR_TAIL]
+                if not usage_receipts:
+                    diagnostic(chunk)
+                    continue
+                for i, part in enumerate(chunk.split(b"\n")):
+                    if i:
+                        if not overlong and pending.startswith(prefix):
+                            try:
+                                frame = AdapterAttempt.model_validate_json(bytes(pending[len(prefix):]))
+                                if frame.type != "adapter_observed":
+                                    raise ValueError("Not an observation")
+                            except ValueError:
+                                write(ProgressEvent(message="Invalid external usage receipt; coverage is incomplete"))
+                            else:
+                                write(frame)
+                        else:
+                            diagnostic(pending + b"\n")
+                        pending.clear()
+                        overlong = False
+                    pending.extend(part)
+                    if len(pending) > 4096:
+                        overlong = True
+                        del pending[:-STDERR_TAIL]
+            if pending and not pending.startswith(prefix):
+                diagnostic(pending)
 
     # A launcher can emit stderr and exit before stdin is accepted or before the
     # bootstrap handshake. Drain concurrently to retain that cause without a pipe
-    # deadlock; stderr never participates in the stdout report protocol.
+    # deadlock. Usage envelopes are opt-in and accepted only on the adapter's
+    # diagnostic channel, never from its model's stdout/report text.
     stderr_reader = asyncio.create_task(read_stderr())
 
     async def beat():
@@ -552,9 +593,11 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
         # before the adapter exits and the core rolls back the working directory.
         loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
+        usage_options = {"usage_receipts": True} if (adapter.supports_usage and
+                                                      ticket.context.get("external_usage_observe") is True) else {}
         report = await run_cli(argv, build_prompt(ticket), write,
                                progress_s=max(1.0, HEARTBEAT_S / 3), sandbox=sandbox,
-                               exit_idle_s=idle_grace,
+                               exit_idle_s=idle_grace, **usage_options,
                                tasks_root=(os.environ if env is None else env).get("LAVENDER_TASKS_ROOT"))
     except Exception as exc:
         report = FailedReport(reason=redact(f"CLI could not run: {exc}"))

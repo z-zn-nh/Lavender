@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from hashlib import sha256
 from itertools import islice
 import json
 import logging
@@ -20,6 +21,7 @@ import re
 import shutil
 import signal
 import sys
+from threading import Thread
 from types import MappingProxyType
 
 from pydantic import ValidationError
@@ -27,8 +29,9 @@ from pydantic import ValidationError
 from lavender.artifacts import internal_path, public_artifacts
 from lavender.constants import HEARTBEAT_S
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, StuckReport, Ticket, Usage, UsageEvent
+from lavender.models.common import RequestUsage
 from lavender.models.worker import (
-    DelegateChildSpec, DelegateEvent, PiProviderEvent, PiProviderFailure,
+    AdapterAttempt, DelegateChildSpec, DelegateEvent, PiProviderEvent, PiProviderFailure,
     PiSessionEvent, PiSubscriptionEvent,
 )
 from lavender.redaction import redact, redact_line
@@ -40,7 +43,7 @@ from lavender.tasks.sandbox import READY, prepare_workspace, validate_workspace
 from . import external
 from .loop import emit_event
 from .pi_rotation import context_tokens, rotation_policy, token_estimate
-from .pi_subscription import provider_failure
+from .pi_subscription import model_selection_from_env, provider_failure, subscription_from_env
 from .pi_state import AGENT_SUBDIR, SEED_FAILED
 
 CAPABILITIES = MappingProxyType({
@@ -223,6 +226,82 @@ def _usage(message: dict, prices: dict[str, float]) -> Usage:
     )
 
 
+def transport_enabled(env) -> bool:
+    value = env.get("LAVENDER_PI_RPC_TRANSPORT", "").strip()
+    if value not in {"", "v1"}:
+        raise ValueError("LAVENDER_PI_RPC_TRANSPORT must be v1 or unset")
+    return value == "v1"
+
+
+def usage_route(env):
+    subscription = subscription_from_env(env)
+    billing = env.get("LAVENDER_PI_BILLING", "").strip() or None
+    if subscription is not None:
+        if billing not in {None, "subscription"}:
+            raise ValueError("Pi billing disagrees with the subscription profile")
+        return "subscription", subscription.provider.casefold()
+    if billing not in {None, "free", "metered"}:
+        raise ValueError("Pi billing must be free, metered, or backed by a subscription profile")
+    provider, model = model_selection_from_env(env)
+    if (not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", provider)
+            or ("/" in model and model.partition("/")[0].casefold() != provider.casefold())):
+        provider = None  # Conflicting or implicit selection cannot exclude any bucket.
+    if billing is not None and provider is None:
+        raise ValueError("Pi billing requires an explicit, unambiguous provider")
+    return billing, provider.casefold() if provider else None
+
+
+def _request_usage(message: dict) -> RequestUsage | None:
+    raw = _fields(message.get("usage"))
+    counts = {key: value if type(value := raw.get(key)) is int and 0 <= value < 2**63 else None
+              for key in (*PRICE_KEYS, "cacheWrite")}
+    parts = [counts[key] for key in ("input", "cacheRead", "cacheWrite")]
+    total_in = sum(parts) if None not in parts and sum(parts) < 2**63 else None
+    if message.get("stopReason") in {"error", "aborted"} and not any(counts.values()):
+        total_in = counts["cacheRead"] = counts["output"] = None  # Pi can synthesize all-zero counters.
+    cost = _fields(raw.get("cost"))
+    charge = None
+    if cost.get("totalFromProvider") is True:
+        with suppress(ValueError):
+            charge = RequestUsage(cost_usd=cost.get("total")).cost_usd
+    receipt = RequestUsage(input_tokens=total_in, cached_tokens=counts["cacheRead"],
+                           output_tokens=counts["output"], cost_usd=charge)
+    return receipt if receipt.model_dump(exclude_none=True) else None
+
+
+async def _core_admission(process):
+    loop = asyncio.get_running_loop()
+    reply = loop.create_future()
+    fd = sys.stdin.fileno()
+
+    def deliver(granted):
+        if not reply.done():
+            reply.set_result(granted)
+
+    def read_reply():
+        # Windows subprocess stdin is not an asyncio read pipe. Use the raw fd
+        # so a dead child cannot strand the executor or a buffered Python lock.
+        line = bytearray()
+        with suppress(OSError):
+            while len(line) < 1024 and not line.endswith(b"\n"):
+                chunk = os.read(fd, 1024 - len(line))
+                if not chunk:
+                    break
+                line.extend(chunk)
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(deliver, line.strip() == b'{"admitted":true}')
+
+    Thread(target=read_reply, daemon=True).start()
+    child = asyncio.create_task(process.wait())
+    try:
+        await asyncio.wait((reply, child), return_when=asyncio.FIRST_COMPLETED)
+        return not child.done() and reply.result()
+    finally:
+        reply.cancel()
+        child.cancel()
+        await asyncio.gather(child, return_exceptions=True)
+
+
 def _error(detail: str) -> FailedReport:
     retryable = NON_RETRYABLE_PROVIDER_ERROR.search(detail) is None
     label = "Pi rate limit" if retryable and RATE_LIMIT.search(detail) else "Pi error"
@@ -363,7 +442,7 @@ def _tool_preview(args) -> str:
 
 
 async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise,
-                    rotation=None, subscription=False):
+                    rotation=None, subscription=False, usage_mode=None):
     loop = asyncio.get_running_loop()
     next_poll = loop.time() + CONTROL_POLL_S
     heartbeat_s = max(1.0, HEARTBEAT_S / 3)
@@ -388,6 +467,28 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     deferred_steers = []
     assistant_started = compaction_started = manual_compaction = False
     retry_request_id = None
+    rpc_instance = os.urandom(16).hex()
+    observation = 0
+    gated = usage_mode == "gate_v1"
+
+    def observe(message, *, boundary):
+        nonlocal observation
+        if usage_mode != "observe":
+            return
+        remote_id = message.get("responseId")
+        usage = _request_usage(message)
+        if not isinstance(remote_id, str) or not remote_id:
+            if not boundary or usage is None:
+                return  # An assistant stub alone does not establish a transport attempt.
+            observation += 1
+            attempt_id = f"local:{rpc_instance}:{observation}"
+        else:
+            attempt_id = "response:" + sha256(remote_id.encode()).hexdigest()
+        provider, model = message.get("provider"), message.get("model")
+        provider = provider if isinstance(provider, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", provider) else None
+        model = model if isinstance(model, str) and re.fullmatch(r"\S{1,256}", model) else None
+        write(AdapterAttempt(type="adapter_observed", attempt_id=attempt_id, provider=provider, model=model,
+                             usage=usage))
 
     def provider_report(error, detail=None):
         classification = provider_failure(error, detail) if subscription else None
@@ -447,7 +548,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             await start_prompt()
 
     async def stage_timeout():
-        if stage == "retry_setup":
+        if stage in {"retry_setup", "transport_setup"}:
             raise TimeoutError
         if stage == "post_turn":
             await poll_control_commands(flush_delegate_only=True)
@@ -501,7 +602,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             aborted = aborted or last.get("stopReason") == "aborted"
             if aborted:
                 write(ProgressEvent(message="Pi turn was aborted"))
-            write(UsageEvent(usage=Usage() if aborted else _usage(last, prices)))
+            if usage_mode is None:
+                write(UsageEvent(usage=Usage() if aborted else _usage(last, prices)))
             pending_usage = False
 
     async def begin_provider_work():
@@ -537,13 +639,22 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 elif stage != "post_turn":
                     deferred_steers.append(text)
 
-    try:
+    async def setup_provider_work():
+        nonlocal stage, stage_deadline, retry_request_id
         if subscription:
             stage = "retry_setup"
             stage_deadline = min(loop.time() + 10, budget_deadline if budget_deadline is not None else math.inf)
             retry_request_id = await send("set_auto_retry", enabled=False)
         else:
             await begin_provider_work()
+
+    try:
+        if gated:
+            stage = "transport_setup"
+            stage_deadline = min(loop.time() + 10, budget_deadline if budget_deadline is not None else math.inf)
+            await send("lavender_transport_init", version=1)
+        else:
+            await setup_provider_work()
         while True:
             if read is None:
                 read = asyncio.create_task(process.stdout.readline())
@@ -570,7 +681,15 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     data = _fields(event.get("data"))
                     error = event.get("error")
                     error = error if isinstance(error, str) and error else "request rejected"
-                    if command == "set_auto_retry" and request_id == retry_request_id and stage == "retry_setup":
+                    if command == "lavender_transport_init" and stage == "transport_setup":
+                        if abort_deadline is not None:
+                            continue
+                        if (event.get("success") is not True or event.get("command") != command
+                                or type(data.get("version")) is not int or data["version"] != 1
+                                or data.get("boundary") != "each_transport_attempt"):
+                            return False, FailedReport(reason="Pi transport does not support Lavender admission v1", retryable=False)
+                        await setup_provider_work()
+                    elif command == "set_auto_retry" and request_id == retry_request_id and stage == "retry_setup":
                         if abort_deadline is not None:
                             continue
                         if event.get("success") is not True or event.get("command") != "set_auto_retry":
@@ -628,6 +747,32 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                             return False, provider_report(event.get("error"), data) or _error(f"{command}: {error}")
                     elif command == "steer" and data.get("disposition") == "queued":
                         write(ProgressEvent(message="Pi steer queued for a later turn"))
+                elif gated and kind in {"lavender_transport_attempt", "lavender_transport_started",
+                                         "lavender_transport_settled", "lavender_transport_unsent"}:
+                    if stage in {"transport_setup", "retry_setup"}:
+                        return False, FailedReport(reason="Pi attempted transport before setup", retryable=False)
+                    frame = AdapterAttempt.model_validate({
+                        **{key: event[key] for key in ("attempt_id", "provider", "model", "usage") if key in event},
+                        "type": kind.replace("lavender_transport_", "adapter_"),
+                    })
+                    original_id = frame.attempt_id
+                    frame.attempt_id = f"{rpc_instance}:{sha256(original_id.encode()).hexdigest()}"
+                    if frame.type == "adapter_attempt" and abort_deadline is not None:
+                        continue
+                    write(frame)
+                    if frame.type == "adapter_attempt":
+                        began_wait = loop.time()
+                        admitted = await _core_admission(process)
+                        waited = loop.time() - began_wait
+                        if stage_deadline is not None:
+                            stage_deadline += waited
+                        if budget_deadline is not None:
+                            budget_deadline += waited
+                        if not admitted:
+                            return False, FailedReport(reason="Core denied Pi transport admission", retryable=False)
+                        await poll_control_commands()
+                        if abort_deadline is None:
+                            await send("lavender_transport_grant", attempt_id=original_id)
                 elif kind == "tool_execution_end" or (
                     kind in ("tool_execution_start", "tool_execution_update") and progress_due("tool")
                 ):
@@ -658,6 +803,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 elif kind == "message_end":
                     message = _fields(event.get("message"))
                     if message.get("role") == "assistant":
+                        observe(message, boundary=assistant_started)
                         if not assistant_started:
                             attempt("assistant")
                         assistant_started = False
@@ -681,9 +827,12 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 elif kind == "compaction_end":
                     if not compaction_started and (manual_compaction or event.get("result") or event.get("errorMessage")):
                         attempt("compaction")
+                    had_compaction = compaction_started
                     compaction_started = manual_compaction = False
                     result = _fields(event.get("result"))
-                    if event.get("aborted") is not True and isinstance(result.get("usage"), dict):
+                    observe(result, boundary=had_compaction and bool(result.get("usage")))
+                    if (usage_mode is None and event.get("aborted") is not True
+                            and isinstance(result.get("usage"), dict)):
                         write(UsageEvent(usage=_usage(result, prices)))
                     failure = provider_report(event.get("errorMessage"), event)
                     if failure is not None:
@@ -719,6 +868,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 next_beat = now + heartbeat_s
     except TimeoutError:
         if abort_deadline is None:
+            if stage == "transport_setup":
+                return False, FailedReport(reason="Pi transport admission v1 handshake timed out", retryable=False)
             if stage == "retry_setup":
                 return False, FailedReport(reason="Pi retry-disable acknowledgment timed out", retryable=False)
             if stage == "post_turn" and settled_report is not None:
@@ -740,6 +891,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
         if manual_compaction:
             attempt("compaction", observable=False)
         flush_usage()
+    if stage == "transport_setup":
+        return False, FailedReport(reason="Pi exited before the transport admission v1 handshake", retryable=False)
     if stage == "retry_setup":
         return False, FailedReport(reason="Pi exited before disabling automatic retries", retryable=False)
     if settled_report is not None and abort_deadline is None:
@@ -768,7 +921,7 @@ def _public_report(report):
 
 
 async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env,
-               rotation=None, subscription=False):
+               rotation=None, subscription=False, usage_mode=None):
     sandboxed = "sandbox_workspace" in options
     if os.name == "nt":
         # Also exclude cwd from commands run by the native Pi batch shim.
@@ -818,7 +971,9 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             # Tell core to flush controls only after all those handles are closed.
             write(ProgressEvent(message=CONTROL_READY))
             args = (process, control, prompt, prices, write, note_stdout_noise)
-            if subscription:
+            if usage_mode is not None:
+                settled, report = await _exchange(*args, rotation=rotation, subscription=subscription, usage_mode=usage_mode)
+            elif subscription:
                 settled, report = await _exchange(*args, rotation=rotation, subscription=True)
             else:
                 settled, report = await (_exchange(*args) if rotation is None else _exchange(*args, rotation))
@@ -920,8 +1075,10 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
         if os.name != "nt":
             loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
         preparing_sandbox = False
+        gated = False
         try:
             ticket = Ticket.model_validate_json(Path(args[0]).read_text(encoding="utf-8"))
+            gated = ticket.context.get("pi_usage_mode") == "gate_v1"
             raw_rotation = _fields(ticket.context.get("pi_rotation"))
             remaining_s = raw_rotation.get("remaining_s")
             if remaining_s is not None:
@@ -939,9 +1096,12 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             policy = rotation_policy(values) if raw_rotation else None
             rotation = (policy, raw_rotation) if policy is not None and policy.enabled else None
             kwargs = {"subscription": True} if ticket.context.get("pi_subscription") is True else {}
+            if ticket.context.get("pi_usage_mode") in {"observe", "gate_v1"}:
+                kwargs["usage_mode"] = ticket.context["pi_usage_mode"]
             report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation, **kwargs)
         except Exception as exc:
-            report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"), retryable=not preparing_sandbox)
+            report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"),
+                                  retryable=not preparing_sandbox and not gated)
         finally:
             if os.name != "nt":
                 loop.remove_signal_handler(signal.SIGTERM)
