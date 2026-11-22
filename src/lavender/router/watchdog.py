@@ -1,8 +1,8 @@
-"""Bounded Router turn and cooperative handle watchdogs."""
+"""Bounded Router turn, handle, and service watchdogs."""
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
@@ -258,3 +258,60 @@ class HandleWatchdog:
         if count >= constants.ROUTER_WATCHDOG_REPEAT_LIMIT:
             self.stop(HandleStop.REPEATED)
             self.check()
+
+
+async def supervise_service(
+    serve: Callable[[], Awaitable[None]], report: Callable[[Exception], None], *,
+    now: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Restart only on failure, with a finite budget per burst of failures."""
+    now = now or asyncio.get_running_loop().time
+    failures = 0
+    delays = constants.ROUTER_SERVICE_BACKOFF_S
+    while True:
+        started = now()
+        try:
+            await serve()
+        except Exception as exc:
+            if asyncio.current_task().cancelling():
+                return
+            if now() - started >= constants.ROUTER_SERVICE_STABLE_S:
+                failures = 0
+            if failures == 0:
+                report(exc)
+            if failures == len(delays):
+                return
+            await sleep(delays[failures])
+            failures += 1
+        else:
+            return
+
+
+class LoopHeartbeat:
+    """Measure how late a callback runs, independently of Router turns and storage."""
+
+    def __init__(self, clock: HandleClock) -> None:
+        self._clock = clock
+        self._timer: asyncio.TimerHandle | None = None
+        self._due = 0.0
+        self._last_delay = 0.0
+
+    def start(self) -> None:
+        self._due = self._clock.time() + constants.CORE_HEARTBEAT_INTERVAL_S
+        self._timer = self._clock.call_later(constants.CORE_HEARTBEAT_INTERVAL_S, self._tick)
+
+    def _tick(self) -> None:
+        self._last_delay = max(0.0, self._clock.time() - self._due)
+        self.start()
+
+    def snapshot(self) -> dict[str, float | bool]:
+        # A request may be dispatched before an already-overdue timer callback.
+        delay = max(self._last_delay, self._clock.time() - self._due)
+        return {"loop_delay_ms": round(delay * 1000, 1),
+                "loop_stalled": delay >= constants.CORE_LOOP_STALL_S}
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None

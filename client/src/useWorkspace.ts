@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Approval, AttentionResponse, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
 import { API_BASE, getAttention, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
 import { approvalIndicator, watchAttention } from "./approvalAttention";
+import { probeCore, watchCoreHeartbeat } from "./coreHeartbeat";
 import { EventStream } from "./events";
 import { reduceActivity } from "./activity";
 import type { ActivityItem } from "./activity";
@@ -42,6 +43,7 @@ export function useWorkspace() {
   }, []);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
+  const [coreUnresponsive, setCoreUnresponsive] = useState(false);
   const [attention, setAttention] = useState<AttentionResponse | null>(null);
   const attentionFeed = useRef<ReturnType<typeof watchAttention> | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +98,7 @@ export function useWorkspace() {
   useEffect(() => {
     // The UI is held in memory, so every mount needs history, not only a saved cursor.
     const stream = new EventStream(0);
+    const heartbeat = watchCoreHeartbeat(signal => probeCore(API_BASE, signal), setCoreUnresponsive);
     const feed = watchAttention(getAttention, setAttention);
     attentionFeed.current = feed;
     const refreshVisibleAttention = () => {
@@ -123,6 +126,7 @@ export function useWorkspace() {
     stream.onConnection(value => {
       if (disposed) return;
       setConnected(value);
+      heartbeat.setConnected(value);
       feed.setConnected(value);
       if (value) scheduleRefresh();
     });
@@ -140,6 +144,7 @@ export function useWorkspace() {
       document.removeEventListener("visibilitychange", refreshVisibleAttention);
       attentionFeed.current = null;
       feed.dispose();
+      heartbeat.dispose();
       unsubscribeProviderWaits();
       stream.close();
     };
@@ -238,6 +243,6 @@ export function useWorkspace() {
     await Promise.all([refresh(), loadTaskDetail(taskId)]);
   }, [loadTaskDetail, refresh, visibleTasks]);
 
-  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, approvalAttention, conversation, loading, connected, error,
+  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, approvalAttention, conversation, loading, connected, coreUnresponsive, error,
     decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction };
 }

@@ -11,7 +11,7 @@ from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
 from lavender.automations import (
@@ -48,6 +48,7 @@ from lavender.router.security import (
     list_trash, list_versions, load_policy, restore_trash, restore_version,
 )
 from lavender.router.tools import ToolContext, TurnState
+from lavender.router.watchdog import LoopHeartbeat
 from lavender.router.workspace import (
     ensure_workspace, list_directory, read_file, relative_path, safe_workspace_path,
     router_workspace as resolve_router_workspace, workspace_tools,
@@ -251,17 +252,23 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         # Older databases can still contain owner registrations. They must not
         # use a separate unmanaged Flash client while W5n is not yet present.
         app.state.coordinator = Coordinator(repo, flash_client)
+        heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
         try:
             await task_scheduler.recover_usage_stops()
             task_scheduler.start()
             router.start()
             app.state.dreamer.start()
+            heartbeat.start()
             yield
         finally:
+            heartbeat.close()
+            router.stop_serving()
             try:
-                await app.state.dreamer.close()
-                await task_scheduler.close()
-                await router.close()
+                try:
+                    await app.state.dreamer.close()
+                    await task_scheduler.close()
+                finally:
+                    await router.close()
             finally:
                 limiter.close()
                 for client in (chosen, flash_client):
@@ -276,6 +283,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["*"],
     )
+
+    @app.get("/heartbeat")
+    async def core_heartbeat() -> JSONResponse:
+        # No DB, model, tool, or WebSocket catch-up work on the heartbeat path.
+        ok = app.state.router.service_available
+        return JSONResponse({"ok": ok, **app.state.heartbeat.snapshot()},
+                            status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
 
     @app.post("/model/rate-limit/waits/{wait_id}/cancel")
     async def cancel_provider_wait(wait_id: str) -> dict[str, bool]:

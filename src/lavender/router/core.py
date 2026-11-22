@@ -34,7 +34,7 @@ from .tools import (
     ApprovalRequired, PermissionRevoked, SecurityDenied, Tool, ToolContext,
     TurnState, resource_key,
 )
-from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint
+from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint, supervise_service
 from .workspace import router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
@@ -85,6 +85,7 @@ class Router:
         self._turn_locks = defaultdict(asyncio.Lock)
         self._turns: dict[str, asyncio.Task] = {}
         self._runner: asyncio.Task | None = None
+        self._closing = False
         # TASK-20: transient, in-memory live activity (never the Ledger).
         self.activity = ActivityStream()
         self._activity_cursor = 0
@@ -343,10 +344,17 @@ class Router:
             return False
         return True
 
+    def _unclassified(self, conversation_id: str) -> list[Message]:
+        unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
+        if any(m.state == "waiting_user" for m in unread):
+            paused_by = self._watchdog_reply_ids(conversation_id)
+            return [m for m in unread if m.covered_by not in paused_by]
+        return unread
+
     async def classify_unread(self, conversation_id: str) -> None:
         async with self._classification_locks[conversation_id]:
             while True:
-                unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
+                unread = self._unclassified(conversation_id)
                 if not unread:
                     return
                 response = await self._chat(self._request(conversation_id, "classify", unread))
@@ -783,52 +791,97 @@ class Router:
                 for event in self.repo.events(conversation_id=conversation_id)
                 if event.kind == "turn.finished" and event.trust == "core" and "abort" in event.payload}
 
-    async def run_turn(self, conversation_id: str) -> bool:
+    async def _classify_turn(self, conversation_id: str) -> None:
+        unread = self._unclassified(conversation_id)
+        if not unread:
+            return
+        non_empty_desk, _ = self._desk_status(conversation_id)
+        if non_empty_desk or any(
+            _POSSIBLE_REVOKE.search(message.content) and self._user_message(message) for message in unread
+        ):
+            await self.classify_unread(conversation_id)
+        else:
+            async with self._classification_locks[conversation_id]:
+                for message in self._unclassified(conversation_id):
+                    self.repo.classify(message.id, "question")
+
+    def _abort_turn(self, conversation_id: str, messages: list[Message], finished: dict,
+                    code: str | None, text: str) -> None:
+        ids = []
+        for message in messages:
+            current = self.repo.get(Message, message.id)
+            if current.state in {"open", "waiting_user"} and current.covered_by == message.covered_by:
+                ids.append(message.id)
+        reply = self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
+        if code is not None:
+            finished["abort"] = {"code": code, "reply_event_id": reply.id}
+
+    async def run_turn(self, conversation_id: str, *, _served: bool = False) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
         async with self._turn_locks[conversation_id]:
-            if not self.has_work(conversation_id):
-                return False
-            unread = self.repo.list(Message, conversation_id=conversation_id, classification=None)
-            if unread:
-                non_empty_desk, _ = self._desk_status(conversation_id)
-                if non_empty_desk or any(
-                    _POSSIBLE_REVOKE.search(message.content) and self._user_message(message)
-                    for message in unread
-                ):
-                    await self.classify_unread(conversation_id)
-                else:
-                    async with self._classification_locks[conversation_id]:
-                        for message in self.repo.list(
-                            Message, conversation_id=conversation_id, classification=None
-                        ):
-                            self.repo.classify(message.id, "question")
-            completions = self.repo.pending_completions(conversation_id)
-            stopped = self.handles.notify_stopped(completions)
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
-            # Ordinary clarifications can resume with any new message, but a
-            # tripped intent requires a fresh request, not implicit replay.
-            if messages:
-                waiting = self.repo.list(Message, conversation_id=conversation_id, state="waiting_user")
-                if waiting:
-                    paused_by = self._watchdog_reply_ids(conversation_id)
-                    messages += [message for message in waiting if message.covered_by not in paused_by]
-            turn = TurnState()
+            completions = self.repo.pending_completions(conversation_id)
+            if not messages and not completions:
+                return False
             results = []
-            finished = {"message_ids": [message.id for message in messages],
+            prepared = False
+            needs_act = False
+            finished = {"message_ids": [m.id for m in messages],
                         "completion_event_ids": [event.id for event in completions]}
-            needs_act = bool(messages or any(event.id not in stopped for event in completions))
+            classifying = True
             try:
+                await self._classify_turn(conversation_id)
+                classifying = False
+                completions = self.repo.pending_completions(conversation_id)
+                finished["completion_event_ids"] = [event.id for event in completions]
+                stopped = self.handles.notify_stopped(completions)
+                messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
+                # Only ordinary clarifications resume with a new message.
+                if messages:
+                    waiting = self.repo.list(Message, conversation_id=conversation_id, state="waiting_user")
+                    if waiting:
+                        paused_by = self._watchdog_reply_ids(conversation_id)
+                        messages += [m for m in waiting if m.covered_by not in paused_by]
+                finished["message_ids"] = [m.id for m in messages]
+                prepared = True
+                needs_act = bool(messages or any(event.id not in stopped for event in completions))
                 if needs_act:
-                    await self._act(conversation_id, messages, results, turn)
+                    await self._act(conversation_id, messages, results, TurnState())
             except TurnAborted as exc:
-                ids = [message.id for message in messages
-                       if self.repo.get(Message, message.id).state in {"open", "waiting_user"}]
-                reply = self.repo.reply(conversation_id, WATCHDOG_NOTICE, ids, waiting_user=True, trust="core")
-                finished["abort"] = {"code": exc.reason.value, "reply_event_id": reply.id}
+                self._abort_turn(conversation_id, messages, finished, exc.reason.value, WATCHDOG_NOTICE)
+            except asyncio.CancelledError:
+                if _served:
+                    self._abort_turn(conversation_id, messages, finished, "service_interrupted", WATCHDOG_NOTICE)
+                    prepared = True
+                raise
+            except Exception as exc:
+                if not _served:
+                    raise
+                # Never consume receipts that arrived after this batch was selected.
+                details: dict = {"reason": redact(str(exc))[:500] or type(exc).__name__}
+                if isinstance(exc, BudgetBlocked):
+                    details.update(exc.details())
+                elif isinstance(exc, (ProviderWaitCancelled, TaskUsagePaused)):
+                    details.update(code=exc.code, retryable=False)
+                self.repo.append_event(conversation_id, "router.error", details)
+                text = WATCHDOG_NOTICE if results else format_router_error(exc)
+                # A failed classification with no decision applied is safe to
+                # classify again only when the user sends another message.
+                undecided = classifying and messages and all(
+                    self.repo.get(Message, m.id).classification is None for m in messages
+                )
+                self._abort_turn(conversation_id, messages, finished, None if undecided else "turn_failed", text)
+                prepared = True
             finally:
-                self.repo.append_event(conversation_id, "turn.finished", {**finished, "tool_results": len(results)})
+                if prepared:
+                    self.repo.append_event(conversation_id, "turn.finished", {**finished, "tool_results": len(results)})
             if needs_act and "abort" not in finished:
-                await self.maybe_roll_epoch(conversation_id)
+                try:
+                    await self.maybe_roll_epoch(conversation_id)
+                except Exception as exc:
+                    if not _served:
+                        raise
+                    log.warning("Router epoch maintenance failed (%s)", type(exc).__name__)
             return True
 
     async def _act(self, conversation_id: str, messages: list[Message],
@@ -983,61 +1036,61 @@ class Router:
             watchdog.finish_response()
 
     async def _run_served_turn(self, conversation_id: str, listener: asyncio.Event) -> None:
+        settled = True
         try:
-            open_ids = {m.id for m in self.repo.list(Message, conversation_id=conversation_id, state="open")}
-            await self.run_turn(conversation_id)
+            await self.run_turn(conversation_id, _served=True)
         except Exception as exc:
-            ids = [m.id for m in self.repo.list(Message, conversation_id=conversation_id, state="open")
-                   if m.id in open_ids]
-            details = {"reason": str(exc)}
-            if isinstance(exc, BudgetBlocked):
-                details.update(exc.details())
-            elif isinstance(exc, (ProviderWaitCancelled, TaskUsagePaused)):
-                details.update(code=exc.code, retryable=False)
-            self.repo.append_event(conversation_id, "router.error", details)
-            if ids:
-                self.repo.reply(conversation_id, format_router_error(exc), ids, waiting_user=True, trust="core")
-            pending = self.repo.pending_completions(conversation_id)
-            if pending:
-                self.repo.append_event(conversation_id, "turn.finished", {
-                    "message_ids": ids,
-                    "completion_event_ids": [event.id for event in pending],
-                    "error": str(exc),
-                })
+            # If even the failure record could not be committed, keep this slot
+            # occupied instead of automatically executing uncertain work again.
+            settled = False
+            log.error("Router could not settle a failed turn (%s)", type(exc).__name__)
         finally:
-            self._turns.pop(conversation_id, None)
-            listener.set()
+            if settled:
+                self._turns.pop(conversation_id, None)
+                listener.set()
 
-    async def _serve(self) -> None:
+    async def _serve(self, listener: asyncio.Event) -> None:
+        if not self._activity_ready:
+            # Never replay history as live activity; only wake up for new work.
+            history = self.repo.events()
+            self._activity_cursor = history[-1].id if history else 0
+            self._activity_ready = True
+        while not self._closing:
+            listener.clear()
+            self._sync_task_activities()
+            for conversation_id in self.repo.conversations():
+                if conversation_id not in self._turns and self.has_work(conversation_id):
+                    self._turns[conversation_id] = asyncio.create_task(
+                        self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
+            # Active turns may legitimately be awaiting a model, tool or permit.
+            await listener.wait()
+
+    async def _supervise(self) -> None:
         listener = self.repo.subscribe()
         try:
-            if not self._activity_ready:
-                # Never replay history as live activity; only wake up for new work.
-                history = self.repo.events()
-                self._activity_cursor = history[-1].id if history else 0
-                self._activity_ready = True
-            while True:
-                listener.clear()
-                self._sync_task_activities()
-                for conversation_id in self.repo.conversations():
-                    if conversation_id not in self._turns and self.has_work(conversation_id):
-                        self._turns[conversation_id] = asyncio.create_task(
-                            self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
-                # Work already assigned to a turn may be queued for a permit.
-                await listener.wait()
+            await supervise_service(lambda: self._serve(listener), self._report_service_failure)
         finally:
             self.repo.unsubscribe(listener)
-            turns = list(self._turns.values())
-            for turn in turns:
-                turn.cancel()
-            await asyncio.gather(*turns, return_exceptions=True)
-            self._turns.clear()
+
+    @staticmethod
+    def _report_service_failure(exc: Exception) -> None:
+        log.warning("Router dispatch loop failed; attempting bounded recovery (%s)", type(exc).__name__)
+
+    @property
+    def service_available(self) -> bool:
+        runner = self._runner
+        return not self._closing and runner is not None and not runner.done() and not runner.cancelling()
+
+    def stop_serving(self) -> None:
+        # Quiesce dispatch before other lifespan components begin draining.
+        if self._runner is not None and not self._runner.cancelling():
+            self._runner.cancel()
 
     def start(self) -> None:
-        if self._runner is not None:
-            raise RuntimeError("Router already started")
+        if self._closing or self._runner is not None:
+            raise RuntimeError("Router already started or closed")
         self.handles.recover()
-        self._runner = asyncio.create_task(self._serve(), name="router")
+        self._runner = asyncio.create_task(self._supervise(), name="router")
         self._purge_task = asyncio.create_task(self._purge_trash(), name="trash-purge")
 
     async def _purge_trash(self) -> None:
@@ -1050,12 +1103,17 @@ class Router:
                 log.warning("trash purge failed: %s", exc)
 
     async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         if self._purge_task is not None:
             self._purge_task.cancel()
-            await asyncio.gather(self._purge_task, return_exceptions=True)
-            self._purge_task = None
-        if self._runner is not None:
-            self._runner.cancel()
-            await asyncio.gather(self._runner, return_exceptions=True)
-            self._runner = None
+        self.stop_serving()
+        turns = list(self._turns.values())
+        for turn in turns:
+            turn.cancel()
+        await asyncio.gather(*(task for task in [self._purge_task, self._runner, *turns] if task is not None),
+                             return_exceptions=True)
+        self._runner = self._purge_task = None
+        self._turns.clear()
         await self.handles.close()

@@ -482,11 +482,11 @@ export default function App() {
 							</DropdownMenuContent>
 						</DropdownMenu>
 					</div>
-					{(data.error || !data.connected || actionError) && <div className="pointer-events-none absolute inset-x-0 top-[var(--chat-header-h)] z-50">
+					{(data.error || !data.connected || data.coreUnresponsive || actionError) && <div className="pointer-events-none absolute inset-x-0 top-[var(--chat-header-h)] z-50">
 						<div className="chat-column flex flex-col items-center gap-2">
-							{(data.error || !data.connected) && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
-								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-								{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+							{(data.error || !data.connected || data.coreUnresponsive) && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
+								<span>{data.coreUnresponsive ? "核心无响应，请重启" : data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+								{data.error && !data.coreUnresponsive && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
 							</span>}
 							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
 						</div>

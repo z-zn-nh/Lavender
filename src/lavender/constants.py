@@ -177,3 +177,15 @@ def max_delegate_fanout(env: Mapping[str, str] | None = None) -> int:
         ) from exc
     return validate_max_delegate_fanout(parsed)
 
+
+# W5j provisional defaults; tune with desktop responsiveness measurements.
+ROUTER_SERVICE_BACKOFF_S = (0.25, 0.5, 1.0, 2.0)
+ROUTER_SERVICE_STABLE_S = 60.0
+CORE_HEARTBEAT_INTERVAL_S = 1.0
+CORE_LOOP_STALL_S = 1.0
+
+
+# Same-dossier wake batching (W5g).
+DOSSIER_WAKE_QUIET_S = 3
+DOSSIER_WAKE_MAX_WAIT_S = 10
+
