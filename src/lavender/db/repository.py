@@ -1461,6 +1461,47 @@ class Repository:
                     for event_id in event.payload.get("completion_event_ids", [])}
         return [event for event in events if event.kind in TERMINAL_EVENTS and event.id not in consumed]
 
+    # Memory aliases (managed by the local operator, not by Router tools).
+
+    def add_memory_alias(self, conversation_id: str, alias: str, target_kind: str, target: str) -> None:
+        from lavender.memory.store import TOPIC_NAME
+
+        alias, target = alias.strip().casefold(), target.strip()
+        if not conversation_id.strip() or not alias or not target or "\0" in alias or "\0" in target:
+            raise ValueError("Conversation, alias and target must be non-empty; alias and target cannot contain NUL")
+        if target_kind not in ("topic", "query"):
+            raise ValueError("Target kind must be topic or query")
+        if target_kind == "topic" and not TOPIC_NAME.fullmatch(target):
+            raise ValueError("Invalid topic name")
+        with self.connection:
+            cursor = self.connection.execute(
+                "INSERT INTO memory_aliases(conversation_id, alias, target_kind, target) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(conversation_id, alias) DO NOTHING",
+                (conversation_id, alias, target_kind, target),
+            )
+            if not cursor.rowcount:
+                raise ValueError("Memory alias already exists in this conversation")
+            self._event(conversation_id, "memory_alias.added",
+                        {"alias": alias, "target_kind": target_kind, "target": target})
+        self._notify()
+
+    def remove_memory_alias(self, conversation_id: str, alias: str) -> None:
+        alias = alias.strip().casefold()
+        with self.connection:
+            cursor = self.connection.execute(
+                "DELETE FROM memory_aliases WHERE conversation_id = ? AND alias = ?", (conversation_id, alias))
+            if not cursor.rowcount:
+                raise ValueError("No such memory alias in this conversation")
+            self._event(conversation_id, "memory_alias.removed", {"alias": alias})
+        self._notify()
+
+    def resolve_memory_alias(self, conversation_id: str, alias: str, target_kind: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT target FROM memory_aliases WHERE conversation_id = ? AND alias = ? AND target_kind = ?",
+            (conversation_id, alias.strip().casefold(), target_kind),
+        ).fetchone()
+        return row[0] if row is not None else None
+
     # Archive (raw level) and Epoch summaries (summary level).
 
     def search_archive(self, query: str, conversation_id: str | None = None,

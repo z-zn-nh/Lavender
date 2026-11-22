@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 18.
+then regenerate this document. Schema version: 19.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -136,6 +136,30 @@ Daily reminders use one row per Shanghai calendar day and never block admission.
 (default 20000000), `task_token_window_s` (3600), `task_requests` (300),
 `task_request_window_s` (3600), and `daily_tokens` (200000000). `null` disables a
 threshold; omitted keys keep their defaults. USD is not used by the guard.
+
+Migration 19 adds `memory_aliases` (W5f). There is no backfill from chat,
+model output, INDEX, or Dreaming. Each conversation has one mapping per alias,
+matched against the whole input after trimming outer whitespace and applying
+Unicode case folding. A mapping points to either a topic name (`read_topic`)
+or a literal archive search term (`search_archive`). Targets are resolved once;
+an alias cannot chain to another alias. Alias-based archive searches stay in
+that conversation. Misses use the original tools unchanged (including the
+existing archive search scope). Topic files retain their existing visibility;
+a deleted mapped topic produces the usual missing-topic error.
+
+Only the local operator may manage mappings. Stop the core before using the
+following commands with the existing database, so there is still one writer:
+
+```powershell
+.venv\Scripts\python.exe -B -m lavender.memory.tools --db D:\Lavender\core.db add chat geo topic geology
+.venv\Scripts\python.exe -B -m lavender.memory.tools --db D:\Lavender\core.db add chat lib query 图书馆
+.venv\Scripts\python.exe -B -m lavender.memory.tools --db D:\Lavender\core.db remove chat geo
+```
+
+Duplicates (even across target kinds) are rejected; remove before replacing.
+Each successful change commits with a core `memory_alias.added` or
+`memory_alias.removed` event. No chat command, model tool, or HTTP endpoint
+can mutate the alias registry.
 
 ## Migration 1
 
@@ -609,4 +633,17 @@ CREATE TABLE task_usage_guard (
 CREATE TABLE model_usage_daily_reminders (
     day TEXT PRIMARY KEY NOT NULL
 );
+```
+
+## Migration 19
+
+```sql
+-- W5f: operator-maintained, exact aliases, private to their conversation.
+CREATE TABLE memory_aliases (
+    conversation_id TEXT NOT NULL CHECK (conversation_id <> ''),
+    alias TEXT NOT NULL CHECK (alias <> ''),
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('topic', 'query')),
+    target TEXT NOT NULL CHECK (target <> ''),
+    PRIMARY KEY (conversation_id, alias)
+) WITHOUT ROWID;
 ```
