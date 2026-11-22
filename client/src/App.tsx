@@ -223,7 +223,7 @@ export default function App() {
 	const thinking = sending || data.conversation.thinking;
 	const state: BotState = thinking ? "thinking" : data.conversation.failed || data.pending.some(card => ["attention", "connection", "error"].includes(card.kind)) ? "stuck"
 		: running || data.conversation.working ? "working" : data.pending.length || data.conversation.waiting ? "waiting" : "idle";
-	const approvalCount = data.pending.filter(card => card.kind === "approval").length;
+	const { count: approvalCount, waiting: approvalDot } = data.approvalAttention;
 	const activeTasks = useMemo(() => data.tasks.filter(item => ACTIVE.has(item.task.status)
 		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending"))), [data.tasks]);
 	const topBallsVisible = collapsed && activeTasks.length > 0;
@@ -393,8 +393,9 @@ export default function App() {
 				{view === "chat"
 					? <Avatar state={state} size={44} badge={approvalCount} />
 					: <button type="button" className="router-avatar flex size-7 items-center justify-center rounded-full outline-none transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-						aria-label="回到聊天" onClick={() => switchView("chat")}>
-						<Avatar state={state} size={26} badge={approvalCount} />
+						aria-label={approvalCount ? `回到聊天，${approvalCount} 项逾期待审批` : approvalDot ? "回到聊天，有待审批" : "回到聊天"}
+						onClick={() => switchView("chat")}>
+						<Avatar state={approvalDot ? "waiting" : state} size={26} badge={approvalCount} dot={approvalDot} />
 					</button>}
 			</div>
 

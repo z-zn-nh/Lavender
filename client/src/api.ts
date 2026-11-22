@@ -1,7 +1,7 @@
 export const API_BASE = resolveBase();
 
 function resolveBase(): string {
-  const configured = import.meta.env.VITE_LAVENDER_URL;
+  const configured = import.meta.env?.VITE_LAVENDER_URL;
   if (typeof configured === "string" && configured.trim() !== "") {
     return configured.trim().replace(/\/+$/, "");
   }
@@ -170,6 +170,17 @@ export interface Approval {
   handle_id: string | null;
   task_id?: string | null;
   status: "pending" | "approved" | "denied";
+}
+
+export interface AttentionApproval {
+  id: string;
+  conversation_id: string;
+  task_id: string | null;
+}
+
+export interface AttentionResponse {
+  threshold_minutes: number;
+  approvals: AttentionApproval[];
 }
 
 export interface Message {
@@ -384,6 +395,18 @@ export function getActivity(after: number): Promise<ActivityResponse> {
 
 export function getInbox(): Promise<InboxResponse> {
   return request<InboxResponse>("/inbox");
+}
+
+export async function getAttention(signal: AbortSignal): Promise<AttentionResponse> {
+  const response = await request<AttentionResponse>("/attention", { cache: "no-store", signal });
+  if (!Number.isFinite(response?.threshold_minutes) || response.threshold_minutes <= 0 || !Array.isArray(response.approvals)) {
+    throw new Error("Invalid /attention response");
+  }
+  return {
+    threshold_minutes: response.threshold_minutes,
+    approvals: response.approvals.filter(item => item && typeof item.id === "string" &&
+      typeof item.conversation_id === "string" && (item.task_id === null || typeof item.task_id === "string")),
+  };
 }
 
 export function getInboxDetail(taskId: string): Promise<InboxDetail> {

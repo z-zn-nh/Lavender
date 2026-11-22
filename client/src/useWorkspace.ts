@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Approval, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
-import { API_BASE, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
+import type { Approval, AttentionResponse, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
+import { API_BASE, getAttention, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
+import { approvalIndicator, watchAttention } from "./approvalAttention";
 import { EventStream } from "./events";
 import { reduceActivity } from "./activity";
 import type { ActivityItem } from "./activity";
@@ -41,6 +42,8 @@ export function useWorkspace() {
   }, []);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
+  const [attention, setAttention] = useState<AttentionResponse | null>(null);
+  const attentionFeed = useRef<ReturnType<typeof watchAttention> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
   const trackedTaskIds = useRef<Set<string>>(new Set());
@@ -93,6 +96,11 @@ export function useWorkspace() {
   useEffect(() => {
     // The UI is held in memory, so every mount needs history, not only a saved cursor.
     const stream = new EventStream(0);
+    const feed = watchAttention(getAttention, setAttention);
+    attentionFeed.current = feed;
+    const refreshVisibleAttention = () => {
+      if (document.visibilityState === "visible") feed.refresh();
+    };
     let timer: number | undefined;
     let disposed = false;
     const scheduleRefresh = () => {
@@ -102,6 +110,7 @@ export function useWorkspace() {
     stream.on(event => {
       if (disposed) return;
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
+      if (/^approvals?\./.test(event.kind)) feed.refresh();
       if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
@@ -114,16 +123,23 @@ export function useWorkspace() {
     stream.onConnection(value => {
       if (disposed) return;
       setConnected(value);
+      feed.setConnected(value);
       if (value) scheduleRefresh();
     });
     void refresh();
     void stream.start();
     window.addEventListener("focus", scheduleRefresh);
+    window.addEventListener("focus", refreshVisibleAttention);
+    document.addEventListener("visibilitychange", refreshVisibleAttention);
     return () => {
       disposed = true;
       generation.current += 1;
       window.clearTimeout(timer);
       window.removeEventListener("focus", scheduleRefresh);
+      window.removeEventListener("focus", refreshVisibleAttention);
+      document.removeEventListener("visibilitychange", refreshVisibleAttention);
+      attentionFeed.current = null;
+      feed.dispose();
       unsubscribeProviderWaits();
       stream.close();
     };
@@ -157,6 +173,9 @@ export function useWorkspace() {
   }, [demo, demoCancelled, demoFeedback, details, extraDetails]);
   const cards = useMemo(() => buildCards(visibleEvents, visibleTasks, visibleDetails, read, decisions), [visibleEvents, visibleTasks, visibleDetails, read, decisions]);
   const pending = useMemo(() => cards.filter(card => !card.read), [cards]);
+  const pendingApprovals = useMemo(() => pending.flatMap(card => card.approval ? [card.approval] : []), [pending]);
+  useEffect(() => attentionFeed.current?.setPending(pendingApprovals), [pendingApprovals]);
+  const approvalAttention = useMemo(() => approvalIndicator(pendingApprovals, attention), [pendingApprovals, attention]);
   const conversation = useMemo(() => conversationState(visibleEvents), [visibleEvents]);
   const markRead = useCallback((card: AttentionCard) => {
     if (card.kind !== "result" && card.kind !== "error" && !(card.kind === "connection" && !card.taskId)) return;
@@ -175,6 +194,7 @@ export function useWorkspace() {
     if (approval.task_id) await postInboxAction(approval.task_id, { action, approval_id: approval.id });
     else await postConversationApproval(approval.conversation_id, approval.id, action);
     setDecisions(current => ({ ...current, [approval.id]: action === "approve" ? "approved" : "denied" }));
+    attentionFeed.current?.refresh();
     await refresh();
   }, [refresh]);
 
@@ -218,6 +238,6 @@ export function useWorkspace() {
     await Promise.all([refresh(), loadTaskDetail(taskId)]);
   }, [loadTaskDetail, refresh, visibleTasks]);
 
-  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, conversation, loading, connected, error,
+  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, approvalAttention, conversation, loading, connected, error,
     decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction };
 }

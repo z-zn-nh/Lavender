@@ -98,10 +98,11 @@ export function Icon({ name, size = 16, className, strokeWidth }: {
 	return <Glyph className={className} width={size} height={size} strokeWidth={strokeWidth ?? 1.75} aria-hidden="true" />;
 }
 
-export function Avatar({ state, size = 32, badge = 0, color, className }: {
+export function Avatar({ state, size = 32, badge = 0, dot = false, color, className }: {
 	state: BotState;
 	size?: number;
 	badge?: number;
+	dot?: boolean;
 	color?: string;
 	className?: string;
 }) {
@@ -116,7 +117,8 @@ export function Avatar({ state, size = 32, badge = 0, color, className }: {
 			<g className="avatar-gaze">{state === "stuck" ? <path className="avatar-eyes" d="M30 48h13M57 48h13" strokeWidth="5.5" strokeLinecap="round" />
 				: <g className="avatar-eyes"><ellipse cx="36.5" cy="47" rx="5.5" ry="8.5" /><ellipse cx="63.5" cy="47" rx="5.5" ry="8.5" /></g>}</g>
 		</svg>
-		{badge > 0 && <span className="avatar-badge">{badge}</span>}
+		{badge > 0 ? <span className="avatar-badge">{badge}</span>
+			: dot && state === "waiting" && <span className="absolute right-0 top-0 size-2 rounded-full bg-lav ring-1 ring-background" />}
 	</span>;
 }
 
