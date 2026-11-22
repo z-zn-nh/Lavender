@@ -330,6 +330,7 @@ export default function App() {
 	const foregroundTask = running && background !== running.task.id ? running : null;
 	const hasWorkContent = Boolean(running || state !== "idle");
 	const activeBgLabel = CHAT_BG_OPTIONS.find(opt => opt.id === chatBg)?.shortLabel ?? "原图";
+	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 
 	return <div
 		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
@@ -482,11 +483,11 @@ export default function App() {
 							</DropdownMenuContent>
 						</DropdownMenu>
 					</div>
-					{(data.error || !data.connected || data.coreUnresponsive || actionError) && <div className="pointer-events-none absolute inset-x-0 top-[var(--chat-header-h)] z-50">
+					{(showChatConnectionStatus || actionError) && <div className={`pointer-events-none absolute inset-x-0 z-50 ${data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"}`}>
 						<div className="chat-column flex flex-col items-center gap-2">
-							{(data.error || !data.connected || data.coreUnresponsive) && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
-								<span>{data.coreUnresponsive ? "核心无响应，请重启" : data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-								{data.error && !data.coreUnresponsive && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+							{showChatConnectionStatus && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
+								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+								{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
 							</span>}
 							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
 						</div>
@@ -504,6 +505,9 @@ export default function App() {
 					onClose={closePanel} />}
 			</div>
 		</main>
+		{data.coreUnresponsive && <div className={`pointer-events-none absolute inset-x-0 z-[80] col-start-2 row-start-1 flex justify-center px-3 ${view === "chat" ? "top-[var(--chat-header-h)]" : "top-[var(--titlebar-h)]"}`}>
+			<span className="rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">核心无响应，请重启</span>
+		</div>}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}

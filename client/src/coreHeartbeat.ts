@@ -48,7 +48,7 @@ export function watchCoreHeartbeat(
   }
 
   function poll() {
-    if (disposed) return;
+    if (disposed || connected === false) return;
     const request = active = new AbortController();
     const deadline = clock.now() + HEARTBEAT_TIMEOUT_MS;
     const settle = (ok: boolean) => {
@@ -56,7 +56,7 @@ export function watchCoreHeartbeat(
       if (timer !== undefined) clock.clearTimeout(timer);
       active = undefined;
       timer = clock.setTimeout(poll, HEARTBEAT_POLL_MS);
-      publish(connected === false || !ok || clock.now() >= deadline);
+      publish(!ok || clock.now() >= deadline);
     };
     timer = clock.setTimeout(() => {
       settle(false);
@@ -70,10 +70,10 @@ export function watchCoreHeartbeat(
     setConnected(next: boolean) {
       if (disposed || next === connected) return;
       connected = next;
-      if (!next) publish(true);
-      // A new connection must earn a fresh heartbeat; ignore old responses.
       cancel();
-      poll();
+      // A new connection must earn a fresh heartbeat; ignore old responses.
+      if (next) poll();
+      else publish(true);
     },
     dispose() {
       disposed = true;

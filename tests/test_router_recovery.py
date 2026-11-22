@@ -297,3 +297,16 @@ def test_loop_heartbeat_reports_monotonic_scheduling_delay_then_recovers():
     assert heartbeat.snapshot() == {"loop_stalled": False, "loop_delay_ms": 0.0}
     heartbeat.close()
     assert clock.timers[-1].cancelled
+
+
+def test_closed_loop_heartbeat_keeps_last_measured_delay():
+    clock = FakeClock()
+    heartbeat = LoopHeartbeat(clock)
+    heartbeat.start()
+    delay = constants.CORE_LOOP_STALL_S / 2
+    clock.advance(constants.CORE_HEARTBEAT_INTERVAL_S + delay)
+    expected = {"loop_stalled": False, "loop_delay_ms": delay * 1000}
+    assert heartbeat.snapshot() == expected
+    heartbeat.close()
+    clock.advance(10 * constants.CORE_HEARTBEAT_INTERVAL_S)
+    assert heartbeat.snapshot() == expected

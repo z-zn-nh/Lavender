@@ -56,27 +56,44 @@ test("a silent transport reports timeout with the socket still connected; only a
   assert.equal(h.timers.size, 0);
 });
 
-test("socket close shows the notice despite successful HTTP; reconnect invalidates older probes", async () => {
+test("socket close cancels an active probe and pauses polling until reconnect", async () => {
   const h = harness();
   h.watcher.setConnected(true);
   const old = h.requests.at(-1);
+  const count = h.requests.length;
   h.watcher.setConnected(false);
   assert.deepEqual(h.statuses, [true]);
   assert.equal(old.signal.aborted, true);
-  h.requests.at(-1).resolve(true);
-  await Promise.resolve();
-  assert.deepEqual(h.statuses, [true]);
-  h.tick(HEARTBEAT_POLL_MS);
-  const disconnected = h.requests.at(-1);
+  assert.equal(h.timers.size, 0);
+  h.tick(3 * HEARTBEAT_POLL_MS);
+  h.watcher.setConnected(false);
+  assert.equal(h.requests.length, count);
+
   h.watcher.setConnected(true);
-  assert.equal(disconnected.signal.aborted, true);
+  assert.equal(h.requests.length, count + 1);
   old.resolve(true);
-  disconnected.resolve(true);
   await Promise.resolve();
   assert.deepEqual(h.statuses, [true]);
   h.requests.at(-1).resolve(true);
   await Promise.resolve();
   assert.deepEqual(h.statuses, [true, false]);
+  h.tick(HEARTBEAT_POLL_MS);
+  assert.equal(h.requests.length, count + 2);
+  h.watcher.dispose();
+});
+
+test("socket close also cancels a poll scheduled after a successful heartbeat", async () => {
+  const h = harness();
+  h.watcher.setConnected(true);
+  h.requests.at(-1).resolve(true);
+  await Promise.resolve();
+  assert.equal(h.timers.size, 1);
+  const count = h.requests.length;
+  h.watcher.setConnected(false);
+  assert.equal(h.timers.size, 0);
+  h.tick(3 * HEARTBEAT_POLL_MS);
+  assert.equal(h.requests.length, count);
+  assert.deepEqual(h.statuses, [true]);
   h.watcher.dispose();
 });
 
@@ -127,11 +144,12 @@ test("heartbeat explicitly probes the local core with no cached response", async
   assert.equal(await probeCore(base, signal), false);
 });
 
-test("the existing connection status renders a text-only core notice", () => {
+test("the core notice is text-only and mounted once above all views and settings", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const hook = readFileSync(new URL("../src/useWorkspace.ts", import.meta.url), "utf8");
-  assert.match(app, /data\.coreUnresponsive\) && <span[^>]*role="status">\s*<span>\{data\.coreUnresponsive \? "核心无响应，请重启"/);
-  assert.match(app, /data\.error && !data\.coreUnresponsive && <button/);
+  assert.match(app, /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`pointer-events-none [^`]*z-\[80\][^`]*`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*\{settings && <SettingsDialog/);
+  assert.equal(app.match(/核心无响应，请重启/g)?.length, 1);
+  assert.match(app, /const showChatConnectionStatus = !data\.coreUnresponsive && \(data\.error \|\| !data\.connected\)/);
   assert.match(hook, /heartbeat\.setConnected\(value\)/);
   assert.match(hook, /heartbeat\.dispose\(\)/);
 });

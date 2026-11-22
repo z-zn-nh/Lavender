@@ -306,8 +306,10 @@ class LoopHeartbeat:
         self.start()
 
     def snapshot(self) -> dict[str, float | bool]:
-        # A request may be dispatched before an already-overdue timer callback.
-        delay = max(self._last_delay, self._clock.time() - self._due)
+        delay = self._last_delay
+        if self._timer is not None:
+            # A request may be dispatched before an already-overdue timer callback.
+            delay = max(delay, self._clock.time() - self._due)
         return {"loop_delay_ms": round(delay * 1000, 1),
                 "loop_stalled": delay >= constants.CORE_LOOP_STALL_S}
 
