@@ -10,23 +10,27 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
-import urllib.request
 import xml.etree.ElementTree as ET
 
 from lavender.db import Repository
+from lavender.external_fetch import fetch_bytes
 from lavender.models.common import utcnow
 
 from ..judge import Judge
 from ..models import SourceEvent
 from ..pipeline import OwnerHandler, ingest
 
-Fetch = Callable[[str], str]
+Fetch = Callable[[str], str | bytes]
 
 
-def default_fetch(url: str) -> str:
-    """Plain HTTP GET. Only ever called on explicit user-triggered polls."""
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 — user-supplied poll URL
-        return response.read().decode("utf-8", errors="replace")
+def default_fetch(url: str) -> bytes:
+    """Fetch raw XML in public-only mode, without clipping or proxy exceptions."""
+    return fetch_bytes(url, timeout=30).body
+
+
+class _FeedTree(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("DOCTYPE is not allowed in RSS/Atom XML")
 
 
 def _local(tag: str) -> str:
@@ -82,12 +86,12 @@ def _entry(element: ET.Element, now: datetime) -> SourceEvent:
     )
 
 
-def parse_feed(text: str, *, now: datetime | None = None) -> list[SourceEvent]:
-    """Parse RSS 2.0 or Atom feed text. Raises ValueError on non-feed XML."""
+def parse_feed(text: str | bytes, *, now: datetime | None = None) -> list[SourceEvent]:
+    """Parse RSS/Atom XML, honoring the encoding declaration for raw bytes."""
     now = now or utcnow()
     try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
+        root = ET.fromstring(text, parser=ET.XMLParser(target=_FeedTree()))
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise ValueError(f"not well-formed XML: {exc}") from None
     kind = _local(root.tag)
     if kind == "feed":  # Atom

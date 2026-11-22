@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,10 +16,14 @@ from lavender.events import (
 from lavender.events.sources import parse_feed
 from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import GitHubNotificationsSource
+from lavender.events.sources.rss import default_fetch, poll
+from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import Automation, Run, Task
 from lavender.models.common import utcnow
 from lavender.server import create_app
+
+from test_external_fetch import PUBLIC, fake_http, response
 
 
 def _event(**changes) -> SourceEvent:
@@ -282,6 +287,56 @@ def test_connector_sources_are_stubs():
             source.poll()
 
 
+@pytest.mark.parametrize("sample, encoding, title, chunked", [
+    (RSS_SAMPLE, "utf-8", "Lavender 发布 v2", False),
+    (ATOM_SAMPLE.replace('encoding="utf-8"', 'encoding="UTF-16"'), "utf-16", "Atom 文章", True),
+])
+async def test_default_feed_fetch_passes_raw_xml_to_parser(repo, fake_http, sample, encoding, title, chunked):
+    raw = sample.encode(encoding)
+    fake_http.answers["feed.test"] = [PUBLIC]
+    headers = [("Content-Type", "application/xml")]
+    if chunked:
+        payload = f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n"
+        headers.append(("Transfer-Encoding", "chunked"))
+    else:
+        payload = raw
+    reply = response(payload, headers=headers, framed=not chunked)
+    fake_http.responses.extend([reply, reply])
+    url = "https://feed.test/"
+    assert default_fetch(url) == raw
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    records = await poll(repo, url, now=now)
+    assert records[0].payload["title"] == title and records[0].received_at == now
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("length-cap", "byte limit"), ("stream-cap", "byte limit"),
+    ("short-length", "incomplete HTTP"), ("short-chunk", "incomplete HTTP"),
+    ("unfinished-trailers", "incomplete HTTP"), ("partial-status", "partial HTTP"),
+    ("bad-xml", "not well-formed XML"), ("doctype", "DOCTYPE"),
+])
+async def test_incomplete_or_oversize_feeds_have_no_ingest_side_effects(repo, fake_http, mode, reason):
+    xml = RSS_SAMPLE.encode()
+    reply = {
+        "length-cap": response(xml, headers=[("Content-Length", str(BODY_LIMIT + 1))], framed=False),
+        "stream-cap": response(xml + b" " * (BODY_LIMIT + 1 - len(xml)), framed=False),
+        "short-length": response(xml, headers=[("Content-Length", str(len(xml) + 1))], framed=False),
+        "short-chunk": response(f"{len(xml) + 1:x}\r\n".encode() + xml,
+                                headers=[("Transfer-Encoding", "chunked")], framed=False),
+        "unfinished-trailers": response(f"{len(xml):x}\r\n".encode() + xml + b"\r\n0\r\n",
+                                         headers=[("Transfer-Encoding", "chunked")], framed=False),
+        "partial-status": response(xml, status=206),
+        "bad-xml": response(xml.removesuffix(b"</channel></rss>\n")),
+        "doctype": response(b'<!DOCTYPE rss [<!ENTITY title "no">]><rss><channel/></rss>'),
+    }[mode]
+    fake_http.responses.append(reply)
+    repo.add_automation(_event_automation())
+    with pytest.raises(ValueError, match=reason):
+        await poll(repo, f"http://{PUBLIC}/")
+    assert repo.source_events() == []
+    assert not [event for event in repo.events() if event.kind == "reply.created"]
+
+
 # -- HTTP endpoint -------------------------------------------------------------- #
 
 def test_rss_poll_endpoint_ingests_with_injected_fetch(tmp_path, monkeypatch):
@@ -312,9 +367,25 @@ def test_rss_poll_endpoint_validates_url(tmp_path):
                      model=FakeModelClient([]))
     with TestClient(app) as client:
         _close_background(app, client)
-        for bad in ("file:///etc/passwd", "ftp://x/feed", "http://user:pw@host/feed", "not-a-url"):
+        for bad in ("file:///etc/passwd", "ftp://x/feed", "http://user:pw@host/feed",
+                    "http://@host/feed", "not-a-url", "http://[::1", "http://host:99999/feed"):
             response = client.post("/sources/rss/poll", params={"url": bad})
             assert response.status_code == 422, bad
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_rss_endpoint_never_inherits_router_fake_ip_policy(tmp_path, monkeypatch, fake_http, redirect):
+    monkeypatch.setenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", '["198.18.0.0/15", "10.0.0.0/8"]')
+    fake_http.answers["feed.test"] = [PUBLIC if redirect else "198.18.0.45"]
+    if redirect:
+        fake_http.responses.append(response(status=302, headers=[("Location", "http://10.0.0.1/")]))
+    app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path, model=FakeModelClient([]))
+    with TestClient(app) as client:
+        _close_background(app, client)
+        result = client.post("/sources/rss/poll", params={"url": "https://feed.test/"})
+        assert result.status_code == 422 and "private or local" in result.json()["detail"]
+        assert len(fake_http.connected) == len(fake_http.sent) == int(redirect)
+        assert client.portal.call(app.state.repo.source_events) == []
 
 
 def test_rss_poll_endpoint_reports_fetch_failure(tmp_path):

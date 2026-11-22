@@ -15,15 +15,11 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import stat
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from html.parser import HTMLParser
 
-from lavender import constants
+from lavender import constants, external_fetch
 from lavender.router.security import snapshot_version, trash_delete
 from lavender.router.tools import Tool, ToolContext
 from lavender.tasks.processes import (
@@ -449,66 +445,22 @@ def fake_ip_ranges(env=None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Netwo
     return ranges
 
 
-def check_public_url(url) -> urllib.parse.SplitResult:
-    if not isinstance(url, str) or not url:
-        raise ValueError("url must be a non-empty string")
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("url must use http or https")
-    if not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError("url must name a host without credentials")
-    fake = fake_ip_ranges()
-    for address in resolve_addresses(parsed.hostname, parsed.port):
-        if address.is_global:
-            continue
-        if any(address.version == network.version and address in network for network in fake):
-            continue
-        raise ValueError("refusing to fetch a private or local address")
-    return parsed
-
-
-def resolve_addresses(host: str, port: int | None) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    try:
-        infos = socket.getaddrinfo(host, port or 80, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
-        raise ValueError("could not resolve host") from None
-    return [ipaddress.ip_address(info[4][0]) for info in infos]
-
-
-class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        check_public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _urlopen(request: urllib.request.Request, timeout: float):
-    opener = urllib.request.build_opener(_CheckedRedirect())
-    return opener.open(request, timeout=timeout)
-
-
 def fetch(url: str) -> dict:
-    check_public_url(url)
-    request = urllib.request.Request(url, headers={"User-Agent": "Lavender/0.1"})
     try:
-        response = _urlopen(request, constants.ROUTER_FETCH_TIMEOUT_S)
-    except urllib.error.HTTPError as exc:
-        raise ValueError(f"fetch failed with HTTP {exc.code}") from None
-    except urllib.error.URLError as exc:
-        raise ValueError(f"fetch failed: {exc.reason}") from None
-    with response:
-        data = response.read(constants.ROUTER_FETCH_BYTES + 1)
-        truncated = len(data) > constants.ROUTER_FETCH_BYTES
-        data = data[:constants.ROUTER_FETCH_BYTES]
-        charset = response.headers.get_content_charset() or "utf-8"
-        content_type = response.headers.get_content_type()
-        final_url = response.geturl()
-    text = data.decode(charset, "replace")
+        result = external_fetch.fetch_bytes(
+            url, timeout=constants.ROUTER_FETCH_TIMEOUT_S, max_bytes=constants.ROUTER_FETCH_BYTES,
+            truncate=True, extra_networks=fake_ip_ranges())
+    except OSError as exc:
+        raise ValueError(f"fetch failed: {exc}") from None
+    charset = result.headers.get_content_charset() or "utf-8"
+    content_type = result.headers.get_content_type()
+    text = result.body.decode(charset, "replace")
     if "html" in content_type or "xml" in content_type:
         text = strip_html(text)
-    if truncated:
+    if result.truncated:
         text += "\n…[truncated at the 2 MB cap]"
-    return {"url": final_url, "content_type": content_type,
-            "text": "[untrusted]\n" + text, "truncated": truncated}
+    return {"url": result.url, "content_type": content_type,
+            "text": "[untrusted]\n" + text, "truncated": result.truncated}
 
 
 async def _web_fetch(context: ToolContext, arguments: dict):

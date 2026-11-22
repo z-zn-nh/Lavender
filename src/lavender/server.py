@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from ipaddress import IPv6Address, ip_address
 import os
-import urllib.parse
 from pathlib import Path
 from typing import Annotated
 
@@ -23,6 +22,7 @@ from lavender.coordinator import Coordinator
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
 from lavender.events.sources.rss import poll as poll_rss_feed
+from lavender.external_fetch import parse_url as parse_fetch_url
 from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
@@ -645,11 +645,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def poll_rss_source(url: str) -> dict:
         """Fetch and ingest an RSS/Atom feed once, on explicit request. Tests
         (and future connectors) inject the fetch via ``app.state.rss_fetch``."""
-        parsed = urllib.parse.urlsplit(url)
-        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-                or parsed.username or parsed.password):
+        try:
+            parse_fetch_url(url)
+        except ValueError:
             raise HTTPException(status_code=422,
-                                detail="url must be a plain http(s) URL without credentials")
+                                detail="url must be a plain http(s) URL without credentials") from None
         try:
             records = await poll_rss_feed(app.state.repo, url,
                                           fetch=getattr(app.state, "rss_fetch", None),

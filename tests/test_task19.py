@@ -23,7 +23,7 @@ from lavender.router import Router
 from lavender.router import workspace as ws
 from lavender.router.tools import ToolContext, TurnState
 from lavender.router.workspace import (
-    check_public_url, command_prefixes, fetch, list_directory, read_file,
+    command_prefixes, fetch, list_directory, read_file,
     router_workspace, safe_workspace_path, search_provider, workspace_tools,
 )
 from lavender.server import create_app
@@ -31,6 +31,7 @@ from lavender.tasks import Scheduler, WorkerRunner
 from lavender.tasks.tools import background_task_tools, script_task_tools, worker_task_tools
 
 from conftest import classify, until
+from test_external_fetch import PUBLIC, fake_http, response
 
 
 @pytest.fixture(autouse=True)
@@ -40,37 +41,6 @@ def _command_sandbox_off(monkeypatch):
     monkeypatch.delenv("LAVENDER_WEB_SEARCH_PROVIDER", raising=False)
     monkeypatch.delenv("LAVENDER_ROUTER_COMMANDS", raising=False)
     monkeypatch.delenv("LAVENDER_ROUTER_WORKSPACE", raising=False)
-
-
-class _Headers:
-    def __init__(self, content_type="text/html", charset="utf-8"):
-        self.content_type = content_type
-        self.charset = charset
-
-    def get_content_type(self):
-        return self.content_type
-
-    def get_content_charset(self):
-        return self.charset
-
-
-class _Response:
-    def __init__(self, body: bytes, *, content_type="text/html", charset="utf-8", url="https://example.test/"):
-        self.body = body
-        self.headers = _Headers(content_type, charset)
-        self.url = url
-
-    def read(self, size=-1):
-        return self.body if size is None or size < 0 else self.body[:size]
-
-    def geturl(self):
-        return self.url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
 
 
 def context(workspace: Path):
@@ -308,71 +278,70 @@ async def test_run_command_sandbox_denies_outside_writes(tmp_path, monkeypatch):
     assert outside.read_text(encoding="utf-8") == "untouched"
 
 
-def test_web_fetch_rejects_private_and_bad_schemes(monkeypatch):
-    with pytest.raises(ValueError, match="private or local"):
-        check_public_url("http://127.0.0.1/")
-    with pytest.raises(ValueError, match="private or local"):
-        check_public_url("http://10.1.2.3/admin")
-    with pytest.raises(ValueError, match="http"):
-        check_public_url("ftp://example.test/file")
-    with pytest.raises(ValueError, match="host"):
-        check_public_url("http:///no-host")
-
-
-def test_web_fetch_allows_configured_fake_ip_ranges(monkeypatch):
-    """TASK-19b: a fake-ip TUN proxy must not make every public site private."""
-    assert ws.fake_ip_ranges() == [ipaddress.ip_network("198.18.0.0/15")]
-    assert check_public_url("http://198.18.0.45/").hostname == "198.18.0.45"
-    for private in ["127.0.0.1", "10.1.2.3", "172.16.5.5", "192.168.1.5", "169.254.1.1"]:
+def test_web_fetch_rejects_private_and_bad_schemes(fake_http, monkeypatch):
+    monkeypatch.delenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", raising=False)
+    for private in ("127.0.0.1", "10.1.2.3", "172.16.5.5", "192.168.1.5", "169.254.1.1", "[::1]"):
         with pytest.raises(ValueError, match="private or local"):
-            check_public_url(f"http://{private}/")
-    with pytest.raises(ValueError, match="private or local"):
-        check_public_url("http://[::1]/")
-    # A public name that the local fake-ip DNS answers with an allowlisted range.
-    real_resolve = ws.resolve_addresses
-    monkeypatch.setattr(ws, "resolve_addresses",
-                        lambda host, port: [ipaddress.ip_address("198.18.0.45")])
-    assert check_public_url("https://example.test/page").hostname == "example.test"
-    monkeypatch.setattr(ws, "resolve_addresses", real_resolve)
+            fetch(f"http://{private}/")
+    with pytest.raises(ValueError, match="http"):
+        fetch("ftp://example.test/file")
+    with pytest.raises(ValueError, match="host"):
+        fetch("http:///no-host")
+    assert not fake_http.connected
+
+
+def test_web_fetch_allows_configured_fake_ip_ranges(fake_http, monkeypatch):
+    """TASK-19b: the Router still supports explicitly allowed fake-IP TUN ranges."""
+    monkeypatch.delenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", raising=False)
+    assert ws.fake_ip_ranges() == [ipaddress.ip_network("198.18.0.0/15")]
+    fake_http.answers["example.test"] = ["198.18.0.45"]
+    fake_http.responses.append(response(b"ok"))
+    assert fetch("https://example.test/page")["text"] == "[untrusted]\nok"
+    assert fake_http.connected[-1][1] == ("198.18.0.45", 443)
 
     monkeypatch.setenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", '["203.0.113.0/24"]')
-    assert check_public_url("http://203.0.113.5/").hostname == "203.0.113.5"
+    fake_http.responses.append(response(b"ok"))
+    assert fetch("http://203.0.113.5/")["url"] == "http://203.0.113.5/"
     with pytest.raises(ValueError, match="private or local"):
-        check_public_url("http://198.18.0.45/")
+        fetch("http://198.18.0.45/")
     with pytest.raises(ValueError, match="JSON list"):
         ws.fake_ip_ranges({"LAVENDER_WEB_FETCH_FAKE_IP_RANGES": "not json"})
 
 
-def test_web_fetch_redirect_rechecks_every_hop():
-    import urllib.request
-    handler = ws._CheckedRedirect()
+def test_web_fetch_redirect_rechecks_every_hop(fake_http, monkeypatch):
+    monkeypatch.delenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", raising=False)
+    fake_http.answers["example.test"] = [PUBLIC]
+    fake_http.responses.append(response(status=302, headers=[("Location", "http://127.0.0.1/")]))
     with pytest.raises(ValueError, match="private or local"):
-        handler.redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/secret")
-    request = urllib.request.Request("http://example.test/start")
-    redirected = handler.redirect_request(request, None, 302, "Found", {}, "https://198.18.0.45/ok")
-    assert redirected.full_url == "https://198.18.0.45/ok"
+        fetch("https://example.test/start")
+    assert len(fake_http.connected) == 1
+
+    fake_http.responses.extend([
+        response(status=302, headers=[("Location", "https://198.18.0.45/ok")]),
+        response(b"ok"),
+    ])
+    assert fetch("https://example.test/start")["url"] == "https://198.18.0.45/ok"
+    assert fake_http.connected[-1][1] == ("198.18.0.45", 443)
 
 
-def test_web_fetch_wraps_truncates_and_strips_html(monkeypatch):
-    monkeypatch.setattr(ws, "resolve_addresses", lambda host, port: [_public_address()])
+def test_web_fetch_wraps_truncates_and_strips_html(fake_http, monkeypatch):
+    monkeypatch.delenv("LAVENDER_WEB_FETCH_FAKE_IP_RANGES", raising=False)
+    fake_http.answers["example.test"] = [PUBLIC]
     body = b"<html><head><style>p{color:red}</style></head><body><h1>Hello</h1>"
     body += b"<script>alert(1)</script><p>world</p></body></html>"
-    monkeypatch.setattr(ws, "_urlopen", lambda request, timeout: _Response(body, url="https://example.test/"))
+    html = [("Content-Type", "text/html; charset=utf-8")]
+    fake_http.responses.append(response(body, headers=html))
     result = fetch("https://example.test/page")
     assert result["text"].startswith("[untrusted]\n")
     assert "Hello" in result["text"] and "world" in result["text"]
     assert "script" not in result["text"] and "color:red" not in result["text"]
     assert result["truncated"] is False
 
-    big = b"<p>" + b"a" * (2_100_000) + b"</p>"
-    monkeypatch.setattr(ws, "_urlopen", lambda request, timeout: _Response(big))
+    big = b"<p>" + b"a" * 2_100_000 + b"</p>"
+    fake_http.responses.append(response(big, headers=html))
     capped = fetch("https://example.test/big")
     assert capped["truncated"] is True
     assert len(capped["text"]) <= len("[untrusted]\n") + 2_000_000 + len("\n…[truncated at the 2 MB cap]")
-
-
-def _public_address():
-    return ipaddress.ip_address("93.184.216.34")
 
 
 def test_web_search_is_opt_in_and_fake_provider_works():
