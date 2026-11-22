@@ -8,7 +8,8 @@ the blocking HTTP read runs in a worker thread.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 import http.client
 import json
 import logging
@@ -625,17 +626,20 @@ class OpenAICompatClient:
                 raise outcome
         raise ModelError("model request failed")
 
-    async def _post_managed(self, chat: ChatRequest, body: dict, guard: TaskUsageGuard) -> tuple[dict, str]:
+    async def _post_managed(self, chat: ChatRequest, body: dict, guard: TaskUsageGuard,
+                            admission_wait: Callable[[], AbstractAsyncContextManager] | None) -> tuple[dict, str]:
         request = self._wire_request(body)  # Serialization failure is not a send.
-        source = {"flash": "flash", "dream": "dreaming"}.get(chat.phase, "router")
+        source = ("worker" if chat.role == "worker" else
+                  {"flash": "flash", "dream": "dreaming"}.get(chat.phase, "router"))
         for attempt in range(self.retries + 1):
             if attempt:
                 await asyncio.sleep(self._backoff(attempt))
             receipt = UsageRequest(request_id=new_id(), provider=self.provider, model=body["model"],
                                    billing=self.billing, conversation_id=chat.conversation_id,
                                    task_id=chat.task_id, run_id=chat.run_id,
-                                   background=source in {"flash", "dreaming"})
-            permit = await guard.acquire(self.provider, source=source, task_id=chat.task_id)
+                                   background=chat.background or source in {"flash", "dreaming"})
+            async with (admission_wait() if admission_wait is not None else nullcontext()):
+                permit = await guard.acquire(self.provider, source=source, task_id=chat.task_id)
             started_at = None
 
             def reserve():
@@ -676,13 +680,14 @@ class OpenAICompatClient:
         if self._inflight:
             await asyncio.shield(asyncio.gather(*self._inflight, return_exceptions=True))
 
-    async def chat(self, request: ChatRequest) -> ChatResponse:
+    async def chat(self, request: ChatRequest, *,
+                   admission_wait: Callable[[], AbstractAsyncContextManager] | None = None) -> ChatResponse:
         body = self._body(request)
         request_id = None
         if self.usage_guard is None:
             folded = await asyncio.to_thread(self._post, body)
         else:
-            folded, request_id = await self._post_managed(request, body, self.usage_guard)
+            folded, request_id = await self._post_managed(request, body, self.usage_guard, admission_wait)
         try:
             response = to_response(request, folded)
             response.request_id = request_id

@@ -1,7 +1,9 @@
 """Conservative plain-text formatting for chat, never for tools or memory."""
 
 import re
+from zoneinfo import ZoneInfo
 
+from lavender.constants import USAGE_TIMEZONE
 from lavender.model.budget import BudgetBlocked
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 
@@ -84,7 +86,8 @@ def format_router_error(exc: BaseException) -> str:
     """Surface local admission decisions separately from real supplier failures."""
     if isinstance(exc, BudgetBlocked):
         if exc.reset_at is not None:
-            return f"已达到美元用量上限，本次没有发送模型请求。额度将在 {exc.reset_at:%m 月 %d 日 %H:%M}（北京时间）重置。"
+            reset = exc.reset_at.astimezone(ZoneInfo(USAGE_TIMEZONE))
+            return f"已达到美元用量上限，本次没有发送模型请求。额度将在 {reset:%m 月 %d 日 %H:%M}（北京时间）重置。"
         return "已启用美元用量上限，但无法核实本次费用上界，因此没有发送模型请求。"
     if isinstance(exc, ProviderWaitCancelled):
         return "已取消这次模型排队，没有发送排队中的请求。"

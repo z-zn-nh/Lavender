@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -28,7 +29,10 @@ from lavender.constants import (
     VERIFY_TIMEOUT_S,
 )
 from lavender.db import Repository
-from lavender.model.openai_compat import MODEL_ENV_VARS
+from lavender.model import ChatRequest, ModelClient
+from lavender.model.budget import BudgetBlocked
+from lavender.model.openai_compat import MODEL_ENV_VARS, ModelError, OpenAICompatClient
+from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.artifacts import public_artifacts
 from lavender.redaction import redact, redact_line, redact_output
 from lavender.models import (
@@ -37,8 +41,12 @@ from lavender.models import (
     worker_event_adapter,
 )
 from lavender.models.common import utcnow
-from lavender.models.worker import DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent
+from lavender.models.worker import (
+    DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
+)
 from lavender.worker import external, pi_rpc
+from lavender.worker.cli import load_model
+from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
 
@@ -63,8 +71,13 @@ from .worktree import (
     resolve_worktree_path, validate_existing_worktree,
 )
 
+if TYPE_CHECKING:
+    from lavender.model.usage_guard import TaskUsageGuard
+
 # How long a Worker may keep running after it closed stdout before we kill it.
 EOF_GRACE_S = 1.0
+WORKER_MODEL_FRAME_LIMIT = 16 * 1024 * 1024
+_OUTLINE_SIDE_EFFECT_ERROR = "The outline Run must not change the draft or perform side effects"
 PI_STOP_GRACE_S = pi_rpc.ABORT_TIMEOUT_S + 5.0
 LOG = logging.getLogger(__name__)
 _TASK_RESERVED_ROOTS = frozenset({
@@ -688,6 +701,56 @@ class _Outcome:
     attempted_delegation: bool = False
     reported_side_effect: bool = False
     outline: list[str] | None = None
+    model_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | None = None
+    planning: bool = False
+
+
+@dataclass
+class _WorkerModelSession:
+    model: ModelClient
+    turn: int = 0
+    waited_s: float = 0.0
+    unreported: dict[str, Usage] = field(default_factory=dict)
+
+    async def chat(self, call: WorkerModelCall, task: Task, run: Run, timeout: float) -> WorkerModelReply:
+        if call.run_id != run.id or call.turn != self.turn + 1 or self.unreported:
+            raise ValueError("out of sequence Worker model call")
+        self.turn = call.turn
+        # The owning Run, not a request payload, supplies attribution and the tool allowlist.
+        chat = ChatRequest(phase="act", role="worker", conversation_id=task.conversation_id,
+                           task_id=task.id, run_id=run.id, background=task.kind == "background",
+                           messages=call.request["messages"], tool_history=call.request["tool_history"],
+                           tools=BUILTIN_TOOLS)
+        waited_before = self.waited_s
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(timeout) as clock:
+            @asynccontextmanager
+            async def admission_wait():
+                # Keep W4 time limits on work/transport, not on queueing or a user's decision.
+                began = loop.time()
+                remaining = clock.when() - began
+                if remaining <= 0:
+                    raise TimeoutError
+                clock.reschedule(None)
+                try:
+                    yield
+                finally:
+                    self.waited_s += loop.time() - began
+                    clock.reschedule(loop.time() + remaining)
+
+            reply = WorkerModelReply(run_id=run.id, turn=call.turn)
+            try:
+                if isinstance(self.model, OpenAICompatClient):
+                    response = await self.model.chat(chat, admission_wait=admission_wait)
+                else:
+                    response = await self.model.chat(chat)  # Explicit local fake script; no HTTP.
+                if isinstance(self.model, OpenAICompatClient) and response.request_id is not None:
+                    self.unreported[response.request_id] = response.usage
+                reply.response = response.model_dump(mode="json")
+            except ModelError as exc:
+                reply.error, reply.retryable = str(exc), exc.retryable
+        reply.waited_s = self.waited_s - waited_before
+        return reply
 
 
 def _outline_lines(report) -> list[str]:
@@ -725,6 +788,18 @@ class WorkerRunner(ScriptRunner):
         self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
         self._pi_owners: set[str] = set()  # Retained until tree drain succeeds.
+        self.usage_guard: TaskUsageGuard | None = None
+        self._model_drains: set[asyncio.Task] = set()
+
+    async def drain_model_transports(self) -> None:
+        if self._model_drains:
+            await asyncio.shield(asyncio.gather(*self._model_drains))
+
+    def _drain_model_later(self, model: ModelClient) -> None:
+        if isinstance(model, OpenAICompatClient):
+            owner = asyncio.create_task(model.drain(), name="worker-model-drain")
+            self._model_drains.add(owner)
+            owner.add_done_callback(self._model_drains.discard)
 
     def request_delegate(
         self,
@@ -856,6 +931,9 @@ class WorkerRunner(ScriptRunner):
             return self.repo.get(Run, run.id)
         current = run
         while True:
+            task = self.repo.get(Task, task.id)
+            if task.status == "cancelled" or (self.usage_guard is not None and self.usage_guard.is_paused(task.id)):
+                return self.repo.get(Run, current.id)
             meter = outcome = None
             try:
                 if is_paid(brief) and not paid_run_authorized(self.repo, current, brief):
@@ -888,6 +966,18 @@ class WorkerRunner(ScriptRunner):
                                  and isinstance(outcome.report, (DeliveredReport, StuckReport)),
                                  owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
+            if outcome.model_block is not None:
+                from lavender.router.text import format_router_error
+
+                exc = outcome.model_block
+                details = exc.details() if isinstance(exc, BudgetBlocked) else {
+                    "code": exc.code, "retryable": False,
+                }
+                self.repo.append_event(task.conversation_id, "worker.model_blocked", {
+                    **details, "task_id": task.id, "run_id": current.id, "planning": outcome.planning,
+                }, "core")
+                return self._stuck(current, task, StuckReport(question=format_router_error(exc), need="blocked"),
+                                   model_blocked=True)
             if outcome.error is None and isinstance(report, DeliveredReport):
                 delivered = self._deliver(current, task, report, **outcome.finish_options)
                 if delivered.status == "delivered" and _coding_auto_merge(brief):
@@ -1120,10 +1210,17 @@ class WorkerRunner(ScriptRunner):
         lead = task.kind == "single_step" and task.parent_task_id is None and not is_bg
         approved = lead and (approval := outline_approval(self.repo, task)) is not None and user_approved(
             self.repo, approval)
-        first_work = lead and not any(r.id != run.id and r.status in {"delivered", "stuck"}
-                                      for r in self.repo.list(Run, task_id=task.id))
-        planning = (first_work and not approved
-                    and (brief.budget.max_seconds or 0) > constants.OUTLINE_SECONDS)
+        planning = lead and not approved and (brief.budget.max_seconds or 0) > constants.OUTLINE_SECONDS
+        if planning:
+            prior_runs = [r for r in self.repo.list(Run, task_id=task.id) if r.id != run.id]
+            # A blocked planning Run never reached outline approval; it does not count as first work.
+            blocked_plans = {
+                e.payload.get("run_id") for e in self.repo.events(conversation_id=task.conversation_id)
+                if e.trust == "core" and e.kind == "worker.model_blocked"
+                and e.payload.get("task_id") == task.id and e.payload.get("planning") is True
+            } if any(r.status == "stuck" for r in prior_runs) else set()
+            planning = not any(r.status == "delivered" or (r.status == "stuck" and r.id not in blocked_plans)
+                               for r in prior_runs)
         coding_repo = coding_repo_path(brief) if not is_bg else None
         is_coding = coding_repo is not None
         selected = external_adapter(brief) if self._worker_argv_override is None else None
@@ -1171,6 +1268,13 @@ class WorkerRunner(ScriptRunner):
         started = self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
 
+        # Non-coding external adapters get a core-initialized .git after the snapshot.
+        outline_ignore = (_WORKTREE_SNAPSHOT_IGNORE if is_coding or guarded else frozenset()) | (
+            _TASK_SNAPSHOT_IGNORE if not is_coding and is_task_root else frozenset())
+
+        def draft_changed() -> bool:
+            return not draft_matches_snapshot(workdir, snapshot, ignore_names=outline_ignore)
+
         run_dir.mkdir(parents=True, exist_ok=True)
         outcome = _Outcome()
         process = None
@@ -1182,6 +1286,8 @@ class WorkerRunner(ScriptRunner):
         facts_cursor = None
         feedback_ids = []
         meter = self._subscription_runs.get(run.id)
+        model_session = None
+        known_builtin = self._worker_argv_override is None and _worker_kind(brief) not in {"pi_rpc", "external"}
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         try:
@@ -1190,7 +1296,15 @@ class WorkerRunner(ScriptRunner):
                 subprocess.run(["git", "init", "--template=", str(workdir)], cwd=self.workspace,
                                env=self._worker_env(brief, credentials=False), check=True,
                                capture_output=True, timeout=15)
-            argv = [*self._worker_argv(brief), str(run_dir / "ticket.json")]
+            ticket_arg = str(run_dir / "ticket.json")
+            if self.usage_guard is not None and known_builtin:
+                model = load_model(os.environ.get("LAVENDER_WORKER_MODEL"))
+                if isinstance(model, OpenAICompatClient):
+                    model.usage_guard = self.usage_guard
+                model_session = _WorkerModelSession(model)
+                argv = [sys.executable, "-I", "-m", "lavender.worker", "--core-model", run.id, ticket_arg]
+            else:
+                argv = [*self._worker_argv(brief), ticket_arg]
             original_context = self._context(task, run, brief)
             if worktree_info is not None:
                 original_context["coding"] = {
@@ -1253,7 +1367,9 @@ class WorkerRunner(ScriptRunner):
             elif approved:
                 ticket.context["outline_policy"] = "approved"
             options = {} if os.name == "nt" else {"start_new_session": True}
-            options["env"] = self._worker_env(brief)
+            options["env"] = self._worker_env(brief, credentials=model_session is None)
+            if model_session is not None:
+                options.update(stdin=asyncio.subprocess.PIPE, limit=WORKER_MODEL_FRAME_LIMIT)
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
             if kind in {"external", "pi_rpc"}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
@@ -1284,8 +1400,11 @@ class WorkerRunner(ScriptRunner):
                     meter.launched()
                 if dispatch is None and facts_cursor is None:
                     self.repo.consume_feedback(task.id, run.id)
-                current = await self._read_process(
-                    process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
+                args = (process, run, task, brief, self._heartbeat_s(brief), deadline, lease_s, control)
+                model_options = {} if model_session is None else {
+                    "model_session": model_session, "planning_draft_changed": draft_changed if planning else None,
+                }
+                current = await self._read_process(*args, **model_options)
                 current.stdout = outcome.stdout + current.stdout
                 current.stderr = outcome.stderr + current.stderr
                 current.attempted_delegation |= outcome.attempted_delegation
@@ -1321,6 +1440,8 @@ class WorkerRunner(ScriptRunner):
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
+            if model_session is not None:
+                self._drain_model_later(model_session.model)
             try:
                 if process is not None:
                     await self._drain_owner(run.id, process)
@@ -1343,19 +1464,27 @@ class WorkerRunner(ScriptRunner):
             outcome.error = control.policy_kill
             outcome.retryable = control.policy_kill == "watchdog" and not outcome.stopped
         self._write_outputs(run_dir, outcome)
+        if deadline is not None and model_session is not None:
+            deadline += model_session.waited_s
+        if outcome.model_block is not None:
+            # Preserve valid drafts, but do not bypass W4 planning/shared policy.
+            shared_violation = self._verify_and_restore_shared(task, shared_state) if shared_state is not None else None
+            violations = [shared_violation] if shared_violation is not None else []
+            if planning and (outcome.reported_side_effect or draft_changed()):
+                violations.append(_OUTLINE_SIDE_EFFECT_ERROR)
+            if violations:
+                outcome.model_block = None
+                outcome.error, outcome.retryable = "; ".join(violations), False
+            outcome.planning = planning
+            return outcome
         offered_outline = isinstance(outcome.report, StuckReport) and outcome.report.need == "approval"
         if outcome.error is None and (planning or outcome.attempted_delegation or (lead and offered_outline)):
             try:
                 if approved:
                     raise ValueError("This task's outline was already approved; continue without another outline")
                 lines = _outline_lines(outcome.report)
-                ignore = _WORKTREE_SNAPSHOT_IGNORE if is_coding else (
-                    _TASK_SNAPSHOT_IGNORE if is_task_root else frozenset())
-                if guarded:
-                    # Non-coding external adapters get a core-initialized .git after the snapshot.
-                    ignore |= _WORKTREE_SNAPSHOT_IGNORE
-                if outcome.reported_side_effect or not draft_matches_snapshot(workdir, snapshot, ignore_names=ignore):
-                    raise ValueError("The outline Run must not change the draft or perform side effects")
+                if outcome.reported_side_effect or draft_changed():
+                    raise ValueError(_OUTLINE_SIDE_EFFECT_ERROR)
                 outcome.outline = lines
             except ValueError as exc:
                 outcome.error, outcome.retryable = str(exc), False
@@ -1388,7 +1517,8 @@ class WorkerRunner(ScriptRunner):
             shared_violation = self._verify_and_restore_shared(task, shared_state)
             shared_state = None
             if shared_violation is not None:
-                outcome.error = shared_violation
+                outcome.error = (f"{shared_violation}; {outcome.error}"
+                                 if outcome.error == _OUTLINE_SIDE_EFFECT_ERROR else shared_violation)
                 outcome.retryable = False
         if (outcome.error is None and isinstance(outcome.report, DeliveredReport)
                 and task.kind == "single_step" and not is_bg):
@@ -1468,10 +1598,30 @@ class WorkerRunner(ScriptRunner):
         ticket.context.pop("pi_revised_goal", None)
         ticket.context["pi_rotation"].update(resume=False, context_tokens=None)
 
+    async def _answer_model_call(self, process, model_session, call, task, run, timeout):
+        # The child must wait for the reply. Detect exit (or a pipelined call)
+        # even if admission is paused indefinitely.
+        model = asyncio.create_task(model_session.chat(call, task, run, timeout))
+        stdout = asyncio.create_task(process.stdout.readline())
+        try:
+            done, _ = await asyncio.wait((model, stdout), return_when=asyncio.FIRST_COMPLETED)
+            if stdout in done:
+                raise ValueError("Worker left the model call before its reply")
+            reply = model.result()
+        finally:
+            for waiter in (model, stdout):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(model, stdout, return_exceptions=True)
+        process.stdin.write(reply.model_dump_json().encode("utf-8") + b"\n")
+        await process.stdin.drain()
+
     async def _read_process(self, process: asyncio.subprocess.Process, run: Run,
                             task: Task, brief: Brief, heartbeat_s: float,
                             deadline: float | None, lease_s: float,
-                            control: _PiControl | None = None) -> _Outcome:
+                            control: _PiControl | None = None, *,
+                            model_session: _WorkerModelSession | None = None,
+                            planning_draft_changed: Callable[[], bool] | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -1482,8 +1632,9 @@ class WorkerRunner(ScriptRunner):
         try:
             while True:
                 timeout = heartbeat_s
+                waited = model_session.waited_s if model_session is not None else 0
                 if deadline is not None and (control is None or control.stop_deadline is None):
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline + waited - time.monotonic()
                     if remaining <= 0:
                         outcome.error = "wall-clock budget exceeded"
                         outcome.retryable = False
@@ -1498,7 +1649,7 @@ class WorkerRunner(ScriptRunner):
                         async with control.timeout(timeout):
                             line = await process.stdout.readline()
                 except TimeoutError:
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline + waited:
                         outcome.error = "wall-clock budget exceeded"
                     else:
                         outcome.error = f"heartbeat timeout after {heartbeat_s:g}s"
@@ -1522,14 +1673,40 @@ class WorkerRunner(ScriptRunner):
                             outcome.retryable = True
                             await self._kill_tree(process)
                     break
-                text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
-                outcome.stdout += (text + "\n").encode("utf-8")
                 self._renew(run.id, lease_s)
                 if report is not None or outcome.rotation is not None:
                     outcome.error = "output after report"
                     outcome.retryable = True
                     await self._kill_tree(process)
                     break
+                if model_session is not None:
+                    try:
+                        frame = json.loads(line)
+                    except ValueError:
+                        frame = None
+                    if isinstance(frame, dict) and frame.get("type") == "model_call":
+                        # A usage pause waits for the user instead of raising a model block.
+                        if (planning_draft_changed is not None and self.usage_guard is not None
+                                and self.usage_guard.is_paused(task.id)
+                                and (outcome.reported_side_effect or planning_draft_changed())):
+                            outcome.error, outcome.retryable = _OUTLINE_SIDE_EFFECT_ERROR, False
+                            await self._kill_tree(process)
+                            break
+                        try:
+                            call = WorkerModelCall.model_validate(frame)
+                            await self._answer_model_call(process, model_session, call, task, run, timeout)
+                        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                            outcome.model_block = exc
+                        except TimeoutError:
+                            outcome.error, outcome.retryable, outcome.timed_out = "model call timed out", False, True
+                        except (ValueError, KeyError, OSError):
+                            outcome.error, outcome.retryable = "invalid Worker model exchange", False
+                        if outcome.error is not None or outcome.model_block is not None:
+                            await self._kill_tree(process)
+                            break
+                        continue  # Model frames can contain private tool output; never persist them.
+                text = redact_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+                outcome.stdout += (text + "\n").encode("utf-8")
                 try:
                     event = worker_event_adapter.validate_json(text)
                 except ValidationError as exc:
@@ -1546,15 +1723,24 @@ class WorkerRunner(ScriptRunner):
                                            {**event.model_dump(mode="json"),
                                             "task_id": task.id, "run_id": run.id}, "untrusted")
                 elif isinstance(event, UsageEvent):
-                    usage = _add_usage(usage, event.usage)
+                    delta = event.usage
+                    if model_session is not None and isinstance(model_session.model, OpenAICompatClient):
+                        # The transport already committed the authoritative receipt. Only
+                        # the first report of a reply issued to this Run updates the Run display.
+                        delta = model_session.unreported.pop(event.request_id, None)
+                        if delta is None:
+                            continue
+                    usage = _add_usage(usage, delta)
                     outcome.usage = usage
                     if meter is not None:
                         meter.usage = usage
                     else:
                         self.repo.update_run(run.id, usage=usage)
                         self.repo.append_event(task.conversation_id, "worker.usage", {
-                            "usage": event.usage.model_dump(mode="json"),
+                            "usage": delta.model_dump(mode="json"),
                             "total": usage.model_dump(mode="json"),
+                            **({"request_id": event.request_id, "task_id": task.id, "run_id": run.id}
+                               if model_session is not None and event.request_id is not None else {}),
                         }, "untrusted")
                     if control is not None and control.stop_deadline is not None:
                         continue  # Keep accounting during stop without cutting its grace short.
@@ -1647,7 +1833,7 @@ class WorkerRunner(ScriptRunner):
             meter.stream_complete = True
         if outcome.error is None and isinstance(report, FailedReport):
             outcome.retryable = report.retryable
-        if report is None and outcome.rotation is None and outcome.error is None:
+        if report is None and outcome.rotation is None and outcome.error is None and outcome.model_block is None:
             outcome.error = "worker exited without report"
             outcome.retryable = True
         return outcome
@@ -1859,8 +2045,9 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_task(task.id, status="completed")
         return finished
 
-    def _stuck(self, run: Run, task: Task, report: StuckReport, **finish_options) -> Run:
-        if task.kind == "background":
+    def _stuck(self, run: Run, task: Task, report: StuckReport, *, model_blocked: bool = False,
+               **finish_options) -> Run:
+        if task.kind == "background" and not model_blocked:
             return self._fail(run, task, f"needs input: {report.question}",
                               _Outcome(), False, False)
         try:

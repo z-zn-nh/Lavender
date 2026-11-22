@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+from datetime import UTC, datetime, timedelta
 import io
 import json
 from threading import Event
@@ -367,7 +368,7 @@ async def test_dreaming_does_not_retry_budget_block_at_each_background_tick(repo
     memory = MemoryStore(tmp_path / "dream")
     dreamer = Dreamer(repo, client(guard), memory)
     repo.receive_message("chat", "input")
-    monkeypatch.setattr(dreamer, "due", lambda: "threshold")
+    monkeypatch.setattr(dreamer, "due", lambda _now: "threshold")
     ticks = 0
 
     async def fake_sleep(_):
@@ -381,6 +382,53 @@ async def test_dreaming_does_not_retry_budget_block_at_each_background_tick(repo
         await dreamer._serve()
     assert memory.watermark() == {} and rows(repo) == []
     assert len([e for e in repo.events() if e.kind == "dream.deferred"]) == 1
+
+
+async def test_dreaming_wait_cancel_skips_current_cycle_and_resumes_next_night(repo, tmp_path, monkeypatch):
+    guard, _, _ = managed(repo)
+    memory = MemoryStore(tmp_path / "dream")
+    dream = Dreamer(repo, client(guard), memory)
+    repo.receive_message("chat", "input to digest")
+    # 10:00 UTC is 18:00 in Shanghai, the nightly window under this test config.
+    monkeypatch.setattr(dreaming.constants, "DREAM_NIGHT_HOUR", 18)
+    now = datetime(2026, 11, 22, 10, tzinfo=UTC)
+    monkeypatch.setattr(dreaming, "utcnow", lambda: now)
+    sends = wire(monkeypatch, reply(call=("submit_memory", {"profile": None, "topics": []})))
+    permit = await guard.acquire("chatflowsai")
+    permit.mark_sent()
+    call = asyncio.create_task(dream.run("nightly"))
+    try:
+        wait, = await wait_for_queue(guard.limiter, lambda waits: bool(waits))
+        assert guard.limiter.cancel_wait(wait.id)
+        with pytest.raises(ProviderWaitCancelled):
+            await call
+    finally:
+        permit.settle()
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+    assert dream._auto_block is None and memory.watermark() == {}
+
+    ticks = iter((timedelta(minutes=10), timedelta(hours=23), timedelta(days=1)))
+    start = now
+
+    async def fake_sleep(_):
+        nonlocal now
+        step = next(ticks, None)
+        if step is None:
+            raise asyncio.CancelledError
+        if step < timedelta(days=1):
+            assert not sends and memory.watermark() == {}
+        now = start + step
+
+    monkeypatch.setattr(dreaming, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    with pytest.raises(asyncio.CancelledError):
+        await dream._serve()
+    assert len(sends) == 1 and memory.watermark()["last_nightly"] == "2026-11-23"
+
+
+def test_router_budget_reset_is_formatted_in_shanghai_from_utc():
+    blocked = BudgetBlocked("USD cap", periods=("day",), reset_at=datetime(2026, 11, 22, 16, tzinfo=UTC))
+    assert "11 月 23 日 00:00（北京时间）" in format_router_error(blocked)
 
 
 def test_approval_and_task_stop_do_not_wait_for_router_model_permit(tmp_path, monkeypatch):

@@ -26,6 +26,25 @@ class ProgressEvent(Model):
 class UsageEvent(Model):
     type: Literal["usage"] = "usage"
     usage: Usage
+    request_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class WorkerModelCall(Model):
+    """Private to core-launched built-ins; not a legacy WorkerEvent."""
+
+    type: Literal["model_call"] = "model_call"
+    run_id: str
+    turn: int = Field(ge=1)
+    request: dict[str, JsonValue]
+
+
+class WorkerModelReply(Model):
+    run_id: str
+    turn: int
+    waited_s: float = Field(default=0, ge=0)
+    response: dict[str, JsonValue] | None = None
+    error: str | None = None
+    retryable: bool = False
 
 
 class PiSessionEvent(Model):

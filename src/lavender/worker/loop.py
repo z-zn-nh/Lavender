@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import sys
+import time
 from typing import Callable
 
 from pydantic import JsonValue, ValidationError
 
 from lavender.constants import TOOL_OUTPUT_LIMIT, TURN_OUTPUT_LIMIT
-from lavender.model import ChatRequest, ModelClient, ToolCall, ToolDescription, ToolExchange, ToolResult
-from lavender.model.openai_compat import ModelError
+from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolCall, ToolDescription, ToolExchange, ToolResult
+from lavender.model.openai_compat import ModelError, RetryableModelError
 from lavender.models import (
     Budget, DeliveredReport, FailedReport, Message, ProgressEvent, SideEffectEvent,
     StuckReport, Ticket, UsageEvent, WorkerEvent,
 )
+from lavender.models.worker import WorkerModelCall, WorkerModelReply
 from lavender.worker.watchdog import Watchdog, WatchdogBreach
 
 
@@ -136,6 +139,36 @@ def _as_text(value: JsonValue) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+class CoreWorkerModel:
+    """One outstanding model call over the private runner pipes. No HTTP or DB here."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.turn = 0
+        self.waited_s = 0.0
+
+    def active_time(self) -> float:
+        return time.monotonic() - self.waited_s
+
+    async def chat(self, request: ChatRequest) -> ChatResponse:
+        self.turn += 1
+        call = WorkerModelCall(run_id=self.run_id, turn=self.turn, request=request.model_dump(
+            mode="json", include={"messages", "tool_history"},
+        ))
+        print(call.model_dump_json(), flush=True)
+        line = sys.stdin.buffer.readline()
+        if not line:
+            raise ModelError("core closed the Worker model channel")
+        reply = WorkerModelReply.model_validate_json(line)
+        if (reply.run_id, reply.turn) != (self.run_id, self.turn):
+            raise ModelError("mismatched Worker model reply")
+        self.waited_s += reply.waited_s
+        if reply.error is not None:
+            error = RetryableModelError if reply.retryable else ModelError
+            raise error(reply.error)
+        return ChatResponse.model_validate(reply.response)
+
+
 class Worker:
     def __init__(self, ticket: Ticket, workdir: str | Path, model: ModelClient,
                  emit: Callable[[WorkerEvent], None] | None = None) -> None:
@@ -144,7 +177,8 @@ class Worker:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.model = model
         self.emit = emit if emit is not None else emit_event
-        self.watchdog = Watchdog(self.workdir)
+        self.watchdog = (Watchdog(self.workdir, now=model.active_time)
+                         if isinstance(model, CoreWorkerModel) else Watchdog(self.workdir))
         self._turns = 0
         self._last_results: list[ToolResult] = []
         self._history: list[ToolExchange] = []
@@ -327,7 +361,7 @@ class Worker:
                 self._turns += 1
                 self._emit(ProgressEvent(message=f"turn {self._turns}"))
                 response = await self.model.chat(self._request(self._last_results))
-                self._emit(UsageEvent(usage=response.usage))
+                self._emit(UsageEvent(usage=response.usage, request_id=response.request_id))
                 self.watchdog.check_budget(self.ticket.budget)
 
                 if not response.tool_calls:

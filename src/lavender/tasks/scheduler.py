@@ -83,7 +83,14 @@ class Scheduler:
         self._loop: asyncio.Task | None = None
         self._closing = False
         self.last_error: Exception | None = None
-        self.usage_guard: TaskUsageGuard | None = None
+
+    @property
+    def usage_guard(self) -> TaskUsageGuard | None:
+        return self.worker_runner.usage_guard
+
+    @usage_guard.setter
+    def usage_guard(self, guard: TaskUsageGuard | None) -> None:
+        self.worker_runner.usage_guard = guard
 
     async def recover_usage_stops(self) -> None:
         if self.usage_guard is None:
@@ -434,6 +441,7 @@ class Scheduler:
                         self.repo.add(Run(task_id=task.id, brief_id=run.brief_id, status="pending"))
                 except Exception:
                     pass
+        await self.worker_runner.drain_model_transports()
 
     def active_pi_run_id(self, task_id: str) -> str | None:
         if task_id not in self._running:

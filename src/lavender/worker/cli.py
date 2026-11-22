@@ -13,7 +13,7 @@ from lavender.model import ChatResponse, FakeModelClient, ModelClient
 from lavender.model.openai_compat import ModelConfigError, OpenAICompatClient
 from lavender.models import FailedReport, Ticket, WorkerEvent
 
-from .loop import Worker, emit_event
+from .loop import CoreWorkerModel, Worker, emit_event
 
 
 def load_model(value: str | None, *, env: Mapping[str, str] | None = None) -> ModelClient:
@@ -40,6 +40,9 @@ async def worker_main(argv: list[str], *,
                       output: Callable[[WorkerEvent], None] | None = None,
                       env: Mapping[str, str] | None = None) -> WorkerEvent:
     write = output if output is not None else emit_event
+    run_id = None
+    if len(argv) == 3 and argv[0] == "--core-model":
+        run_id, argv = argv[1], argv[2:]
     if len(argv) != 1:
         report = FailedReport(reason="usage: python -m lavender.worker <ticket.json>")
         write(report)
@@ -55,7 +58,8 @@ async def worker_main(argv: list[str], *,
 
     values = os.environ if env is None else env
     try:
-        model = load_model(values.get("LAVENDER_WORKER_MODEL"), env=values)
+        model = (CoreWorkerModel(run_id) if run_id is not None
+                 else load_model(values.get("LAVENDER_WORKER_MODEL"), env=values))
     except ModelConfigError as exc:
         report = FailedReport(reason=f"model configuration error: {exc}", retryable=False)
         write(report)

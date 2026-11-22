@@ -49,6 +49,7 @@ class ChatRequest(Model):
     # Trusted attribution supplied by core callers, never inferred from prompt text.
     task_id: str | None = None
     run_id: str | None = None
+    background: bool = False
     messages: list[Message]
     handles: list[Handle] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)

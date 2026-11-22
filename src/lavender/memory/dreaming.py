@@ -7,7 +7,7 @@ memory directory. The model gets no tools except `submit_memory`: no network, no
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 from pathlib import Path
@@ -51,7 +51,8 @@ class Dreamer:
         self.memory = memory
         self._lock = asyncio.Lock()
         self._runner: asyncio.Task | None = None
-        self._auto_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | None = None
+        self._auto_block: BudgetBlocked | TaskUsagePaused | None = None
+        self._auto_cancel_until: datetime | None = None
 
     # Inputs -----------------------------------------------------------------
 
@@ -224,10 +225,17 @@ class Dreamer:
         async with self._lock:
             try:
                 result = await self._run(reason)
-            except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            except ProviderWaitCancelled:
+                self._auto_block = None
+                local = utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE))
+                self._auto_cancel_until = (local + timedelta(days=1)).replace(
+                    hour=constants.DREAM_NIGHT_HOUR, minute=0, second=0, microsecond=0,
+                )
+                raise
+            except (BudgetBlocked, TaskUsagePaused) as exc:
                 self._auto_block = exc
                 raise
-            self._auto_block = None
+            self._auto_block = self._auto_cancel_until = None
             return result
 
     def profile_revert_target(self):
@@ -416,12 +424,15 @@ class Dreamer:
         while True:
             await asyncio.sleep(constants.DREAM_CHECK_S)
             try:
+                now = utcnow()
+                if self._auto_cancel_until is not None and now < self._auto_cancel_until:
+                    continue
                 blocked = self._auto_block
                 if blocked is not None:
                     reset = blocked.reset_at if isinstance(blocked, BudgetBlocked) else None
-                    if reset is None or utcnow() < reset:
+                    if reset is None or now < reset:
                         continue  # Explicit manual run can still try again.
-                reason = self.due()
+                reason = self.due(now)
                 if reason:
                     await self.run(reason)
             except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
