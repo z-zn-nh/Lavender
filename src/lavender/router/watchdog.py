@@ -1,11 +1,15 @@
-"""Bounded, clock-free loop detection for a single Router turn."""
+"""Bounded Router turn and cooperative handle watchdogs."""
 
+import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
 from itertools import islice, takewhile
 from json import JSONEncoder
+from math import isfinite
+from typing import Protocol
 
 from lavender import constants
 
@@ -94,3 +98,163 @@ class TurnWatchdog:
             (rb2, b2), (ra2, a2), (rb, b), (ra, a) = islice(reversed(self._recent), 4)
             if ra < ra2 and rb < rb2 and a.call != b.call and a.same_step(a2) and b.same_step(b2):
                 raise TurnAborted(StopReason.OSCILLATION)
+
+
+@dataclass(frozen=True)
+class HandlePolicy:
+    """Opt-in limits for a trusted tool registration, never model arguments."""
+
+    runtime_s: float | None = None
+    heartbeat_s: float | None = None
+    max_steps: int | None = None  # checkpoint and perform calls combined
+
+    def __post_init__(self) -> None:
+        for limit in (self.runtime_s, self.heartbeat_s):
+            if limit is not None and (isinstance(limit, bool) or not isfinite(limit) or limit <= 0):
+                raise ValueError("Handle time limits must be positive and finite")
+        if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps <= 0):
+            raise ValueError("Handle step limit must be a positive integer")
+
+
+class HandleStop(str, Enum):
+    CANCELLED = "Core is shutting down"
+    REVOKED = "permission_revoked"
+    REPEATED = "handle_repeated_step"
+    STEP_BUDGET = "handle_step_budget"
+    TIME_BUDGET = "handle_time_budget"
+    BUDGET_BLOCKED = "handle_budget_blocked"
+    HEARTBEAT = "handle_heartbeat_lost"
+
+
+class HandleStopped(Exception):
+    def __init__(self, reason: HandleStop) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+class HandleClock(Protocol):
+    def time(self) -> float: ...
+
+    def call_later(self, delay: float, callback: Callable[[], None]) -> asyncio.TimerHandle: ...
+
+
+class HandleWatchdog:
+    """One execution, with sticky stops and no deadlines while queued or gating."""
+
+    def __init__(self, policy: HandlePolicy, clock: HandleClock, task: asyncio.Task) -> None:
+        self.policy = policy
+        self.clock = clock
+        self.task = task
+        self.reason: HandleStop | None = None
+        self._closed = False
+        self._timer: asyncio.TimerHandle | None = None
+        self._runtime: float | None = None
+        self._heartbeat: float | None = None
+        self._steps = 0
+        self._checkpoint: tuple[bytes, int] | None = None
+        self._action: tuple[Observation, int] | None = None
+
+    def start(self) -> None:
+        now = self.clock.time()
+        if self.policy.runtime_s is not None:
+            self._runtime = now + self.policy.runtime_s
+        if self.policy.heartbeat_s is not None:
+            self._heartbeat = now + self.policy.heartbeat_s
+        self._arm()
+
+    def _arm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        deadlines = [value for value in (self._runtime, self._heartbeat) if value is not None]
+        if not self._closed and self.reason is None and deadlines:
+            self._timer = self.clock.call_later(max(0, min(deadlines) - self.clock.time()), self._expire)
+
+    def _due(self) -> HandleStop | None:
+        now = self.clock.time()
+        if self._runtime is not None and now >= self._runtime:
+            return HandleStop.TIME_BUDGET
+        if self._heartbeat is not None and now >= self._heartbeat:
+            return HandleStop.HEARTBEAT
+        return None
+
+    def _expire(self) -> None:
+        if self._closed or self.task.done() or self.reason is not None:
+            return
+        reason = self._due()
+        if reason is None:
+            self._arm()  # The event loop may deliver a timer slightly early.
+        else:
+            self.stop(reason)
+            self.task.cancel()
+
+    def stop(self, reason: HandleStop) -> None:
+        if self.reason is None:
+            self.reason = reason
+            self.close()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def check(self) -> None:
+        if self.reason is None:
+            if self._closed or self.task.cancelling():
+                self.stop(HandleStop.CANCELLED)
+            elif (reason := self._due()) is not None:
+                self.stop(reason)
+        if self.reason is not None:
+            raise HandleStopped(self.reason)
+
+    def output(self) -> bool:
+        # A pipe pump can run in another task. Do not let it consume the timer's
+        # stop decision or refresh an already expired deadline.
+        if self._closed or self.task.cancelling() or self._due() is not None:
+            return False
+        self._refresh_heartbeat()
+        return True
+
+    def heartbeat(self) -> None:
+        self.check()
+        self._refresh_heartbeat()
+
+    def _refresh_heartbeat(self) -> None:
+        interval = self.policy.heartbeat_s
+        if self._heartbeat is not None and interval is not None:
+            self._heartbeat = self.clock.time() + interval
+            # Moving a deadline later needs no new timer. The original timer
+            # rechecks the deadline when it fires.
+
+    def before_step(self) -> None:
+        self.check()
+        if self.policy.max_steps is not None and self._steps >= self.policy.max_steps:
+            self.stop(HandleStop.STEP_BUDGET)
+            self.check()
+        self._steps += 1
+
+    def checkpoint(self, progress) -> None:
+        self.heartbeat()
+        step = fingerprint(progress)
+        prev, count = self._checkpoint or (None, 0)
+        if prev is not None and prev != step:
+            self._action = None
+        count = count + 1 if step == prev else 1
+        self._checkpoint = (step, count)
+        self._check_repeat(count)
+
+    def observe_action(self, observation: Observation) -> None:
+        self.heartbeat()
+        prev, count = self._action or (None, 0)
+        if prev is None or not prev.same_step(observation):
+            count = 0
+            if observation.state is not None:
+                self._checkpoint = None
+        self._action = (observation, count + 1)
+        self._check_repeat(count + 1)
+
+    def _check_repeat(self, count: int) -> None:
+        if count >= constants.ROUTER_WATCHDOG_REPEAT_LIMIT:
+            self.stop(HandleStop.REPEATED)
+            self.check()

@@ -803,6 +803,7 @@ class Router:
                         ):
                             self.repo.classify(message.id, "question")
             completions = self.repo.pending_completions(conversation_id)
+            stopped = self.handles.notify_stopped(completions)
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
             # Ordinary clarifications can resume with any new message, but a
             # tripped intent requires a fresh request, not implicit replay.
@@ -815,8 +816,9 @@ class Router:
             results = []
             finished = {"message_ids": [message.id for message in messages],
                         "completion_event_ids": [event.id for event in completions]}
+            needs_act = bool(messages or any(event.id not in stopped for event in completions))
             try:
-                if messages or completions:
+                if needs_act:
                     await self._act(conversation_id, messages, results, turn)
             except TurnAborted as exc:
                 ids = [message.id for message in messages
@@ -825,7 +827,7 @@ class Router:
                 finished["abort"] = {"code": exc.reason.value, "reply_event_id": reply.id}
             finally:
                 self.repo.append_event(conversation_id, "turn.finished", {**finished, "tool_results": len(results)})
-            if "abort" not in finished:
+            if needs_act and "abort" not in finished:
                 await self.maybe_roll_epoch(conversation_id)
             return True
 

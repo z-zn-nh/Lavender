@@ -10,6 +10,7 @@ hosts and returns ``[untrusted]`` text.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import ipaddress
 import json
 import os
@@ -357,25 +358,51 @@ async def _run_command(context: ToolContext, arguments: dict):
         # Low IL + Job Object; only the workspace and its temp dir are writable.
         options["sandbox_workspace"] = workspace
         options["sandbox_tasks_root"] = workspace.parent
-    process = await spawn_process(
-        *command, cwd=workspace, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, **options,
-    )
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     ready = _ReadyFilter(sandboxed)
-    pumps = [asyncio.create_task(_pump(process.stdout, "stdout", context, stdout_chunks, ready)),
-             asyncio.create_task(_pump(process.stderr, "stderr", context, stderr_chunks, ready))]
-    timed_out = False
-    try:
-        await asyncio.wait_for(asyncio.shield(asyncio.gather(*pumps)), timeout)
-    except TimeoutError:
-        timed_out = True
-        await ScriptRunner._kill_tree(None, process)
-        await asyncio.gather(*pumps, return_exceptions=True)
-    finally:
-        await ScriptRunner._kill_tree(None, process)
-        await process.wait()
+    pumps: list[asyncio.Task] = []
+
+    def start_pumps(process) -> None:
+        if not pumps:
+            pumps.extend((asyncio.create_task(_pump(process.stdout, "stdout", context, stdout_chunks, ready)),
+                          asyncio.create_task(_pump(process.stderr, "stderr", context, stderr_chunks, ready))))
+
+    async def cleanup(process) -> None:
+        # Cancellation during spawn may leave a live tree before either pipe was read.
+        start_pumps(process)
+        try:
+            await ScriptRunner._kill_tree(None, process)
+        finally:
+            await process.wait()
+            await asyncio.gather(*pumps, return_exceptions=True)
+
+    async def spawn():
+        return await spawn_process(
+            *command, cwd=workspace, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, **options,
+        )
+
+    @asynccontextmanager
+    async def unmonitored_process():
+        process = await spawn()
+        try:
+            yield process
+        finally:
+            await cleanup(process)
+
+    own_process = getattr(context, "owned_process", None)
+    process_scope = own_process(spawn, cleanup) if callable(own_process) else unmonitored_process()
+    async with process_scope as process:
+        start_pumps(process)
+        done, pending = await asyncio.wait(pumps, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
+        for pump in done:
+            pump.result()
+        timed_out = bool(pending)
+        if timed_out:
+            budget_exhausted = getattr(context, "command_budget_exhausted", None)
+            if callable(budget_exhausted):
+                budget_exhausted()
     stdout = b"".join(stdout_chunks)
     stderr = b"".join(stderr_chunks)
     if sandboxed:

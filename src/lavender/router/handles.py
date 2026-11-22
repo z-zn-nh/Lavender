@@ -5,10 +5,33 @@ from dataclasses import dataclass
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from lavender.models import Handle
+from lavender.models import Event, Handle, Message
 
-from .activity import short_result, summarize
-from .tools import PermissionRevoked, ToolContext, TurnState
+from .activity import Activity, short_result, summarize
+from .tools import NON_RETRYABLE_BUDGET_ERRORS, PermissionRevoked, ToolContext, TurnState
+from .watchdog import HandleClock, HandleStop, HandleStopped, HandleWatchdog
+
+
+_STOP_NOTICES = {
+    HandleStop.REVOKED.value: "这一步的权限已撤回，已停止，不会自动重试。",
+    HandleStop.REPEATED.value: "这项操作反复执行但没有进展，已停止，不会自动重试。",
+    HandleStop.STEP_BUDGET.value: "这项操作已达到执行预算，已停止，不会自动重试。",
+    HandleStop.TIME_BUDGET.value: "这项操作已达到时间预算，已停止后续操作，不会自动重试。",
+    HandleStop.BUDGET_BLOCKED.value: "这项操作受预算限制，已停止，不会自动重试。",
+    HandleStop.HEARTBEAT.value: "这项操作未按约定报告心跳，已停止后续操作，不会自动重试。",
+}
+
+
+@dataclass
+class _Execution:
+    handle: Handle
+    activity: Activity | None = None
+    watchdog: HandleWatchdog | None = None
+    status: str = "failed"
+    result: object = None
+    error: str | None = None
+    summary: str | None = None
+    finished: bool = False
 
 
 @dataclass
@@ -149,10 +172,12 @@ def default_resource_locks() -> ResourceLocks:
 class HandleManager:
     """One core owns all locks; acquire every resource together or wait FIFO."""
 
-    def __init__(self, router) -> None:
+    def __init__(self, router, *, clock: HandleClock | None = None) -> None:
         self.router = router
         self.repo = router.repo
+        self._clock = clock
         self._running: dict[str, asyncio.Task] = {}
+        self._executions: dict[str, _Execution] = {}
         self._resource_locks = ResourceLocks()
         self._resource_locks._on_release = self._drain
         self._locks = self._resource_locks._locks
@@ -162,7 +187,8 @@ class HandleManager:
     def _queued_keys(self) -> set[str]:
         keys: set[str] = set()
         for handle in self.repo.list(Handle, status="queued"):
-            keys.update(handle.resource_keys)
+            if handle.id in self._handle_seq:
+                keys.update(handle.resource_keys)
         return keys
 
     @asynccontextmanager
@@ -175,21 +201,42 @@ class HandleManager:
     def recover(self) -> None:
         # Callbacks live in this process. Never silently rerun an interrupted action.
         for handle in self.repo.list(Handle):
-            if handle.status in {"queued", "running"}:
+            owned = handle.id in self._running or handle.id in self._handle_seq
+            if not owned and handle.status in {"queued", "running"}:
                 self.repo.transition_handle(handle.id, "failed", error="Core restarted; tool execution was interrupted")
 
     def submit(self, handle: Handle) -> Handle:
-        self._handle_seq.setdefault(handle.id, self._resource_locks.next_seq())
+        if self._closing:
+            raise RuntimeError("Handle manager is closing")
         self.repo.start_handle(handle)
+        self._handle_seq[handle.id] = self._resource_locks.next_seq()
         self._drain()
         return self.repo.get(Handle, handle.id)
+
+    def notify_stopped(self, completions: Iterable[Event]) -> set[int]:
+        """Answer the original request before the model can replay a stopped action."""
+        stopped = set()
+        for event in completions:
+            if event.kind not in {"handle.failed", "handle.cancelled"}:
+                continue
+            notice = _STOP_NOTICES.get(event.payload.get("error"))
+            if notice is None:
+                continue
+            stopped.add(event.id)
+            ids = [mid for mid in event.payload["message_ids"]
+                   if self.repo.get(Message, mid).state == "open"]
+            if ids:
+                # reply() changes message state with the notice atomically. If
+                # interrupted before consuming the completion, do not reply twice.
+                self.repo.reply(event.conversation_id, notice, ids, trust="core")
+        return stopped
 
     def _drain(self) -> None:
         if self._closing:
             return
-        queued = self.repo.list(Handle, status="queued")
-        for handle in queued:
-            self._handle_seq.setdefault(handle.id, self._resource_locks.next_seq())
+        # Queued rows left by a previous process have no live execution owner.
+        queued = [handle for handle in self.repo.list(Handle, status="queued")
+                  if handle.id in self._handle_seq]
         reserved = set(self._locks)
         # Interleave queued Handles and in-process ResourceLocks waiters in strict FIFO order.
         handle_idx = 0
@@ -202,60 +249,112 @@ class HandleManager:
             if keys & reserved:
                 reserved.update(keys)
                 continue
+            self.repo.transition_handle(handle.id, "running")
+            self._handle_seq.pop(handle.id, None)
             reserved.update(keys)
             self._locks.update({key: handle.id for key in keys})
-            self._handle_seq.pop(handle.id, None)
-            self.repo.transition_handle(handle.id, "running")
-            self._running[handle.id] = asyncio.create_task(self._execute(handle), name=f"handle:{handle.id}")
+            execution = _Execution(handle)
+            callback = self._execute(execution)
+            try:
+                task = asyncio.create_task(callback, name=f"handle:{handle.id}")
+            except Exception:
+                callback.close()
+                for key in keys:
+                    del self._locks[key]
+                reserved.difference_update(keys)
+                self.repo.transition_handle(handle.id, "failed", error="Could not start tool execution")
+                continue
+            self._running[handle.id] = task
+            self._executions[handle.id] = execution
+            task.add_done_callback(lambda done, run=execution: self._finish(run, done))
         self._resource_locks.notify_waiters(reserved)
 
-    async def _execute(self, handle: Handle) -> None:
-        activity = None
+    async def _execute(self, execution: _Execution) -> None:
+        handle = execution.handle
         context = None
+        watchdog = None
         try:
             tool = self.router.tools[handle.tool_name]
+            watchdog = execution.watchdog = HandleWatchdog(
+                tool.handle_policy, self._clock or asyncio.get_running_loop(), asyncio.current_task())
             context = ToolContext(self.router, handle.conversation_id, tool, handle.arguments,
-                                  handle.message_ids, TurnState(), handle.id)
-            activity = self.router.activity.start(
+                                  handle.message_ids, TurnState(), handle.id, watchdog=watchdog)
+            execution.activity = self.router.activity.start(
                 conversation_id=handle.conversation_id, tool=tool.name,
                 summary=summarize(tool.name, handle.arguments),
                 message_ids=list(handle.message_ids), arguments=handle.arguments)
-            context.activity = activity
+            context.activity = execution.activity
             # Recheck when queued work actually starts, not only when submitted.
             await self.router.gate(context)
+            watchdog.check()
+            watchdog.start()
             result = await tool.execute(context, handle.arguments)
+            watchdog.check()
             result = self.router._tool_output(result, context)
-            self.repo.transition_handle(handle.id, "completed", result=result)
-            self.router.activity.finish(activity, True, short_result(tool.name, result))
+            execution.summary = short_result(tool.name, result)
+            execution.result = result
+            execution.status = "completed"
         except asyncio.CancelledError:
-            self.repo.transition_handle(handle.id, "cancelled", error="Core is shutting down")
-            if activity is not None:
-                self.router.activity.finish(activity, False, "已取消")
-            raise
-        except PermissionRevoked as exc:
-            self.repo.transition_handle(handle.id, "cancelled", error=str(exc))
-            if activity is not None:
-                self.router.activity.finish(activity, False)
+            execution.status, execution.error = "cancelled", HandleStop.CANCELLED.value
+        except PermissionRevoked:
+            execution.status, execution.error = "cancelled", HandleStop.REVOKED.value
+        except NON_RETRYABLE_BUDGET_ERRORS:
+            execution.error = HandleStop.BUDGET_BLOCKED.value
+        except HandleStopped as exc:
+            execution.error = exc.reason.value
         except Exception as exc:
-            self.repo.transition_handle(handle.id, "failed", error=str(exc))
-            if activity is not None:
-                self.router.activity.finish(activity, False)
+            execution.error = str(exc)
         finally:
+            if watchdog is not None:
+                if watchdog.reason is not None:
+                    reason = watchdog.reason
+                    execution.status = ("cancelled" if reason in {HandleStop.REVOKED, HandleStop.CANCELLED}
+                                        else "failed")
+                    execution.result = None
+                    execution.error = reason.value
+                watchdog.close()
             if context is not None:
                 context.activity = None
-            self._running.pop(handle.id, None)
-            self._resource_locks.release(handle.id, handle.resource_keys)
+
+    def _finish(self, execution: _Execution, task: asyncio.Task) -> None:
+        # Shutdown may finalize a done task before its queued callback runs.
+        if execution.finished:
+            return
+        execution.finished = True
+        handle = execution.handle
+        try:
+            if task.cancelled():
+                execution.status, execution.error = "cancelled", HandleStop.CANCELLED.value
+            elif (error := task.exception()) is not None:
+                execution.status, execution.error = "failed", str(error)
+            self.repo.transition_handle(handle.id, execution.status,
+                                        result=execution.result, error=execution.error)
+        finally:
+            try:
+                if execution.activity is not None:
+                    ok = execution.status == "completed"
+                    short = "已取消" if execution.status == "cancelled" else execution.summary if ok else None
+                    self.router.activity.finish(execution.activity, ok, short)
+            finally:
+                self._running.pop(handle.id, None)
+                self._executions.pop(handle.id, None)
+                self._resource_locks.release(handle.id, handle.resource_keys)
 
     async def close(self) -> None:
-        self._closing = True
-        tasks = list(self._running.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        # Cancellation before a coroutine's first instruction never enters its finally.
-        for handle in self.repo.list(Handle):
-            if handle.status in {"queued", "running"}:
-                self.repo.transition_handle(handle.id, "cancelled", error="Core is shutting down")
-        self._running.clear()
+        tasks = list(self._running.items())
+        if not self._closing:
+            self._closing = True
+            for handle_id, task in tasks:
+                if task.done():
+                    continue
+                watchdog = self._executions[handle_id].watchdog
+                if watchdog is not None:
+                    watchdog.stop(HandleStop.CANCELLED)
+                task.cancel()
+        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+        for handle_id, task in list(self._running.items()):
+            self._finish(self._executions[handle_id], task)
+        for handle in self.repo.list(Handle, status="queued"):
+            self.repo.transition_handle(handle.id, "cancelled", error=HandleStop.CANCELLED.value)
         self._handle_seq.clear()
         self._resource_locks.clear()
