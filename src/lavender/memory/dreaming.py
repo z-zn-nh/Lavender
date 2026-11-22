@@ -7,6 +7,7 @@ memory directory. The model gets no tools except `submit_memory`: no network, no
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Set
 from datetime import datetime, timedelta
 import json
 import logging
@@ -29,6 +30,12 @@ from .store import MemoryStore
 log = logging.getLogger(__name__)
 QUOTE = re.compile(r"「([^」]+)」|“([^”]+)”|\"([^\"]+)\"")
 SUBMIT = "submit_memory"
+EXPERIENCE_TITLE = "经验（Dreaming 校验）"
+EXPERIENCE_HEADING = f"## {EXPERIENCE_TITLE}"
+ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+LEGACY_EXPERIENCE_TITLES = {"经验", "experience", "experiences"}
+EXPERIENCE_LINE = re.compile(r"- （(推断，run [\w-]+|用户确认，事件 #[0-9]+)） (.+)")
+CONFIRM_EXPERIENCE = "我确认经验「"
 
 # Dreaming writes long-term memory only. SOUL.md (the editable persona) is
 # deliberately absent: it may change only through an approved propose_soul_edit.
@@ -38,6 +45,60 @@ WRITE_PREFIXES = ("topics/",)
 
 def writable(name: str) -> bool:
     return name in WRITE_WHITELIST or any(name.startswith(prefix) for prefix in WRITE_PREFIXES)
+
+
+def _topic_lines(content: str) -> list[str]:
+    return content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _heading(line: str) -> tuple[int, str]:
+    match = ATX_HEADING.fullmatch(line)
+    if not match:
+        return 0, ""
+    marks, title = match.groups()
+    return len(marks), re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", title or "").strip()
+
+
+def _split_experiences(content: str) -> tuple[str, dict[str, str], list[str]]:
+    """Separate code-owned sections from ordinary content, keeping hand edits."""
+    body, entries, extra_lines = [], {}, []
+    managed = False
+    for line in _topic_lines(content):
+        level, title = _heading(line)
+        if level and level <= 2:
+            managed = level == 2 and title == EXPERIENCE_TITLE
+            if managed:
+                continue
+        if not managed:
+            body.append(line)
+        elif line.strip():
+            match = EXPERIENCE_LINE.fullmatch(line.rstrip())
+            if not match:
+                extra_lines.append(line)
+                continue
+            receipt, claim = match.groups()
+            # Older files may have duplicate sections; never replace a confirmation with an inference.
+            if claim not in entries or receipt.startswith("用户确认") and entries[claim].startswith("推断"):
+                entries[claim] = receipt
+    return "\n".join(body), entries, extra_lines
+
+
+def _legacy_experiences(content: str) -> list[str]:
+    lines = _topic_lines(content)
+    headings = []
+    for i, line in enumerate(lines):
+        level, title = _heading(line)
+        if level:
+            headings.append((i, level, title.casefold()))
+    sections = []
+    for pos, (start, level, title) in enumerate(headings):
+        if title not in LEGACY_EXPERIENCE_TITLES:
+            continue
+        end = next((i for i, depth, _ in headings[pos + 1:] if depth <= level), len(lines))
+        while end > start + 1 and not lines[end - 1].strip():
+            end -= 1
+        sections.append("\n".join(lines[start:end]))
+    return sections
 
 
 class DreamError(RuntimeError):
@@ -115,21 +176,34 @@ class Dreamer:
     # Model output validation ------------------------------------------------
 
     def _user_said(self, quote: str, inputs: list[dict]) -> bool:
-        if any(quote in item["text"] for item in inputs):
+        # Partial chunks can omit the opening confirmation marker; check those against the full archive.
+        if any(quote in item["text"] and item["offset"] == 0 and item["complete"]
+               and not item["text"].startswith(CONFIRM_EXPERIENCE) for item in inputs):
             return True
         row = self.repo.connection.execute(
             "SELECT 1 FROM events WHERE kind = 'message.received' AND trust = 'user_typed' "
-            "AND instr(json_extract(payload, '$.message.content'), ?) > 0 LIMIT 1", (quote,)).fetchone()
+            "AND instr(json_extract(payload, '$.message.content'), ?) > 0 "
+            "AND instr(json_extract(payload, '$.message.content'), ?) != 1 LIMIT 1",
+            (quote, CONFIRM_EXPERIENCE),
+        ).fetchone()
         return row is not None
 
-    def clean_profile(self, text: str, inputs: list[dict]) -> tuple[str, list[str]]:
+    def clean_profile(self, text: str, inputs: list[dict], *,
+                      experience_claims: Set[str] = frozenset()) -> tuple[str, list[str]]:
         """Keep headings and lines whose every quote is the user's own words."""
         kept, dropped = [], []
         for line in text.splitlines():
             stripped = line.strip()
             quotes = [next(g for g in match.groups() if g) for match in QUOTE.finditer(stripped)]
-            if (all(self._user_said(quote, inputs) for quote in quotes)
-                    and (quotes or not stripped or stripped.startswith("#"))):
+            is_heading = stripped.startswith("#")
+            has_experience = not is_heading and (
+                stripped.removeprefix("- ").strip() in experience_claims
+                or any(quote.strip() in experience_claims for quote in quotes)
+            )
+            if (CONFIRM_EXPERIENCE not in stripped and EXPERIENCE_HEADING not in stripped
+                    and not EXPERIENCE_LINE.fullmatch(stripped) and not has_experience
+                    and all(self._user_said(quote, inputs) for quote in quotes)
+                    and (quotes or not stripped or is_heading)):
                 kept.append(line)
             else:
                 dropped.append(stripped)
@@ -183,6 +257,14 @@ class Dreamer:
                 isinstance(t, dict) and isinstance(t.get("name"), str) and isinstance(t.get("content"), str)
                 for t in topics):
             raise DreamError("topics must be a list of {name, content}")
+        experiences = args.get("experiences")
+        if experiences is None:
+            experiences = []
+        if not isinstance(experiences, list) or not all(
+                isinstance(item, dict) and isinstance(item.get("topic"), str)
+                and isinstance(item.get("text"), str) and item["text"].strip()
+                and item["text"].splitlines() == [item["text"]] for item in experiences):
+            raise DreamError("experiences must be a list of {topic, text} with single-line text")
         problems = []
         if profile is not None and len(profile) > constants.PROFILE_LIMIT:
             problems.append(f"PROFILE is {len(profile)} chars, limit {constants.PROFILE_LIMIT}: move detail into topics")
@@ -193,9 +275,35 @@ class Dreamer:
                 problems.append(f"invalid topic name {topic['name']!r}")
             if len(topic["content"]) > constants.TOPIC_LIMIT:
                 problems.append(f"topic {topic['name']} is {len(topic['content'])} chars, limit {constants.TOPIC_LIMIT}")
+        for item in experiences:
+            try:
+                self.memory.topic_path(item["topic"])
+            except ValueError:
+                problems.append(f"invalid experience topic name {item['topic']!r}")
         if problems:
             raise DreamError("; ".join(problems))
-        return {"profile": profile, "topics": topics, "notes": str(args.get("notes") or "")}
+        return {"profile": profile, "topics": topics, "experiences": experiences,
+                "notes": str(args.get("notes") or "")}
+
+    def _confirmed_experience(self, topic: str, claim: str, event_id: object, messages: list[dict]) -> bool:
+        # Trust a complete, explicit, topic-bound receipt from this archive batch, not a
+        # substring, a summary, a partial message, or an ID asserted by the model.
+        quote = f"{CONFIRM_EXPERIENCE}{topic}」：{claim}"
+        if type(event_id) is not int or not any(
+                item["event_id"] == event_id and item["offset"] == 0
+                and item["complete"] and item["text"] == quote for item in messages):
+            return False
+        source = self.repo.connection.execute(
+            "SELECT conversation_id, json_extract(payload, '$.message.id') AS message_id "
+            "FROM events WHERE id = ? AND kind = 'message.received' AND trust = 'user_typed'", (event_id,),
+        ).fetchone()
+        if source is None or not isinstance(source["message_id"], str):
+            return False
+        try:
+            _, archived = self.repo.verify_user_messages(source["conversation_id"], [source["message_id"]])
+        except ValueError:
+            return False
+        return archived == quote
 
     def _git_commit(self, message: str, paths: list[str] | None = None) -> str | None:
         if not (self.memory.root / ".git").exists():
@@ -301,7 +409,7 @@ class Dreamer:
                     try:
                         response = await self.model.chat(self._request(run_id, summaries, messages, feedback))
                         result = self._parse(response)
-                        files, dropped = self._prepare(result, messages)
+                        files, dropped = self._prepare(result, messages, run_id)
                         break
                     except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
                         raise
@@ -318,22 +426,55 @@ class Dreamer:
             self.repo.append_event("dreaming", "dream.failed", {"run_id": run_id, "reason": str(exc)})
             raise DreamError(str(exc)) from exc
 
-    def _prepare(self, result: dict, messages: list[dict]) -> tuple[dict[str, str], list[str]]:
+    def _prepare(self, result: dict, messages: list[dict], run_id: str) -> tuple[dict[str, str], list[str]]:
         """Validate the final merged contents before touching any memory file."""
         files, dropped = {}, []
+        topics = {name: self.memory.topic(name) for name in self.memory.list_topics()}
+        split = {name: _split_experiences(content) for name, content in topics.items()}
+        updates = {}
+        for topic in result["topics"]:
+            name = topic["name"]
+            # The on-disk managed section is authoritative, even if the model echoes it.
+            body, _, _ = _split_experiences(topic["content"])
+            old_body, _, _ = split.get(name, ("", {}, []))
+            if _legacy_experiences(body) != _legacy_experiences(old_body):
+                raise DreamError("Use experiences for new experience entries; leave existing experience sections unchanged")
+            updates[name] = body
+        for item in result["experiences"]:
+            name, claim = item["topic"], item["text"].strip()
+            body, entries, _ = split.setdefault(name, (f"# {name}", {}, []))
+            updates.setdefault(name, body)
+            event_id = item.get("confirmation_event_id")
+            if self._confirmed_experience(name, claim, event_id, messages):
+                entries[claim] = f"用户确认，事件 #{event_id}"
+            else:
+                # A supplied run_id (even a real, delivered Run) does not prove that
+                # the archive independently supports this exact claim. Record only
+                # our own provenance until the archive can prove that relationship.
+                entries.setdefault(claim, f"推断，run {run_id}")
+        for name, body in updates.items():
+            old_body, entries, extra_lines = split.get(name, ("", {}, []))
+            new_lines = set(body.splitlines()) - set(old_body.splitlines())
+            if any(line.strip().removeprefix("- ") in entries or EXPERIENCE_LINE.fullmatch(line.strip())
+                   for line in new_lines):
+                raise DreamError("Keep experience entries out of ordinary topic content; use experiences instead")
+            content = body.rstrip()
+            if entries or extra_lines:
+                lines = [EXPERIENCE_HEADING, *(f"- （{receipt}） {claim}" for claim, receipt in entries.items()),
+                         *extra_lines]
+                content += ("\n\n" if content else "") + "\n".join(lines)
+            content += "\n"
+            if len(content) > constants.TOPIC_LIMIT:
+                raise DreamError(f"topic {name} exceeds limit {constants.TOPIC_LIMIT}")
+            topics[name] = content
+            files[f"topics/{name}.md"] = content
         if result["profile"] is not None:
-            profile, dropped = self.clean_profile(result["profile"], messages)
+            experience_claims = {claim for _, entries, _ in split.values() for claim in entries}
+            profile, dropped = self.clean_profile(result["profile"], messages, experience_claims=experience_claims)
             if len(profile) > constants.PROFILE_LIMIT:
                 raise DreamError(f"PROFILE exceeds limit {constants.PROFILE_LIMIT}")
             if profile.strip() != self.memory.profile().strip():
                 files["PROFILE.md"] = profile
-        topics = {name: self.memory.topic(name) for name in self.memory.list_topics()}
-        for topic in result["topics"]:
-            content = topic["content"].rstrip() + "\n"
-            if len(content) > constants.TOPIC_LIMIT:
-                raise DreamError(f"topic {topic['name']} exceeds limit {constants.TOPIC_LIMIT}")
-            topics[topic["name"]] = content
-            files[f"topics/{topic['name']}.md"] = content
         index = self.build_index(topics)
         if len(index) > constants.INDEX_LIMIT:
             raise DreamError(f"INDEX is {len(index)} chars, limit {constants.INDEX_LIMIT}: "
