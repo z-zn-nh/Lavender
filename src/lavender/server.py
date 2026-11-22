@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from lavender.automations import (
     build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
-    parse_time_trigger, validate_action, validate_event_trigger,
+    parse_time_trigger, set_rss_watch as set_rss_watch_config, validate_action, validate_event_trigger,
 )
 from lavender.coordinator import Coordinator
 from lavender.db import Repository
@@ -39,7 +39,7 @@ from lavender.models import (
 )
 from lavender.models.api import (
     AutomationPatch, AutomationRequest, CreateTaskRequest, ProfileRevertRequest,
-    VersionRestoreRequest,
+    RssWatchRequest, VersionRestoreRequest,
 )
 from lavender.models.common import utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -229,7 +229,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         usd_limits = UsdLimits.from_env()
         limiter = app.state.provider_rate_limiter = ProviderRateLimiter.from_env()
         repo = Repository(db_path)
-        task_scheduler = scheduler or Scheduler(repo, workspace)
+        task_scheduler = scheduler or Scheduler(repo, workspace, rss_fetch=getattr(app.state, "rss_fetch", None))
         usage_guard = TaskUsageGuard(repo, limiter, guard_limits, usd_limits=usd_limits)
         task_scheduler.usage_guard = app.state.usage_guard = usage_guard
         app.state.usage_ledger = usage_guard.ledger
@@ -597,6 +597,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 output_kind=request.output, enabled=request.enabled)
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        if automation.action_kind == "rss_watch":
+            raise HTTPException(status_code=422, detail="RSS 监听须通过订阅设置配置")
         repo.add_automation(automation)
         return automation.model_dump(mode="json")
 
@@ -607,6 +609,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             automation = repo.get_automation(automation_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Automation not found") from None
+        if automation.action_kind == "rss_watch":
+            raise HTTPException(status_code=422, detail="RSS 监听须通过订阅设置配置")
         trigger = request.trigger if request.trigger is not None else automation.trigger
         action = request.action if request.action is not None else automation.action
         try:
@@ -652,12 +656,30 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             automation = repo.get_automation(automation_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Automation not found") from None
+        if automation.action_kind == "rss_watch":
+            raise HTTPException(status_code=422, detail="请通过订阅设置停用 RSS 监听")
         if automation.archived_at is None:
             automation = repo.save_automation(Automation.model_validate(
                 {**automation.model_dump(), "archived_at": utcnow()}))
         return automation.model_dump(mode="json")
 
-    # -- TASK-28 D: event pipeline; manual RSS poll only, no background loop -- #
+    @app.get("/sources/rss/watches")
+    async def get_rss_watches() -> dict:
+        return {"watches": [{**item.model_dump(mode="json"), "legacy": False}
+                            for item in app.state.repo.automations()
+                            if item.action_kind == "rss_watch" and item.archived_at is None]}
+
+    @app.post("/sources/rss/watches")
+    async def set_rss_watch(request: RssWatchRequest, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以管理 RSS 监听。")
+        try:
+            item = set_rss_watch_config(app.state.repo, request.feed_url, enabled=request.enabled,
+                                       minutes=request.interval_minutes, now=utcnow())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {**item.model_dump(mode="json"), "legacy": False}
+
+    # -- W5p: manual and scheduled polls share the same baseline and receipt pipeline. -- #
 
     @app.get("/sources/rss/bindings")
     async def get_rss_bindings() -> dict:
@@ -687,7 +709,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             records = await poll_rss_feed(app.state.repo, url,
                                           fetch=getattr(app.state, "rss_fetch", None),
                                           judge=app.state.flash_judge,
-                                          owner_handler=app.state.coordinator.owner_handler)
+                                          owner_handler=app.state.coordinator.owner_handler,
+                                          now=utcnow())
         except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
             raise _admission_http_error(exc) from None
         except ValueError as exc:

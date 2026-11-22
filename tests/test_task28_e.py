@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +16,7 @@ from lavender.events import PassJudge, SourceEvent, ingest
 from lavender.events.models import RssBindingRequest
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import Brief, Task
+from lavender.models.common import utcnow
 from lavender.server import create_app
 
 
@@ -297,6 +299,8 @@ def test_rss_poll_uses_explicit_binding_instead_of_legacy_coordinator_owner(tmp_
     monkeypatch.delenv("LAVENDER_FLASH_MODEL", raising=False)
     app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path,
                      model=FakeModelClient([]))
+    clock = utcnow()
+    monkeypatch.setattr("lavender.server.utcnow", lambda: clock)
     app.state.rss_fetch = lambda url: RSS_SAMPLE
     with TestClient(app) as client:
         _close_background(app, client)
@@ -310,6 +314,13 @@ def test_rss_poll_uses_explicit_binding_instead_of_legacy_coordinator_owner(tmp_
             Brief(task_id=task.id, version=1, goal="跟踪 Lavender 发布动态")))
         client.portal.call(lambda: repo.set_rss_binding(RssBindingRequest(
             feed_url="https://blog.example.com/feed", scope="feed", task_id=task.id)))
+        response = client.post("/sources/rss/poll",
+                               params={"url": "https://blog.example.com/feed"})
+        assert response.status_code == 200 and response.json()["events"] == []
+        assert flash.requests == []
+        clock += timedelta(minutes=5)
+        app.state.rss_fetch = lambda url: RSS_SAMPLE.replace(
+            "</channel>", '<item><guid>fresh</guid><title>Fresh</title></item></channel>')
         response = client.post("/sources/rss/poll",
                                params={"url": "https://blog.example.com/feed"})
         assert response.status_code == 200, response.text

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getRssBindings, setRssBinding } from "./api";
+import { getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
 import type { AutomationItem, RssBinding, TaskView } from "./api";
 
 export type PageKind = "library" | "automation" | "connectors";
@@ -12,12 +12,6 @@ const statusLabels: Record<string, string> = {
 	failed: "失败",
 	cancelled: "已取消",
 };
-
-const CONNECTOR_ITEMS = [
-	{ id: "rss", name: "RSS 订阅源", detail: "监听文章与资讯更新" },
-	{ id: "github", name: "GitHub", detail: "关注仓库动态、Issue 与 PR" },
-	{ id: "mail", name: "邮箱（Mail）", detail: "读取来信与确认对外发送" },
-];
 
 function timeLabel(iso: string | null | undefined): string {
 	if (!iso) return "—";
@@ -37,14 +31,13 @@ function triggerSummary(item: AutomationItem): string {
 
 /** Generic main-area page (TASK-26 / TASK-31): aligned title, centered filter
     tabs with a sliding pill, lightweight borderless list rows, and 16px bottom margin. */
-export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation, onCreatePrompt }: {
+export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation }: {
 	kind: PageKind;
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
 	automations: AutomationItem[];
 	onTask: (taskId: string) => void;
 	onToggleAutomation?: (item: AutomationItem) => void;
-	onCreatePrompt?: () => void;
 }) {
 	const isAutomation = kind === "automation";
 	const isConnectors = kind === "connectors";
@@ -55,6 +48,10 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	const [rssTask, setRssTask] = useState("");
 	const [rssError, setRssError] = useState("");
 	const [rssSaving, setRssSaving] = useState(false);
+	const [rssWatches, setRssWatches] = useState<AutomationItem[]>([]);
+	const [rssIntervalDrafts, setRssIntervalDrafts] = useState<Record<string, string>>({});
+	const [rssWatchSaving, setRssWatchSaving] = useState<string | null>(null);
+	const [rssLoaded, setRssLoaded] = useState(false);
 	const rssTargets = useMemo(() => {
 		const merged = new Map([...archivedTasks, ...tasks].map(item => [item.task.id, item]));
 		return new Map([...merged].filter(([, { task, brief, dossier_stage, archived_at }]) =>
@@ -66,8 +63,13 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	useEffect(() => {
 		if (!isConnectors) return;
 		let active = true;
-		void getRssBindings().then(value => { if (active) setRssBindings(value.bindings); })
-			.catch(() => { if (active) setRssError("无法读取 RSS 订阅绑定"); });
+		void Promise.all([getRssBindings(), getRssWatches()]).then(([bindings, watches]) => {
+			if (active) {
+				setRssBindings(bindings.bindings);
+				setRssWatches(watches.watches.filter(item => item.archived_at === null));
+				setRssLoaded(true);
+			}
+		}).catch(() => { if (active) setRssError("无法读取 RSS 订阅设置"); });
 		return () => { active = false; };
 	}, [isConnectors]);
 	useEffect(() => {
@@ -170,22 +172,63 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 				<span className="text-xs text-dim">{triggerSummary(item)}</span>
 			</span>
 			{paused && <span className="pageview-paused shrink-0 text-xs text-dim">已暂停</span>}
-			{onToggleAutomation && <button type="button" onClick={() => onToggleAutomation(item)}
+			{item.action_kind === "rss_watch" && <span className="text-xs text-dim">在连接器中管理</span>}
+			{item.action_kind !== "rss_watch" && onToggleAutomation && <button type="button" onClick={() => onToggleAutomation(item)}
 				className="shrink-0 rounded-full px-2.5 py-1 text-xs text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
 				{paused ? "启用" : "暂停"}
 			</button>}
 		</div>;
 	}
 
-	function connectorRow(item: { id: string; name: string; detail: string }) {
-		return <button key={item.id} type="button" onClick={onCreatePrompt}
-			className="pageview-row flex w-full items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
-			<span className="flex min-w-0 flex-1 flex-col gap-0.5">
-				<span className="truncate text-sm text-ink">{item.name}</span>
-				<span className="text-xs text-dim">{item.detail}</span>
-			</span>
-			<span className="shrink-0 text-xs text-dim">未连接</span>
-		</button>;
+	async function saveRssWatch(feedUrl: string, enabled: boolean, intervalMinutes?: number) {
+		if (!rssLoaded || rssWatchSaving !== null) return;
+		setRssWatchSaving(feedUrl);
+		setRssError("");
+		try {
+			const watch = await setRssWatch({ feed_url: feedUrl, enabled, interval_minutes: intervalMinutes });
+			setRssWatches(current => [...current.filter(item => item.action.feed_url !== feedUrl), watch]);
+			if (intervalMinutes !== undefined) setRssIntervalDrafts(current => {
+				const next = { ...current };
+				delete next[feedUrl];
+				return next;
+			});
+		} catch (error) {
+			setRssError(error instanceof Error ? error.message : "更新 RSS 监听失败");
+		} finally {
+			setRssWatchSaving(null);
+		}
+	}
+
+	function rssFeedRow(feedUrl: string, bindings: RssBinding[]) {
+		const watch = rssWatches.find(item => item.action.feed_url === feedUrl);
+		const savedMinutes = typeof watch?.trigger.seconds === "number" ? watch.trigger.seconds / 60 : 30;
+		const draft = rssIntervalDrafts[feedUrl] ?? String(savedMinutes);
+		const minutes = Number(draft);
+		const valid = Number.isInteger(minutes) && minutes >= 5 && minutes <= 1440;
+		const enabled = watch?.enabled === true;
+		const busy = !rssLoaded || rssWatchSaving !== null;
+		return <section key={feedUrl} aria-label={feedUrl} className="border-b border-border py-3 text-xs text-dim">
+			<div className="break-all text-ink">{feedUrl}</div>
+			{bindings.map(binding => <div key={binding.item_id ?? ""}>
+				{binding.item_id ? `Item · ${binding.item_id}` : "整个 Feed"} → {rssTargets.get(binding.task_id)?.task.goal ?? "目标卷宗不可用"}
+			</div>)}
+			<div className="mt-2 flex flex-wrap items-center gap-3 text-ink">
+				<label className="flex items-center gap-1.5">
+					<input type="checkbox" checked={enabled} disabled={busy}
+						onChange={event => void saveRssWatch(feedUrl, event.target.checked)} />启用定时监听
+				</label>
+				<label className="flex items-center gap-1.5">轮询间隔（分钟）
+					<input type="number" min={5} max={1440} step={1} value={draft} disabled={busy}
+						onChange={event => {
+							const value = event.target.value;
+							setRssIntervalDrafts(current => ({ ...current, [feedUrl]: value }));
+						}} className="w-20 rounded border border-border bg-background px-2 py-1 text-ink" />
+				</label>
+				<button type="button" disabled={busy || !valid || minutes === savedMinutes}
+					onClick={() => void saveRssWatch(feedUrl, enabled, minutes)}
+					className="rounded border border-border px-2 py-1 text-ink disabled:opacity-50">保存间隔</button>
+			</div>
+		</section>;
 	}
 
 	let body;
@@ -202,6 +245,12 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	} else if (isConnectors) {
 		const showBindings = filter !== "未连接";
 		const showSetup = filter !== "已连接";
+		const feeds = new Map<string, RssBinding[]>();
+		for (const binding of rssBindings) {
+			const group = feeds.get(binding.feed_url);
+			if (group) group.push(binding);
+			else feeds.set(binding.feed_url, [binding]);
+		}
 		body = <div className="px-4 py-3 sm:px-6">
 			{showSetup && <>
 			<h2 className="mb-3 text-sm font-medium text-ink">RSS 订阅绑定</h2>
@@ -213,13 +262,9 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 			</>}
 			{rssError && <p role="alert" className="mt-2 text-xs text-destructive">{rssError}</p>}
 			{showBindings && <div className="mt-5 border-t border-border pt-3">
-				{rssBindings.map(binding => <div key={JSON.stringify([binding.feed_url, binding.item_id])} className="border-b border-border py-2 text-xs text-dim">
-					<div className="break-all text-ink">{binding.feed_url}</div>
-					<div>{binding.item_id ? `Item · ${binding.item_id}` : "整个 Feed"} → {rssTargets.get(binding.task_id)?.task.goal ?? "目标卷宗不可用"}</div>
-				</div>)}
-				{!rssBindings.length && !rssError && <p className="text-xs text-dim">尚无 RSS 绑定</p>}
+				{[...feeds].map(([feedUrl, bindings]) => rssFeedRow(feedUrl, bindings))}
+				{rssLoaded && !feeds.size && !rssError && <p className="text-xs text-dim">尚无 RSS 绑定</p>}
 			</div>}
-			{showSetup && <div className="mt-6 border-t border-border pt-3">{CONNECTOR_ITEMS.filter(item => item.id !== "rss").map(connectorRow)}</div>}
 		</div>;
 	} else {
 		if (filter === "文件") { body = empty("文件即将接入"); isEmpty = true; }

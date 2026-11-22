@@ -932,6 +932,8 @@ async def test_w5m_warm_rss_poll_waits_for_w5g_then_reworks_once(repo, wake_sche
     xml = """<rss version="2.0"><channel><item><guid>warm-item</guid><title>Warm update</title><description>Evidence</description></item></channel></rss>"""
 
     assert stage(repo, task, now) == "warm"
+    assert await poll_rss(repo, feed, fetch=lambda _: "<rss><channel/></rss>",
+                          now=now - timedelta(minutes=5)) == []
     await poll_rss(repo, feed, fetch=lambda _: xml, now=now)
     assert repo.get(Task, task.id).archived_at == now
     wake_scheduler.tick(now)

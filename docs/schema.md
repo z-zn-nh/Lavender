@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 22.
+then regenerate this document. Schema version: 23.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -199,6 +199,13 @@ missing keys and invalid owners do not fall back to the Coordinator or judge.
 A binding change appends `rss.binding_set` in the target conversation. A routed
 receipt commits its `external.source_item` event (untrusted text) with W5l's
 terminal projection. Binding changes affect future receipts only.
+
+Migration 23 adds the dedicated time-only `rss_watch` automation action (one
+per canonical feed) and `rss_poll_state`. Its nullable baseline stores only the
+stable IDs from the first successful snapshot, never source receipts or facts.
+Manual and scheduled polls share the last-attempt record and HTTP validators;
+ordinary W5l/W5m receipts deduplicate later items. The polling status overwrites
+one row per feed and never records response bodies or exception messages.
 
 ## Migration 1
 
@@ -767,5 +774,42 @@ CREATE TABLE rss_bindings (
     task_id TEXT NOT NULL REFERENCES tasks(id),
     created_at TEXT NOT NULL,
     PRIMARY KEY (feed_url, item_id)
+) WITHOUT ROWID;
+```
+
+## Migration 23
+
+```sql
+-- W5p: explicit RSS time automations and bounded per-feed polling state.
+ALTER TABLE automations RENAME TO automations_v22;
+CREATE TABLE automations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('time', 'event')),
+    trigger TEXT NOT NULL CHECK (json_valid(trigger)),
+    action_kind TEXT NOT NULL CHECK (action_kind IN ('remind', 'router_work', 'rss_watch')),
+    action TEXT NOT NULL CHECK (json_valid(action)),
+    output_kind TEXT NOT NULL CHECK (output_kind IN ('line', 'result')),
+    next_fire_at TEXT,
+    last_fired_at TEXT,
+    archived_at TEXT,
+    CHECK (action_kind <> 'rss_watch' OR (trigger_kind = 'time'
+        AND json_type(action, '$.feed_url') IS 'text'))
+);
+INSERT INTO automations SELECT * FROM automations_v22 ORDER BY rowid;
+DROP TABLE automations_v22;
+CREATE UNIQUE INDEX automations_rss_feed ON automations(json_extract(action, '$.feed_url'))
+    WHERE action_kind = 'rss_watch';
+
+CREATE TABLE rss_poll_state (
+    feed_url TEXT PRIMARY KEY,
+    baseline TEXT CHECK (baseline IS NULL OR json_type(baseline) = 'array'),
+    attempted_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('interrupted', 'failed', 'baseline', 'unchanged', 'processed')),
+    validator_url TEXT,
+    etag TEXT,
+    last_modified TEXT
 ) WITHOUT ROWID;
 ```

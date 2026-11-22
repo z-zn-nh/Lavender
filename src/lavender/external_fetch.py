@@ -28,6 +28,7 @@ class FetchResult:
     headers: Message
     body: bytes
     truncated: bool
+    not_modified: bool = False
 
 
 def parse_url(url: str) -> SplitResult:
@@ -151,7 +152,8 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int, truncate: boo
     return body, False
 
 
-def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_networks) -> FetchResult | str:
+def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_networks,
+         conditional: dict[str, str] | None) -> FetchResult | str:
     parsed = parse_url(url)
     host, port = _origin(parsed)
     addresses = _validated_addresses(host, port, extra_networks)
@@ -168,8 +170,11 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
         target = parsed.path or "/"
         if parsed.query:
             target += "?" + parsed.query
-        conn.request("GET", target, headers={"User-Agent": "Lavender/0.1", "Connection": "close"})
+        conn.request("GET", target, headers={"User-Agent": "Lavender/0.1", "Connection": "close",
+                                             **(conditional or {})})
         with conn.getresponse() as response:
+            if response.status == 304 and conditional:
+                return FetchResult(url, response.headers, b"", False, not_modified=True)
             if response.status in _REDIRECTS:
                 locations = response.headers.get_all("Location", [])
                 if len(locations) != 1 or not locations[0] or any(
@@ -190,10 +195,15 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
 
 
 def fetch_bytes(url: str, *, timeout: float, max_bytes: int = BODY_LIMIT, truncate: bool = False,
-                extra_networks: list[Network] | tuple[Network, ...] = ()) -> FetchResult:
-    """Public-only by default. No ambient HTTP proxy, URI auth or automatic redirects."""
+                extra_networks: list[Network] | tuple[Network, ...] = (),
+                conditional: tuple[str, dict[str, str]] | None = None) -> FetchResult:
+    """Public-only by default. No ambient HTTP proxy, URI auth or automatic redirects.
+
+    Conditional validators apply only to the exact URL that supplied them.
+    """
     for _ in range(MAX_REDIRECTS + 1):
-        result = _get(url, timeout, max_bytes, truncate, extra_networks)
+        headers = conditional[1] if conditional and conditional[0] == url else None
+        result = _get(url, timeout, max_bytes, truncate, extra_networks, headers)
         if isinstance(result, FetchResult):
             return result
         url = result

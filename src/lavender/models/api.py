@@ -42,6 +42,12 @@ class AutomationRequest(Model):
     action_kind: Literal["remind", "router_work"] | None = None
 
 
+class RssWatchRequest(Model):
+    feed_url: str = Field(min_length=1, max_length=2048)
+    enabled: bool
+    interval_minutes: int | None = Field(default=None, ge=5, le=1440)
+
+
 class AutomationPatch(Model):
     """Partial update of an automation (TASK-28 C); all fields optional."""
 

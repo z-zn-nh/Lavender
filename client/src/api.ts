@@ -271,7 +271,7 @@ export interface AutomationItem {
   enabled: boolean;
   trigger_kind: "time" | "event";
   trigger: Record<string, unknown>;
-  action_kind: "remind" | "router_work";
+  action_kind: "remind" | "router_work" | "rss_watch";
   action: Record<string, unknown>;
   output_kind: "line" | "result";
   next_fire_at: string | null;
@@ -288,6 +288,24 @@ export interface CreateAutomationRequest {
   output?: "line" | "result";
   trigger_kind?: "time" | "event";
   action_kind?: "remind" | "router_work";
+}
+
+export interface RssWatchRequest {
+  feed_url: string;
+  enabled: boolean;
+  interval_minutes?: number;
+}
+
+export function getRssWatches(): Promise<{ watches: AutomationItem[] }> {
+  return request<{ watches: AutomationItem[] }>("/sources/rss/watches");
+}
+
+export function setRssWatch(payload: RssWatchRequest): Promise<AutomationItem> {
+  return request<AutomationItem>("/sources/rss/watches", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface RssBinding {

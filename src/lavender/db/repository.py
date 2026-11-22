@@ -1401,7 +1401,8 @@ class Repository:
 
     def finish_source_event(self, delivery_key: int, state: str, *, stage: str = "ignored",
                             verdict: str = "", owner_task_id: str | None = None,
-                            rss_fact: tuple[Task, SourceEvent] | None = None) -> SourceEventRecord:
+                            rss_fact: tuple[Task, SourceEvent] | None = None,
+                            discard_plan: bool = False) -> SourceEventRecord:
         """Consume the delivery key, apply its local actions and confirm atomically."""
         with self.connection:
             pending = self.connection.execute(
@@ -1423,7 +1424,7 @@ class Repository:
                     **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
                 }, "untrusted")
             automation_id = None
-            if state == "ready":
+            if state == "ready" and not discard_plan:
                 plan = json.loads(pending["plan"])
                 fired_at = datetime.fromisoformat(plan["fired_at"])
                 fired = []
@@ -1491,6 +1492,34 @@ class Repository:
             self._event(task.conversation_id, "rss.binding_set", binding.model_dump(mode="json"), "user_typed")
         self._notify()
         return binding
+
+    def rss_watch_automation(self, feed_url: str) -> Automation | None:
+        row = self.connection.execute(
+            "SELECT * FROM automations WHERE action_kind = 'rss_watch' AND json_extract(action, '$.feed_url') = ?",
+            (feed_url,)).fetchone()
+        return self._automation(row) if row is not None else None
+
+    def rss_poll_state(self, feed_url: str) -> sqlite3.Row | None:
+        return self.connection.execute("SELECT * FROM rss_poll_state WHERE feed_url = ?", (feed_url,)).fetchone()
+
+    def begin_rss_poll(self, feed_url: str, now: datetime) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO rss_poll_state(feed_url, attempted_at, status) VALUES (?, ?, 'interrupted')"
+                " ON CONFLICT(feed_url) DO UPDATE SET attempted_at = excluded.attempted_at, status = excluded.status",
+                (feed_url, now.isoformat()))
+
+    def finish_rss_poll(self, feed_url: str, status: str, *, baseline: set[str] | None = None,
+                        validators: tuple[str | None, str | None, str | None] | None = None) -> None:
+        with self.connection:
+            self.connection.execute("UPDATE rss_poll_state SET status = ? WHERE feed_url = ?", (status, feed_url))
+            if baseline is not None:
+                self.connection.execute("UPDATE rss_poll_state SET baseline = ? WHERE feed_url = ?",
+                                        (json.dumps(sorted(baseline)), feed_url))
+            if validators is not None:
+                self.connection.execute(
+                    "UPDATE rss_poll_state SET validator_url = ?, etag = ?, last_modified = ? WHERE feed_url = ?",
+                    (*validators, feed_url))
 
     def rss_bindings(self) -> list[RssBinding]:
         return [RssBinding(feed_url=row["feed_url"], scope="item" if row["item_id"] else "feed",

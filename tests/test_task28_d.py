@@ -22,7 +22,7 @@ from lavender.events.models import RssBindingRequest, canonical_rss_feed
 from lavender.events.sources import parse_feed
 from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import GitHubNotificationsSource
-from lavender.events.sources.rss import default_fetch, poll, rss_thread_key
+from lavender.events.sources.rss import MIN_POLL_INTERVAL, default_fetch, poll, rss_thread_key
 from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.model.budget import BudgetBlocked
@@ -276,8 +276,15 @@ def _pending(repo):
         "SELECT source_event_id, state FROM source_event_pending ORDER BY source_event_id")]
 
 
+async def _empty_rss_baseline(repo, feed, now):
+    assert await poll(repo, feed, fetch=lambda _: "<rss><channel/></rss>",
+                      now=now - MIN_POLL_INTERVAL) == []
+
+
 @pytest.mark.parametrize("phase", ["owner", "judge"])
 async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
+    if phase == "judge":
+        await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
     repo.add_automation(_event_automation(trigger={"source": "rss"}))
     entered, resume = asyncio.Event(), asyncio.Event()
     calls = []
@@ -302,8 +309,8 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
         if phase == "owner":
             return await ingest(repo, parse_feed(ATOM_SAMPLE, now=W5L_NOW)[0],
                                 judge=BlockingJudge(), owner_handler=owner, now=W5L_NOW)
-        return (await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
-                           judge=BlockingJudge(), now=W5L_NOW))[0]
+        return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
+                          judge=BlockingJudge(), now=W5L_NOW)
 
     first = asyncio.create_task(run_poll())
     try:
@@ -320,11 +327,16 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
                 assert other.execute("SELECT id, external_id FROM source_events").fetchone() == (
                     key, "urn:uuid:1234")
             duplicate = await run_poll()
-            assert duplicate.id == key and duplicate.stage == "dropped"
+            if phase == "owner":
+                assert duplicate.id == key and duplicate.stage == "dropped"
+            else:
+                assert duplicate == []  # W5p skips the overlapping fetch entirely.
             assert calls == ["urn:uuid:1234"]
     finally:
         resume.set()
         record = await first
+        if phase == "judge":
+            record, = record
     assert record.id == key and record.stage == "routed"
     kind = "coordinator.note" if phase == "owner" else "reply.created"
     assert [event.kind for event in repo.events()] == [kind]
@@ -379,15 +391,17 @@ async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, err
     def block(request):
         raise error
 
-    async def run_poll(repo, model):
+    async def run_poll(repo, model, now=W5L_NOW):
         owner = Coordinator(repo, model).owner_handler if phase == "owner" else None
         judge = FlashJudge(model, "m")
         if owner is not None:
-            return [await ingest(repo, event, now=W5L_NOW, judge=judge, owner_handler=owner)]
-        return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=W5L_NOW,
+            return [await ingest(repo, event, now=now, judge=judge, owner_handler=owner)]
+        return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=now,
                           judge=judge)
 
     with closing(Repository(path)) as repo:
+        if phase == "judge":
+            await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
         repo.add_automation(_event_automation(trigger={"source": "rss"}))
         task_id = None
         if phase == "owner":
@@ -407,13 +421,18 @@ async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, err
 
     with closing(Repository(path)) as restarted:
         allowed = FakeModelClient([ChatResponse(text="NOTE update" if phase == "owner" else "HANDLE yes")])
-        record, = await run_poll(restarted, allowed)
+        record, = await run_poll(restarted, allowed, W5L_NOW + MIN_POLL_INTERVAL)
         assert record.id == key and record.stage == "routed" and record.owner_task_id == task_id
         emitted = restarted.events()[len(before):]
         assert [e.kind for e in emitted] == (
             ["coordinator.note", "coordinator.notice"] if phase == "owner" else ["reply.created"])
-        duplicate, = await run_poll(restarted, allowed)
-        assert duplicate.stage == "dropped" and len(allowed.requests) == 1
+        duplicates = await run_poll(restarted, allowed, W5L_NOW + 2 * MIN_POLL_INTERVAL)
+        if phase == "owner":
+            duplicate, = duplicates
+            assert duplicate.stage == "dropped"
+        else:
+            assert duplicates == []
+        assert len(allowed.requests) == 1
         assert restarted.events() == before + emitted and not _pending(restarted)
 
 
@@ -652,6 +671,8 @@ async def test_w5m_rss_bindings_use_feed_and_upstream_item_identity(repo):
             return True, "would route"
 
     judge = CountingJudge()
+    await _empty_rss_baseline(repo, feed_a, W5L_NOW)
+    await _empty_rss_baseline(repo, feed_b, W5L_NOW)
     first = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
                        judge=judge, now=W5L_NOW)
     assert first[0].stage == "routed" and first[0].owner_task_id == task.id
@@ -663,14 +684,14 @@ async def test_w5m_rss_bindings_use_feed_and_upstream_item_identity(repo):
     assert facts[0].payload["thread_key"] == rss_thread_key(canonical_rss_feed(feed_a), first[0].external_id)
 
     replay = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
-                        judge=judge, now=W5L_NOW)
-    assert all(record.stage == "dropped" for record in replay)
+                        judge=judge, now=W5L_NOW + MIN_POLL_INTERVAL)
+    assert replay == []
     assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
 
     # The author/domain and item GUID are the same, but a different resource
     # cannot inherit the item-scoped owner or fall into the legacy Coordinator.
     other = await poll(repo, feed_b, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
-                       judge=judge, now=W5L_NOW)
+                       judge=judge, now=W5L_NOW + 2 * MIN_POLL_INTERVAL)
     assert other[0].owner_task_id is None and not owner_calls
     assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
 
@@ -744,8 +765,10 @@ async def test_w5m_missing_guid_requires_explicit_feed_scope(repo, with_feed_sco
     rule = repo.add_automation(_event_automation(trigger={"source": "rss"}, action_kind="router_work",
                                                 action={"prompt": "must not create a dossier"}))
     xml = RSS_SAMPLE.replace(f"<guid>{_event().external_id}</guid>", "")
+    await _empty_rss_baseline(repo, feed, W5L_NOW)
     before = repo.list(Task)
     records = await poll(repo, feed, fetch=lambda _: xml, judge=_UnexpectedRssJudge(), now=W5L_NOW)
+    assert len(records) == 2
     assert repo.list(Task) == before and repo.get_automation(rule.id).last_fired_at is None
     assert not repo.inbox(exact.id)
     if with_feed_scope:
@@ -777,6 +800,7 @@ async def test_w5m_exact_binding_precedes_whole_feed_even_if_invalid(repo, monke
         assert persisted.archived_at is None and stage(repo, persisted, current) == "cold"
         with pytest.raises(ValueError, match="available Lead"):
             repo.set_rss_binding(req, now=current)
+    await _empty_rss_baseline(repo, feed, current)
     before = repo.list(Task)
     record, = await poll(repo, feed, fetch=lambda _: ATOM_SAMPLE, judge=_UnexpectedRssJudge(), now=current)
     assert repo.list(Task) == before and repo.get_automation(rule.id).last_fired_at is None
@@ -803,11 +827,11 @@ async def test_w5m_owner_finish_rolls_back_and_retries_once_after_restart(tmp_pa
     path = tmp_path / "rss.db"
     feed = "https://feed.test/"
 
-    async def poll_once(repo, xml=ATOM_SAMPLE):
-        record, = await poll(repo, feed, fetch=lambda _: xml, judge=_UnexpectedRssJudge(), now=W5L_NOW)
-        return record
+    async def poll_once(repo, xml=ATOM_SAMPLE, now=W5L_NOW):
+        return await poll(repo, feed, fetch=lambda _: xml, judge=_UnexpectedRssJudge(), now=now)
 
     with closing(Repository(path)) as repo:
+        await _empty_rss_baseline(repo, feed, W5L_NOW)
         task = _rss_owner(repo)
         repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=task.id), now=W5L_NOW)
         # Fail after appending the fact but before confirming the receipt.
@@ -820,9 +844,10 @@ async def test_w5m_owner_finish_rolls_back_and_retries_once_after_restart(tmp_pa
         assert state == "received" and not repo.source_events() and not repo.inbox(task.id)
         assert not repo.connection.in_transaction
     with closing(Repository(path)) as restarted:
-        record = await poll_once(restarted, ATOM_SAMPLE.replace("Atom 文章", "modified after receipt"))
+        record, = await poll_once(restarted, ATOM_SAMPLE.replace("Atom 文章", "modified after receipt"),
+                                  now=W5L_NOW + MIN_POLL_INTERVAL)
         assert record.id == key and record.stage == "routed" and record.owner_task_id == task.id
-        assert (await poll_once(restarted)).stage == "dropped"
+        assert await poll_once(restarted, now=W5L_NOW + 2 * MIN_POLL_INTERVAL) == []
         fact, = restarted.inbox(task.id)
         assert fact["title"] == "Atom 文章" and fact["trust"] == "untrusted"
         assert not _pending(restarted)
@@ -876,6 +901,7 @@ async def test_default_feed_fetch_passes_raw_xml_to_parser(repo, fake_http, samp
     url = "https://feed.test/"
     assert default_fetch(url) == raw
     now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    await _empty_rss_baseline(repo, url, now)
     records = await poll(repo, url, now=now)
     assert records[0].payload["title"] == title and records[0].received_at == now
 
@@ -914,6 +940,8 @@ def test_rss_poll_endpoint_ingests_with_injected_fetch(tmp_path, monkeypatch):
     monkeypatch.delenv("LAVENDER_FLASH_MODEL", raising=False)
     app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path,
                      model=FakeModelClient([]))
+    clock = utcnow()
+    monkeypatch.setattr("lavender.server.utcnow", lambda: clock)
     app.state.rss_fetch = lambda url: RSS_SAMPLE
     with TestClient(app) as client:
         _close_background(app, client)
@@ -923,14 +951,20 @@ def test_rss_poll_endpoint_ingests_with_injected_fetch(tmp_path, monkeypatch):
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["polled"] == "https://blog.example.com/feed"
-        assert len(body["events"]) == 2
-        stages = {event["external_id"]: event["stage"] for event in body["events"]}
-        assert stages["https://blog.example.com/post-1"] == "routed"
-        assert stages["https://blog.example.com/post-2"] == "ignored"
-        # A second poll dedupes instead of acting again.
+        assert body["events"] == []  # First success establishes the feed baseline.
+        assert client.portal.call(lambda: repo.source_events()) == []
+        clock += MIN_POLL_INTERVAL
+        app.state.rss_fetch = lambda url: RSS_SAMPLE.replace(
+            "</channel>", '<item><guid>post-3</guid><title>Fresh</title></item></channel>')
         again = client.post("/sources/rss/poll", params={"url": "https://blog.example.com/feed"})
-        assert all(event["stage"] == "dropped" for event in again.json()["events"])
-        assert len(client.portal.call(lambda: repo.source_events())) == 2
+        assert again.status_code == 200
+        assert len(again.json()["events"]) == 1
+        stages = {event["external_id"]: event["stage"] for event in again.json()["events"]}
+        assert stages["post-3"] == "ignored"
+        # Re-polling is rate-limited and never replays accepted receipts.
+        again = client.post("/sources/rss/poll", params={"url": "https://blog.example.com/feed"})
+        assert again.json()["events"] == []
+        assert len(client.portal.call(lambda: repo.source_events())) == 1
 
 
 def test_rss_binding_api_requires_explicit_local_feed_and_target(tmp_path):

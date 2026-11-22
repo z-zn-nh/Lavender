@@ -26,7 +26,7 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                  judge: Judge | None = None,
                  owner_handler: OwnerHandler | None = None,
                  now: datetime | None = None,
-                 _rss_feed: str | None = None) -> SourceEventRecord:
+                 _rss_feed: str | None = None, _rss_owner_only: bool = False) -> SourceEventRecord:
     # budget imports the repository, which imports the events package.
     from lavender.model.budget import BudgetBlocked
     from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
@@ -49,6 +49,9 @@ async def ingest(repo: Repository, event: SourceEvent, *,
         if state in {"owner_started", "judge_started"}:
             phase = "legacy owner" if state == "owner_started" else "judge"
             return repo.finish_source_event(key, state, verdict=f"uncertain {phase} outcome; not replayed")
+        if _rss_owner_only and state != "received":
+            return repo.finish_source_event(key, state, verdict="RSS watch only delivers to bound dossiers",
+                                            discard_plan=True)
         if state == "ready":
             return repo.finish_source_event(key, state)
 
@@ -60,6 +63,8 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                 routed = repo.route_rss_source_event(key, now=now)
                 if routed is not None:
                     return routed
+                if _rss_owner_only:
+                    return repo.finish_source_event(key, state, verdict="no binding for RSS watch item")
             if owner_handler is not None and _rss_feed is None:
                 repo.advance_source_event(key, state, "owner_started")
                 state = "owner_started"

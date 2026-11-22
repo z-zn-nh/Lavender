@@ -125,6 +125,19 @@ def test_invalid_redirect_is_never_dialed(fake_http, headers):
     assert len(fake_http.connected) == len(fake_http.sent) == 1
 
 
+def test_conditional_headers_do_not_follow_redirect_target(fake_http):
+    fake_http.answers.update({"feed.test": [PUBLIC], "cdn.test": [PUBLIC_V6]})
+    fake_http.responses.extend([
+        response(status=302, headers=[("Location", "https://cdn.test/new")]),
+        response(b"feed"),
+    ])
+    result = wire.fetch_bytes("https://feed.test/start", timeout=1,
+                              conditional=("https://feed.test/start", {"If-None-Match": '"v1"'}))
+    assert result.body == b"feed"
+    assert b'If-None-Match: "v1"' in fake_http.sent[0]
+    assert b"If-None-Match" not in fake_http.sent[1]
+
+
 def test_redirect_limit(fake_http):
     redirect = response(status=308, headers=[("Location", "/again")])
     fake_http.responses.extend([redirect] * (wire.MAX_REDIRECTS + 1))

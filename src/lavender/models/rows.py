@@ -137,7 +137,7 @@ class Automation(Row):
     enabled: bool = True
     trigger_kind: Literal["time", "event"]
     trigger: dict[str, JsonValue] = Field(default_factory=dict)
-    action_kind: Literal["remind", "router_work"]
+    action_kind: Literal["remind", "router_work", "rss_watch"]
     action: dict[str, JsonValue] = Field(default_factory=dict)
     output_kind: Literal["line", "result"] = "line"
     next_fire_at: AwareDatetime | None = None

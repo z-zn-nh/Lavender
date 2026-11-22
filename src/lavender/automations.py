@@ -9,6 +9,7 @@ unchanged and surface through ``legacy_entries`` as read-only items.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
 
@@ -84,6 +85,33 @@ def build_automation(name: str, trigger: dict, action: dict, *,
                       output_kind=output_kind, next_fire_at=next_at)
 
 
+def set_rss_watch(repo: Repository, feed_url: str, *, enabled: bool, minutes: int | None,
+                  now: datetime) -> Automation:
+    from lavender.events.models import canonical_rss_feed
+    from lavender.events.sources.rss import MIN_POLL_INTERVAL
+
+    feed_url = canonical_rss_feed(feed_url)
+    if minutes is not None and not MIN_POLL_INTERVAL.total_seconds() <= minutes * 60 <= 86400:
+        raise ValueError("RSS 轮询间隔须为 5–1440 分钟")
+    if enabled and not any(binding.feed_url == feed_url for binding in repo.rss_bindings()):
+        raise ValueError("请先为该 RSS 来源绑定卷宗")
+    existing = repo.rss_watch_automation(feed_url)
+    trigger = (existing.trigger if existing is not None and minutes is None else
+               {"kind": "interval", "seconds": (30 if minutes is None else minutes) * 60})
+    if (existing is not None and existing.archived_at is None
+            and existing.enabled == enabled and existing.trigger == trigger):
+        return existing
+    next_at = next_fire(parse_time_trigger(trigger), now) if enabled else None
+    if existing is not None:
+        return repo.save_automation(existing.model_copy(update={
+            "enabled": enabled, "trigger": trigger, "next_fire_at": next_at, "archived_at": None,
+        }))
+    return repo.add_automation(Automation(
+        name="RSS 监听", enabled=enabled, trigger_kind="time", trigger=trigger,
+        action_kind="rss_watch", action={"feed_url": feed_url}, next_fire_at=next_at, created_at=now,
+    ))
+
+
 def _conversation_id(automation: Automation) -> str:
     for source in (automation.action, automation.trigger):
         value = source.get("conversation_id")
@@ -93,6 +121,8 @@ def _conversation_id(automation: Automation) -> str:
 
 
 def _execute(repo: Repository, automation: Automation) -> None:
+    if automation.action_kind == "rss_watch":
+        raise ValueError("RSS watch requires the time scheduler")
     conversation_id = _conversation_id(automation)
     if automation.action_kind == "remind":
         text = str(automation.action.get("text", "")).strip()
@@ -115,7 +145,8 @@ def execute_action(repo: Repository, automation: Automation) -> None:
     _execute(repo, automation)
 
 
-def fire_due(repo: Repository, now: datetime) -> list[str]:
+def fire_due(repo: Repository, now: datetime, *,
+             queue_rss: Callable[[str, datetime], bool] | None = None) -> list[str]:
     """Fire due time-triggered automations; return the ids that fired.
 
     Event-triggered automations are the event pipeline's job (TASK-28 D) and are
@@ -128,7 +159,12 @@ def fire_due(repo: Repository, now: datetime) -> list[str]:
                 or automation.trigger_kind != "time" or automation.next_fire_at is None
                 or automation.next_fire_at > now):
             continue
-        _execute(repo, automation)
+        if automation.action_kind == "rss_watch":
+            url = automation.action.get("feed_url")
+            if queue_rss is None or not isinstance(url, str) or not queue_rss(url, now):
+                continue
+        else:
+            _execute(repo, automation)
         next_at = next_fire(parse_time_trigger(automation.trigger), now)
         repo.save_automation(Automation.model_validate({
             **automation.model_dump(),

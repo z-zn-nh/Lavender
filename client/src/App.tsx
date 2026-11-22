@@ -19,7 +19,7 @@ import { Avatar, Icon, TaskBall } from "./ui";
 import { patchAutomation } from "./api";
 import type { AutomationItem } from "./api";
 import { taskBallColor } from "./demoTasks";
-import { AUTOMATION_PROMPT_TEMPLATE, CONNECTOR_PROMPT_TEMPLATE } from "./promptTemplates";
+import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
 import {
 	SIDEBAR_WIDTH_KEY,
 	CHAT_BG_OPTIONS,
@@ -286,8 +286,7 @@ export default function App() {
 	}
 
 	function handleCreateFromTopBar() {
-		if (view === "connectors") startPrompt(CONNECTOR_PROMPT_TEMPLATE);
-		else startPrompt(AUTOMATION_PROMPT_TEMPLATE);
+		startPrompt(AUTOMATION_PROMPT_TEMPLATE);
 	}
 
 	async function toggleAutomation(item: AutomationItem) {
@@ -322,7 +321,7 @@ export default function App() {
 	const avatarStyle: CSSProperties = view === "chat"
 		? { left: chatCenterLeft, top: 14, width: 44, height: 44 }
 		: { left: `calc(100% - ${cornerRight} - 28px)`, top: 10, width: 28, height: 28 };
-	const topCreateVisible = view === "automation" || view === "connectors";
+	const topCreateVisible = view === "automation";
 	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0) + (topCreateVisible ? 36 : 0);
 	const topBarRightReserve = splitRightPanel
 		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
@@ -404,7 +403,7 @@ export default function App() {
 			    on pages that support creation; inserts a prompt template into Chat. */}
 			{topCreateVisible && <div style={{ right: `calc(${cornerRight} + 36px)` }}
 				className="bar-fade-enter absolute top-2 z-50 flex h-8 items-center">
-				<button type="button" aria-label={view === "connectors" ? "新建连接器" : "新建自动化"}
+				<button type="button" aria-label="新建自动化"
 					onClick={handleCreateFromTopBar}
 					className="flex size-8 items-center justify-center rounded-full text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
 					<Icon name="plus" size={16} />
@@ -414,8 +413,7 @@ export default function App() {
 			<div className={`grid h-full min-h-0 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
 				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
 					archivedTasks={data.archivedTasks} automations={data.automations}
-					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
-					onCreatePrompt={handleCreateFromTopBar} />}
+					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)} />}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
 					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
 						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />

@@ -8,11 +8,14 @@ import json
 from threading import Event
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 
 from lavender.events import FlashJudge, ingest
+from lavender.events.sources.rss import MIN_POLL_INTERVAL
 from lavender.memory import MemoryStore, dreaming
 from lavender.memory.dreaming import Dreamer
 from lavender.model import ChatRequest
@@ -319,9 +322,14 @@ def test_server_exposes_budget_blocked_for_flash_dreaming_and_router_without_adv
     monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "test-key")
     monkeypatch.setenv("LAVENDER_MODEL_BASE_URL", HOST)
     monkeypatch.setenv("LAVENDER_FLASH_MODEL", "flash")
-    app = create_app(tmp_path / "core.db", workspace=tmp_path)
-    app.state.rss_fetch = lambda url: RSS_SAMPLE
     clock = WallClock()
+    monkeypatch.setattr("lavender.server.utcnow", clock)
+    # Leave this feed unbound and unscheduled so a matching new item reaches Flash.
+    feed = "https://blog.example.com/feed"
+    new_id = "https://blog.example.com/post-3"
+    feed_xml = RSS_SAMPLE
+    app = create_app(tmp_path / "core.db", workspace=tmp_path)
+    app.state.rss_fetch = lambda url: feed_xml
     sends = wire(monkeypatch)
     with TestClient(app) as api:
         async def prepare():
@@ -329,24 +337,62 @@ def test_server_exposes_budget_blocked_for_flash_dreaming_and_router_without_adv
             guard.clock = guard.ledger.clock = clock
             app.state.flash_judge.client.usd_bound = BOUND
             repo = app.state.repo
-            repo.add_automation(_event_automation())
+            rule = repo.add_automation(_event_automation())
             repo.receive_message("chat", "input")
             await until(repo, lambda: any(e.kind == "router.error" for e in repo.events()))
+            return rule
 
-        api.portal.call(prepare)
+        rule = api.portal.call(prepare)
         blocked = api.post("/memory/dream")
         assert blocked.status_code == 409
         details = blocked.json()["detail"]
         assert details["code"] == "budget_blocked" and not details["retryable"] and "reset_at" not in details
-        blocked = api.post("/sources/rss/poll", params={"url": "https://blog.example.com/feed"})
+
+        judge = AsyncMock(wraps=app.state.flash_judge.judge)
+        monkeypatch.setattr(app.state.flash_judge, "judge", judge)
+        repo = app.state.repo
+        before = api.portal.call(repo.events)
+        first = api.post("/sources/rss/poll", params={"url": feed})
+        assert first.status_code == 200 and first.json() == {"polled": feed, "events": []}
+        judge.assert_not_awaited()
+        assert not sends
+
+        def check_baseline():
+            assert repo.connection.execute("SELECT COUNT(*) FROM source_events").fetchone()[0] == 0
+            assert repo.events() == before and rows(repo) == []
+            state = dict(repo.rss_poll_state(feed))
+            assert state["status"] == "baseline" and state["attempted_at"] == clock().isoformat()
+            assert json.loads(state["baseline"]) == [
+                "https://blog.example.com/post-1", "https://blog.example.com/post-2",
+            ]
+            return state
+
+        baseline = api.portal.call(check_baseline)
+        feed_xml = RSS_SAMPLE.replace("</channel>",
+            f"<item><guid>{new_id}</guid><title>Lavender v3</title></item></channel>")
+        clock.advance(MIN_POLL_INTERVAL.total_seconds())
+        local = clock().astimezone(ZoneInfo("Asia/Shanghai"))
+        next_midnight = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        blocked = api.post("/sources/rss/poll", params={"url": feed})
         assert blocked.status_code == 409
         details = blocked.json()["detail"]
         assert details["code"] == "budget_blocked" and not details["retryable"]
-        assert details["reset_at"] == "2026-11-23T00:00:00+08:00"
+        assert details["reset_at"] == next_midnight.isoformat()
+        assert judge.await_count == 1 and judge.await_args.args[0].external_id == new_id
 
         async def check():
-            repo = app.state.repo
             assert repo.source_events() == [] and rows(repo) == []
+            # Admission can leave a retryable receipt, but no judgment, plan or delivery.
+            receipt, = repo.connection.execute(
+                "SELECT e.id, e.external_id, e.rss_feed, p.state, p.plan FROM source_events e"
+                " LEFT JOIN source_event_pending p ON p.source_event_id = e.id"
+            )
+            assert tuple(receipt)[1:] == (new_id, feed, "rules", None)
+            assert repo.source_event_judgments(receipt["id"]) == {}
+            assert dict(repo.rss_poll_state(feed)) == {
+                **baseline, "status": "failed", "attempted_at": clock().isoformat(),
+            }
+            assert repo.get_automation(rule.id).last_fired_at is None and repo.events() == before
             assert app.state.dreamer.memory.watermark() == {}
             router_error, = [e for e in repo.events() if e.kind == "router.error"]
             deferred, = [e for e in repo.events() if e.kind == "dream.deferred"]
