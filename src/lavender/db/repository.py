@@ -337,18 +337,29 @@ class Repository:
         """Create a non-ledger row, retaining a creation event."""
         if isinstance(row, (Message, Handle)):
             raise ValueError("Use receive_message/start_handle for ledger rows")
+        if isinstance(row, Feedback):
+            return self.record_feedback(row)
         conversation_id = (row.conversation_id if hasattr(row, "conversation_id")
                            else self.get(Task, row.task_id).conversation_id)
-        if isinstance(row, Feedback):
-            trust = row.trust
-        else:
-            trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
+        trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
         with self.connection:
             self._insert(row)
             self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"),
                         trust)
         self._notify()
         return row
+
+    def record_feedback(self, feedback: Feedback, *, wake_stuck_run_id: str | None = None) -> Feedback:
+        conversation_id = self.get(Task, feedback.task_id).conversation_id
+        with self.connection:
+            self._insert(feedback)
+            self._event(conversation_id, "feedback.created", feedback.model_dump(mode="json"), feedback.trust)
+            if wake_stuck_run_id is not None:
+                self._event(conversation_id, "feedback.wake_requested", {
+                    "task_id": feedback.task_id, "feedback_id": feedback.id, "run_id": wake_stuck_run_id,
+                })
+        self._notify()
+        return feedback
 
     def current_brief(self, task_id: str) -> Brief | None:
         row = self.connection.execute(
@@ -1075,6 +1086,31 @@ class Repository:
                 continue
             items.append(item)
         return items
+
+    def queue_dossier_resume(self, task: Task, brief: Brief) -> Run | None:
+        """Commit the scheduler's resume decision and its ledger entries together."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            task = self.get(Task, task.id)
+            if task.archived_at is not None or task.status not in {"waiting_user", "completed", "open"}:
+                return None
+            runs = self.list(Run, task_id=task.id)
+            if any(run.status in {"pending", "running"} for run in runs):
+                return None
+            if task.status == "waiting_user":
+                if runs and runs[-1].status != "stuck":
+                    return None
+            elif not runs or runs[-1].status != "delivered":
+                return None
+            run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+            self._insert(run)
+            self._event(task.conversation_id, "runs.created", run.model_dump(mode="json"))
+            if task.status != "open":
+                opened = task.model_copy(update={"status": "open", "unarchived_at": None})
+                self._update(opened)
+                self._event(task.conversation_id, "task.updated", opened.model_dump(mode="json"))
+        self._notify()
+        return run
 
     def wake_stuck_run(self, task: Task, brief: Brief, *, fact_kind: str | None = None,
                        fact: dict | None = None, trust: Trust = "core") -> Run | None:

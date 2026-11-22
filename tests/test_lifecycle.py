@@ -326,7 +326,10 @@ async def test_archived_and_give_feedback_admission_unified(
         )
         assert tune_res["level"] == "tune"
         assert repo.get(Task, task_id).archived_at is None
-        scheduler.tick(now=now)
+        arrival = next(e.created_at for e in repo.events() if e.id == tune_res["event_id"])
+        scheduler.tick(now=arrival + timedelta(milliseconds=2999))
+        assert len(repo.list(Run, task_id=task_id)) == 1
+        scheduler.tick(now=arrival + timedelta(seconds=3))
         assert len(repo.list(Run, task_id=task_id)) == 2
         await asyncio.wait_for(scheduler.drain(), 15)
 

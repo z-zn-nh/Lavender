@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from lavender import constants
 from lavender.db import Repository
 from lavender.model.usage_guard import Decision, TaskUsageGuard
-from lavender.models import Approval, Brief, Feedback, Result, Run, Schedule, Task
+from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Schedule, Task
 from lavender.redaction import redact
 from lavender.models.common import Model, Trust, utcnow
 from lavender.models.script import ScheduleSpec, ScriptBrief
@@ -55,6 +55,61 @@ def _subscription_config(context: object) -> _SubscriptionConfig | None:
         return _SubscriptionConfig.model_validate(value)
     except ValidationError:
         return None
+
+
+def _inbox_wake_ready(
+    current: datetime, facts: list[dict], events: list[Event], feedback: list[Feedback], *,
+    need_answer: bool, stopped_run_id: str | None, children_active: bool, external_tune: bool,
+) -> bool:
+    """Evaluate wake eligibility without changing the delivered facts or their cursor."""
+    if not facts:
+        return False
+    by_id = {event.id: event for event in events}
+    feedback_events = {event.payload["id"]: event for event in events
+                       if event.kind == "feedback.created" and isinstance(event.payload.get("id"), str)}
+    feedback_by_id = {item.id: item for item in feedback}
+    wake_requests = {event.payload.get("feedback_id") for event in events
+                     if stopped_run_id is not None and event.payload.get("run_id") == stopped_run_id
+                     and event.kind == "feedback.wake_requested" and event.trust == "core"
+                     and isinstance(event.payload.get("feedback_id"), str)}
+    arrivals: list[datetime] = []
+    for fact in facts:
+        fact_id, kind, trust = fact["id"], fact["kind"], fact["trust"]
+        record = feedback_by_id.get(fact_id) if kind == "feedback" else None
+        event = feedback_events.get(fact_id) if kind == "feedback" else by_id.get(fact_id)
+
+        if trust == "core" and kind == "external.tune":
+            if external_tune:
+                return True  # Queued fallback for user live steer, not ordinary feedback.
+            continue
+        if trust == "core" and kind in {"pi.approval_applied", "pi.steer"}:
+            if need_answer:
+                return True
+            continue  # An old approval or steer cannot wake a delivered dossier.
+        if trust == "user_typed" and (
+            kind == "task.answer"
+            or (record is not None and record.mode == "immediate")
+            or (kind == "router.quote" and event is not None and event.payload.get("wake_immediately") is True)
+        ):
+            return True
+
+        fact_eligible = (
+            trust == "user_typed"
+            or (trust == "core" and kind == "delegate.result" and not children_active)
+            or (need_answer and kind == "feedback" and fact_id in wake_requests)
+        )
+        if not fact_eligible:
+            continue
+        if event is not None:
+            arrivals.append(event.created_at)
+        elif record is not None:
+            # Legacy feedback without a creation event is still persisted in the table.
+            arrivals.append(record.created_at)
+
+    return bool(arrivals) and (
+        (current - max(arrivals)).total_seconds() >= constants.DOSSIER_WAKE_QUIET_S
+        or (current - min(arrivals)).total_seconds() >= constants.DOSSIER_WAKE_MAX_WAIT_S
+    )
 
 
 class Scheduler:
@@ -283,8 +338,8 @@ class Scheduler:
                 continue
             if task.archived_at is not None or task.kind in {"script", "background"}:
                 continue
-            t_events = task_events_by_id.get(task.id, [])
-            f_events = payload_events_by_id.get(task.id, [])
+            t_events = [e for e in task_events_by_id.get(task.id, []) if e.conversation_id == task.conversation_id]
+            f_events = [e for e in payload_events_by_id.get(task.id, []) if e.conversation_id == task.conversation_id]
             t_runs = runs_by_task.get(task.id, [])
             if task.status == "waiting_user" and t_runs and t_runs[-1].status == "stuck":
                 if any(e.trust == "core" and e.kind == "worker.usage_interrupted"
@@ -351,33 +406,23 @@ class Scheduler:
                 task_events=f_events,
                 unconsumed_feedback=t_feedback,
             )
-            has_delegate_result = any(
-                fact.get("trust") == "core" and fact.get("kind") == "delegate.result"
-                for fact in facts
-            )
-            if has_delegate_result and active_delegated_children(
+            children_active = any(
+                fact["trust"] == "core" and fact["kind"] == "delegate.result" for fact in facts
+            ) and bool(active_delegated_children(
                 self.repo,
                 task.id,
                 all_tasks=task_list,
                 runs_by_task=runs_by_task,
                 conv_events=conv_events,
+            ))
+            if _inbox_wake_ready(
+                current, facts, f_events, t_feedback,
+                need_answer=is_need_answer,
+                stopped_run_id=t_runs[-1].id if is_need_answer and t_runs else None,
+                children_active=children_active,
+                external_tune=external_tune,
             ):
-                has_delegate_result = False
-            if is_need_answer:
-                eligible = has_delegate_result or any(
-                    fact.get("trust") == "user_typed"
-                    or (fact.get("trust") == "core" and fact.get("kind") in {"pi.approval_applied", "pi.steer"})
-                    for fact in facts
-                )
-            else:
-                eligible = has_delegate_result or any(fact.get("trust") == "user_typed" for fact in facts)
-            if external_tune and any(fact["kind"] == "external.tune" and fact["trust"] == "core" for fact in facts):
-                eligible = True
-            if not eligible:
-                continue
-            self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-            if task.status != "open":
-                self.repo.update_task(task.id, status="open")
+                self.repo.queue_dossier_resume(task, brief)
 
     def _expire_leases(self, current: datetime) -> None:
         """Fail running Runs whose lease expired; never touch the Task on shutdown."""

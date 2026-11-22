@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import sys
 import textwrap
+from datetime import timedelta
 
 import pytest
 
@@ -309,11 +310,11 @@ async def test_lead_delegates_children(repo, tmp_path, monkeypatch):
     try:
         scheduler.tick()
 
-        # Wait until Lead delegates, children finish, and Lead wakes and delivers synthesis.
-        await until(
-            repo,
-            lambda: len([r for r in repo.list(Run, task_id=lead.id) if r.status == "delivered"]) >= 2,
-        )
+        await asyncio.wait_for(scheduler.drain(), 15.0)
+        child_facts = _delegate_facts(repo, lead.id)
+        assert len(child_facts) == 2
+        assert repo.list(Run, task_id=lead.id, status="delivered") == [repo.get(Run, lead_run.id)]
+        scheduler.tick(max(fact.created_at for fact in child_facts) + timedelta(seconds=3))
         await asyncio.wait_for(scheduler.drain(), 15.0)
     finally:
         await scheduler.close()
@@ -502,11 +503,13 @@ async def test_child_results_arrive_as_inbox_facts(repo, tmp_path, monkeypatch):
     try:
         scheduler.tick()
 
-        await until(
-            repo,
-            lambda: len([r for r in repo.list(Run, task_id=lead.id) if r.status == "delivered"]) >= 1,
-        )
         await asyncio.wait_for(scheduler.drain(), 15.0)
+        child_facts = _delegate_facts(repo, lead.id)
+        assert len(child_facts) == 2
+        assert len(repo.list(Run, task_id=lead.id)) == 1
+        scheduler.tick(max(fact.created_at for fact in child_facts) + timedelta(seconds=3))
+        await asyncio.wait_for(scheduler.drain(), 15.0)
+        assert any(r.status == "delivered" for r in repo.list(Run, task_id=lead.id))
     finally:
         await scheduler.close()
 
@@ -887,8 +890,9 @@ async def test_delegate_replays_unpublished_promotion_from_database(repo, tmp_pa
         assert fact.payload["artifacts"] == [path]
         assert fact.payload["hashes"] == {path: _sha256(target.read_bytes())}
         assert active_delegated_children(reopened, lead.id) == []
+        assert not reopened.list(Run, task_id=lead.id, status="pending")
+        scheduler.tick(fact.created_at + timedelta(seconds=3))
         assert len(reopened.list(Run, task_id=lead.id, status="pending")) == 1
-        scheduler.tick()
         assert _delegate_facts(reopened, lead.id) == [fact]
     finally:
         await scheduler.close()
@@ -925,6 +929,8 @@ async def test_delegate_termination_wakes_lead(repo, tmp_path, monkeypatch, stop
         assert fact.payload["status"] == ("failed" if stop == "pi-stopped" else "cancelled")
         assert fact.payload["child_run_id"] == run.id
         assert active_delegated_children(repo, lead.id) == []
+        assert not repo.list(Run, task_id=lead.id, status="pending")
+        scheduler.tick(fact.created_at + timedelta(seconds=3))
         assert len(repo.list(Run, task_id=lead.id, status="pending")) == 1
     finally:
         await scheduler.close()

@@ -145,6 +145,7 @@ async def test_resume_checkpoint_only_sends_unread_task_facts(repo, tmp_path, mo
     repo.append_event("chat", "task.answer", {"task_id": "other-task", "answer": "NOT-YOURS"})
     context = SimpleNamespace(router=SimpleNamespace(repo=repo, workspace=tmp_path, scheduler=scheduler),
                               conversation_id="chat", message_ids=[])
+    due = None
     if wake == "answer":
         await _answer_task(context, {"task_id": task.id, "answer": "NEW-FACT"})
         expected = "task.answer"
@@ -163,13 +164,17 @@ async def test_resume_checkpoint_only_sends_unread_task_facts(repo, tmp_path, mo
         assert scheduler.steer_run(task.id, "NEW-FACT")
         expected = "pi.steer"
     elif wake == "feedback":
+        message, _ = repo.receive_message("chat", "NEW-FACT")
+        context.message_ids = [message.id]
         result = await give_feedback(context, {"task_id": task.id, "text": "NEW-FACT"})
-        assert result["run_id"]
+        assert result["run_id"] is None
         expected = "feedback"
+        event = next(e for e in reversed(repo.events(conversation_id="chat")) if e.kind == "feedback.created")
+        due = event.created_at + timedelta(seconds=3)
     else:
         repo.add_schedule(Schedule(task_id=task.id, enabled=True, next_fire_at=utcnow() - timedelta(seconds=1)))
         expected = "pi.subscription_update"
-    scheduler.tick()
+    scheduler.tick(due)
     await asyncio.wait_for(scheduler.drain(), 12)
     same, resumed = records(workdir, "session-launches.jsonl")
     assert not same["resumed"] and resumed["resumed"] and same["path"] == resumed["path"]

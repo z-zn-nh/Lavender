@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from conftest import classify
 from test_pi_rpc_worker import FAKE_PI, records
 
 from lavender.db import Repository
@@ -17,9 +19,11 @@ from lavender.model import FakeModelClient
 from lavender.models import Approval, Brief, Feedback, Message, Run, Task
 from lavender.models.common import utcnow
 from lavender.router import Router
-from lavender.router.tools import ToolContext, TurnState
+from lavender.router.tools import PermissionRevoked, Tool, ToolContext, TurnState
 from lavender.tasks import Scheduler
-from lavender.tasks.tools import worker_task_tools
+from lavender.tasks.delegate import DELEGATE_STEP_PREFIX, OUTLINE_TOOL
+from lavender.tasks.pi_lifecycle import unread_facts
+from lavender.tasks.tools import _answer_task, _give_feedback, worker_task_tools
 
 
 def _configure_unsandboxed_pi(tmp_path: Path, monkeypatch, mode: str) -> None:
@@ -32,6 +36,10 @@ def _configure_unsandboxed_pi(tmp_path: Path, monkeypatch, mode: str) -> None:
     monkeypatch.setenv("LAVENDER_PI_SEED_HOME", str(tmp_path / "empty-pi-test-seed"))
     monkeypatch.delenv("LAVENDER_PI_PROVIDER", raising=False)
     monkeypatch.delenv("LAVENDER_PI_MODEL", raising=False)
+
+
+def _after_inbox_quiet(repo, task_id):
+    return max(datetime.fromisoformat(item["created_at"]) for item in repo.inbox(task_id)) + timedelta(seconds=3)
 
 
 async def test_tune_keeps_mandate_and_session(repo: Repository, tmp_path: Path, monkeypatch) -> None:
@@ -97,7 +105,7 @@ async def test_tune_keeps_mandate_and_session(repo: Repository, tmp_path: Path, 
         }
 
         # Wake via scheduler tick: Pi resumes the SAME session with the raw quote fact.
-        scheduler.tick()
+        scheduler.tick(_after_inbox_quiet(repo, task_id))
         await asyncio.wait_for(scheduler.drain(), 15)
         launches = records(workdir, "session-launches.jsonl")
         assert len(launches) == 2
@@ -192,7 +200,7 @@ async def test_turn_versions_mandate_user_typed(repo: Repository, tmp_path: Path
 
         # Shared directory is untouched and Pi resumes with updated mandate + revised goal + inbox fact.
         assert (shared_dir / "artifact.txt").read_text(encoding="utf-8") == "keep-me"
-        scheduler.tick()
+        scheduler.tick(_after_inbox_quiet(repo, task_id))
         await asyncio.wait_for(scheduler.drain(), 15)
         second_run = repo.list(Run, task_id=task_id)[-1]
         ticket = json.loads((workspace / ".lavender" / "runs" / second_run.id / "ticket.json").read_text(encoding="utf-8"))
@@ -321,9 +329,10 @@ async def test_unread_fact_wakes_once(repo: Repository, tmp_path: Path, monkeypa
         )
         assert len(repo.list(Run, task_id=task_id)) == 1
 
-        # Two consecutive ticks must queue only ONE resume Run (idempotent).
-        scheduler.tick()
-        scheduler.tick()
+        # Two consecutive eligible ticks must queue only ONE resume Run (idempotent).
+        due = _after_inbox_quiet(repo, task_id)
+        scheduler.tick(due)
+        scheduler.tick(due)
         runs_after_ticks = repo.list(Run, task_id=task_id)
         assert len(runs_after_ticks) == 2
 
@@ -774,8 +783,9 @@ async def test_wake_delivered_rework_and_need_answer_gates(
             ToolContext(router, "chat", feedback_tool, {}, [m2.id], TurnState()),
             {"task_id": completed_id, "text": "Move conclusion first", "level": "tune"},
         )
-        scheduler.tick()
-        scheduler.tick()
+        due = _after_inbox_quiet(repo, completed_id)
+        scheduler.tick(due)
+        scheduler.tick(due)
         assert len(repo.list(Run, task_id=completed_id)) == 2
         await asyncio.wait_for(scheduler.drain(), 15)
         launches = records(workspace / "tasks" / completed_id, "session-launches.jsonl")
@@ -798,8 +808,8 @@ async def test_wake_delivered_rework_and_need_answer_gates(
         assert len(repo.list(Run, task_id=open_delivered.id)) == 1
 
         repo.append_event("chat", "router.quote", {"task_id": open_delivered.id, "level": "tune", "quote": "用户微调周期任务"}, "user_typed")
-        scheduler._wake_unread_leads()
-        scheduler._wake_unread_leads()
+        scheduler._wake_unread_leads(_after_inbox_quiet(repo, open_delivered.id))
+        scheduler._wake_unread_leads(_after_inbox_quiet(repo, open_delivered.id))
         open_runs = repo.list(Run, task_id=open_delivered.id)
         assert len(open_runs) == 2 and open_runs[-1].status == "pending"
 
@@ -825,4 +835,353 @@ async def test_wake_delivered_rework_and_need_answer_gates(
     finally:
         await scheduler.close()
         await router.close()
+
+
+@pytest.fixture
+def wake_clock(monkeypatch):
+    current = utcnow()
+
+    def now():
+        return current
+
+    def advance(seconds):
+        nonlocal current
+        current += timedelta(seconds=seconds)
+
+    monkeypatch.setattr("lavender.db.repository.utcnow", now)
+    return SimpleNamespace(now=now, advance=advance)
+
+
+@pytest.fixture
+def wake_scheduler(repo, tmp_path, monkeypatch, wake_clock):
+    scheduler = Scheduler(repo, tmp_path, now=wake_clock.now)
+    monkeypatch.setattr(scheduler, "_spawn_pending", lambda: None)
+    return scheduler
+
+
+def _paused_lead(repo, conversation_id="chat", *, delivered=False):
+    task = repo.add(Task(conversation_id=conversation_id, goal="Lead", kind="single_step",
+                         status="completed" if delivered else "waiting_user"))
+    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, context={"worker": {"kind": "pi_rpc"}}))
+    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="delivered" if delivered else "stuck"))
+    return task, run
+
+
+def _quote(repo, task, text, *, conversation_id=None, trust="user_typed"):
+    return repo.append_event(conversation_id or task.conversation_id, "router.quote", {
+        "task_id": task.id, "quote": text, "level": "tune",
+    }, trust)
+
+
+def _pending(repo, task):
+    return repo.list(Run, task_id=task.id, status="pending")
+
+
+def _feedback_context(scheduler, task, message_ids=()):
+    return SimpleNamespace(router=SimpleNamespace(repo=scheduler.repo, scheduler=scheduler),
+                           conversation_id=task.conversation_id, message_ids=list(message_ids))
+
+
+@pytest.mark.parametrize("via_router", [False, True])
+async def test_w5g_feedback_quiet_window_and_order(repo, wake_scheduler, wake_clock, via_router):
+    task, _ = _paused_lead(repo)
+    first = _quote(repo, task, "first")
+    wake_clock.advance(2)
+    # The Router paraphrase remains untrusted, even when anchored to a real user turn.
+    message_ids = [repo.receive_message("chat", "second")[0].id] if via_router else []
+    result = await _give_feedback(_feedback_context(wake_scheduler, task, message_ids), {
+        "task_id": task.id, "text": "second",
+    }, "untrusted" if via_router else "user_typed")
+    assert result["run_id"] is None
+    feedback = repo.get(Feedback, result["feedback_id"])
+    wake_scheduler.tick()
+    wake_clock.advance(2.999999)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    wake_clock.advance(0.000001)
+    wake_scheduler.tick()
+    run, = _pending(repo, task)
+    wake_scheduler.tick()
+    assert _pending(repo, task) == [run]
+    assert repo.inbox_cursor(task.id) == 0
+    _, _, facts, _ = unread_facts(repo, task)
+    assert [fact["id"] for fact in facts] == [first.id, feedback.id]
+    assert [fact.get("quote", fact.get("text")) for fact in facts] == ["first", "second"]
+    assert facts[-1]["trust"] == ("untrusted" if via_router else "user_typed")
+
+
+async def test_w5g_authenticated_router_feedback_alone_can_wake_after_restart(
+    repo, wake_scheduler, wake_clock, tmp_path,
+):
+    task, _ = _paused_lead(repo)
+    context = _feedback_context(wake_scheduler, task)
+    await _give_feedback(context, {"task_id": task.id, "text": "no user anchor"})
+    wake_clock.advance(3)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    context.message_ids = [repo.receive_message("chat", "use blue")[0].id]
+    await _give_feedback(context, {"task_id": task.id, "text": "use blue"})
+    reopened = Repository(tmp_path / "core.db")
+    try:
+        resumed = Scheduler(reopened, wake_scheduler.workspace, now=wake_clock.now)
+        resumed._closing = True  # Never launch a worker in this persistence test.
+        resumed.tick()
+        assert not _pending(reopened, task)
+        wake_clock.advance(3)
+        resumed.tick()
+        run, = _pending(reopened, task)
+        resumed.tick()
+        assert _pending(reopened, task) == [run]
+        assert reopened.inbox_cursor(task.id) == 0
+    finally:
+        reopened.close()
+
+
+def test_w5g_hard_cap_and_dossier_isolation(repo, wake_scheduler, wake_clock):
+    a, _ = _paused_lead(repo)
+    b, _ = _paused_lead(repo)
+    c, _ = _paused_lead(repo, "other")
+    facts = [_quote(repo, a, "0")]
+    _quote(repo, c, "forged cross-conversation", conversation_id="chat")
+    for seconds in (2, 4, 6, 8):
+        wake_clock.advance(2)
+        facts.append(_quote(repo, a, str(seconds)))
+        wake_scheduler.tick()
+        assert not _pending(repo, a)
+    wake_clock.advance(1)
+    _quote(repo, b, "B")
+    wake_clock.advance(0.999999)
+    wake_scheduler.tick()
+    assert not any(_pending(repo, task) for task in (a, b, c))
+    wake_clock.advance(0.000001)
+    facts.append(_quote(repo, a, "10"))
+    wake_scheduler.tick()
+    assert len(_pending(repo, a)) == 1
+    assert not _pending(repo, b) and not _pending(repo, c)
+    assert [item["event_id"] for item in repo.inbox(a.id)] == [fact.id for fact in facts]
+    wake_clock.advance(2)
+    wake_scheduler.tick()
+    assert len(_pending(repo, a)) == len(_pending(repo, b)) == 1
+    assert not _pending(repo, c)
+
+
+def test_w5g_inflight_facts_wait_for_next_batch_without_advancing_cursor(repo, wake_scheduler, wake_clock):
+    task, _ = _paused_lead(repo)
+    first = _quote(repo, task, "first batch")
+    wake_clock.advance(3)
+    wake_scheduler.tick()
+    run, = _pending(repo, task)
+    repo.start_run(run.id, wake_clock.now() + timedelta(minutes=1))
+    _, dispatched_cursor, facts, _ = unread_facts(repo, task)
+    assert [item["id"] for item in facts] == [first.id]
+    assert repo.inbox_cursor(task.id) == 0
+
+    wake_clock.advance(1)
+    second = _quote(repo, task, "during run")
+    wake_clock.advance(3)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    assert [item["id"] for item in repo.inbox(task.id)] == [first.id, second.id]
+    repo.finish_run(run.id, "delivered", inbox_cursor=dispatched_cursor)
+    repo.update_task(task.id, status="completed")
+    wake_scheduler.tick()
+    resume, = _pending(repo, task)
+    assert resume.id != run.id and repo.inbox_cursor(task.id) == dispatched_cursor
+    assert [item["id"] for item in repo.inbox(task.id)] == [second.id]
+
+
+@pytest.mark.parametrize("noise_first", [True, False], ids=["old-noise", "mid-window-noise"])
+def test_w5g_ineligible_facts_are_delivered_but_do_not_set_deadline(repo, wake_scheduler, wake_clock, noise_first):
+    task, _ = _paused_lead(repo)
+
+    def noise():
+        feedback = repo.add(Feedback(task_id=task.id, text="untrusted note", trust="untrusted"))
+        quote = _quote(repo, task, "unanchored quote", trust="untrusted")
+        update = repo.append_event("chat", "pi.subscription_update", {"task_id": task.id})
+        return [feedback.id, quote.id, update.id]
+
+    if noise_first:
+        expected = noise()
+        wake_clock.advance(11)
+        wake_scheduler.tick()
+        assert not _pending(repo, task)
+        expected.append(_quote(repo, task, "authorized tune").id)
+    else:
+        expected = [_quote(repo, task, "authorized tune").id]
+    arrival = wake_clock.now()
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    if not noise_first:
+        wake_clock.advance(2)
+        expected.extend(noise())
+    wake_clock.advance((arrival + timedelta(milliseconds=2999) - wake_clock.now()).total_seconds())
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    wake_clock.advance(0.001)
+    wake_scheduler.tick()
+    assert len(_pending(repo, task)) == 1
+    assert [fact["id"] for fact in unread_facts(repo, task)[2]] == expected
+
+
+async def test_w5g_periodic_scan_enqueues_without_new_facts(repo, wake_scheduler, wake_clock):
+    task, _ = _paused_lead(repo)
+    _quote(repo, task, "wait for scheduled scan")
+    sleeping = asyncio.Queue()
+    release = asyncio.Queue()
+
+    async def fake_sleep(seconds):
+        sleeping.put_nowait(seconds)
+        await release.get()
+        wake_clock.advance(seconds)
+
+    wake_scheduler._sleep = fake_sleep
+    wake_scheduler.start()
+    try:
+        async with asyncio.timeout(3):
+            for second in range(4):
+                assert await sleeping.get() == 1
+                assert len(_pending(repo, task)) == (1 if second == 3 else 0)
+                if second < 3:
+                    release.put_nowait(None)
+        assert wake_scheduler.last_error is None
+        assert repo.inbox_cursor(task.id) == 0
+    finally:
+        await wake_scheduler.close()
+
+
+def test_w5g_resume_transaction_preserves_latest_task_and_rejects_stale_resume(repo):
+    task, run = _paused_lead(repo)
+    brief = repo.get(Brief, run.brief_id)
+    repo.update_task(task.id, goal="newer saved goal")
+    assert repo.queue_dossier_resume(task, brief) is not None
+    assert repo.get(Task, task.id).goal == "newer saved goal"
+    assert repo.queue_dossier_resume(task, brief) is None
+    assert len(_pending(repo, task)) == 1
+
+    cancelled, run = _paused_lead(repo)
+    repo.update_task(cancelled.id, status="cancelled")
+    assert repo.queue_dossier_resume(cancelled, repo.get(Brief, run.brief_id)) is None
+    assert len(repo.list(Run, task_id=cancelled.id)) == 1
+
+
+async def test_w5g_revoke_applies_while_dossier_window_is_open(repo, wake_scheduler, wake_clock):
+    task, _ = _paused_lead(repo)
+    _quote(repo, task, "ordinary pending")
+
+    async def unexpected_send(context, arguments):
+        pytest.fail("revoked tool must not run")
+
+    tool = Tool("send_fixture", unexpected_send, network=True)
+    router = Router(repo, FakeModelClient([classify("revoke", revoke_scope="send")]), [tool],
+                    wake_scheduler.workspace, scheduler=wake_scheduler)
+    try:
+        wake_clock.advance(1)
+        wake_scheduler.tick()
+        message, _ = repo.receive_message("chat", "不要发送了")
+        context = ToolContext(router, "chat", tool, {}, [], TurnState())
+        with pytest.raises(PermissionRevoked):
+            await router.execute_fast(context)
+        assert repo.revoked_scopes("chat") == {"send"}
+        assert repo.get(Message, message.id).classification == "revoke"
+        assert not _pending(repo, task)
+        assert [fact["quote"] for fact in repo.inbox(task.id)] == ["ordinary pending"]
+        wake_clock.advance(2)
+        wake_scheduler.tick()
+        assert len(_pending(repo, task)) == 1
+        with pytest.raises(PermissionRevoked):
+            await router.execute_fast(context)
+    finally:
+        await router.close()
+
+
+@pytest.mark.parametrize("action", ["approval", "stop", "immediate", "answer", "immediate-tune", "immediate-turn"])
+async def test_w5g_urgent_paths_bypass_open_window(repo, wake_scheduler, wake_clock, action):
+    task, _ = _paused_lead(repo)
+    _quote(repo, task, "ordinary pending")
+    context = _feedback_context(wake_scheduler, task)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    if action == "approval":
+        approval = repo.add(Approval(task_id=task.id, conversation_id="chat", tool_name="fixture", action_tiers=[]))
+        assert wake_scheduler.wake_pi_approval(repo.decide_approval(approval.id, "approved"))
+    elif action == "stop":
+        assert (await wake_scheduler.cancel_task(task.id, trust="user_typed")).status == "cancelled"
+        wake_clock.advance(10)
+        wake_scheduler.tick()
+        assert not _pending(repo, task)
+        return
+    elif action == "answer":
+        await _answer_task(context, {"task_id": task.id, "answer": "explicit answer"}, "user_typed")
+    else:
+        args = {"task_id": task.id, "text": "explicit correction", "mode": "immediate"}
+        if action == "immediate-turn":
+            original, _ = repo.receive_message("chat", "original goal")
+            repo.pin_mandate(task.id, source_message_ids=[original.id], created_by="user_typed")
+            revised, _ = repo.receive_message("chat", "explicit correction")
+            context.message_ids = [revised.id]
+        if action in {"immediate-tune", "immediate-turn"}:
+            args["level"] = action.removeprefix("immediate-")
+        await _give_feedback(context, args, "user_typed")
+        if "level" in args:
+            wake_scheduler.tick()
+    assert len(_pending(repo, task)) == 1 and repo.inbox_cursor(task.id) == 0
+
+
+@pytest.mark.parametrize("level", ["tune", "turn"])
+async def test_w5g_unapproved_outline_does_not_mark_direction_change_immediate(repo, wake_scheduler, level):
+    task, run = _paused_lead(repo)
+    original, _ = repo.receive_message("chat", "original goal")
+    repo.pin_mandate(task.id, source_message_ids=[original.id], created_by="user_typed")
+    repo.add(Approval(task_id=task.id, conversation_id="chat", tool_name=OUTLINE_TOOL,
+                      action_tiers=[], arguments={"run_id": run.id}))
+    revised, _ = repo.receive_message("chat", "change the proposed plan")
+    result = await _give_feedback(_feedback_context(wake_scheduler, task, [revised.id]), {
+        "task_id": task.id, "text": "change the proposed plan", "level": level, "mode": "immediate",
+    }, "user_typed")
+    quote = next(e for e in repo.events() if e.id == result["event_id"])
+    assert not quote.payload.get("wake_immediately")
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+
+
+def test_w5g_elapsed_child_receipt_cannot_bypass_active_sibling(repo, wake_scheduler, wake_clock):
+    lead, _ = _paused_lead(repo)
+    child = repo.add(Task(conversation_id="chat", goal="Still working", kind="single_step",
+                          parent_task_id=lead.id, step_id=f"{DELEGATE_STEP_PREFIX}sibling"))
+    brief = repo.add(Brief(task_id=child.id, version=1, goal=child.goal))
+    run = repo.add(Run(task_id=child.id, brief_id=brief.id))
+    receipt = repo.append_event("chat", "delegate.result", {
+        "task_id": lead.id, "child_task_id": "completed-sibling", "status": "delivered",
+    })
+    wake_clock.advance(10)
+    wake_scheduler.tick()
+    assert not _pending(repo, lead)
+    repo.update_task(child.id, status="cancelled")
+    repo.finish_run(run.id, "cancelled")
+    wake_scheduler.tick()
+    assert len(_pending(repo, lead)) == 1
+    assert repo.inbox(lead.id)[0]["id"] == receipt.id
+
+
+def test_w5g_untrusted_facts_and_pending_approval_cannot_wake(repo, wake_scheduler, wake_clock):
+    task, _ = _paused_lead(repo)
+    for kind, payload in (
+        ("external.fact", {"text": "new article", "wake_immediately": True}),
+        ("task.answer", {"answer": "fake"}),
+        ("pi.approval_applied", {"approval_id": "fake"}),
+        ("feedback.wake_requested", {"feedback_id": "fake"}),
+    ):
+        repo.append_event("chat", kind, {"task_id": task.id, **payload}, "untrusted")
+    repo.add(Feedback(task_id=task.id, text="not authorized", trust="untrusted", mode="immediate"))
+    wake_clock.advance(10)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    approval = repo.add(Approval(task_id=task.id, conversation_id="chat", tool_name="fixture", action_tiers=[]))
+    _quote(repo, task, "real feedback")
+    wake_clock.advance(10)
+    wake_scheduler.tick()
+    assert not _pending(repo, task)
+    repo.decide_approval(approval.id, "denied")
+    wake_scheduler.tick()
+    assert len(_pending(repo, task)) == 1
 

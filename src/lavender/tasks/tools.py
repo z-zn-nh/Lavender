@@ -655,7 +655,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     if task.status == "cancelled":
         raise ValueError("Task is cancelled")
     approval = outline_approval(repo, task)
-    if approval is not None and not user_approved(repo, approval):
+    outline_ready = approval is None or user_approved(repo, approval)
+    if not outline_ready:
         if approval.status == "denied":
             raise ValueError("The outline was rejected")
         if level is None:
@@ -715,6 +716,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
                 "source_message_ids": [],
                 "router_summary": {"text": text.strip(), "trust": "untrusted"},
             }
+        if mode == "immediate" and quote_trust == "user_typed" and outline_ready:
+            payload["wake_immediately"] = True
         quote_event = repo.append_event(task.conversation_id, "router.quote", payload, quote_trust)
         if task.archived_at is not None:
             task = repo.update_task(task.id, archived_at=None)
@@ -768,6 +771,8 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             if "goal" in fields:
                 summary_payload["goal"] = fields["goal"]
             turn_payload["router_summary"] = summary_payload
+        if mode == "immediate" and outline_ready:
+            turn_payload["wake_immediately"] = True
         quote_event = repo.append_event(task.conversation_id, "router.quote", turn_payload, "user_typed")
         if task.archived_at is not None:
             task = repo.update_task(task.id, archived_at=None)
@@ -886,13 +891,25 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     if task.kind == "script" and mode == "immediate":
         mode = "next_run"
 
-    feedback = repo.add(Feedback(
+    # Carry the Router's authority to request a resume separately from its untrusted text.
+    wake_stuck_run_id = None
+    if (mode == "next_run" and trust == "untrusted" and pi_brief(brief)
+            and task.status == "waiting_user" and task.conversation_id == context.conversation_id
+            and origin == "user" and source_trust == "user_typed" and not worker_origin
+            and source_message_ids):
+        runs = repo.list(Run, task_id=task.id)
+        if runs and runs[-1].status == "stuck":
+            try:
+                repo.verify_user_messages(task.conversation_id, source_message_ids)
+            except ValueError:
+                pass  # Keep the note as data; it cannot trigger a wake by itself.
+            else:
+                wake_stuck_run_id = runs[-1].id
+    feedback = repo.record_feedback(Feedback(
         task_id=task.id, text=text.strip(), trust=trust, mode=mode,
         goal=fields.get("goal"), verify=fields.get("verify"), budget=fields.get("budget"),
-    ))
+    ), wake_stuck_run_id=wake_stuck_run_id)
     run = None
-    if mode == "next_run" and pi_brief(brief):
-        run = repo.wake_stuck_run(task, brief)
     if mode == "immediate":
         if pi_run_id is None:
             await scheduler.cancel_run(task.id)
