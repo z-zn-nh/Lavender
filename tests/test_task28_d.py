@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -17,10 +18,11 @@ from lavender.events import (
     FlashJudge, PassJudge, SourceEvent, SourceEventRecord, ingest,
     judge_from_env, match, parse_verdict,
 )
+from lavender.events.models import RssBindingRequest, canonical_rss_feed
 from lavender.events.sources import parse_feed
 from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import GitHubNotificationsSource
-from lavender.events.sources.rss import default_fetch, poll
+from lavender.events.sources.rss import default_fetch, poll, rss_thread_key
 from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.model.budget import BudgetBlocked
@@ -28,6 +30,7 @@ from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.models import Automation, Brief, Run, Task
 from lavender.models.common import utcnow
 from lavender.server import create_app
+from lavender.tasks.lifecycle import WARM_WINDOW, stage
 
 from test_external_fetch import PUBLIC, fake_http, response
 
@@ -97,7 +100,7 @@ def _close_background(app, client):
 def test_source_events_table_and_repository_roundtrip(repo):
     columns = {row[1] for row in repo.connection.execute("PRAGMA table_info(source_events)")}
     assert columns == {"id", "source", "external_id", "received_at", "payload",
-                       "stage", "verdict", "owner_task_id", "automation_id"}
+                       "stage", "verdict", "owner_task_id", "automation_id", "rss_feed"}
     event = _event()
     record = repo.record_source_event(event, stage="ignored", verdict="no automation matched")
     assert record.id >= 1 and record.stage == "ignored"
@@ -296,9 +299,11 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
         return "task-1"
 
     async def run_poll():
+        if phase == "owner":
+            return await ingest(repo, parse_feed(ATOM_SAMPLE, now=W5L_NOW)[0],
+                                judge=BlockingJudge(), owner_handler=owner, now=W5L_NOW)
         return (await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
-                           judge=BlockingJudge(), owner_handler=owner if phase == "owner" else None,
-                           now=W5L_NOW))[0]
+                           judge=BlockingJudge(), now=W5L_NOW))[0]
 
     first = asyncio.create_task(run_poll())
     try:
@@ -376,8 +381,11 @@ async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, err
 
     async def run_poll(repo, model):
         owner = Coordinator(repo, model).owner_handler if phase == "owner" else None
+        judge = FlashJudge(model, "m")
+        if owner is not None:
+            return [await ingest(repo, event, now=W5L_NOW, judge=judge, owner_handler=owner)]
         return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=W5L_NOW,
-                          judge=FlashJudge(model, "m"), owner_handler=owner)
+                          judge=judge)
 
     with closing(Repository(path)) as repo:
         repo.add_automation(_event_automation(trigger={"source": "rss"}))
@@ -624,6 +632,202 @@ async def test_w5l_upgrade_preserves_old_final_rows_without_replaying(tmp_path, 
         assert upgraded.events() == [] and not _pending(upgraded)
 
 
+async def test_w5m_rss_bindings_use_feed_and_upstream_item_identity(repo):
+    feed_a = "https://blog.example.com/feed.xml"
+    feed_b = "https://blog.example.com/other.xml"
+    task = repo.add(Task(conversation_id="chat", goal="Track the feed"))
+    repo.add(Brief(task_id=task.id, version=1, goal=task.goal))
+    repo.set_rss_binding(RssBindingRequest(feed_url=feed_a, scope="item",
+                                          item_id="https://blog.example.com/post-1", task_id=task.id))
+    owner_calls = []
+
+    async def legacy_owner(*args):
+        owner_calls.append(args[-1].external_id)
+        return task.id
+
+    class CountingJudge:
+        calls = 0
+        async def judge(self, event, context):
+            self.calls += 1
+            return True, "would route"
+
+    judge = CountingJudge()
+    first = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+                       judge=judge, now=W5L_NOW)
+    assert first[0].stage == "routed" and first[0].owner_task_id == task.id
+    assert first[1].stage == "ignored"
+    assert not owner_calls and judge.calls == 0
+    facts = [event for event in repo.events(conversation_id="chat")
+             if event.kind == "external.source_item"]
+    assert len(facts) == 1 and facts[0].trust == "untrusted"
+    assert facts[0].payload["thread_key"] == rss_thread_key(canonical_rss_feed(feed_a), first[0].external_id)
+
+    replay = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+                        judge=judge, now=W5L_NOW)
+    assert all(record.stage == "dropped" for record in replay)
+    assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
+
+    # The author/domain and item GUID are the same, but a different resource
+    # cannot inherit the item-scoped owner or fall into the legacy Coordinator.
+    other = await poll(repo, feed_b, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+                       judge=judge, now=W5L_NOW)
+    assert other[0].owner_task_id is None and not owner_calls
+    assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
+
+
+async def test_w5m_upgrade_preserves_pending_w5l_delivery_plan_and_judgment(tmp_path, monkeypatch):
+    path = tmp_path / "pending-rss.db"
+    event = _event()
+    plan = {"approved": [], "rejections": [], "fired_at": W5L_NOW.isoformat()}
+    with monkeypatch.context() as patch:
+        patch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:21])
+        with closing(Repository(path)) as old:
+            record = old.record_source_event(event, stage="ignored", verdict="awaiting routing")
+            with old.connection:
+                old.connection.execute(
+                    "INSERT INTO source_event_pending(source_event_id, state, plan) VALUES (?, 'ready', ?)",
+                    (record.id, json.dumps(plan)))
+                old.connection.execute(
+                    "INSERT INTO source_event_judgments(source_event_id, automation_id, approved, reason)"
+                    " VALUES (?, 'rule-id', NULL, 'not approved')", (record.id,))
+    with closing(Repository(path)) as upgraded:
+        (key, state), = _pending(upgraded)
+        assert key == record.id and state == "ready"
+        assert upgraded.source_event_judgments(key) == {"rule-id": (None, "not approved")}
+        recovered = await ingest(upgraded, event, now=W5L_NOW)
+        assert recovered.id == key and recovered.stage == "ignored"
+        assert not _pending(upgraded)
+        assert not [item for item in upgraded.events() if item.kind == "reply.created"]
+
+
+def test_w5m_old_coarse_rss_receipt_is_not_guessed_or_replayed(tmp_path, monkeypatch):
+    path = tmp_path / "old-rss.db"
+    event = _event()
+    with monkeypatch.context() as patch:
+        patch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:21])
+        with closing(Repository(path)) as old:
+            old.record_source_event(event, stage="routed", verdict="legacy", owner_task_id="old-owner")
+    with closing(Repository(path)) as upgraded:
+        task = upgraded.add(Task(conversation_id="chat", goal="new target"))
+        upgraded.add(Brief(task_id=task.id, version=1, goal=task.goal))
+        upgraded.set_rss_binding(RssBindingRequest(feed_url="https://blog.example.com/feed.xml",
+                                                   scope="item", item_id=event.external_id, task_id=task.id))
+        record, state = upgraded.receive_source_event(
+            event.model_copy(update={"thread_key": rss_thread_key(
+                canonical_rss_feed("https://blog.example.com/feed.xml"), event.external_id)}),
+            rss_feed=canonical_rss_feed("https://blog.example.com/feed.xml"))
+        assert record.verdict == "legacy" and state is None
+        assert not [item for item in upgraded.events() if item.kind == "external.source_item"]
+
+
+class _UnexpectedRssJudge:
+    async def judge(self, event, context):
+        pytest.fail(f"RSS routing must not call judge for {event.external_id}")
+
+
+def _rss_owner(repo, *, goal="RSS owner", **kw):
+    task = repo.add(Task(conversation_id="chat", goal=goal, created_at=W5L_NOW, **kw))
+    repo.add(Brief(task_id=task.id, version=1, goal=task.goal, created_at=W5L_NOW))
+    return task
+
+
+@pytest.mark.parametrize("with_feed_scope", [False, True])
+async def test_w5m_missing_guid_requires_explicit_feed_scope(repo, with_feed_scope):
+    feed = "https://blog.example.com/feed"
+    # Even when the link equals an exact bound ID, it is not a verified GUID.
+    exact = _rss_owner(repo, goal="exact")
+    whole = _rss_owner(repo, goal="whole")
+    repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="item", item_id=_event().external_id,
+                                          task_id=exact.id), now=W5L_NOW)
+    if with_feed_scope:
+        repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=whole.id), now=W5L_NOW)
+    rule = repo.add_automation(_event_automation(trigger={"source": "rss"}, action_kind="router_work",
+                                                action={"prompt": "must not create a dossier"}))
+    xml = RSS_SAMPLE.replace(f"<guid>{_event().external_id}</guid>", "")
+    before = repo.list(Task)
+    records = await poll(repo, feed, fetch=lambda _: xml, judge=_UnexpectedRssJudge(), now=W5L_NOW)
+    assert repo.list(Task) == before and repo.get_automation(rule.id).last_fired_at is None
+    assert not repo.inbox(exact.id)
+    if with_feed_scope:
+        assert all(record.owner_task_id == whole.id and record.stage == "routed" for record in records)
+        assert [fact["url"] for fact in repo.inbox(whole.id)] == [record.external_id for record in records]
+    else:
+        assert all(record.stage == "ignored" and "missing verified RSS item key" in record.verdict
+                   for record in records)
+        assert not repo.inbox(whole.id)
+
+
+@pytest.mark.parametrize("target_state", ["available", "cancelled", "cold"])
+async def test_w5m_exact_binding_precedes_whole_feed_even_if_invalid(repo, monkeypatch, target_state):
+    monkeypatch.setattr("lavender.db.repository.utcnow", lambda: W5L_NOW)
+    feed = "https://feed.test/"
+    exact = _rss_owner(repo, goal="exact", status="completed", viewed_at=W5L_NOW, unarchived_at=W5L_NOW)
+    whole = _rss_owner(repo, goal="whole")
+    req = RssBindingRequest(feed_url=feed, scope="item", item_id="urn:uuid:1234", task_id=exact.id)
+    repo.set_rss_binding(req, now=W5L_NOW)
+    repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=whole.id), now=W5L_NOW)
+    rule = repo.add_automation(_event_automation(trigger={"source": "rss"}, action_kind="router_work",
+                                                action={"prompt": "must not create a dossier"}))
+    current = W5L_NOW
+    if target_state == "cancelled":
+        repo.update_task(exact.id, status="cancelled")
+    elif target_state == "cold":
+        current += WARM_WINDOW
+        persisted = repo.get(Task, exact.id)
+        assert persisted.archived_at is None and stage(repo, persisted, current) == "cold"
+        with pytest.raises(ValueError, match="available Lead"):
+            repo.set_rss_binding(req, now=current)
+    before = repo.list(Task)
+    record, = await poll(repo, feed, fetch=lambda _: ATOM_SAMPLE, judge=_UnexpectedRssJudge(), now=current)
+    assert repo.list(Task) == before and repo.get_automation(rule.id).last_fired_at is None
+    assert not repo.inbox(whole.id)
+    if target_state == "available":
+        assert record.stage == "routed" and record.owner_task_id == exact.id
+        assert len(repo.inbox(exact.id)) == 1
+    else:
+        assert record.stage == "ignored" and "target is unavailable" in record.verdict
+        assert record.owner_task_id is None and not repo.inbox(exact.id)
+
+
+async def test_w5m_rejects_forged_thread_key_before_receipt(repo):
+    feed = "https://feed.test/"
+    task = _rss_owner(repo)
+    event = _event(thread_key=rss_thread_key(feed, _event().external_id))
+    repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=task.id), now=W5L_NOW)
+    with pytest.raises(ValueError, match="trusted connector"):
+        await ingest(repo, event, judge=_UnexpectedRssJudge(), now=W5L_NOW)
+    assert not repo.source_events() and not _pending(repo) and not repo.inbox(task.id)
+
+
+async def test_w5m_owner_finish_rolls_back_and_retries_once_after_restart(tmp_path):
+    path = tmp_path / "rss.db"
+    feed = "https://feed.test/"
+
+    async def poll_once(repo, xml=ATOM_SAMPLE):
+        record, = await poll(repo, feed, fetch=lambda _: xml, judge=_UnexpectedRssJudge(), now=W5L_NOW)
+        return record
+
+    with closing(Repository(path)) as repo:
+        task = _rss_owner(repo)
+        repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=task.id), now=W5L_NOW)
+        # Fail after appending the fact but before confirming the receipt.
+        with repo.connection:
+            repo.connection.execute("CREATE TEMP TRIGGER fail_rss_finish BEFORE UPDATE ON source_events"
+                                    " BEGIN SELECT RAISE(ABORT, 'injected finish failure'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="injected finish failure"):
+            await poll_once(repo)
+        (key, state), = _pending(repo)
+        assert state == "received" and not repo.source_events() and not repo.inbox(task.id)
+        assert not repo.connection.in_transaction
+    with closing(Repository(path)) as restarted:
+        record = await poll_once(restarted, ATOM_SAMPLE.replace("Atom 文章", "modified after receipt"))
+        assert record.id == key and record.stage == "routed" and record.owner_task_id == task.id
+        assert (await poll_once(restarted)).stage == "dropped"
+        fact, = restarted.inbox(task.id)
+        assert fact["title"] == "Atom 文章" and fact["trust"] == "untrusted"
+        assert not _pending(restarted)
+
+
 # -- RSS source ---------------------------------------------------------------- #
 
 def test_parse_rss_and_atom():
@@ -727,6 +931,78 @@ def test_rss_poll_endpoint_ingests_with_injected_fetch(tmp_path, monkeypatch):
         again = client.post("/sources/rss/poll", params={"url": "https://blog.example.com/feed"})
         assert all(event["stage"] == "dropped" for event in again.json()["events"])
         assert len(client.portal.call(lambda: repo.source_events())) == 2
+
+
+def test_rss_binding_api_requires_explicit_local_feed_and_target(tmp_path):
+    app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path, model=FakeModelClient([]))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as client:
+        _close_background(app, client)
+        repo = app.state.repo
+        task = client.portal.call(lambda: repo.add(Task(conversation_id="default", goal="Track RSS")))
+        client.portal.call(lambda: repo.add(Brief(task_id=task.id, version=1, goal=task.goal)))
+        response = client.post("/sources/rss/bindings", json={
+            "feed_url": "https://Blog.Example.com:443/feed#latest",
+            "scope": "feed", "task_id": task.id,
+        })
+        assert response.status_code == 200, response.text
+        binding = response.json()
+        assert binding["feed_url"] == "https://blog.example.com/feed"
+        assert binding["scope"] == "feed" and binding["item_id"] is None
+        assert client.get("/sources/rss/bindings").json()["bindings"] == [binding]
+        assert [event.kind for event in client.portal.call(lambda: repo.events())
+                if event.kind == "rss.binding_set"] == ["rss.binding_set"]
+        invalid = client.post("/sources/rss/bindings", json={
+            "feed_url": "https://blog.example.com/feed", "scope": "item", "task_id": task.id,
+        })
+        assert invalid.status_code == 422
+        missing = client.post("/sources/rss/bindings", json={
+            "feed_url": "https://blog.example.com/feed", "scope": "feed", "task_id": "missing",
+        })
+        assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("peer, headers", [
+    ("203.0.113.9", {}),
+    ("127.0.0.1", {"Host": "untrusted.test"}),
+    ("127.0.0.1", {"Origin": "https://untrusted.test"}),
+])
+def test_w5m_binding_api_rejects_non_local_user(tmp_path, peer, headers):
+    app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path, model=FakeModelClient([]))
+    with TestClient(app, base_url="http://127.0.0.1", client=(peer, 8001)) as client:
+        _close_background(app, client)
+        response = client.post("/sources/rss/bindings", headers=headers, json={
+            "feed_url": "https://feed.test/", "scope": "feed", "task_id": "missing",
+        })
+        assert response.status_code == 403 and "RSS 订阅绑定" in response.json()["detail"]
+        assert client.get("/sources/rss/bindings").json()["bindings"] == []
+
+
+def test_w5m_binding_api_warm_eligible_and_invalid_targets_422(tmp_path, monkeypatch):
+    current = W5L_NOW + WARM_WINDOW
+    monkeypatch.setattr("lavender.server.utcnow", lambda: current)
+    monkeypatch.setattr("lavender.db.repository.utcnow", lambda: W5L_NOW)
+    app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path, model=FakeModelClient([]))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as client:
+        _close_background(app, client)
+        repo = app.state.repo
+
+        def seed():
+            warm_at = W5L_NOW + timedelta(minutes=1)
+            warm = _rss_owner(repo, status="completed", viewed_at=warm_at, archived_at=warm_at)
+            cold = _rss_owner(repo, status="completed", viewed_at=W5L_NOW, unarchived_at=W5L_NOW)
+            return warm, (cold, _rss_owner(repo, status="cancelled"), _rss_owner(repo, status="failed"),
+                          _rss_owner(repo, parent_task_id=warm.id), _rss_owner(repo, kind="background"),
+                          _rss_owner(repo, archived_at=W5L_NOW),
+                          repo.add(Task(conversation_id="chat", goal="no Brief")))
+
+        warm, invalid_targets = client.portal.call(seed)
+        payload = {"feed_url": "https://feed.test/", "scope": "feed", "task_id": warm.id}
+        assert client.post("/sources/rss/bindings", json=payload).status_code == 200
+        assert client.get(f"/tasks/{warm.id}").json()["dossier_stage"] == "warm"
+        assert client.get(f"/tasks/{invalid_targets[0].id}").json()["dossier_stage"] == "cold"
+        for task in invalid_targets:
+            assert client.post("/sources/rss/bindings", json={**payload, "task_id": task.id}).status_code == 422
+        assert [entry["task_id"] for entry in client.get("/sources/rss/bindings").json()["bindings"]] == [warm.id]
 
 
 def test_rss_poll_endpoint_validates_url(tmp_path):

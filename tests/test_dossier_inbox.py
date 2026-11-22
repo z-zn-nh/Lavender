@@ -15,6 +15,8 @@ from conftest import classify
 from test_pi_rpc_worker import FAKE_PI, records
 
 from lavender.db import Repository
+from lavender.events.models import RssBindingRequest
+from lavender.events.sources.rss import poll as poll_rss
 from lavender.model import FakeModelClient
 from lavender.models import Approval, Brief, Feedback, Message, Run, Task
 from lavender.models.common import utcnow
@@ -23,6 +25,7 @@ from lavender.router.tools import PermissionRevoked, Tool, ToolContext, TurnStat
 from lavender.tasks import Scheduler
 from lavender.tasks.delegate import DELEGATE_STEP_PREFIX, OUTLINE_TOOL
 from lavender.tasks.pi_lifecycle import unread_facts
+from lavender.tasks.lifecycle import stage
 from lavender.tasks.tools import _answer_task, _give_feedback, worker_task_tools
 
 
@@ -880,6 +883,73 @@ def _pending(repo, task):
 def _feedback_context(scheduler, task, message_ids=()):
     return SimpleNamespace(router=SimpleNamespace(repo=scheduler.repo, scheduler=scheduler),
                            conversation_id=task.conversation_id, message_ids=list(message_ids))
+
+
+def test_w5m_external_facts_use_w5g_window_but_never_answer_a_paused_run(
+    repo, wake_scheduler, wake_clock,
+):
+    delivered, _ = _paused_lead(repo, conversation_id="rss-chat", delivered=True)
+    paused, _ = _paused_lead(repo, conversation_id="rss-chat")
+    awaiting_approval, _ = _paused_lead(repo, conversation_id="rss-chat")
+    repo.add(Approval(task_id=awaiting_approval.id, conversation_id="rss-chat",
+                      tool_name="fixture", action_tiers=[]))
+    for task in (delivered, paused, awaiting_approval):
+        repo.append_event(task.conversation_id, "external.source_item", {
+            "task_id": task.id,
+            "source_event_id": 42,
+            "source": "rss",
+            "thread_key": '["https://feed.test/", "item-42"]',
+            "title": "Update",
+            "body": "untrusted update",
+            "author": "same@example.test",
+            "url": "https://feed.test/42",
+        }, "untrusted")
+
+    wake_scheduler._wake_unread_leads(wake_clock.now())
+    assert not _pending(repo, delivered) and not _pending(repo, paused)
+    assert not _pending(repo, awaiting_approval)
+    wake_clock.advance(3)
+    wake_scheduler._wake_unread_leads(wake_clock.now())
+    assert len(_pending(repo, delivered)) == 1
+    assert not _pending(repo, paused)
+    assert not _pending(repo, awaiting_approval)
+    _, _, delivered_facts, _ = unread_facts(repo, delivered)
+    assert delivered_facts[0]["trust"] == "untrusted"
+    assert delivered_facts[0]["thread_key"] == '["https://feed.test/", "item-42"]'
+
+
+async def test_w5m_warm_rss_poll_waits_for_w5g_then_reworks_once(repo, wake_scheduler, wake_clock):
+    feed = "https://feed.test/warm.xml"
+    task, _ = _paused_lead(repo, conversation_id="rss-chat", delivered=True)
+    now = wake_clock.now()
+    task = repo.update_task(task.id, viewed_at=now, archived_at=now)
+    message, _ = repo.receive_message(task.conversation_id, task.goal)
+    repo.pin_mandate(task.id, source_message_ids=[message.id], goal=task.goal,
+                     created_by="user_typed", source_trust="user_typed")
+    repo.set_rss_binding(RssBindingRequest(feed_url=feed, scope="feed", task_id=task.id), now=now)
+    brief_before = repo.current_brief(task.id)
+    mandate_before = repo.mandates(task.id)
+    xml = """<rss version="2.0"><channel><item><guid>warm-item</guid><title>Warm update</title><description>Evidence</description></item></channel></rss>"""
+
+    assert stage(repo, task, now) == "warm"
+    await poll_rss(repo, feed, fetch=lambda _: xml, now=now)
+    assert repo.get(Task, task.id).archived_at == now
+    wake_scheduler.tick(now)
+    assert stage(repo, repo.get(Task, task.id), now) == "hot"
+    assert repo.get(Task, task.id).archived_at is None
+    assert not _pending(repo, task)
+
+    wake_clock.advance(2.999999)
+    wake_scheduler.tick(wake_clock.now())
+    assert not _pending(repo, task)
+    wake_clock.advance(0.000001)
+    wake_scheduler.tick(wake_clock.now())
+    queued, = _pending(repo, task)
+    wake_scheduler.tick(wake_clock.now())
+    assert _pending(repo, task) == [queued]
+    assert repo.get(Task, task.id).archived_at is None
+    assert repo.current_brief(task.id) == brief_before
+    assert repo.mandates(task.id) == mandate_before
 
 
 @pytest.mark.parametrize("via_router", [False, True])

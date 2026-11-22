@@ -1,5 +1,6 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { AutomationItem, TaskView } from "./api";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { getRssBindings, setRssBinding } from "./api";
+import type { AutomationItem, RssBinding, TaskView } from "./api";
 
 export type PageKind = "library" | "automation" | "connectors";
 
@@ -47,6 +48,53 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 }) {
 	const isAutomation = kind === "automation";
 	const isConnectors = kind === "connectors";
+	const [rssBindings, setRssBindings] = useState<RssBinding[]>([]);
+	const [rssUrl, setRssUrl] = useState("");
+	const [rssScope, setRssScope] = useState<"" | "item" | "feed">("");
+	const [rssItem, setRssItem] = useState("");
+	const [rssTask, setRssTask] = useState("");
+	const [rssError, setRssError] = useState("");
+	const [rssSaving, setRssSaving] = useState(false);
+	const rssTargets = useMemo(() => {
+		const merged = new Map([...archivedTasks, ...tasks].map(item => [item.task.id, item]));
+		return new Map([...merged].filter(([, { task, brief, dossier_stage, archived_at }]) =>
+			task.kind === "single_step" && !task.parent_task_id && brief && dossier_stage !== "cold"
+			&& task.status !== "cancelled" && task.status !== "failed"
+			&& (!(archived_at ?? task.archived_at) || task.status === "completed")));
+	}, [tasks, archivedTasks]);
+	const rssTarget = rssTargets.has(rssTask) ? rssTask : "";
+	useEffect(() => {
+		if (!isConnectors) return;
+		let active = true;
+		void getRssBindings().then(value => { if (active) setRssBindings(value.bindings); })
+			.catch(() => { if (active) setRssError("无法读取 RSS 订阅绑定"); });
+		return () => { active = false; };
+	}, [isConnectors]);
+	useEffect(() => {
+		if (rssTask && !rssTarget) setRssTask("");
+	}, [rssTask, rssTarget]);
+
+	async function saveRssBinding() {
+		if (rssSaving || !rssTarget || !rssScope || !rssUrl.trim() || (rssScope === "item" && !rssItem.trim())) return;
+		setRssSaving(true);
+		setRssError("");
+		try {
+			const binding = await setRssBinding({
+				feed_url: rssUrl.trim(),
+				scope: rssScope,
+				item_id: rssScope === "item" ? rssItem.trim() : null,
+				task_id: rssTarget,
+			});
+			setRssBindings(current => [...current.filter(item => !(item.feed_url === binding.feed_url && item.item_id === binding.item_id)), binding]);
+			setRssUrl("");
+			setRssItem("");
+		} catch (error) {
+			setRssError(error instanceof Error ? error.message : "保存 RSS 绑定失败");
+		} finally {
+			setRssSaving(false);
+		}
+	}
+
 	const title = isAutomation ? "自动化" : isConnectors ? "连接器" : "Library";
 	const filters = isAutomation
 		? ["全部", "定时", "事件", "插件"]
@@ -152,8 +200,27 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 			isEmpty = true;
 		} else body = filteredAutomations.map(automationRow);
 	} else if (isConnectors) {
-		if (filter === "已连接") { body = empty("还没有已连接的连接器，点顶部 + 在聊天里接入"); isEmpty = true; }
-		else body = CONNECTOR_ITEMS.map(connectorRow);
+		const showBindings = filter !== "未连接";
+		const showSetup = filter !== "已连接";
+		body = <div className="px-4 py-3 sm:px-6">
+			{showSetup && <>
+			<h2 className="mb-3 text-sm font-medium text-ink">RSS 订阅绑定</h2>
+			<label className="mb-2 block text-xs text-dim">Feed URL<input aria-label="RSS Feed URL" type="url" value={rssUrl} onChange={event => setRssUrl(event.target.value)} placeholder="https://example.com/feed.xml" className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-ink" /></label>
+			<label className="mb-2 block text-xs text-dim">匹配范围<select aria-label="匹配范围" value={rssScope} onChange={event => setRssScope(event.target.value as "" | "item" | "feed")} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-ink"><option value="">选择范围</option><option value="feed">整个 Feed</option><option value="item">指定上游 Item ID</option></select></label>
+			{rssScope === "item" && <label className="mb-2 block text-xs text-dim">上游 Item ID<input aria-label="上游 Item ID" value={rssItem} onChange={event => setRssItem(event.target.value)} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-ink" /></label>}
+			<label className="mb-3 block text-xs text-dim">目标卷宗<select aria-label="目标卷宗" value={rssTarget} onChange={event => setRssTask(event.target.value)} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-ink"><option value="">选择卷宗</option>{[...rssTargets.values()].map(item => <option key={item.task.id} value={item.task.id}>{item.task.goal}</option>)}</select></label>
+			<button type="button" disabled={rssSaving || !rssUrl.trim() || !rssTarget || !rssScope || (rssScope === "item" && !rssItem.trim())} onClick={() => void saveRssBinding()} className="rounded border border-border px-3 py-1.5 text-xs text-ink disabled:opacity-50">{rssSaving ? "保存中…" : "保存绑定"}</button>
+			</>}
+			{rssError && <p role="alert" className="mt-2 text-xs text-destructive">{rssError}</p>}
+			{showBindings && <div className="mt-5 border-t border-border pt-3">
+				{rssBindings.map(binding => <div key={JSON.stringify([binding.feed_url, binding.item_id])} className="border-b border-border py-2 text-xs text-dim">
+					<div className="break-all text-ink">{binding.feed_url}</div>
+					<div>{binding.item_id ? `Item · ${binding.item_id}` : "整个 Feed"} → {rssTargets.get(binding.task_id)?.task.goal ?? "目标卷宗不可用"}</div>
+				</div>)}
+				{!rssBindings.length && !rssError && <p className="text-xs text-dim">尚无 RSS 绑定</p>}
+			</div>}
+			{showSetup && <div className="mt-6 border-t border-border pt-3">{CONNECTOR_ITEMS.filter(item => item.id !== "rss").map(connectorRow)}</div>}
+		</div>;
 	} else {
 		if (filter === "文件") { body = empty("文件即将接入"); isEmpty = true; }
 		else if (libraryTasks.length === 0) { body = empty("还没有已归档的 Task"); isEmpty = true; }

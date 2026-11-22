@@ -483,6 +483,59 @@ CREATE TABLE source_event_judgments (
     PRIMARY KEY (source_event_id, automation_id)
 );
 """,
+    """
+-- W5m: keep receipt IDs and pending state; only new connector receipts
+-- carry a feed identity. Old rows cannot be attributed to a feed safely.
+ALTER TABLE source_event_judgments RENAME TO source_event_judgments_v21;
+ALTER TABLE source_event_pending RENAME TO source_event_pending_v21;
+ALTER TABLE source_events RENAME TO source_events_v21;
+CREATE TABLE source_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    stage TEXT NOT NULL CHECK (stage IN ('dropped', 'ignored', 'routed')),
+    verdict TEXT NOT NULL,
+    owner_task_id TEXT,
+    automation_id TEXT,
+    rss_feed TEXT CHECK (rss_feed IS NULL OR (source = 'rss' AND rss_feed <> ''))
+);
+INSERT INTO source_events(id, source, external_id, received_at, payload, stage, verdict, owner_task_id, automation_id)
+SELECT id, source, external_id, received_at, payload, stage, verdict, owner_task_id, automation_id
+FROM source_events_v21;
+CREATE UNIQUE INDEX source_events_legacy_key ON source_events(source, external_id) WHERE rss_feed IS NULL;
+CREATE UNIQUE INDEX source_events_rss_key ON source_events(rss_feed, external_id) WHERE rss_feed IS NOT NULL;
+
+CREATE TABLE source_event_pending (
+    source_event_id INTEGER PRIMARY KEY REFERENCES source_events(id),
+    state TEXT NOT NULL CHECK (state IN ('received', 'owner_started', 'rules', 'judge_started', 'ready')),
+    plan TEXT CHECK (plan IS NULL OR json_valid(plan)),
+    CHECK ((state = 'ready') = (plan IS NOT NULL))
+);
+INSERT INTO source_event_pending SELECT * FROM source_event_pending_v21;
+CREATE TABLE source_event_judgments (
+    source_event_id INTEGER NOT NULL REFERENCES source_event_pending(source_event_id) ON DELETE CASCADE,
+    automation_id TEXT NOT NULL,
+    approved TEXT CHECK (approved IS NULL OR json_valid(approved)),
+    reason TEXT NOT NULL,
+    PRIMARY KEY (source_event_id, automation_id)
+);
+INSERT INTO source_event_judgments(rowid, source_event_id, automation_id, approved, reason)
+SELECT rowid, source_event_id, automation_id, approved, reason FROM source_event_judgments_v21;
+DROP TABLE source_event_judgments_v21;
+DROP TABLE source_event_pending_v21;
+DROP TABLE source_events_v21;
+CREATE INDEX source_events_upstream_id ON source_events(external_id);
+
+CREATE TABLE rss_bindings (
+    feed_url TEXT NOT NULL CHECK (feed_url <> ''),
+    item_id TEXT NOT NULL, -- Empty only for the explicit feed scope.
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (feed_url, item_id)
+) WITHOUT ROWID;
+""",
 ]
 
 
@@ -699,6 +752,20 @@ and publishing the terminal projection share one transaction. A failed
 transaction leaves the plan recoverable. Rules edited, disabled or archived
 since judgment are not executed; timestamp-only changes do not invalidate a
 plan. Recovery is driven by polling the same upstream item, not by startup.
+
+Migration 22 scopes new RSS receipts by the configured/requested feed URL and
+upstream item ID without changing public `source` or `external_id`. Historical
+IDs, outcomes, and unfinished W5l state are preserved. Unscoped historical RSS
+IDs are not inferred from item URLs or replayed by the new connector.
+
+`rss_bindings` stores user-confirmed ownership independently of the old
+Coordinator registry. The key is the canonical requested feed URL plus either
+an opaque RSS GUID/Atom ID or an explicit whole-feed scope. Exact item takes
+precedence, even if its target is no longer eligible. Configured-feed misses,
+missing keys and invalid owners do not fall back to the Coordinator or judge.
+A binding change appends `rss.binding_set` in the target conversation. A routed
+receipt commits its `external.source_item` event (untrusted text) with W5l's
+terminal projection. Binding changes affect future receipts only.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

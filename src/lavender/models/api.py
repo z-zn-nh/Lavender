@@ -95,6 +95,7 @@ class TaskView(Model):
     viewed_at: AwareDatetime | None = None
     unarchived_at: AwareDatetime | None = None
     dossier_state: DossierCell | None = None
+    dossier_stage: Literal["hot", "warm", "cold"] | None = None
 
 
 class TasksResponse(Model):

@@ -5,6 +5,7 @@ from pathlib import Path
 import stat
 
 from lavender.models import Brief, Run
+from lavender.events.models import EXTERNAL_SOURCE_FACT, EXTERNAL_SOURCE_FIELDS
 from lavender.redaction import redact, redact_line
 
 from .snapshots import PI_SESSION_DIR, archive_pi_sessions, safe_task_path
@@ -30,6 +31,7 @@ FACT_FIELDS = {
         "artifacts",
         "hashes",
     ),
+    EXTERNAL_SOURCE_FACT: EXTERNAL_SOURCE_FIELDS,
 }
 
 

@@ -21,6 +21,7 @@ from lavender.automations import (
 from lavender.coordinator import Coordinator
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
+from lavender.events.models import RssBindingRequest
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
 from lavender.memory import MemoryStore
@@ -57,6 +58,7 @@ from lavender.tasks import Scheduler
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL
 from lavender.tasks.dossier import dossier_state
+from lavender.tasks.lifecycle import stage as dossier_stage
 from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
@@ -93,7 +95,7 @@ def _is_loopback(host: str | None) -> bool:
         return False
 
 
-def _require_local_user(request: Request) -> None:
+def _require_local_user(request: Request, *, detail: str) -> None:
     # The desktop API has no remotely authenticated user. Check Host as well as
     # the peer and Origin so browser requests cannot rely on DNS rebinding or CORS alone.
     origin = request.headers.get("origin")
@@ -101,7 +103,7 @@ def _require_local_user(request: Request) -> None:
     if (request.client is None or not _is_loopback(request.client.host)
             or (host != "localhost" and not _is_loopback(host))
             or (origin is not None and origin not in _cors_origins())):
-        raise HTTPException(status_code=403, detail="仅受信的本地用户可以处理用量暂停。")
+        raise HTTPException(status_code=403, detail=detail)
 
 
 def _admission_http_error(exc: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused) -> HTTPException:
@@ -164,9 +166,11 @@ def _task_view(
         schedule=schedule,
         pending_approvals=pending_approvals,
     )
+    lifecycle = dossier_stage(repo, task, utcnow(), events=events, subscription_events=subscription_events,
+                              runs=all_runs, results=all_results, pending_approvals=pending_approvals)
     return TaskView(task=task, brief=brief, schedule=schedule, runs=runs, results=results,
                     archived_at=task.archived_at, viewed_at=task.viewed_at,
-                    unarchived_at=task.unarchived_at, dossier_state=cell)
+                    unarchived_at=task.unarchived_at, dossier_state=cell, dossier_stage=lifecycle)
 
 
 def _belongs(event, task_id: str, run_ids: set[str]) -> bool:
@@ -655,6 +659,21 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
 
     # -- TASK-28 D: event pipeline; manual RSS poll only, no background loop -- #
 
+    @app.get("/sources/rss/bindings")
+    async def get_rss_bindings() -> dict:
+        return {"bindings": [binding.model_dump(mode="json") for binding in app.state.repo.rss_bindings()]}
+
+    @app.post("/sources/rss/bindings")
+    async def set_rss_binding(request: RssBindingRequest, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以管理 RSS 订阅绑定。")
+        try:
+            binding = app.state.repo.set_rss_binding(request, now=utcnow())
+        except KeyError:
+            raise HTTPException(status_code=404, detail="目标卷宗不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return binding.model_dump(mode="json")
+
     @app.post("/sources/rss/poll")
     async def poll_rss_source(url: str) -> dict:
         """Fetch and ingest an RSS/Atom feed once, on explicit request. Tests
@@ -739,7 +758,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def post_inbox_action(task_id: str, request: InboxActionRequest,
                                 http_request: Request) -> InboxActionResponse:
         if request.action in {"usage_continue", "usage_stop"}:
-            _require_local_user(http_request)
+            _require_local_user(http_request, detail="仅受信的本地用户可以处理用量暂停。")
         repo = app.state.repo
         router = app.state.router
         try:

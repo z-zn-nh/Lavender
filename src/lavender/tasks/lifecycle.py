@@ -17,6 +17,7 @@ from uuid import uuid4
 from lavender.artifacts import public_artifacts
 from lavender.constants import HOT_HOURS, WARM_DAYS
 from lavender.db import Repository
+from lavender.events.models import EXTERNAL_SOURCE_FACT
 from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Task
 from lavender.models.common import utcnow
 
@@ -161,11 +162,7 @@ def has_unread_fact(
     runs: Sequence[Run] | None = None,
     unconsumed_feedback: Sequence[Feedback] | None = None,
 ) -> bool:
-    """Return True if a completed dossier has unread user_typed inbox facts.
-
-    Matches Scheduler._wake_unread_leads delivered-rework trust gate: only
-    ``user_typed`` facts pull a completed/warm dossier back to ``hot``.
-    """
+    """Detect unread rework facts without extending the trusted activity clock."""
     events_list = (
         _task_events(repo.events(conversation_id=task.conversation_id), task.id)
         if task_events is None
@@ -214,6 +211,8 @@ def has_unread_fact(
             continue
         if event.trust == "core" and event.kind == "delegate.result":
             return True
+        if event.trust == "untrusted" and event.kind == EXTERNAL_SOURCE_FACT:
+            return True  # Connector-routed evidence, not user intent or authorization.
         if event.trust != "user_typed":
             continue
         if event.kind in {"router.quote", "task.answer", "mandate.versioned"}:
@@ -232,7 +231,7 @@ def has_unread_activity(
     results: Sequence[Result] | None = None,
     unconsumed_feedback: Sequence[Feedback] | None = None,
 ) -> bool:
-    """Return True if a completed dossier has unread user_typed facts or a newer delivery after viewed_at."""
+    """Return True for unread rework facts or a newer delivery after viewed_at."""
     run_list = repo.list(Run, task_id=task.id) if runs is None else runs
     result_list = repo.list(Result, task_id=task.id) if results is None else results
     if task.viewed_at is not None and has_delivery_after(run_list, result_list, task.viewed_at):

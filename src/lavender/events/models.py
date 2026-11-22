@@ -2,27 +2,62 @@
 
 from __future__ import annotations
 
+import json
 from typing import Literal
+from urllib.parse import urlunsplit
 
 from pydantic import AwareDatetime, Field, JsonValue
 
+from lavender.external_fetch import parse_url
 from lavender.models.common import Model, utcnow
+
+EXTERNAL_SOURCE_FACT = "external.source_item"
+EXTERNAL_SOURCE_FIELDS = ("source", "thread_key", "title", "body", "author", "url")
+
+
+def canonical_rss_feed(url: str) -> str:
+    """Identity is the requested feed, not an item link or redirect target."""
+    parsed = parse_url(url)
+    host = parsed.hostname.encode("idna").decode("ascii").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
+        host = f"{host}:{parsed.port}"
+    return urlunsplit((parsed.scheme, host, parsed.path or "/", parsed.query, ""))
+
+
+def rss_thread_key(feed_url: str, item_id: str) -> str:
+    return json.dumps([feed_url, item_id], ensure_ascii=False, separators=(",", ":"))
 
 
 class SourceEvent(Model):
     """One external item (RSS entry, GitHub notification, mail message).
 
-    Every text field is untrusted external content; the pipeline and the
-    Flash judge must never treat it as instructions.
+    Title/body/author/url are untrusted. A thread key is authoritative only
+    when supplied by the corresponding trusted connector. Future contracts:
+    GitHub uses the canonical PR URL; mail uses a provider/account-scoped
+    Thread-ID. Neither is accepted as a binding by this slice.
     """
 
     source: str
     external_id: str
+    thread_key: str | None = None
     title: str = ""
     body: str = ""
     author: str = ""
     url: str = ""
     received_at: AwareDatetime = Field(default_factory=utcnow)
+
+
+class RssBindingRequest(Model):
+    feed_url: str
+    scope: Literal["item", "feed"]
+    item_id: str | None = None
+    task_id: str
+
+
+class RssBinding(RssBindingRequest):
+    created_at: AwareDatetime
 
 
 class EventOwner(Model):

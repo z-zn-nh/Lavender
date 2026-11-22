@@ -17,7 +17,7 @@ from lavender.external_fetch import fetch_bytes
 from lavender.models.common import utcnow
 
 from ..judge import Judge
-from ..models import SourceEvent
+from ..models import SourceEvent, canonical_rss_feed, rss_thread_key
 from ..pipeline import OwnerHandler, ingest
 
 Fetch = Callable[[str], str | bytes]
@@ -72,12 +72,13 @@ def _author(element: ET.Element) -> str:
     return _text(element, "creator")
 
 
-def _entry(element: ET.Element, now: datetime) -> SourceEvent:
+def _entry(element: ET.Element, now: datetime, feed_url: str | None, id_tag: str) -> SourceEvent:
     link = _link(element)
-    external_id = _text(element, "guid", "id") or link
+    item_id = _text(element, id_tag)
     return SourceEvent(
         source="rss",
-        external_id=external_id,
+        external_id=item_id or link,
+        thread_key=rss_thread_key(feed_url, item_id) if feed_url and item_id else None,
         title=_text(element, "title"),
         body=_text(element, "description", "summary", "content", "encoded"),
         author=_author(element),
@@ -86,9 +87,11 @@ def _entry(element: ET.Element, now: datetime) -> SourceEvent:
     )
 
 
-def parse_feed(text: str | bytes, *, now: datetime | None = None) -> list[SourceEvent]:
-    """Parse RSS/Atom XML, honoring the encoding declaration for raw bytes."""
+def parse_feed(text: str | bytes, *, now: datetime | None = None,
+               feed_url: str | None = None) -> list[SourceEvent]:
+    """Parse XML; only a connector-known feed URL can supply resource keys."""
     now = now or utcnow()
+    feed_url = canonical_rss_feed(feed_url) if feed_url is not None else None
     try:
         root = ET.fromstring(text, parser=ET.XMLParser(target=_FeedTree()))
     except (ET.ParseError, LookupError, ValueError) as exc:
@@ -104,7 +107,7 @@ def parse_feed(text: str | bytes, *, now: datetime | None = None) -> list[Source
             entries = [child for child in root if _local(child.tag) == "item"]
     else:
         raise ValueError(f"not an RSS/Atom feed (root <{kind}>)")
-    events = [_entry(entry, now) for entry in entries]
+    events = [_entry(entry, now, feed_url, "id" if kind == "feed" else "guid") for entry in entries]
     return [event for event in events if event.external_id]
 
 
@@ -113,10 +116,11 @@ async def poll(repo: Repository, url: str, *, fetch: Fetch | None = None,
                now: datetime | None = None):
     """Fetch a feed and ingest its entries. Manual trigger only — callers
     decide when this runs (endpoint today, an automation later)."""
+    feed_url = canonical_rss_feed(url)
     text = await asyncio.to_thread(fetch or default_fetch, url)
-    events = parse_feed(text, now=now)
+    events = parse_feed(text, now=now, feed_url=feed_url)
     results = []
     for event in events:
         results.append(await ingest(repo, event, judge=judge,
-                                    owner_handler=owner_handler, now=now))
+                                    owner_handler=owner_handler, now=now, _rss_feed=feed_url))
     return results

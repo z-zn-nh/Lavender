@@ -29,7 +29,7 @@ from .delegate import (
 )
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
-from .pi_lifecycle import pi_brief, unread_facts
+from .pi_lifecycle import EXTERNAL_SOURCE_FACT, pi_brief, unread_facts
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
 LOG = logging.getLogger(__name__)
@@ -94,7 +94,8 @@ def _inbox_wake_ready(
             return True
 
         fact_eligible = (
-            trust == "user_typed"
+            (not need_answer and trust == "untrusted" and kind == EXTERNAL_SOURCE_FACT)
+            or trust == "user_typed"
             or (trust == "core" and kind == "delegate.result" and not children_active)
             or (need_answer and kind == "feedback" and fact_id in wake_requests)
         )

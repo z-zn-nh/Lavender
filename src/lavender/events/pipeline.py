@@ -25,13 +25,17 @@ OwnerHandler = Callable[["Repository", SourceEvent], Awaitable[str | None]]
 async def ingest(repo: Repository, event: SourceEvent, *,
                  judge: Judge | None = None,
                  owner_handler: OwnerHandler | None = None,
-                 now: datetime | None = None) -> SourceEventRecord:
+                 now: datetime | None = None,
+                 _rss_feed: str | None = None) -> SourceEventRecord:
     # budget imports the repository, which imports the events package.
     from lavender.model.budget import BudgetBlocked
     from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 
     admission_errors = (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused)
-    record, state = repo.receive_source_event(event)
+    # Merely setting a field on a SourceEvent is not connector provenance.
+    if _rss_feed is None and event.thread_key is not None:
+        raise ValueError("thread_key requires trusted connector metadata")
+    record, state = repo.receive_source_event(event, rss_feed=_rss_feed)
     key = record.id
     with repo.claim_source_event(key) as claimed:
         if not claimed or state is None:
@@ -52,7 +56,11 @@ async def ingest(repo: Repository, event: SourceEvent, *,
         # whatever changed upstream between polls.
         event = SourceEvent.model_validate(record.payload)
         if state == "received":
-            if owner_handler is not None:
+            if _rss_feed is not None:
+                routed = repo.route_rss_source_event(key, now=now)
+                if routed is not None:
+                    return routed
+            if owner_handler is not None and _rss_feed is None:
                 repo.advance_source_event(key, state, "owner_started")
                 state = "owner_started"
                 try:

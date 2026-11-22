@@ -86,6 +86,7 @@ export interface Task {
   kind: TaskKind;
   status: TaskStatus;
   one_shot: boolean;
+  parent_task_id?: string | null;
   archived_at?: string | null;
   viewed_at?: string | null;
   unarchived_at?: string | null;
@@ -247,6 +248,7 @@ export interface TaskView {
   archived_at?: string | null;
   viewed_at?: string | null;
   unarchived_at?: string | null;
+  dossier_stage?: "hot" | "warm" | "cold" | null;
 }
 
 export type ScheduleSpec =
@@ -286,6 +288,33 @@ export interface CreateAutomationRequest {
   output?: "line" | "result";
   trigger_kind?: "time" | "event";
   action_kind?: "remind" | "router_work";
+}
+
+export interface RssBinding {
+  feed_url: string;
+  scope: "item" | "feed";
+  item_id: string | null;
+  task_id: string;
+  created_at: string;
+}
+
+export interface RssBindingRequest {
+  feed_url: string;
+  scope: "item" | "feed";
+  item_id?: string | null;
+  task_id: string;
+}
+
+export function getRssBindings(): Promise<{ bindings: RssBinding[] }> {
+  return request<{ bindings: RssBinding[] }>("/sources/rss/bindings");
+}
+
+export function setRssBinding(payload: RssBindingRequest): Promise<RssBinding> {
+  return request<RssBinding>("/sources/rss/bindings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface CreateTaskRequest {

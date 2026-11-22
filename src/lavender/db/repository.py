@@ -15,7 +15,10 @@ from lavender.constants import OUTLINE_TOOL
 from lavender.models import (
     Approval, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
 )
-from lavender.events.models import EventOwner, SourceEvent, SourceEventRecord
+from lavender.events.models import (
+    EXTERNAL_SOURCE_FACT, EXTERNAL_SOURCE_FIELDS, EventOwner, RssBinding, RssBindingRequest,
+    SourceEvent, SourceEventRecord, canonical_rss_feed, rss_thread_key,
+)
 from lavender.models.common import Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
 
@@ -1063,6 +1066,8 @@ class Repository:
                     for key in ("level", "text", "source_message_ids", "mandate_version", "goal", "router_summary"):
                         if key in event.payload:
                             item[key] = event.payload[key]
+            elif event.kind == EXTERNAL_SOURCE_FACT and event.trust == "untrusted":
+                item.update({key: event.payload[key] for key in EXTERNAL_SOURCE_FIELDS})
             elif event.kind == "delegate.result":
                 if event.trust != "core":
                     continue
@@ -1272,20 +1277,24 @@ class Repository:
         data = dict(row)
         data["payload"] = json.loads(data["payload"])
         data.pop("state", None)  # Internal routing state is not part of the public record.
+        data.pop("rss_feed", None)
         return SourceEventRecord.model_validate(data)
 
     def _insert_source_event(self, event: SourceEvent, *, stage: str, verdict: str,
                              owner_task_id: str | None = None,
-                             automation_id: str | None = None) -> SourceEventRecord:
-        cursor = self.connection.execute(
-            "INSERT INTO source_events(source, external_id, received_at, payload, stage,"
-            " verdict, owner_task_id, automation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (event.source, event.external_id, event.received_at.isoformat(),
-             json.dumps(event.model_dump(mode="json")), stage, verdict,
-             owner_task_id, automation_id))
+                             automation_id: str | None = None, rss_feed: str | None = None) -> SourceEventRecord:
+        payload = event.model_dump(mode="json", exclude={"thread_key"} if event.thread_key is None else None)
+        columns = "source, external_id, received_at, payload, stage, verdict, owner_task_id, automation_id"
+        values = (event.source, event.external_id, event.received_at.isoformat(),
+                  json.dumps(payload), stage, verdict, owner_task_id, automation_id)
+        if rss_feed is not None:
+            columns += ", rss_feed"
+            values += (rss_feed,)
+        placeholders = ", ".join("?" for _ in values)
+        cursor = self.connection.execute(f"INSERT INTO source_events({columns}) VALUES ({placeholders})", values)
         return SourceEventRecord(
             id=cursor.lastrowid, source=event.source, external_id=event.external_id,
-            received_at=event.received_at, payload=event.model_dump(mode="json"),
+            received_at=event.received_at, payload=payload,
             stage=stage, verdict=verdict, owner_task_id=owner_task_id,
             automation_id=automation_id)
 
@@ -1299,23 +1308,32 @@ class Repository:
         self._notify()
         return record
 
-    def receive_source_event(self, event: SourceEvent) -> tuple[SourceEventRecord, str | None]:
+    def receive_source_event(self, event: SourceEvent, *,
+                             rss_feed: str | None = None) -> tuple[SourceEventRecord, str | None]:
         """Reserve a stable delivery key before routing. No state means terminal."""
         source = event.source.strip().lower()
         if not source or not event.external_id.strip():
             raise ValueError("source and external_id must not be blank")
+        if rss_feed is not None and (source != "rss" or canonical_rss_feed(rss_feed) != rss_feed):
+            raise ValueError("invalid RSS connector identity")
+        if event.thread_key is not None and (rss_feed is None or
+                event.thread_key != rss_thread_key(rss_feed, event.external_id)):
+            raise ValueError("thread_key does not match trusted connector metadata")
         with self.connection:
-            # Index by opaque upstream ID so noncanonical historical source names
-            # can be matched without rewriting them or scanning the whole ledger.
+            self.connection.execute("BEGIN IMMEDIATE")
+            # An unscoped historical RSS receipt could already have fired for
+            # this feed. Never infer its feed or resume its legacy effects here.
             rows = self.connection.execute(
                 "SELECT e.*, p.state FROM source_events e LEFT JOIN source_event_pending p"
-                " ON p.source_event_id = e.id WHERE e.external_id = ? ORDER BY e.id",
-                (event.external_id,))
+                " ON p.source_event_id = e.id WHERE e.external_id = ?"
+                " AND (e.rss_feed IS NULL OR e.rss_feed = ?) ORDER BY e.rss_feed IS NULL, e.id",
+                (event.external_id, rss_feed))
             for row in rows:
                 if row["source"].strip().lower() == source:
-                    return self._source_event_record(row), row["state"]
+                    state = None if rss_feed is not None and row["rss_feed"] is None else row["state"]
+                    return self._source_event_record(row), state
             record = self._insert_source_event(event.model_copy(update={"source": source}),
-                                               stage="ignored", verdict="awaiting routing")
+                                               stage="ignored", verdict="awaiting routing", rss_feed=rss_feed)
             self.connection.execute(
                 "INSERT INTO source_event_pending(source_event_id, state) VALUES (?, 'received')",
                 (record.id,))
@@ -1382,7 +1400,8 @@ class Repository:
                                     (fired_at.isoformat(), automation.id))
 
     def finish_source_event(self, delivery_key: int, state: str, *, stage: str = "ignored",
-                            verdict: str = "", owner_task_id: str | None = None) -> SourceEventRecord:
+                            verdict: str = "", owner_task_id: str | None = None,
+                            rss_fact: tuple[Task, SourceEvent] | None = None) -> SourceEventRecord:
         """Consume the delivery key, apply its local actions and confirm atomically."""
         with self.connection:
             pending = self.connection.execute(
@@ -1397,6 +1416,12 @@ class Repository:
                     raise RuntimeError("source event state changed before delivery")
                 return self._source_event_record(terminal)
 
+            if rss_fact is not None:
+                task, event = rss_fact
+                self._event(task.conversation_id, EXTERNAL_SOURCE_FACT, {
+                    "task_id": task.id, "source_event_id": delivery_key,
+                    **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
+                }, "untrusted")
             automation_id = None
             if state == "ready":
                 plan = json.loads(pending["plan"])
@@ -1431,6 +1456,79 @@ class Repository:
             record = self._source_event_record(row)
         self._notify()
         return record
+
+    def _rss_owner_task(self, task_id: str, *, now: datetime | None = None) -> Task:
+        from lavender.tasks.lifecycle import stage
+
+        task = self.get(Task, task_id)
+        if (task.kind != "single_step" or task.parent_task_id is not None
+                or task.status in {"cancelled", "failed"}
+                or (task.archived_at is not None and task.status != "completed")
+                or self.current_brief(task.id) is None or stage(self, task, now) == "cold"):
+            raise ValueError("RSS target must be an available Lead dossier with a Brief")
+        return task
+
+    def set_rss_binding(self, request: RssBindingRequest, *, now: datetime | None = None) -> RssBinding:
+        """Local-user management only; never called from routing or model tools."""
+        feed_url = canonical_rss_feed(request.feed_url)
+        item_id = request.item_id.strip() if request.item_id is not None else ""
+        if (request.scope == "item" and not item_id) or (request.scope == "feed" and request.item_id is not None):
+            raise ValueError("Select either an exact upstream item ID or an explicit whole feed")
+        now = now or utcnow()
+        task = self._rss_owner_task(request.task_id, now=now)
+        with self.connection:
+            previous = self.connection.execute(
+                "SELECT task_id, created_at FROM rss_bindings WHERE feed_url = ? AND item_id = ?",
+                (feed_url, item_id)).fetchone()
+            binding = RssBinding(feed_url=feed_url, scope=request.scope, item_id=item_id or None,
+                                 task_id=task.id, created_at=now)
+            if previous is not None and previous["task_id"] == task.id:
+                return binding.model_copy(update={"created_at": datetime.fromisoformat(previous["created_at"])})
+            self.connection.execute(
+                "INSERT INTO rss_bindings(feed_url, item_id, task_id, created_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(feed_url, item_id) DO UPDATE SET task_id = excluded.task_id,"
+                " created_at = excluded.created_at", (feed_url, item_id, task.id, now.isoformat()))
+            self._event(task.conversation_id, "rss.binding_set", binding.model_dump(mode="json"), "user_typed")
+        self._notify()
+        return binding
+
+    def rss_bindings(self) -> list[RssBinding]:
+        return [RssBinding(feed_url=row["feed_url"], scope="item" if row["item_id"] else "feed",
+                           item_id=row["item_id"] or None, task_id=row["task_id"], created_at=row["created_at"])
+                for row in self.connection.execute("SELECT * FROM rss_bindings ORDER BY feed_url, item_id")]
+
+    def route_rss_source_event(self, delivery_key: int, *, now: datetime | None = None) -> SourceEventRecord | None:
+        """Match connector identity only. No await before committing delivery."""
+        row = self.connection.execute(
+            "SELECT rss_feed, payload FROM source_events WHERE id = ?", (delivery_key,)).fetchone()
+        if row is None or row["rss_feed"] is None:
+            return self.finish_source_event(delivery_key, "received", verdict="missing trusted RSS feed identity")
+        feed_url = row["rss_feed"]
+        event = SourceEvent.model_validate_json(row["payload"])
+        has_key = event.thread_key == rss_thread_key(feed_url, event.external_id)
+        if not has_key:
+            feed_binding = self.connection.execute(
+                "SELECT task_id FROM rss_bindings WHERE feed_url = ? AND item_id = ''", (feed_url,)
+            ).fetchone()
+            if feed_binding is None:
+                return self.finish_source_event(delivery_key, "received", verdict="missing verified RSS item key")
+            binding = feed_binding
+        else:
+            binding = self.connection.execute(
+                "SELECT task_id FROM rss_bindings WHERE feed_url = ? AND item_id IN (?, '')"
+                " ORDER BY item_id DESC LIMIT 1", (feed_url, event.external_id)).fetchone()
+        if binding is None:
+            if self.connection.execute("SELECT 1 FROM rss_bindings WHERE feed_url = ? LIMIT 1",
+                                       (feed_url,)).fetchone() is None:
+                return None  # Legacy manual polling remains available until W5n.
+            return self.finish_source_event(delivery_key, "received", verdict="no binding for RSS item")
+        try:
+            task = self._rss_owner_task(binding["task_id"], now=now)
+        except (KeyError, ValueError):
+            return self.finish_source_event(delivery_key, "received", verdict="RSS binding target is unavailable")
+        return self.finish_source_event(delivery_key, "received", stage="routed",
+                                        verdict="delivered to RSS owner dossier", owner_task_id=task.id,
+                                        rss_fact=(task, event))
 
     # TASK-28 E: event_owners registers the one coordinator-enabled Task that
     # owns a (source, thread_key) thread; the pipeline hands its events over.
@@ -1467,11 +1565,12 @@ class Repository:
             params.append(task_id)
         return [self._event_owner(row) for row in self.connection.execute(sql, params)]
 
-    def find_source_event(self, source: str, external_id: str) -> SourceEventRecord | None:
+    def find_source_event(self, source: str, external_id: str, *, feed_url: str | None = None) -> SourceEventRecord | None:
         row = self.connection.execute(
-            "SELECT * FROM source_events e WHERE source = ? AND external_id = ? AND NOT EXISTS"
-            " (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id)",
-            (source, external_id)).fetchone()
+            "SELECT * FROM source_events e WHERE source = ? AND external_id = ? AND (? IS NULL OR rss_feed = ?)"
+            " AND NOT EXISTS (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id)"
+            " ORDER BY id LIMIT 1",
+            (source, external_id, feed_url, canonical_rss_feed(feed_url) if feed_url is not None else None)).fetchone()
         return self._source_event_record(row) if row is not None else None
 
     def source_events(self) -> list[SourceEventRecord]:

@@ -12,6 +12,7 @@ from lavender.coordinator import (
     Coordinator, coordinator_from_env, parse_decision, thread_key,
 )
 from lavender.events import PassJudge, SourceEvent, ingest
+from lavender.events.models import RssBindingRequest
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import Brief, Task
 from lavender.server import create_app
@@ -292,7 +293,7 @@ RSS_SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def test_rss_poll_delivers_to_registered_owner(tmp_path, monkeypatch):
+def test_rss_poll_uses_explicit_binding_instead_of_legacy_coordinator_owner(tmp_path, monkeypatch):
     monkeypatch.delenv("LAVENDER_FLASH_MODEL", raising=False)
     app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path,
                      model=FakeModelClient([]))
@@ -307,14 +308,17 @@ def test_rss_poll_delivers_to_registered_owner(tmp_path, monkeypatch):
                  coordinator_enabled=True)))
         client.portal.call(lambda: repo.add(
             Brief(task_id=task.id, version=1, goal="跟踪 Lavender 发布动态")))
-        client.portal.call(lambda: app.state.coordinator.register(
-            task.id, "rss", "bot@blog.example.com"))
+        client.portal.call(lambda: repo.set_rss_binding(RssBindingRequest(
+            feed_url="https://blog.example.com/feed", scope="feed", task_id=task.id)))
         response = client.post("/sources/rss/poll",
                                params={"url": "https://blog.example.com/feed"})
         assert response.status_code == 200, response.text
         (body,) = response.json()["events"]
         assert body["stage"] == "routed" and body["owner_task_id"] == task.id
-        notices = [event for event in client.portal.call(lambda: repo.events())
-                   if event.kind == "coordinator.notice"]
-        assert len(notices) == 1 and notices[0].payload["task_id"] == task.id
-        assert len(flash.requests) == 1
+        facts = [event for event in client.portal.call(lambda: repo.events())
+                 if event.kind == "external.source_item"]
+        assert len(facts) == 1 and facts[0].trust == "untrusted"
+        assert facts[0].payload["task_id"] == task.id
+        assert not [event for event in client.portal.call(lambda: repo.events())
+                    if event.kind == "coordinator.notice"]
+        assert flash.requests == []
