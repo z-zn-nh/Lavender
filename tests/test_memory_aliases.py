@@ -58,7 +58,7 @@ def test_v18_migrates_without_backfilling_aliases_or_changing_archive(tmp_path):
             assert repo.resolve_memory_alias("chat", "GEO", "topic") is None
             assert [hit["ref_id"] for hit in repo.search_archive("\u722c\u5c71")] == ["m1"]
             assert [tuple(row) for row in repo.connection.execute("SELECT * FROM events ORDER BY id")] == original
-            assert repo.connection.execute("SELECT max(version) FROM schema_version").fetchone()[0] == 19
+            assert repo.connection.execute("SELECT max(version) FROM schema_version").fetchone()[0] == len(MIGRATIONS)
 
 
 async def test_archive_alias_is_exact_and_uses_original_search_contract(repo, invoke):

@@ -270,12 +270,39 @@ async def test_flash_finishes_judging_before_event_or_action_progress(repo, monk
     model = client(guard, usd_bound=BOUND)
     first = repo.add_automation(_event_automation())
     second = repo.add_automation(_event_automation(name="second"))
-    sends = wire(monkeypatch, reply("HANDLE yes"))
+    sends = wire(monkeypatch, reply("HANDLE yes"), reply("HANDLE again"))
     with pytest.raises(BudgetBlocked) as caught:
         await ingest(repo, _event(), judge=FlashJudge(model, "main"), now=wall())
     assert caught.value.reset_at is not None and len(sends) == 1
     assert repo.source_events() == [] and not [e for e in repo.events() if e.kind == "reply.created"]
     assert all(repo.get_automation(a.id).last_fired_at is None for a in (first, second))
+
+    wall.at = caught.value.reset_at
+    record = await ingest(repo, _event(), judge=FlashJudge(model, "main"), now=wall())
+    assert record.stage == "routed" and record.automation_id == first.id
+    assert len(sends) == len(rows(repo)) == 2
+    assert all(repo.get_automation(a.id).last_fired_at == wall() for a in (first, second))
+    assert [e.kind for e in repo.events()] == ["reply.created", "reply.created"]
+
+
+async def test_flash_admission_after_sent_transport_retry_is_not_replayed(repo, monkeypatch):
+    guard, _, wall = managed(repo, usd=UsdLimits(daily_usd=1))
+    repo.add_automation(_event_automation())
+
+    def retryable(req):
+        raise HTTPError(req.full_url, 429, "retry requested", {}, io.BytesIO(b'{"error":{"message":"quota"}}'))
+
+    sends = wire(monkeypatch, retryable)
+    judge = FlashJudge(client(guard, usd_bound=BOUND, retries=1), "main")
+    with pytest.raises(BudgetBlocked) as caught:
+        await ingest(repo, _event(), judge=judge, now=wall())
+    assert caught.value.reset_at is not None and len(sends) == len(rows(repo)) == 1
+    assert repo.source_events() == repo.events() == []
+
+    wall.at = caught.value.reset_at
+    record = await ingest(repo, _event(), judge=judge, now=wall())
+    assert record.stage == "ignored" and "uncertain judge outcome" in record.verdict
+    assert len(sends) == 1 and repo.events() == []
 
 
 async def test_invalid_flash_verdict_is_settled_without_consuming_event(repo, monkeypatch):

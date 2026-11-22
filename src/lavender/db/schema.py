@@ -462,6 +462,27 @@ CREATE TABLE memory_aliases (
     PRIMARY KEY (conversation_id, alias)
 ) WITHOUT ROWID;
 """,
+    """
+-- W5l: source_events IDs are the delivery keys. A row here means its
+-- source_events projection is not final and is hidden from legacy queries.
+CREATE TABLE source_event_pending (
+    source_event_id INTEGER PRIMARY KEY REFERENCES source_events(id),
+    state TEXT NOT NULL CHECK (state IN ('received', 'owner_started', 'rules', 'judge_started', 'ready')),
+    plan TEXT CHECK (plan IS NULL OR json_valid(plan)),
+    CHECK ((state = 'ready') = (plan IS NOT NULL))
+);
+CREATE INDEX source_events_upstream_id ON source_events(external_id);
+""",
+    """
+-- W5l: record each returned verdict before trying the next rule.
+CREATE TABLE source_event_judgments (
+    source_event_id INTEGER NOT NULL REFERENCES source_event_pending(source_event_id) ON DELETE CASCADE,
+    automation_id TEXT NOT NULL,
+    approved TEXT CHECK (approved IS NULL OR json_valid(approved)),
+    reason TEXT NOT NULL,
+    PRIMARY KEY (source_event_id, automation_id)
+);
+""",
 ]
 
 
@@ -653,6 +674,31 @@ Duplicates (even across target kinds) are rejected; remove before replacing.
 Each successful change commits with a core `memory_alias.added` or
 `memory_alias.removed` event. No chat command, model tool, or HTTP endpoint
 can mutate the alias registry.
+
+Migration 20 adds `source_event_pending`. Ingest reserves a `source_events` ID
+for the canonical source name (trimmed, lowercase) and opaque upstream ID
+before routing. The first payload wins. The pending table hides the unfinished
+projection from legacy repository queries and gives an explicit poll a point
+from which to resume. Old outcomes, including ones with a noncanonical source
+name, are terminal and are never rerun.
+
+No transaction spans an owner or judge call. Before a legacy owner or a
+potentially paid judge call, the pipeline commits a started marker. If the
+call may have sent a model request or written facts and its outcome was not
+saved, a later poll closes the receipt as ignored without replay or fallback.
+A known pre-send admission rejection instead restores the prior state and
+propagates the error; there is no automatic retry. `PassJudge` is pure and
+needs no started marker.
+
+Migration 21 adds `source_event_judgments`: each completed model verdict is
+saved atomically with the judge state returning to `rules`. An explicit retry
+skips automation IDs already judged, even across restart; judgments are removed
+when the receipt is finalized. A saved automation plan needs no more model
+calls. Consuming its delivery key, writing all local actions and ledger facts,
+and publishing the terminal projection share one transaction. A failed
+transaction leaves the plan recoverable. Rules edited, disabled or archived
+since judgment are not executed; timestamp-only changes do not invalidate a
+plan. Recovery is driven by polling the same upstream item, not by startup.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

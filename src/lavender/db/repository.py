@@ -52,6 +52,7 @@ class Repository:
         self.connection.row_factory = sqlite3.Row
         migrate(self.connection)
         self._listeners: set[asyncio.Event] = set()
+        self._source_event_claims: set[int] = set()
 
     def close(self) -> None:
         self.connection.close()
@@ -1234,24 +1235,166 @@ class Repository:
     def _source_event_record(row: sqlite3.Row) -> SourceEventRecord:
         data = dict(row)
         data["payload"] = json.loads(data["payload"])
+        data.pop("state", None)  # Internal routing state is not part of the public record.
         return SourceEventRecord.model_validate(data)
 
-    def record_source_event(self, event: SourceEvent, *, stage: str, verdict: str,
-                            owner_task_id: str | None = None,
-                            automation_id: str | None = None) -> SourceEventRecord:
-        with self.connection:
-            cursor = self.connection.execute(
-                "INSERT INTO source_events(source, external_id, received_at, payload, stage,"
-                " verdict, owner_task_id, automation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (event.source, event.external_id, event.received_at.isoformat(),
-                 json.dumps(event.model_dump(mode="json")), stage, verdict,
-                 owner_task_id, automation_id))
-        self._notify()
+    def _insert_source_event(self, event: SourceEvent, *, stage: str, verdict: str,
+                             owner_task_id: str | None = None,
+                             automation_id: str | None = None) -> SourceEventRecord:
+        cursor = self.connection.execute(
+            "INSERT INTO source_events(source, external_id, received_at, payload, stage,"
+            " verdict, owner_task_id, automation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (event.source, event.external_id, event.received_at.isoformat(),
+             json.dumps(event.model_dump(mode="json")), stage, verdict,
+             owner_task_id, automation_id))
         return SourceEventRecord(
             id=cursor.lastrowid, source=event.source, external_id=event.external_id,
             received_at=event.received_at, payload=event.model_dump(mode="json"),
             stage=stage, verdict=verdict, owner_task_id=owner_task_id,
             automation_id=automation_id)
+
+    def record_source_event(self, event: SourceEvent, *, stage: str, verdict: str,
+                            owner_task_id: str | None = None,
+                            automation_id: str | None = None) -> SourceEventRecord:
+        with self.connection:
+            record = self._insert_source_event(event, stage=stage, verdict=verdict,
+                                               owner_task_id=owner_task_id,
+                                               automation_id=automation_id)
+        self._notify()
+        return record
+
+    def receive_source_event(self, event: SourceEvent) -> tuple[SourceEventRecord, str | None]:
+        """Reserve a stable delivery key before routing. No state means terminal."""
+        source = event.source.strip().lower()
+        if not source or not event.external_id.strip():
+            raise ValueError("source and external_id must not be blank")
+        with self.connection:
+            # Index by opaque upstream ID so noncanonical historical source names
+            # can be matched without rewriting them or scanning the whole ledger.
+            rows = self.connection.execute(
+                "SELECT e.*, p.state FROM source_events e LEFT JOIN source_event_pending p"
+                " ON p.source_event_id = e.id WHERE e.external_id = ? ORDER BY e.id",
+                (event.external_id,))
+            for row in rows:
+                if row["source"].strip().lower() == source:
+                    return self._source_event_record(row), row["state"]
+            record = self._insert_source_event(event.model_copy(update={"source": source}),
+                                               stage="ignored", verdict="awaiting routing")
+            self.connection.execute(
+                "INSERT INTO source_event_pending(source_event_id, state) VALUES (?, 'received')",
+                (record.id,))
+        return record, "received"
+
+    @contextmanager
+    def claim_source_event(self, delivery_key: int) -> Iterator[bool]:
+        """In-process claim only; never holds a SQLite transaction across awaits."""
+        if delivery_key in self._source_event_claims:
+            yield False
+            return
+        self._source_event_claims.add(delivery_key)
+        try:
+            yield True
+        finally:
+            self._source_event_claims.remove(delivery_key)
+
+    def source_event_judgments(self, delivery_key: int) -> dict[str, tuple[dict | None, str]]:
+        rows = self.connection.execute(
+            "SELECT automation_id, approved, reason FROM source_event_judgments"
+            " WHERE source_event_id = ? ORDER BY rowid", (delivery_key,))
+        return {row["automation_id"]: (json.loads(row["approved"]) if row["approved"] is not None else None,
+                                       row["reason"]) for row in rows}
+
+    def advance_source_event(self, delivery_key: int, previous: str, state: str,
+                             *, plan: dict | None = None,
+                             judgment: tuple[str, dict | None, str] | None = None) -> None:
+        with self.connection:
+            changed = self.connection.execute(
+                "UPDATE source_event_pending SET state = ?, plan = ?"
+                " WHERE source_event_id = ? AND state = ?",
+                (state, json.dumps(plan) if plan is not None else None, delivery_key, previous))
+            if changed.rowcount != 1:
+                raise RuntimeError("source event state changed before routing")
+            if judgment is not None:
+                automation_id, approved, reason = judgment
+                self.connection.execute(
+                    "INSERT INTO source_event_judgments(source_event_id, automation_id, approved, reason)"
+                    " VALUES (?, ?, ?, ?)",
+                    (delivery_key, automation_id, json.dumps(approved) if approved is not None else None, reason))
+
+    def _apply_source_event_automation(self, automation: Automation, fired_at: datetime) -> None:
+        from lavender.automations import _conversation_id
+
+        # Unlike the timer path, this is part of the delivery transaction. Do
+        # not call the standalone committing methods here.
+        conversation_id = _conversation_id(automation)
+        if automation.action_kind == "remind":
+            text = str(automation.action.get("text", "")).strip()
+            self._event(conversation_id, "reply.created", {
+                "text": f"\u23f0 {automation.name}\uff1a{text}", "message_ids": [], "waiting_user": False,
+            })
+        else:
+            prompt = str(automation.action.get("prompt", "")).strip()
+            task = Task(conversation_id=conversation_id, goal=prompt, kind="single_step", one_shot=True)
+            brief = Brief(task_id=task.id, version=1, goal=prompt,
+                          context={"automation_id": automation.id, "source_message_ids": []})
+            run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+            for row in (task, brief, run):
+                self._insert(row)
+                self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"))
+        if automation.last_fired_at is None or fired_at > automation.last_fired_at:
+            self.connection.execute("UPDATE automations SET last_fired_at = ? WHERE id = ?",
+                                    (fired_at.isoformat(), automation.id))
+
+    def finish_source_event(self, delivery_key: int, state: str, *, stage: str = "ignored",
+                            verdict: str = "", owner_task_id: str | None = None) -> SourceEventRecord:
+        """Consume the delivery key, apply its local actions and confirm atomically."""
+        with self.connection:
+            pending = self.connection.execute(
+                "DELETE FROM source_event_pending WHERE source_event_id = ? AND state = ? RETURNING plan",
+                (delivery_key, state)).fetchone()
+            if pending is None:
+                terminal = self.connection.execute(
+                    "SELECT * FROM source_events e WHERE id = ? AND NOT EXISTS"
+                    " (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id)",
+                    (delivery_key,)).fetchone()
+                if terminal is None:
+                    raise RuntimeError("source event state changed before delivery")
+                return self._source_event_record(terminal)
+
+            automation_id = None
+            if state == "ready":
+                plan = json.loads(pending["plan"])
+                fired_at = datetime.fromisoformat(plan["fired_at"])
+                fired = []
+                for snapshot in plan["approved"]:
+                    try:
+                        current = self.get_automation(snapshot["id"])
+                    except KeyError:
+                        continue
+                    if current.model_dump(mode="json", exclude={"last_fired_at"}) != snapshot:
+                        continue  # Never execute a changed or disabled rule on an old approval.
+                    self._apply_source_event_automation(current, fired_at)
+                    fired.append(current.id)
+                rejected = plan["rejections"]
+                if fired:
+                    stage, automation_id = "routed", fired[0]
+                    verdict = f"routed to {len(fired)} automation(s)"
+                    if rejected:
+                        verdict += f"; judge ignored {len(rejected)}: " + " | ".join(rejected)
+                elif plan["approved"]:
+                    verdict = "approved automations changed before delivery"
+                elif rejected:
+                    verdict = "judge ignored: " + " | ".join(rejected)
+                else:
+                    verdict = "no automation matched"
+
+            row = self.connection.execute(
+                "UPDATE source_events SET stage = ?, verdict = ?, owner_task_id = ?, automation_id = ?"
+                " WHERE id = ? RETURNING *",
+                (stage, verdict, owner_task_id, automation_id, delivery_key)).fetchone()
+            record = self._source_event_record(row)
+        self._notify()
+        return record
 
     # TASK-28 E: event_owners registers the one coordinator-enabled Task that
     # owns a (source, thread_key) thread; the pipeline hands its events over.
@@ -1290,13 +1433,15 @@ class Repository:
 
     def find_source_event(self, source: str, external_id: str) -> SourceEventRecord | None:
         row = self.connection.execute(
-            "SELECT * FROM source_events WHERE source = ? AND external_id = ?",
+            "SELECT * FROM source_events e WHERE source = ? AND external_id = ? AND NOT EXISTS"
+            " (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id)",
             (source, external_id)).fetchone()
         return self._source_event_record(row) if row is not None else None
 
     def source_events(self) -> list[SourceEventRecord]:
         return [self._source_event_record(row) for row in self.connection.execute(
-            "SELECT * FROM source_events ORDER BY id")]
+            "SELECT * FROM source_events e WHERE NOT EXISTS"
+            " (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id) ORDER BY id")]
 
     def start_run(self, run_id: str, lease_until) -> Run:
         run = self.get(Run, run_id)

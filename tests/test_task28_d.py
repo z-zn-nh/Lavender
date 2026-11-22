@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from lavender.automations import build_automation
+from lavender.coordinator import Coordinator, thread_key
+from lavender.db import Repository, schema
 from lavender.events import (
     FlashJudge, PassJudge, SourceEvent, SourceEventRecord, ingest,
     judge_from_env, match, parse_verdict,
@@ -19,7 +23,9 @@ from lavender.events.sources.github import GitHubNotificationsSource
 from lavender.events.sources.rss import default_fetch, poll
 from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
-from lavender.models import Automation, Run, Task
+from lavender.model.budget import BudgetBlocked
+from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
+from lavender.models import Automation, Brief, Run, Task
 from lavender.models.common import utcnow
 from lavender.server import create_app
 
@@ -255,6 +261,367 @@ async def test_ingest_owner_handler_miss_falls_through(repo):
 async def test_ingest_rejects_blank_identity(repo):
     with pytest.raises(ValueError):
         await ingest(repo, _event(external_id="  "))
+
+
+# -- W5l: durable receipt, dispatch, and confirmation --------------------------- #
+
+W5L_NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+
+def _pending(repo):
+    return [tuple(row) for row in repo.connection.execute(
+        "SELECT source_event_id, state FROM source_event_pending ORDER BY source_event_id")]
+
+
+@pytest.mark.parametrize("phase", ["owner", "judge"])
+async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
+    repo.add_automation(_event_automation(trigger={"source": "rss"}))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def pause(event):
+        calls.append(event.external_id)
+        entered.set()
+        await resume.wait()
+        assert not repo.connection.in_transaction
+
+    class BlockingJudge:
+        async def judge(self, event, context):
+            await pause(event)
+            return True, "yes"
+
+    async def owner(repository, event):
+        await pause(event)
+        repository.append_event("chat", "coordinator.note", {"external_id": event.external_id})
+        return "task-1"
+
+    async def run_poll():
+        return (await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
+                           judge=BlockingJudge(), owner_handler=owner if phase == "owner" else None,
+                           now=W5L_NOW))[0]
+
+    first = asyncio.create_task(run_poll())
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert not repo.connection.in_transaction
+            assert repo.source_events() == []
+            (key, state), = _pending(repo)
+            assert state == f"{phase}_started"
+            # A separate connection sees the committed receipt and can even
+            # take the write lock while the external callback is suspended.
+            with closing(sqlite3.connect(tmp_path / "core.db", timeout=0)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                assert other.execute("SELECT id, external_id FROM source_events").fetchone() == (
+                    key, "urn:uuid:1234")
+            duplicate = await run_poll()
+            assert duplicate.id == key and duplicate.stage == "dropped"
+            assert calls == ["urn:uuid:1234"]
+    finally:
+        resume.set()
+        record = await first
+    assert record.id == key and record.stage == "routed"
+    kind = "coordinator.note" if phase == "owner" else "reply.created"
+    assert [event.kind for event in repo.events()] == [kind]
+    assert repo.source_events() == [record] and not _pending(repo)
+
+
+async def test_w5l_receipt_atomicity_and_recovery_use_first_payload(tmp_path, monkeypatch):
+    path = tmp_path / "core.db"
+    event = _event(source=" RSS ", received_at=W5L_NOW)
+    with closing(Repository(path)) as repo:
+        repo.add_automation(_event_automation())
+        with repo.connection:
+            repo.connection.execute("""
+                CREATE TEMP TRIGGER receipt_fault BEFORE INSERT ON source_event_pending
+                BEGIN SELECT RAISE(ABORT, 'receipt fault'); END
+            """)
+        with pytest.raises(sqlite3.IntegrityError, match="receipt fault"):
+            await ingest(repo, event, now=W5L_NOW)
+        assert not repo.connection.execute("SELECT 1 FROM source_events").fetchone()
+        repo.connection.execute("DROP TRIGGER receipt_fault")
+
+        def rules_fault():
+            raise RuntimeError("rules fault")
+
+        monkeypatch.setattr(repo, "automations", rules_fault)
+        with pytest.raises(RuntimeError, match="rules fault"):
+            await ingest(repo, event, now=W5L_NOW)
+        (key, state), = _pending(repo)
+        assert state == "rules" and not repo.connection.in_transaction
+        assert repo.find_source_event("rss", event.external_id) is None
+
+    with closing(Repository(path)) as restarted:
+        record = await ingest(restarted, _event(title="replaced", body="replaced"), now=W5L_NOW)
+        assert record.id == key and record.stage == "routed"
+        assert record.source == "rss" and record.payload["title"] == event.title
+        assert record.received_at == W5L_NOW
+        # Opaque upstream identifiers are not case-folded or rewritten.
+        distinct = await ingest(restarted, _event(external_id=event.external_id.upper()), now=W5L_NOW)
+        assert distinct.id != key
+
+
+@pytest.mark.parametrize("phase", ["owner", "judge"])
+@pytest.mark.parametrize("error", [
+    BudgetBlocked("USD cap", periods=("day",)),
+    ProviderWaitCancelled("wait cancelled"),
+    TaskUsagePaused("task paused"),
+], ids=["usd", "wait-cancelled", "task-paused"])
+async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, error):
+    path = tmp_path / "core.db"
+    event, = parse_feed(ATOM_SAMPLE, now=W5L_NOW)
+
+    def block(request):
+        raise error
+
+    async def run_poll(repo, model):
+        owner = Coordinator(repo, model).owner_handler if phase == "owner" else None
+        return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=W5L_NOW,
+                          judge=FlashJudge(model, "m"), owner_handler=owner)
+
+    with closing(Repository(path)) as repo:
+        repo.add_automation(_event_automation(trigger={"source": "rss"}))
+        task_id = None
+        if phase == "owner":
+            task = repo.add(Task(conversation_id="chat", goal="track", coordinator_enabled=True))
+            task_id = task.id
+            repo.add(Brief(task_id=task_id, version=1, goal=task.goal))
+            Coordinator(repo, None).register(task.id, event.source, thread_key(event))
+        before = repo.events()
+        denied = FakeModelClient([block])
+        with pytest.raises(type(error)) as caught:
+            await run_poll(repo, denied)
+        assert caught.value is error and len(denied.requests) == 1
+        (key, state), = _pending(repo)
+        assert state == ("received" if phase == "owner" else "rules")
+        assert repo.source_events() == [] and repo.events() == before
+        assert repo.source_event_judgments(key) == {} and not repo.connection.in_transaction
+
+    with closing(Repository(path)) as restarted:
+        allowed = FakeModelClient([ChatResponse(text="NOTE update" if phase == "owner" else "HANDLE yes")])
+        record, = await run_poll(restarted, allowed)
+        assert record.id == key and record.stage == "routed" and record.owner_task_id == task_id
+        emitted = restarted.events()[len(before):]
+        assert [e.kind for e in emitted] == (
+            ["coordinator.note", "coordinator.notice"] if phase == "owner" else ["reply.created"])
+        duplicate, = await run_poll(restarted, allowed)
+        assert duplicate.stage == "dropped" and len(allowed.requests) == 1
+        assert restarted.events() == before + emitted and not _pending(restarted)
+
+
+async def test_w5l_resumes_partially_judged_event_across_restart(tmp_path):
+    path = tmp_path / "core.db"
+    event = _event(received_at=W5L_NOW)
+
+    def block(request):
+        assert "third rule" in request.messages[0].content
+        raise BudgetBlocked("USD cap", periods=("day",))
+
+    with closing(Repository(path)) as repo:
+        first, second, third = [repo.add_automation(_event_automation(name=label, action={"text": label}))
+                                for label in ("first rule", "second rule", "third rule")]
+        partial = FakeModelClient([ChatResponse(text="HANDLE first"), ChatResponse(text="IGNORE second"), block])
+        with pytest.raises(BudgetBlocked):
+            await ingest(repo, event, judge=FlashJudge(partial, "m"), now=W5L_NOW)
+        (key, state), = _pending(repo)
+        assert state == "rules" and len(partial.requests) == 3
+        progress = repo.source_event_judgments(key)
+        assert list(progress) == [first.id, second.id]
+        assert progress[first.id][0]["id"] == first.id and progress[second.id] == (None, "second")
+        assert repo.source_events() == repo.events() == []
+
+    with closing(Repository(path)) as restarted:
+        remaining = FakeModelClient([ChatResponse(text="HANDLE third")])
+        record = await ingest(restarted, event, judge=FlashJudge(remaining, "m"), now=W5L_NOW)
+        assert record.id == key and record.stage == "routed" and record.automation_id == first.id
+        assert record.verdict == "routed to 2 automation(s); judge ignored 1: second"
+        request, = remaining.requests
+        assert "third rule" in request.messages[0].content
+        assert [restarted.get_automation(a.id).last_fired_at for a in (first, second, third)] == [
+            W5L_NOW, None, W5L_NOW]
+        assert [e.kind for e in restarted.events()] == ["reply.created", "reply.created"]
+        assert restarted.source_event_judgments(key) == {} and not _pending(restarted)
+
+
+@pytest.mark.parametrize("fault", [
+    "before_plan", "pass_before_plan", "before_judgment_checkpoint", "during_actions", "before_confirm", "after_commit",
+])
+async def test_w5l_recovery_at_judgment_and_delivery_boundaries(tmp_path, monkeypatch, fault):
+    path = tmp_path / "core.db"
+    event = _event(received_at=W5L_NOW)
+    calls = []
+
+    class Judge:
+        async def judge(self, event, context):
+            calls.append(context)
+            return True, "yes"
+
+    class NoReplayJudge:
+        async def judge(self, event, context):
+            pytest.fail("must not repeat an ambiguous or recorded judgment")
+
+    with closing(Repository(path)) as repo:
+        reminder = repo.add_automation(_event_automation())
+        worker = repo.add_automation(_event_automation(action_kind="router_work", action={"prompt": "work"}))
+        if fault in {"before_plan", "pass_before_plan"}:
+            advance = repo.advance_source_event
+
+            def fail_before_plan(key, previous, state, **kwargs):
+                if fault == "pass_before_plan":
+                    assert state != "judge_started"
+                if state == "ready":
+                    raise RuntimeError(fault)
+                advance(key, previous, state, **kwargs)
+
+            monkeypatch.setattr(repo, "advance_source_event", fail_before_plan)
+        elif fault == "after_commit":
+            finish = repo.finish_source_event
+
+            def fail_after_commit(*args, **kwargs):
+                finish(*args, **kwargs)
+                raise RuntimeError(fault)
+
+            monkeypatch.setattr(repo, "finish_source_event", fail_after_commit)
+        else:
+            table, operation = {
+                "before_judgment_checkpoint": ("source_event_judgments", "INSERT"),
+                "during_actions": ("runs", "INSERT"),
+                "before_confirm": ("source_events", "UPDATE"),
+            }[fault]
+            repo.connection.execute(f"""
+                CREATE TEMP TRIGGER delivery_fault BEFORE {operation} ON {table}
+                BEGIN SELECT RAISE(ABORT, '{fault}'); END
+            """)
+
+        judge = PassJudge() if fault == "pass_before_plan" else Judge()
+        with pytest.raises((RuntimeError, sqlite3.IntegrityError), match=fault):
+            await ingest(repo, event, judge=judge, now=W5L_NOW)
+        assert calls == {
+            "pass_before_plan": [], "before_judgment_checkpoint": ["\u6709\u65b0\u6587\u7ae0"],
+        }.get(fault, ["\u6709\u65b0\u6587\u7ae0", "work"])
+        assert not repo.connection.in_transaction
+        if fault == "after_commit":
+            assert len(repo.list(Task)) == 1 and not _pending(repo)
+        else:
+            (key, state), = _pending(repo)
+            assert state == {
+                "before_judgment_checkpoint": "judge_started", "before_plan": "rules", "pass_before_plan": "rules",
+            }.get(fault, "ready")
+            if fault in {"pass_before_plan", "before_judgment_checkpoint"}:
+                assert repo.source_event_judgments(key) == {}
+            assert repo.source_events() == repo.events() == repo.list(Task) == []
+            assert repo.search_archive(reminder.name) == []
+            assert all(repo.get_automation(a.id).last_fired_at is None for a in (reminder, worker))
+
+    with closing(Repository(path)) as restarted:
+        recovery_judge = PassJudge() if fault == "pass_before_plan" else NoReplayJudge()
+        record = await ingest(restarted, event, judge=recovery_judge, now=W5L_NOW)
+        assert not _pending(restarted)
+        if fault == "before_judgment_checkpoint":
+            assert record.stage == "ignored" and "uncertain judge" in record.verdict
+            assert restarted.events() == [] and restarted.source_events() == [record]
+        else:
+            assert record.stage == ("dropped" if fault == "after_commit" else "routed")
+            assert [e.kind for e in restarted.events()] == [
+                "reply.created", "tasks.created", "briefs.created", "runs.created"]
+            assert len(restarted.list(Task)) == len(restarted.list(Run)) == 1
+            assert all(restarted.get_automation(a.id).last_fired_at == W5L_NOW for a in (reminder, worker))
+        assert (await ingest(restarted, event, judge=NoReplayJudge(), now=W5L_NOW)).stage == "dropped"
+
+
+async def test_w5l_saved_plan_respects_disabled_rules_and_newer_fire_times(repo, monkeypatch):
+    old = _event(external_id="old", received_at=W5L_NOW)
+    later = W5L_NOW + timedelta(minutes=1)
+    disabled = repo.add_automation(_event_automation(name="disabled"))
+    kept = repo.add_automation(_event_automation(name="kept"))
+    finish = repo.finish_source_event
+
+    def stop_after_plan(*args, **kwargs):
+        raise RuntimeError("delivery interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "finish_source_event", stop_after_plan)
+        with pytest.raises(RuntimeError, match="delivery interrupted"):
+            await ingest(repo, old, now=W5L_NOW)
+    repo.save_automation(disabled.model_copy(update={"enabled": False}))
+    assert (await ingest(repo, _event(external_id="new", received_at=later), now=later)).stage == "routed"
+    record = await ingest(repo, old, now=later)
+    assert record.automation_id == kept.id
+    assert repo.get_automation(kept.id).last_fired_at == later
+    assert repo.get_automation(disabled.id).last_fired_at is None
+    assert len(repo.events()) == 2
+    assert finish(record.id, "ready") == record and len(repo.events()) == 2
+
+
+@pytest.mark.parametrize("change", ["edit", "archive"])
+async def test_w5l_saved_plan_ignores_when_all_approved_rules_changed(repo, monkeypatch, change):
+    event = _event(received_at=W5L_NOW)
+    automation = repo.add_automation(_event_automation())
+
+    def stop_after_plan(*args, **kwargs):
+        raise RuntimeError("delivery interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "finish_source_event", stop_after_plan)
+        with pytest.raises(RuntimeError, match="delivery interrupted"):
+            await ingest(repo, event, now=W5L_NOW)
+    (key, state), = _pending(repo)
+    assert state == "ready"
+    update = {"action": {"text": "edited"}} if change == "edit" else {"archived_at": W5L_NOW}
+    repo.save_automation(automation.model_copy(update=update))
+    record = await ingest(repo, event, judge=FlashJudge(FakeModelClient([]), "m"), now=W5L_NOW)
+    assert record.id == key and record.stage == "ignored" and record.automation_id is None
+    assert record.verdict == "approved automations changed before delivery"
+    assert repo.events() == [] and not _pending(repo)
+    assert repo.get_automation(automation.id).last_fired_at is None
+
+
+async def test_w5l_interrupted_owner_is_never_replayed_or_falls_through(tmp_path):
+    path = tmp_path / "core.db"
+    event = _event(received_at=W5L_NOW)
+    with closing(Repository(path)) as repo:
+        repo.add_automation(_event_automation())
+
+        async def interrupted_owner(repository, received):
+            assert not repository.connection.in_transaction
+            repository.append_event("chat", "coordinator.note", {"external_id": received.external_id})
+            raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await ingest(repo, event, owner_handler=interrupted_owner, now=W5L_NOW)
+        assert _pending(repo)[0][1] == "owner_started"
+
+    async def never_call(*args):
+        pytest.fail("owner may already have acted")
+
+    with closing(Repository(path)) as restarted:
+        record = await ingest(restarted, event, owner_handler=never_call, now=W5L_NOW)
+        assert record.stage == "ignored" and "uncertain legacy owner" in record.verdict
+        assert [e.kind for e in restarted.events()] == ["coordinator.note"]
+        assert restarted.source_events() == [record] and not _pending(restarted)
+
+
+async def test_w5l_upgrade_preserves_old_final_rows_without_replaying(tmp_path, monkeypatch):
+    path = tmp_path / "core.db"
+    event = _event(received_at=W5L_NOW)
+    with monkeypatch.context() as patch:
+        patch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:19])
+        with closing(Repository(path)) as old:
+            old_record = old.record_source_event(event.model_copy(update={"source": " RSS "}),
+                                                 stage="routed", verdict="original owner outcome",
+                                                 owner_task_id="legacy-task")
+
+    async def never_call(*args):
+        pytest.fail("must not dispatch historical input")
+
+    with closing(Repository(path)) as upgraded:
+        upgraded.add_automation(_event_automation())
+        schema.migrate(upgraded.connection)
+        duplicate = await ingest(upgraded, event, owner_handler=never_call, now=W5L_NOW)
+        assert duplicate.stage == "dropped" and duplicate.id == old_record.id
+        assert upgraded.find_source_event(" RSS ", event.external_id) == old_record
+        assert upgraded.source_events() == [old_record]
+        assert upgraded.events() == [] and not _pending(upgraded)
 
 
 # -- RSS source ---------------------------------------------------------------- #

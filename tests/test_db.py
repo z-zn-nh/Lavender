@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from lavender.db import Repository, replay_messages
-from lavender.db.schema import migrate, schema_markdown
+from lavender.db.schema import MIGRATIONS, migrate, schema_markdown
 from lavender.models import Approval, Brief, Handle, Message, Result, Run, SideEffect, Task, Usage
 from lavender.models.common import utcnow
 
@@ -13,7 +13,8 @@ def test_schema_wal_migration_and_append_only(repo):
     assert repo.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert repo.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     migrate(repo.connection)
-    assert [row[0] for row in repo.connection.execute("SELECT version FROM schema_version")] == list(range(1, 20))
+    assert [row[0] for row in repo.connection.execute("SELECT version FROM schema_version")] == list(
+        range(1, len(MIGRATIONS) + 1))
     event = repo.append_event("chat", "test", {})
     for sql in ("UPDATE events SET kind='changed'", "DELETE FROM events"):
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):

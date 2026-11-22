@@ -25,8 +25,9 @@ from lavender.models import Event, Usage
 from lavender.models.common import BillingMode, RequestUsage, new_id
 from lavender.redaction import redact
 
-from .budget import UsageRequest, UsdUpperBound
+from .budget import BudgetBlocked, UsageRequest, UsdUpperBound
 from .client import ChatRequest, ChatResponse, Classification, ToolCall
+from .rate_limit import ProviderWaitCancelled, TaskUsagePaused
 
 if TYPE_CHECKING:
     from .usage_guard import TaskUsageGuard
@@ -638,15 +639,21 @@ class OpenAICompatClient:
                                    billing=self.billing, conversation_id=chat.conversation_id,
                                    task_id=chat.task_id, run_id=chat.run_id,
                                    background=chat.background or source in {"flash", "dreaming"})
-            async with (admission_wait() if admission_wait is not None else nullcontext()):
-                permit = await guard.acquire(self.provider, source=source, task_id=chat.task_id)
             started_at = None
 
             def reserve():
                 nonlocal started_at
                 started_at = guard.ledger.reserve(receipt, bound=self.usd_bound)
 
-            permit.mark_sent(reserve=reserve)
+            try:
+                async with (admission_wait() if admission_wait is not None else nullcontext()):
+                    permit = await guard.acquire(self.provider, source=source, task_id=chat.task_id)
+                permit.mark_sent(reserve=reserve)
+            except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                if attempt:
+                    # Refused this attempt, not necessarily the whole model call.
+                    exc.prior_attempt_sent = True
+                raise
 
             async def transport():
                 observed = {}
