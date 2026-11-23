@@ -222,8 +222,23 @@ export interface InboxItem {
   needs_user: boolean;
 }
 
+export interface ExternalInboxItem {
+  source_event_id: number;
+  source: string;
+  received_at: string;
+  title: string;
+  author: string;
+  body: string;
+  retryable: boolean;
+}
+
 export interface InboxResponse {
   tasks: InboxItem[];
+  external_events?: ExternalInboxItem[];
+}
+
+export interface EventScreeningSettings {
+  allow_main_model: boolean;
 }
 
 export interface InboxDetail {
@@ -262,6 +277,7 @@ export interface EventTrigger {
   include?: string[];
   exclude?: string[];
   from?: string[];
+  deterministic?: boolean;
 }
 
 export interface AutomationItem {
@@ -466,6 +482,22 @@ export function getEvents(after: number): Promise<EventsResponse> {
 /** Transient live-activity frames from the in-memory ring buffer (TASK-20). */
 export function getActivity(after: number): Promise<ActivityResponse> {
   return request<ActivityResponse>(`/activity?after=${after}`);
+}
+
+export function getEventScreeningSettings(): Promise<EventScreeningSettings> {
+  return request<EventScreeningSettings>("/settings/event-screening");
+}
+
+export function setEventScreeningSettings(enabled: boolean): Promise<EventScreeningSettings> {
+  return request<EventScreeningSettings>("/settings/event-screening", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ allow_main_model: enabled }),
+  });
+}
+
+export function retryExternalScreening(sourceEventId: number): Promise<unknown> {
+  return request(`/inbox/external/${sourceEventId}/retry`, { method: "POST" });
 }
 
 export function getInbox(): Promise<InboxResponse> {

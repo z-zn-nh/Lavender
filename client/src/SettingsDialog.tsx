@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { getEventScreeningSettings, setEventScreeningSettings } from "./api";
 import type { SettingsPage } from "./Sidebar";
 import {
 	CHAT_BG_OPTIONS,
@@ -49,6 +51,32 @@ export default function SettingsDialog({
 	onClose: () => void;
 }) {
 	const titles = { rename: "怎么称呼我", persona: "人设", settings: "设置" };
+	const [allowMainModel, setAllowMainModel] = useState<boolean | null>(null);
+	const [screeningError, setScreeningError] = useState("");
+	const [screeningBusy, setScreeningBusy] = useState(false);
+	useEffect(() => {
+		if (page !== "settings" || !connected) return;
+		let active = true;
+		setScreeningError("");
+		void getEventScreeningSettings().then(settings => {
+			if (active) setAllowMainModel(settings.allow_main_model);
+		}).catch(() => { if (active) setScreeningError("无法读取事件初筛设置"); });
+		return () => { active = false; };
+	}, [page, connected]);
+
+	async function saveScreening(enabled: boolean) {
+		setScreeningBusy(true);
+		setScreeningError("");
+		try {
+			const saved = await setEventScreeningSettings(enabled);
+			setAllowMainModel(saved.allow_main_model);
+		} catch {
+			setScreeningError("未能保存事件初筛设置");
+		} finally {
+			setScreeningBusy(false);
+		}
+	}
+
 	return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
 		<DialogContent aria-describedby={undefined} className="gap-0 p-6">
 			<div className="flex items-center justify-between pb-5">
@@ -125,6 +153,13 @@ export default function SettingsDialog({
 						<span className={`pointer-events-none block size-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${demoEnabled ? "translate-x-4" : "translate-x-0.5"}`} />
 					</button>
 				</div>
+				<label className="flex items-center justify-between gap-3 py-2.5 text-sm text-dim">
+					<span>未配置 Flash 时允许主力模型代审</span>
+					<input type="checkbox" role="switch" checked={allowMainModel === true}
+						disabled={!connected || allowMainModel === null || screeningBusy}
+						onChange={event => void saveScreening(event.target.checked)} />
+				</label>
+				{screeningError && <p role="alert" className="text-xs text-warning">{screeningError}</p>}
 				<div className="flex items-center justify-between py-2.5 text-sm"><span className="text-dim">应用</span><strong className="font-normal text-ink">Lavender</strong></div>
 			</div>}
 		</DialogContent>

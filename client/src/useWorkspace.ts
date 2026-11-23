@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Approval, AttentionResponse, AutomationItem, Feedback, InboxActionRequest, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
+import type { Approval, AttentionResponse, AutomationItem, Feedback, InboxActionRequest, InboxDetail, InboxResponse, LavenderEvent, ProviderWait, TaskView } from "./api";
 import { API_BASE, getAttention, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
 import { approvalIndicator, watchAttention } from "./approvalAttention";
 import { probeCore, watchCoreHeartbeat } from "./coreHeartbeat";
@@ -25,6 +25,7 @@ export function useWorkspace() {
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [archivedTasks, setArchivedTasks] = useState<TaskView[]>([]);
   const [automations, setAutomations] = useState<AutomationItem[]>([]);
+  const [inbox, setInbox] = useState<InboxResponse>({ tasks: [] });
   const [details, setDetails] = useState<InboxDetail[]>([]);
   const [extraDetails, setExtraDetails] = useState<Record<string, InboxDetail>>({});
   const [read, setRead] = useState(readReviewed);
@@ -77,6 +78,7 @@ export function useWorkspace() {
       setTasks(nextTasks.tasks);
       setArchivedTasks(nextArchived.tasks);
       setAutomations(nextAutomations.automations);
+      setInbox(inbox);
       setDetails(nextDetails);
       if (fetchedExtras.some(Boolean)) {
         setExtraDetails(current => {
@@ -114,7 +116,7 @@ export function useWorkspace() {
       if (disposed) return;
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (/^approvals?\./.test(event.kind)) feed.refresh();
-      if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage)/.test(event.kind)) scheduleRefresh();
+      if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
       if (disposed) return;
@@ -244,5 +246,5 @@ export function useWorkspace() {
   }, [loadTaskDetail, refresh, visibleTasks]);
 
   return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, approvalAttention, conversation, loading, connected, coreUnresponsive, error,
-    decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction };
+    decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction, inbox };
 }

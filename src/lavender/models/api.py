@@ -122,8 +122,23 @@ class InboxItem(Model):
     needs_user: bool = False
 
 
+class ExternalInboxItem(Model):
+    source_event_id: int
+    source: str
+    received_at: AwareDatetime
+    title: str
+    author: str
+    body: str
+    retryable: bool = False
+
+
 class InboxResponse(Model):
     tasks: list[InboxItem] = Field(default_factory=list)
+    external_events: list[ExternalInboxItem] = Field(default_factory=list)
+
+
+class EventScreeningSettings(Model):
+    allow_main_model: bool = Field(strict=True)
 
 
 class ProfileRevertRequest(Model):

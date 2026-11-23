@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
+
 from .models import SourceEvent
+
+if TYPE_CHECKING:
+    from lavender.models import Automation
+
+
+def matching_rules(rules: Iterable[Automation], event: SourceEvent) -> Iterator[Automation]:
+    for rule in rules:
+        if (rule.enabled and rule.archived_at is None and rule.trigger_kind == "event"
+                and match(rule.trigger, event)):
+            yield rule
 
 
 def _contains(haystack: str, needle: str) -> bool:

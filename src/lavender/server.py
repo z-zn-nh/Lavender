@@ -20,7 +20,8 @@ from lavender.automations import (
 )
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
-from lavender.events.models import RssBindingRequest
+from lavender.events.models import RssBindingRequest, SourceEvent, SourceEventRecord
+from lavender.events.pipeline import ingest
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
 from lavender.memory import MemoryStore
@@ -37,8 +38,8 @@ from lavender.models import (
     Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
 from lavender.models.api import (
-    AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, ProfileRevertRequest,
-    RssWatchRequest, VersionRestoreRequest,
+    AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
+    ExternalInboxItem, ProfileRevertRequest, RssWatchRequest, VersionRestoreRequest,
 )
 from lavender.models.common import utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -240,7 +241,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         if isinstance(chosen, OpenAICompatClient):
             chosen.usage_guard = usage_guard
         app.state.flash_judge = flash_judge = judge_from_env(usage_guard=usage_guard)
-        flash_client = flash_judge.client if isinstance(flash_judge, FlashJudge) else None
+        flash_client = flash_judge.client if flash_judge is not None else None
+        app.state.main_event_judge = (None if isinstance(chosen, _OfflineModel) else
+                                      FlashJudge(chosen, getattr(chosen, "model", "main")))
         router_home = resolve_router_workspace(workspace)
         ensure_workspace(router_home)
         router = Router(repo, chosen,
@@ -589,6 +592,17 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
 
     # -- TASK-28 C: automations (定时任务与订阅 merged) --------------------- #
 
+    @app.get("/settings/event-screening", response_model=EventScreeningSettings)
+    async def get_event_screening_settings() -> EventScreeningSettings:
+        return EventScreeningSettings(allow_main_model=app.state.repo.allow_main_event_screening())
+
+    @app.patch("/settings/event-screening", response_model=EventScreeningSettings)
+    async def set_event_screening_settings(settings: EventScreeningSettings,
+                                           http_request: Request) -> EventScreeningSettings:
+        _require_local_user(http_request, detail="仅受信的本地用户可以更改事件初筛设置。")
+        app.state.repo.set_main_event_screening(settings.allow_main_model)
+        return settings
+
     @app.get("/automations")
     async def get_automations(archived: Annotated[bool, Query()] = False) -> dict:
         repo = app.state.repo
@@ -791,7 +805,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         try:
             records = await poll_rss_feed(app.state.repo, url,
                                           fetch=getattr(app.state, "rss_fetch", None),
-                                          judge=app.state.flash_judge,
+                                          judge=app.state.flash_judge, main_judge=app.state.main_event_judge,
                                           now=utcnow())
         except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
             raise _admission_http_error(exc) from None
@@ -825,7 +839,30 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             0 if item.needs_user else 1,
             -(item.last_step.created_at.timestamp() if item.last_step else 0),
         ))
-        return InboxResponse(tasks=items)
+        external_events = [ExternalInboxItem(
+            source_event_id=record.id, source=record.source, received_at=record.received_at,
+            title=record.payload.get("title", "")[:600], author=record.payload.get("author", "")[:300],
+            body=record.payload.get("body", "")[:4000], retryable=retryable,
+        ) for record, retryable, _ in repo.external_inbox()]
+        return InboxResponse(tasks=items, external_events=external_events)
+
+    @app.post("/inbox/external/{source_event_id}/retry", response_model=SourceEventRecord)
+    async def retry_external_screening(source_event_id: int, http_request: Request) -> SourceEventRecord:
+        _require_local_user(http_request, detail="仅受信的本地用户可以重试事件初筛。")
+        repo = app.state.repo
+        pending = repo.external_inbox(source_event_id)
+        if not pending or not pending[0][1]:
+            raise HTTPException(status_code=409, detail="这条事件不再等待重试。")
+        record, _, rss_feed = pending[0]
+        owner_only = rss_feed is not None and (
+            repo.rss_watch_automation(rss_feed) is not None
+            or any(binding.feed_url == rss_feed for binding in repo.rss_bindings()))
+        try:
+            return await ingest(repo, SourceEvent.model_validate(record.payload), _rss_feed=rss_feed,
+                                _rss_owner_only=owner_only, judge=app.state.flash_judge,
+                                main_judge=app.state.main_event_judge, _retry_screening=True)
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+            raise _admission_http_error(exc) from None
 
     @app.get("/inbox/{task_id}", response_model=InboxDetail)
     async def get_inbox_detail(task_id: str,

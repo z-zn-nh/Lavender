@@ -1661,6 +1661,7 @@ class Repository:
             if verified is None:
                 # A stale or malformed occurrence says nothing about the current rule.
                 self._event(conversation_id, "automation.finished", {**details, "reason": "setting unavailable"})
+                self._return_external_work_to_inbox(queued)
             else:
                 rule, setting, ids, quote = verified
                 arguments = self.automation_approval_arguments(queued, rule, quote)
@@ -1725,15 +1726,126 @@ class Repository:
                         details.update(task_id=task.id, reason="authorized dossier created",
                                        setting_event_id=setting.id, approval_event_id=anchor)
                     self._event(conversation_id, "automation.finished", details)
+                    if "task_id" not in details:
+                        self._return_external_work_to_inbox(queued)
         self._notify()
         return True
 
+    def _return_external_work_to_inbox(self, queued: Event) -> None:
+        key = queued.payload.get("source_event_id")
+        snapshot = queued.payload.get("rule")
+        if queued.trust != "untrusted" or type(key) is not int or not isinstance(snapshot, dict):
+            return
+        rule_id = snapshot.get("id")
+        if isinstance(rule_id, str):
+            self._external_inbox_fact(key, [rule_id])
 
+
+
+    def allow_main_event_screening(self) -> bool:
+        row = self.connection.execute(
+            "SELECT payload FROM events WHERE conversation_id = 'events'"
+            " AND kind = 'settings.event_screening' AND trust = 'user_typed' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return row is not None and json.loads(row["payload"]).get("allow_main_model") is True
+
+    def set_main_event_screening(self, enabled: bool) -> None:
+        if enabled != self.allow_main_event_screening():
+            self.append_event("events", "settings.event_screening", {"allow_main_model": enabled}, "user_typed")
+
+    def _external_inbox_fact(self, delivery_key: int, candidates: list[str], *, deferred: bool = False) -> None:
+        payload = {"source_event_id": delivery_key, "candidate_rule_ids": sorted(set(candidates))}
+        if deferred:
+            payload["deferred"] = True
+        self._event("events", "external.inbox_pending", payload, "untrusted")
+
+    def _resolve_deferred_inbox(self, delivery_key: int) -> None:
+        permanent = self.connection.execute(
+            "SELECT 1 FROM events WHERE conversation_id = 'events' AND kind = 'external.inbox_pending'"
+            " AND trust = 'untrusted' AND json_extract(payload, '$.source_event_id') = ?"
+            " AND json_extract(payload, '$.deferred') IS NOT 1 LIMIT 1", (delivery_key,)).fetchone()
+        if permanent is None:
+            self._event("events", "external.inbox_resolved", {"source_event_id": delivery_key})
+
+    def defer_source_event_screening(self, delivery_key: int, reason: str, candidates: list[str]) -> None:
+        """Keep the accepted item available for an explicit (never automatic) retry."""
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE source_event_pending SET state = 'rules' WHERE source_event_id = ? AND state = 'judge_started'",
+                (delivery_key,))
+            if cursor.rowcount != 1:
+                raise RuntimeError("source event state changed before deferral")
+            self.connection.execute("UPDATE source_events SET verdict = ? WHERE id = ?", (reason, delivery_key))
+            self._external_inbox_fact(delivery_key, candidates, deferred=True)
+        self._notify()
+
+    def external_inbox(self, delivery_key: int | None = None) -> list[tuple[SourceEventRecord, bool, str | None]]:
+        rows = self.connection.execute("""
+            WITH latest AS (
+                SELECT json_extract(payload, '$.source_event_id') AS source_id, max(id) AS event_id
+                FROM events WHERE conversation_id = 'events' AND kind IN ('external.inbox_pending', 'external.inbox_resolved')
+                AND ((kind = 'external.inbox_pending' AND trust = 'untrusted')
+                  OR (kind = 'external.inbox_resolved' AND trust = 'core'))
+                GROUP BY source_id
+            )
+            SELECT s.*, p.state FROM latest
+            JOIN events e ON e.id = latest.event_id
+            JOIN source_events s ON s.id = latest.source_id
+            LEFT JOIN source_event_pending p ON p.source_event_id = s.id
+            WHERE e.kind = 'external.inbox_pending' AND (? IS NULL OR s.id = ?)
+            ORDER BY s.received_at DESC, s.id DESC
+            """, (delivery_key, delivery_key))
+        return [(self._source_event_record(row), row["state"] == "rules", row["rss_feed"]) for row in rows]
+
+    def _apply_event_rules(self, key: int, plan: dict, candidates: list[str]) -> list[str]:
+        from lavender.automations import deterministic_rule
+
+        fired_at = datetime.fromisoformat(plan["fired_at"])
+        fired = []
+        for snapshot in plan["approved"]:
+            try:
+                current = self.get_automation(snapshot["id"])
+            except KeyError:
+                continue
+            if (not current.enabled or current.archived_at is not None
+                    or current.model_dump(mode="json", exclude={"last_fired_at"}) != snapshot):
+                continue  # Never apply a changed or disabled rule from an old snapshot.
+            if current.action_kind == "router_work":
+                setting = self.automation_setting(current)
+                deterministic = deterministic_rule(current)
+                settings_key = "direct_settings" if deterministic else "screened_settings"
+                if (not plan.get("w5o") or setting is None or setting.payload.get("enabled") is not True
+                        or setting.id != plan.get(settings_key, {}).get(current.id)
+                        or (not plan.get("w5aa") and (not deterministic
+                            or self.automation_mandate_source(current, setting) is None))):
+                    candidates.append(current.id)
+                    continue  # A legacy judge receipt cannot authorize W5o execution.
+            if self._apply_automation_action(current, source_event_id=key):
+                if current.last_fired_at is None or fired_at > current.last_fired_at:
+                    self.connection.execute("UPDATE automations SET last_fired_at = ? WHERE id = ?",
+                                            (fired_at.isoformat(), current.id))
+                fired.append(current.id)
+        return fired
+
+    def start_source_event_screening(self, key: int, direct: dict) -> None:
+        """Persist zero-token effects and the pre-call marker before any model wait."""
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE source_event_pending SET state = 'judge_started' WHERE source_event_id = ? AND state = 'rules'",
+                (key,))
+            if cursor.rowcount != 1:
+                raise RuntimeError("source event state changed before screening")
+            fired = self._apply_event_rules(key, direct, [])
+            if fired:
+                self.connection.execute("UPDATE source_events SET stage = 'routed', automation_id = ? WHERE id = ?",
+                                        (fired[0], key))
+        if fired:
+            self._notify()
 
     def finish_source_event(self, delivery_key: int, state: str, *, stage: str = "ignored",
                             verdict: str = "", owner_task_id: str | None = None,
                             rss_fact: tuple[Task, SourceEvent] | None = None,
-                            discard_plan: bool = False) -> SourceEventRecord:
+                            discard_plan: bool = False, inbox: bool = False) -> SourceEventRecord:
         """Consume the delivery key, apply its local actions and confirm atomically."""
         with self.connection:
             pending = self.connection.execute(
@@ -1754,67 +1866,37 @@ class Repository:
                     "task_id": task.id, "source_event_id": delivery_key,
                     **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
                 }, "untrusted")
-            automation_id = None
+            earlier = self.connection.execute("SELECT automation_id FROM source_events WHERE id = ?",
+                                              (delivery_key,)).fetchone()[0]
+            automation_id = earlier
+            if earlier is not None:
+                stage = "routed"
             if state == "ready" and not discard_plan:
                 plan = json.loads(pending["plan"])
-                fired_at = datetime.fromisoformat(plan["fired_at"])
-                from lavender.automations import deterministic_rule
-
-                fired = []
                 candidate_ids = set(plan.get("inbox_candidates", []))
-                for candidate in plan.get("blocked_rules", []):
-                    try:
-                        rule = self.get_automation(candidate)
-                    except KeyError:
-                        candidate_ids.discard(candidate)
-                        continue
-                    if rule.enabled and (reason := self.automation_block_reason(rule)):
-                        self._block_automation(rule, reason, source_event_id=delivery_key)
                 candidates = sorted(candidate_ids)
-                for snapshot in plan["approved"]:
-                    try:
-                        current = self.get_automation(snapshot["id"])
-                    except KeyError:
-                        continue
-                    if current.model_dump(mode="json", exclude={"last_fired_at"}) != snapshot:
-                        continue  # Never execute a changed or disabled rule on an old approval.
-                    if not current.enabled or current.archived_at is not None:
-                        continue
-                    if current.action_kind == "router_work":
-                        setting = self.automation_setting(current)
-                        if (not plan.get("w5o") or not deterministic_rule(current) or setting is None
-                                or setting.payload.get("enabled") is not True
-                                or setting.id != plan.get("direct_settings", {}).get(current.id)
-                                or self.automation_mandate_source(current, setting) is None):
-                            reason = self.automation_block_reason(current)
-                            if reason:
-                                self._block_automation(current, reason, source_event_id=delivery_key)
-                            candidates.append(current.id)
-                            continue  # A legacy judge receipt cannot authorize W5o execution.
-                    if not self._apply_automation_action(current, source_event_id=delivery_key):
-                        continue
-                    if current.last_fired_at is None or fired_at > current.last_fired_at:
-                        self.connection.execute("UPDATE automations SET last_fired_at = ? WHERE id = ?",
-                                                (fired_at.isoformat(), current.id))
-                    fired.append(current.id)
-                if candidates or (not fired and not plan["approved"] and not plan["rejections"]):
-                    self._event("events", "external.inbox_pending", {
-                        "source_event_id": delivery_key, "candidate_rule_ids": list(dict.fromkeys(candidates)),
-                    }, "untrusted")
+                fired = self._apply_event_rules(delivery_key, plan, candidates)
                 rejected = plan["rejections"]
-                if fired:
-                    stage, automation_id = "routed", fired[0]
-                    verdict = f"routed to {len(fired)} automation(s)"
+                if candidates or not (fired or earlier):
+                    self._external_inbox_fact(delivery_key, candidates)
+                elif self.external_inbox(delivery_key):
+                    self._resolve_deferred_inbox(delivery_key)
+                if fired or earlier:
+                    stage, automation_id = "routed", earlier or fired[0]
+                    verdict = ("routed to automation(s) before screening" if earlier else
+                               f"routed to {len(fired)} automation(s)")
                     if rejected:
                         verdict += f"; judge ignored {len(rejected)}: " + " | ".join(rejected)
                 elif candidates:
-                    verdict = "awaiting candidate screening"
+                    verdict = plan.get("screening_reason") or "awaiting candidate screening"
                 elif plan["approved"]:
                     verdict = "approved automations changed before delivery"
                 elif rejected:
                     verdict = "judge ignored: " + " | ".join(rejected)
                 else:
                     verdict = "no automation matched"
+            elif inbox:
+                self._external_inbox_fact(delivery_key, [])
 
             row = self.connection.execute(
                 "UPDATE source_events SET stage = ?, verdict = ?, owner_task_id = ?, automation_id = ?"
@@ -1906,7 +1988,7 @@ class Repository:
                 "SELECT task_id FROM rss_bindings WHERE feed_url = ? AND item_id = ''", (feed_url,)
             ).fetchone()
             if feed_binding is None:
-                return self.finish_source_event(delivery_key, "received", verdict="missing verified RSS item key")
+                return self.finish_source_event(delivery_key, "received", verdict="missing verified RSS item key", inbox=True)
             binding = feed_binding
         else:
             binding = self.connection.execute(
@@ -1916,11 +1998,11 @@ class Repository:
             if self.connection.execute("SELECT 1 FROM rss_bindings WHERE feed_url = ? LIMIT 1",
                                        (feed_url,)).fetchone() is None:
                 return None  # Unbound manual polling may continue through rules/judge.
-            return self.finish_source_event(delivery_key, "received", verdict="no binding for RSS item")
+            return self.finish_source_event(delivery_key, "received", verdict="no binding for RSS item", inbox=True)
         try:
             task = self._rss_owner_task(binding["task_id"], now=now)
         except (KeyError, ValueError):
-            return self.finish_source_event(delivery_key, "received", verdict="RSS binding target is unavailable")
+            return self.finish_source_event(delivery_key, "received", verdict="RSS binding target is unavailable", inbox=True)
         return self.finish_source_event(delivery_key, "received", stage="routed",
                                         verdict="delivered to RSS owner dossier", owner_task_id=task.id,
                                         rss_fact=(task, event))

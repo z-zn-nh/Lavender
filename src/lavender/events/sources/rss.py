@@ -121,7 +121,7 @@ def parse_feed(text: str | bytes, *, now: datetime | None = None,
 
 
 async def poll(repo: Repository, url: str, *, fetch: Fetch | None = None,
-               judge: Judge | None = None,
+               judge: Judge | None = None, main_judge: Judge | None = None,
                now: datetime | None = None, scheduled: bool = False,
                should_continue: Callable[[], bool] = lambda: True) -> list[SourceEventRecord]:
     """Baseline once, then send new identities through the existing receipt pipeline."""
@@ -178,7 +178,7 @@ async def poll(repo: Repository, url: str, *, fetch: Fetch | None = None,
                 return results
             owner_only = (scheduled or repo.rss_watch_automation(feed_url) is not None
                           or any(binding.feed_url == feed_url for binding in repo.rss_bindings()))
-            record = await ingest(repo, event, judge=judge, now=now,
+            record = await ingest(repo, event, judge=judge, main_judge=main_judge, now=now,
                                   _rss_feed=feed_url, _rss_owner_only=owner_only)
             if record.stage != "dropped":
                 results.append(record)

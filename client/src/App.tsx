@@ -7,6 +7,8 @@ import PageView from "./PageView";
 import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./Sidebar";
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
+import InboxDialog from "./InboxDialog";
+import { Inbox } from "lucide-react";
 import RightPanel from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
 import SearchDialog from "./SearchDialog";
@@ -103,6 +105,7 @@ export default function App() {
 	const [collapsed, setCollapsed] = useState(() => window.matchMedia("(max-width: 760px)").matches);
 	const [mailCardId, setMailCardId] = useState<string | null>(null);
 	const [settings, setSettings] = useState<SettingsPage | null>(null);
+	const [inboxOpen, setInboxOpen] = useState(false);
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
 	const [docPath, setDocPath] = useState<string | null>(null);
@@ -298,6 +301,12 @@ export default function App() {
 			setActionError(errorText(exc));
 		}
 	}
+	async function editDeterministicRule(item: AutomationItem, deterministic: boolean) {
+		const source = item.trigger.source;
+		if (item.trigger_kind !== "event" || typeof source !== "string") return;
+		await patchAutomation(item.id, { trigger: { ...item.trigger, source, deterministic } });
+		await data.refresh();
+	}
 	async function reanchorAutomationRule(item: AutomationItem) {
 		if (!item.reanchor_message_id) return;
 		if (!window.confirm(`确认将“${item.reanchor_quote ?? ""}”绑定为自动化设定吗？`)) return;
@@ -394,6 +403,10 @@ export default function App() {
 						className="mr-1.5 flex size-8 shrink-0 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink sidebar-top-search">
 						<Icon name="search" size={16} />
 					</button>}
+					<button type="button" aria-label="收件箱" onClick={() => { setInboxOpen(true); void data.refresh(); }}
+						className="flex size-8 shrink-0 items-center justify-center rounded-[10px] text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink">
+						<Inbox size={16} aria-hidden="true" />
+					</button>
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
 						className="task-title-enter flex min-w-0 max-w-[260px] shrink items-center gap-2">
 						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={18} />
@@ -440,7 +453,8 @@ export default function App() {
 					archivedTasks={data.archivedTasks} automations={data.automations}
 					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
 					onReanchorAutomation={item => void reanchorAutomationRule(item)}
-					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)} />}
+					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)}
+					onDeterministicRule={editDeterministicRule} />}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
 					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
 						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />
@@ -533,6 +547,8 @@ export default function App() {
 		{data.coreUnresponsive && <div className={`pointer-events-none absolute inset-x-0 z-[80] col-start-2 row-start-1 flex justify-center px-3 ${view === "chat" ? "top-[var(--chat-header-h)]" : "top-[var(--titlebar-h)]"}`}>
 			<span className="rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">核心无响应，请重启</span>
 		</div>}
+		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={data.refresh}
+			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}

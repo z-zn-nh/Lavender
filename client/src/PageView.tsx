@@ -32,7 +32,7 @@ function triggerSummary(item: AutomationItem): string {
 /** Generic main-area page (TASK-26 / TASK-31): aligned title, centered filter
     tabs with a sliding pill, lightweight borderless list rows, and 16px bottom margin. */
 export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation,
-    onReanchorAutomation, onConvertAutomationToReminder }: {
+    onReanchorAutomation, onConvertAutomationToReminder, onDeterministicRule }: {
 	kind: PageKind;
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
@@ -41,9 +41,25 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	onToggleAutomation?: (item: AutomationItem) => void;
 	onReanchorAutomation?: (item: AutomationItem) => void;
 	onConvertAutomationToReminder?: (item: AutomationItem) => void;
+	onDeterministicRule?: (item: AutomationItem, deterministic: boolean) => Promise<void>;
 }) {
 	const isAutomation = kind === "automation";
 	const isConnectors = kind === "connectors";
+	const [savingRule, setSavingRule] = useState<string | null>(null);
+	const [ruleError, setRuleError] = useState("");
+
+	async function saveDeterministicRule(item: AutomationItem, checked: boolean) {
+		if (savingRule !== null || !onDeterministicRule) return;
+		setSavingRule(item.id);
+		setRuleError("");
+		try {
+			await onDeterministicRule(item, checked);
+		} catch (error) {
+			setRuleError(error instanceof Error ? error.message : "无法保存确定性规则");
+		} finally {
+			setSavingRule(null);
+		}
+	}
 	const [rssBindings, setRssBindings] = useState<RssBinding[]>([]);
 	const [legacyBindings, setLegacyBindings] = useState<LegacyBinding[]>([]);
 	const [rssUrl, setRssUrl] = useState("");
@@ -170,14 +186,24 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 				{paused && <span className="pageview-paused shrink-0 text-xs text-dim">已暂停</span>}
 			</button>;
 		}
+		const precise = [item.trigger.include, item.trigger.from].some(list => Array.isArray(list)
+			&& list.some(value => typeof value === "string" && value.trim()));
+		const deterministic = item.trigger.deterministic === true;
 		return <div key={item.id}
-			className="pageview-row flex w-full items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
+			className="pageview-row flex w-full flex-wrap items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
 			<span className="flex min-w-0 flex-1 flex-col gap-0.5">
 				<span className="truncate text-sm text-ink">{item.name}</span>
 				<span className="text-xs text-dim">{triggerSummary(item)}</span>
 			</span>
 			{paused && <span className="pageview-paused shrink-0 text-xs text-dim">已暂停</span>}
 			{item.action_kind === "rss_watch" && <span className="text-xs text-dim">在连接器中管理</span>}
+			{item.trigger_kind === "event" && item.action_kind === "router_work" && onDeterministicRule &&
+				<label className="flex shrink-0 items-center gap-1.5 text-xs text-dim"
+					title={precise ? undefined : "确定性规则需要包含关键词或作者筛选"}>
+					<input type="checkbox" checked={deterministic}
+						disabled={(!precise && !deterministic) || savingRule !== null || item.source_status === "blocked"}
+						onChange={event => void saveDeterministicRule(item, event.target.checked)} />确定性规则
+				</label>}
 			{item.action_kind === "router_work" && item.source_status === "blocked" && <div
 				className="min-w-0 flex-[2] rounded-md border border-warning/40 px-3 py-2 text-xs text-warning">
 				<p>{item.blocked_reason || "缺少可验证的用户设定，自动启动已阻止。"}</p>
@@ -315,6 +341,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 			</div>
 		</div>
 		<div className="pageview-list min-h-0 flex-1 overflow-y-auto pb-4">
+			{isAutomation && ruleError && <p role="alert" className="mx-auto max-w-[760px] px-4 text-xs text-warning sm:px-6">{ruleError}</p>}
 			<div className={`mx-auto w-full max-w-[760px] px-4 sm:px-6 ${isEmpty ? "h-full" : "flex flex-col gap-0.5"}`}>
 				{body}
 			</div>

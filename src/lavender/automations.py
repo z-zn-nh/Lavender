@@ -48,6 +48,10 @@ def validate_event_trigger(trigger: dict) -> None:
         value = trigger.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError(f"event trigger {key} must be a list of strings")
+    if type(trigger.get("deterministic", False)) is not bool:
+        raise ValueError("deterministic must be a boolean")
+    if trigger.get("deterministic") and not has_precise_filter(trigger):
+        raise ValueError("确定性规则需要至少一个包含关键词或作者筛选。")
 
 
 def derive_action_kind(action: dict) -> Literal["remind", "router_work"]:
@@ -127,12 +131,14 @@ def rule_snapshot(automation: Automation) -> dict:
     return automation.model_dump(mode="json", exclude={"last_fired_at", "next_fire_at", "enabled"})
 
 
+def has_precise_filter(trigger: dict) -> bool:
+    return any(item.strip() for field in ("include", "from")
+               for item in (trigger.get(field) or []) if isinstance(item, str))
+
+
 def deterministic_rule(automation: Automation) -> bool:
-    # Source alone is not a precise match. Never read this flag from the event.
-    return (automation.trigger.get("deterministic") is True and any(
-        item.strip() for field in ("include", "from") for item in automation.trigger.get(field, [])
-        if isinstance(item, str)
-    ))
+    # A source alone is not precise, and author filtering is not resource identity.
+    return automation.trigger.get("deterministic") is True and has_precise_filter(automation.trigger)
 
 
 def automation_trigger_key(automation: Automation, *, due_at: datetime | None = None,
