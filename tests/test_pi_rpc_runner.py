@@ -14,7 +14,7 @@ from conftest import external_cli_config
 
 from conftest import until
 from test_pi_rpc_worker import FAKE_PI, pid_is_running, records
-from lavender.constants import MAX_RETRIES
+from lavender.constants import MAX_RETRIES, PI_SETTLEMENT_STALL_S
 from lavender.models import Approval, Brief, Budget, Feedback, Result, Run, Schedule, SideEffect, Task, Usage
 from lavender.models.common import utcnow
 from lavender.router import Router, Tool
@@ -26,9 +26,9 @@ from lavender.tasks.snapshots import rollback_directory, snapshot_directory
 from lavender.worker import pi_rpc
 
 
-def configure(tmp_path, monkeypatch, mode):
+def configure(tmp_path, monkeypatch, mode, *, source=FAKE_PI):
     fake = tmp_path / "fake_pi.py"
-    fake.write_text(FAKE_PI, encoding="utf-8")
+    fake.write_text(source, encoding="utf-8")
     monkeypatch.setenv("LAVENDER_PI_RPC_ARGV", json.dumps([sys.executable, "-B", str(fake), mode]))
     monkeypatch.setenv("LAVENDER_PI_PRICES", '{"input": 2, "output": 8, "cacheRead": 0.5}')
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "1")
@@ -549,6 +549,118 @@ async def test_trusted_policy_kill_has_correct_retry_disposition(repo, tmp_path,
         assert len(repo.list(Run, task_id=task.id)) == (1 if out_of_bounds else 2)
     finally:
         await scheduler.close()
+
+
+_WATCHDOG_PI = FAKE_PI.replace('        if mode == "tool":', '''\
+        if mode.startswith("policy-"):
+            if "Earlier failed runs" in req["message"]:
+                turn("recovered")
+                end()
+                continue
+            if mode == "policy-stall":
+                child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(120)"],
+                                         stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+                Path("tree-pids.json").write_text(json.dumps([os.getpid(), child.pid]), encoding="utf-8")
+                Path("dirty.txt").write_text("failed attempt", encoding="utf-8")
+                turn("done but did not settle")
+                end(settled=False)
+                continue
+            if mode in {"policy-repeat", "policy-error", "policy-oscillate", "policy-progress", "policy-incomplete"}:
+                for index in range(4):
+                    if index:
+                        emit("turn_start")
+                    tool_id = f"tool-{index}"
+                    path = "second.txt" if mode == "policy-oscillate" and index % 2 else "first.txt"
+                    if mode == "policy-error":
+                        path = f"failed-{index}.txt"
+                    content = f"fresh-{index}" if mode == "policy-progress" else "sentinel-private-result"
+                    emit("tool_execution_start", toolCallId=tool_id, toolName="read", args={"path": path})
+                    emit("tool_execution_end", toolCallId=tool_id if mode != "policy-incomplete" or index != 1 else "unmatched",
+                         toolName="read", isError=mode == "policy-error", result={"content": [{"type": "text", "text": content}]})
+                    emit("turn_end", message={"role": "assistant", "stopReason": "toolUse"})
+                if mode in {"policy-repeat", "policy-error", "policy-oscillate"}:
+                    continue
+            elif mode == "policy-slow":
+                # A completed tool turn does not start a deadline for the next model call.
+                emit("tool_execution_start", toolCallId="first", toolName="read", args={"path": "file.txt"})
+                emit("tool_execution_end", toolCallId="first", toolName="read", isError=False,
+                     result={"content": [{"type": "text", "text": "observed"}]})
+                emit("turn_end", message={"role": "assistant", "stopReason": "toolUse"})
+                emit("turn_start")
+                print('{"type":"pi_watchdog","kind":"settling"}', flush=True)
+                Path("waiting-for-model").touch()
+                while not Path("release-model").exists():
+                    time.sleep(0.01)
+            turn("healthy")
+            end()
+            continue
+        if mode == "tool":''')
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("policy-repeat", "repeated_call"), ("policy-error", "repeated_error"),
+    ("policy-oscillate", "oscillation"), ("policy-progress", None), ("policy-incomplete", None),
+])
+async def test_pi_watchdog_uses_complete_tool_turns(repo, tmp_path, monkeypatch, mode, reason):
+    configure(tmp_path, monkeypatch, mode, source=_WATCHDOG_PI)
+    task, run, _ = make_run(repo, tmp_path)
+    runner = worker_runner.WorkerRunner(repo, tmp_path, monotonic=lambda: 0)
+    assert (await asyncio.wait_for(runner.run(run), 15)).status == "delivered"
+    failures = [e.payload for e in repo.events() if e.kind == "run.failed"]
+    if reason is None:
+        assert not failures
+        assert len(repo.list(Run, task_id=task.id)) == 1
+    else:
+        failure, = failures
+        assert failure["run_id"] == run.id and failure["reason"] == "watchdog"
+        assert failure["policy_reason"] == reason and failure["will_retry"]
+        assert len(repo.list(Run, task_id=task.id)) == 2
+    assert "sentinel-private-result" not in json.dumps([e.payload for e in repo.events()])
+    stdout = (tmp_path / ".lavender" / "runs" / run.id / "stdout.txt").read_bytes()
+    assert b'"pi_watchdog"' not in stdout and b"sentinel-private-result" not in stdout
+
+
+async def test_pi_watchdog_kills_settlement_tree_and_rolls_back_only_that_run(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "policy-stall", source=_WATCHDOG_PI)
+    task, run, workdir = make_run(repo, tmp_path)
+    sibling = workdir / "drafts" / "sibling" / "keep.txt"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("unrelated draft", encoding="utf-8")
+    workdir.joinpath("original.txt").write_text("baseline", encoding="utf-8")
+    ticks = iter((0, PI_SETTLEMENT_STALL_S))
+    runner = worker_runner.WorkerRunner(repo, tmp_path, monotonic=lambda: next(ticks, PI_SETTLEMENT_STALL_S))
+    retried = await asyncio.wait_for(runner.run(run), 20)
+    assert retried.status == "delivered" and retried.retry_count == 1
+    failed, = [e.payload for e in repo.events() if e.kind == "run.failed"]
+    assert failed["policy_reason"] == "settlement_stalled" and failed["timeout"] and failed["will_retry"]
+    archived = workdir / ".failed_runs" / run.id
+    pids = json.loads((archived / "tree-pids.json").read_text(encoding="utf-8"))
+    assert not any(pid_is_running(pid) for pid in pids)
+    assert (archived / "dirty.txt").is_file() and not (workdir / "dirty.txt").exists()
+    assert (workdir / "original.txt").read_text(encoding="utf-8") == "baseline"
+    assert sibling.read_text(encoding="utf-8") == "unrelated draft"
+    assert _ticket(tmp_path, retried)["context"]["epitaph"]["dead_ends"]
+
+
+async def test_pi_watchdog_does_not_arm_during_a_slow_model_call(repo, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, "policy-slow", source=_WATCHDOG_PI)
+    task, run, workdir = make_run(repo, tmp_path)
+    now = 0
+    runner = worker_runner.WorkerRunner(repo, tmp_path, monotonic=lambda: now)
+    running = asyncio.create_task(runner.run(run))
+    try:
+        async with asyncio.timeout(10):
+            while not (workdir / "waiting-for-model").exists():
+                await asyncio.sleep(.01)
+        now = PI_SETTLEMENT_STALL_S * 10
+        assert not running.done() and repo.get(Run, run.id).status == "running"
+        (workdir / "release-model").touch()
+        assert (await asyncio.wait_for(running, 10)).status == "delivered"
+    finally:
+        if not running.done():
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+    assert len(repo.list(Run, task_id=task.id)) == 1
 
 
 async def _started(repo):

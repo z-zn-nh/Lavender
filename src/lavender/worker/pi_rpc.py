@@ -45,6 +45,7 @@ from .loop import emit_event
 from .pi_rotation import context_tokens, rotation_policy, token_estimate
 from .pi_subscription import model_selection_from_env, provider_failure, subscription_from_env
 from .pi_state import AGENT_SUBDIR, SEED_FAILED
+from .watchdog import PiToolTrace, PiWatchdogFrame
 
 CAPABILITIES = MappingProxyType({
     "supports_resume": True,
@@ -442,7 +443,7 @@ def _tool_preview(args) -> str:
 
 
 async def _exchange(process, control: _ControlFile, prompt: str, prices, write, note_stdout_noise,
-                    rotation=None, subscription=False, usage_mode=None):
+                    rotation=None, subscription=False, usage_mode=None, watchdog=False):
     loop = asyncio.get_running_loop()
     next_poll = loop.time() + CONTROL_POLL_S
     heartbeat_s = max(1.0, HEARTBEAT_S / 3)
@@ -470,6 +471,8 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
     rpc_instance = os.urandom(16).hex()
     observation = 0
     gated = usage_mode == "gate_v1"
+    trace = PiToolTrace() if watchdog else None
+    settling = steered = False
 
     def observe(message, *, boundary):
         nonlocal observation
@@ -613,7 +616,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
             await start_prompt()
 
     async def poll_control_commands(*, flush_delegate_only: bool = False):
-        nonlocal abort_deadline
+        nonlocal abort_deadline, settling, steered
         for raw_command in control.commands():
             try:
                 cmd, payload = parse_control_command(raw_command)
@@ -621,6 +624,10 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 if raw_command.get("cmd") == "delegate":
                     write(ProgressEvent(message=f"Pi delegate control rejected: {redact(str(exc))[:200]}"))
                 continue
+            if trace is not None and not flush_delegate_only:
+                trace.clear()
+                settling = False
+                write(PiWatchdogFrame(kind="reset"))
             if cmd == "delegate":
                 write(payload)
                 continue
@@ -631,6 +638,7 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                 await send("clear_queue")
                 break
             if cmd == "steer":
+                steered = True
                 text, steer_id = payload
                 if steer_id is not None:
                     text = f"[Lavender steer {steer_id}]\n{text}"
@@ -675,6 +683,23 @@ async def _exchange(process, control: _ControlFile, prompt: str, prices, write, 
                     note_stdout_noise(raw)
                     event = {}  # Keep polling controls even when stdout is noisy.
                 kind = event.get("type")
+                if trace is not None and stage == "prompt" and abort_deadline is None and isinstance(kind, str):
+                    normally_ended = kind == "agent_end" and event.get("willRetry") is False
+                    if not normally_ended and settling:
+                        settling = False
+                        write(PiWatchdogFrame(kind="busy"))
+                    if kind in {"agent_start", "auto_retry_start", "auto_retry_end", "compaction_start",
+                                "compaction_end", "summarization_retry_scheduled"} or (
+                                    kind == "agent_end" and not normally_ended):
+                        trace.clear()
+                        write(PiWatchdogFrame(kind="reset"))
+                    elif (normally_ended and not settling and not steered and not assistant_started
+                          and not compaction_started and pending_usage and last.get("stopReason") == "stop"):
+                        # A normal terminal boundary, not a slow assistant or queued follow-up.
+                        settling = True
+                        write(PiWatchdogFrame(kind="settling"))
+                    elif not compaction_started and (sample := trace.observe(kind, event, len(raw))) is not None:
+                        write(sample)
                 if kind == "response":
                     request_id = event.get("id")
                     command = reqs.pop(request_id, None) if isinstance(request_id, str) else None
@@ -921,7 +946,7 @@ def _public_report(report):
 
 
 async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices, write, options, env,
-               rotation=None, subscription=False, usage_mode=None):
+               rotation=None, subscription=False, usage_mode=None, watchdog=False):
     sandboxed = "sandbox_workspace" in options
     if os.name == "nt":
         # Also exclude cwd from commands run by the native Pi batch shim.
@@ -971,8 +996,9 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
             # Tell core to flush controls only after all those handles are closed.
             write(ProgressEvent(message=CONTROL_READY))
             args = (process, control, prompt, prices, write, note_stdout_noise)
-            if usage_mode is not None:
-                settled, report = await _exchange(*args, rotation=rotation, subscription=subscription, usage_mode=usage_mode)
+            if watchdog or usage_mode is not None:
+                settled, report = await _exchange(*args, rotation=rotation, subscription=subscription,
+                                                  usage_mode=usage_mode, watchdog=watchdog)
             elif subscription:
                 settled, report = await _exchange(*args, rotation=rotation, subscription=True)
             else:
@@ -1098,6 +1124,8 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             kwargs = {"subscription": True} if ticket.context.get("pi_subscription") is True else {}
             if ticket.context.get("pi_usage_mode") in {"observe", "gate_v1"}:
                 kwargs["usage_mode"] = ticket.context["pi_usage_mode"]
+            if ticket.context.get("pi_watchdog_v1") is True:
+                kwargs["watchdog"] = True
             report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation, **kwargs)
         except Exception as exc:
             report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"),

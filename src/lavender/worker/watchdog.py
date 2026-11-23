@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Callable
+from typing import Callable, Literal
 
-from pydantic import JsonValue
+from pydantic import BaseModel, Field, JsonValue
+
+from lavender import constants
 
 from lavender.constants import FINGERPRINT_STUCK_TURNS, REPEAT_LIMIT
 from lavender.models import Budget, FailedReport, StuckReport
@@ -141,3 +143,103 @@ class Watchdog:
             raise WatchdogBreach(StuckReport(
                 question=(f"Worker stuck (卡住了): state fingerprint unchanged for "
                           f"{self._unchanged_turns} consecutive turns. Provide guidance or cancel.")))
+
+
+class PiWatchdogFrame(BaseModel):
+    """Private frames emitted by the core-launched Pi wrapper, not WorkerEvents."""
+
+    type: Literal["pi_watchdog"] = "pi_watchdog"
+    kind: Literal["busy", "reset", "settling", "step"]
+    call: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    state: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    failed: bool = False
+
+
+class PiToolTrace:
+    """Only one matched, read-only tool per complete native Pi turn is evidence."""
+
+    _READ_ONLY = frozenset({"read", "ls", "find", "grep"})
+    _MAX_RECORD = 64 * 1024
+
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        self._in_turn = False
+        self._call: tuple[str, str, str] | None = None
+        self._step: PiWatchdogFrame | None = None
+
+    def observe(self, kind, event: dict, size: int) -> PiWatchdogFrame | None:
+        if kind == "turn_start":
+            duplicate = self._in_turn
+            self.clear()
+            self._in_turn = True
+            return PiWatchdogFrame(kind="reset") if duplicate else None
+        if kind == "turn_end":
+            step = self._step
+            self.clear()
+            message = event.get("message")
+            if (step is not None and isinstance(message, dict) and message.get("role") == "assistant"
+                    and message.get("stopReason") == "toolUse"):
+                return step
+            return PiWatchdogFrame(kind="reset")
+        if kind not in {"tool_execution_start", "tool_execution_end"} or not self._in_turn:
+            return None
+        # Import lazily: the Router package also imports WorkerRunner.
+        from lavender.router.watchdog import fingerprint
+
+        tool_id, name = event.get("toolCallId"), event.get("toolName")
+        if (size <= self._MAX_RECORD and isinstance(tool_id, str) and 0 < len(tool_id) <= 256
+                and isinstance(name, str) and name in self._READ_ONLY):
+            if kind == "tool_execution_start" and self._call is None and isinstance(event.get("args"), dict):
+                self._call = (tool_id, name, fingerprint([name, event["args"]]).hex())
+                return None
+            result = event.get("result")
+            if (kind == "tool_execution_end" and self._call is not None and self._call[:2] == (tool_id, name)
+                    and self._step is None and type(event.get("isError")) is bool
+                    and isinstance(result, dict) and isinstance(result.get("content"), list) and result["content"]):
+                self._step = PiWatchdogFrame(kind="step", call=self._call[2],
+                                             state=fingerprint(result).hex(), failed=event["isError"])
+                return None
+        self.clear()  # Incomplete, duplicated, mutating or multi-tool turn.
+        return PiWatchdogFrame(kind="reset")
+
+
+class PiWatchdog:
+    """Core policy for a single Pi subprocess; ordinary progress is not evidence."""
+
+    def __init__(self, now: Callable[[], float]) -> None:
+        self._now = now
+        self._settlement: float | None = None
+        self.reset()
+
+    def reset(self) -> None:
+        from lavender.router.watchdog import TurnWatchdog
+
+        self._loop = TurnWatchdog()
+        self._settlement = None
+
+    def remaining(self) -> float | None:
+        return None if self._settlement is None else max(0, self._settlement - self._now())
+
+    def observe(self, frame: PiWatchdogFrame) -> str | None:
+        from lavender.router.watchdog import Observation, TurnAborted
+
+        if frame.kind == "settling":
+            if self._settlement is None:
+                self._settlement = self._now() + constants.PI_SETTLEMENT_STALL_S
+            return None
+        self._settlement = None
+        if frame.kind == "busy":
+            return None  # A normal provider wait is not a break in tool history.
+        if frame.kind == "reset" or frame.call is None or frame.state is None:
+            self.reset()
+            return None
+        state = bytes.fromhex(frame.state)
+        self._loop.observe(Observation(call=bytes.fromhex(frame.call), state=state,
+                                       error=state if frame.failed else None))
+        try:
+            self._loop.finish_response()
+        except TurnAborted as exc:
+            return exc.reason.value
+        return None

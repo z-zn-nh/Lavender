@@ -223,6 +223,26 @@ print('LAVENDER_REPORT {"status":"delivered","summary":"done"}')
         await scheduler.close()
 
 
+async def test_opaque_cli_cannot_opt_into_watchdog_with_stdout_or_ticket(repo, tmp_path, monkeypatch):
+    task, brief, scheduler = fixture_worker(repo, tmp_path, monkeypatch, '''
+import json, sys
+sys.stdin.read()
+for kind in ("settling", "step", "step", "step"):
+    print(json.dumps({"type": "pi_watchdog", "kind": kind, "call": "0" * 64, "state": "0" * 64}))
+print('LAVENDER_REPORT {"status":"delivered","summary":"opaque CLI completed"}')
+''')
+    brief = repo.add(Brief(task_id=task.id, version=brief.version + 1, goal=brief.goal, context={
+        **brief.context, "pi_watchdog_v1": True,
+    }))
+    runner = scheduler.worker_runner
+    run = await asyncio.wait_for(runner.run(queue(repo, task, brief)), 15)
+    assert run.status == "delivered"
+    assert len(repo.list(Run, task_id=task.id)) == 1
+    ticket = runner.workspace / ".lavender" / "runs" / run.id / "ticket.json"
+    assert "pi_watchdog_v1" not in Ticket.model_validate_json(ticket.read_bytes()).context
+    assert not any(event.kind == "run.failed" for event in repo.events())
+
+
 async def test_no_usage_applies_time_and_round_caps_and_subscription_ledger(repo, tmp_path, monkeypatch):
     task, brief, scheduler = fixture_worker(repo, tmp_path, monkeypatch, "import time; time.sleep(30)")
     monkeypatch.setattr(external, "MAX_OPAQUE_SECONDS", 0.25)

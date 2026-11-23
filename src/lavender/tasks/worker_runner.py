@@ -49,6 +49,7 @@ from lavender.worker.cli import load_model
 from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
 from lavender.worker.pi_rotation import rotation_policy, token_estimate
 from lavender.worker.pi_subscription import subscription_from_env
+from lavender.worker.watchdog import PiWatchdog, PiWatchdogFrame
 
 from .adapter_usage import AdapterRouteBlocked, AdapterUsage
 from .delegate import (
@@ -707,6 +708,7 @@ class _Outcome:
     model_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | AdapterRouteBlocked | None = None
     usage_interrupted: bool = False
     planning: bool = False
+    policy_reason: str | None = None
 
 
 @dataclass
@@ -787,6 +789,7 @@ class WorkerRunner(ScriptRunner):
         self._verify_timeout_override = verify_timeout_s
         self._worker_argv_override = list(worker_argv) if worker_argv is not None else None
         self._now = now
+        self._monotonic = monotonic
         self.handles = None
         self.subscriptions = SubscriptionLedger(repo, now, monotonic)
         self._subscription_runs = {}
@@ -884,7 +887,8 @@ class WorkerRunner(ScriptRunner):
         run = self.repo.get(Run, run_id)
         control = self._pi_controls.get(run.task_id)
         process = self._processes.get(run_id)
-        if control is None or control.run_id != run_id or process is None:
+        if (control is None or control.run_id != run_id or process is None or process.returncode is not None
+                or control.stop_deadline is not None or control.policy_kill is not None):
             return False
         control.policy_kill = "out_of_bounds" if out_of_bounds else "watchdog"
         await self._kill_tree(process)
@@ -1423,6 +1427,9 @@ class WorkerRunner(ScriptRunner):
             # These are core-owned, not Brief context parameters.
             ticket.context.pop("pi_usage_mode", None)
             ticket.context.pop("external_usage_observe", None)
+            ticket.context.pop("pi_watchdog_v1", None)
+            if is_pi:
+                ticket.context["pi_watchdog_v1"] = True
             if adapter_usage is not None:
                 if is_pi:
                     ticket.context["pi_usage_mode"] = "gate_v1" if adapter_usage.controlled else "observe"
@@ -1764,6 +1771,20 @@ class WorkerRunner(ScriptRunner):
         usage = (meter.usage or Usage()) if meter is not None else self.repo.get(Run, run.id).usage
         outcome.usage = usage
         report: DeliveredReport | StuckReport | FailedReport | None = None
+        watchdog = PiWatchdog(self._monotonic) if control is not None else None
+
+        def observing() -> bool:
+            return (watchdog is not None and control.stop_deadline is None and control.policy_kill is None
+                    and (adapter_usage is None or adapter_usage.active is None)
+                    and (self.usage_guard is None or not self.usage_guard.is_paused(task.id)))
+
+        async def policy_stop(reason: str) -> bool:
+            if not observing() or not await self.kill_pi_for_policy(run.id, out_of_bounds=False):
+                return False
+            outcome.policy_reason = reason
+            outcome.timed_out = reason == "settlement_stalled"
+            return True
+
         try:
             while True:
                 timeout = heartbeat_s
@@ -1778,6 +1799,10 @@ class WorkerRunner(ScriptRunner):
                         await self._kill_tree(process)
                         break
                     timeout = min(timeout, remaining)
+                settlement_wait = watchdog.remaining() if observing() else None
+                settlement_due_first = settlement_wait is not None and settlement_wait <= timeout
+                if settlement_due_first:
+                    timeout = settlement_wait
                 try:
                     if control is None:
                         line = await asyncio.wait_for(process.stdout.readline(), timeout)
@@ -1787,6 +1812,12 @@ class WorkerRunner(ScriptRunner):
                 except TimeoutError:
                     if deadline is not None and time.monotonic() >= deadline + waited:
                         outcome.error = "wall-clock budget exceeded"
+                    elif settlement_due_first and control.stop_deadline is None:
+                        if observing() and watchdog.remaining() == 0 and await policy_stop("settlement_stalled"):
+                            break
+                        if not observing() or process.returncode is not None:
+                            watchdog.reset()
+                        continue
                     else:
                         outcome.error = f"heartbeat timeout after {heartbeat_s:g}s"
                     outcome.timed_out = True
@@ -1817,15 +1848,29 @@ class WorkerRunner(ScriptRunner):
                     break
                 private_delta = None
                 adapter_frame = False
-                if model_session is not None or adapter_usage is not None:
+                if watchdog is not None or model_session is not None or adapter_usage is not None:
                     try:
                         frame = json.loads(line)
                     except ValueError:
                         frame = None
+                    if watchdog is not None and isinstance(frame, dict) and frame.get("type") == "pi_watchdog":
+                        if observing():
+                            try:
+                                observation = PiWatchdogFrame.model_validate(frame)
+                            except ValidationError:
+                                watchdog.reset()  # An incomplete observation is not a Worker failure.
+                            else:
+                                if (reason := watchdog.observe(observation)) and await policy_stop(reason):
+                                    break
+                        else:
+                            watchdog.reset()
+                        continue  # Never persist observation frames in the worker transcript.
                     if adapter_usage is not None and isinstance(frame, dict) and str(frame.get("type", "")).startswith("adapter_"):
                         try:
                             attempt = AdapterAttempt.model_validate(frame)
                             if attempt.type == "adapter_attempt":
+                                if watchdog is not None:
+                                    watchdog.observe(PiWatchdogFrame(kind="busy"))
                                 if (planning_draft_changed is not None and self.usage_guard.is_paused(task.id)
                                         and (outcome.reported_side_effect or planning_draft_changed())):
                                     outcome.error, outcome.retryable = _OUTLINE_SIDE_EFFECT_ERROR, False
@@ -2271,6 +2316,7 @@ class WorkerRunner(ScriptRunner):
             "task_id": task.id, "run_id": run.id, "reason": reason,
             "retryable": retryable, "will_retry": will_retry,
             "timeout": outcome.timed_out, "exit_code": outcome.exit_code,
+            **({"policy_reason": outcome.policy_reason} if outcome.policy_reason is not None else {}),
             "stderr": stderr,
         }, "untrusted")
         if outcome.stopped:

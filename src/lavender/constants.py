@@ -17,6 +17,8 @@ REPEAT_LIMIT = 3
 # Run policy.
 MAX_RETRIES = 2
 HEARTBEAT_S = 60.0
+# W5z (experimental): only after Pi's normal agent_end, while awaiting settlement.
+PI_SETTLEMENT_STALL_S = HEARTBEAT_S
 OUTLINE_SECONDS = 300.0  # W4m: experimental first-Run planning threshold.
 OUTLINE_TOOL = "lead_outline"
 RESULT_SUMMARY_LIMIT = 4000
