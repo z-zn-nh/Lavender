@@ -90,12 +90,14 @@ class TurnState:
     output_exhausted: bool = False
     # TASK-22: untrusted content entered this turn; later mutations need approval.
     tainted: bool = False
+    loaded_plugins: set[str] = field(default_factory=set)
 
 
 class ToolContext:
     def __init__(self, router: "Router", conversation_id: str, tool: Tool, arguments: dict,
                  message_ids: list[str], turn: TurnState, handle_id: str | None = None, *,
-                 watchdog: HandleWatchdog | None = None) -> None:
+                 watchdog: HandleWatchdog | None = None,
+                 approved_tiers: frozenset[str] = frozenset()) -> None:
         self.router = router
         self.conversation_id = conversation_id
         self.tool = tool
@@ -111,6 +113,8 @@ class ToolContext:
         self.result_fingerprint: bytes | None = None
         self._correction_cursor = 0
         self._watchdog = watchdog
+        # Internal continuation state, never taken from tool-call arguments.
+        self.approved_tiers = approved_tiers
 
     def activity_output(self, stream: str, chunk) -> None:
         """Stream transient output; only nonempty output counts as a heartbeat."""

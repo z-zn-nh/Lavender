@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 from lavender.models import Event, Handle, Message
 
 from .activity import Activity, short_result, summarize
-from .tools import NON_RETRYABLE_BUDGET_ERRORS, PermissionRevoked, ToolContext, TurnState
+from .tools import NON_RETRYABLE_BUDGET_ERRORS, PermissionRevoked, Tool, ToolContext, TurnState
 from .watchdog import HandleClock, HandleStop, HandleStopped, HandleWatchdog
 
 
@@ -25,6 +25,8 @@ _STOP_NOTICES = {
 @dataclass
 class _Execution:
     handle: Handle
+    tool: Tool | None = None
+    approved_tiers: frozenset[str] = frozenset()
     activity: Activity | None = None
     watchdog: HandleWatchdog | None = None
     status: str = "failed"
@@ -205,10 +207,12 @@ class HandleManager:
             if not owned and handle.status in {"queued", "running"}:
                 self.repo.transition_handle(handle.id, "failed", error="Core restarted; tool execution was interrupted")
 
-    def submit(self, handle: Handle) -> Handle:
+    def submit(self, handle: Handle, *, tool: Tool | None = None,
+               approved_tiers: frozenset[str] = frozenset()) -> Handle:
         if self._closing:
             raise RuntimeError("Handle manager is closing")
         self.repo.start_handle(handle)
+        self._executions[handle.id] = _Execution(handle, tool=tool, approved_tiers=approved_tiers)
         self._handle_seq[handle.id] = self._resource_locks.next_seq()
         self._drain()
         return self.repo.get(Handle, handle.id)
@@ -253,19 +257,19 @@ class HandleManager:
             self._handle_seq.pop(handle.id, None)
             reserved.update(keys)
             self._locks.update({key: handle.id for key in keys})
-            execution = _Execution(handle)
+            execution = self._executions[handle.id]
             callback = self._execute(execution)
             try:
                 task = asyncio.create_task(callback, name=f"handle:{handle.id}")
             except Exception:
                 callback.close()
+                self._executions.pop(handle.id)
                 for key in keys:
                     del self._locks[key]
                 reserved.difference_update(keys)
                 self.repo.transition_handle(handle.id, "failed", error="Could not start tool execution")
                 continue
             self._running[handle.id] = task
-            self._executions[handle.id] = execution
             task.add_done_callback(lambda done, run=execution: self._finish(run, done))
         self._resource_locks.notify_waiters(reserved)
 
@@ -274,11 +278,12 @@ class HandleManager:
         context = None
         watchdog = None
         try:
-            tool = self.router.tools[handle.tool_name]
+            tool = execution.tool or self.router.tools[handle.tool_name]
             watchdog = execution.watchdog = HandleWatchdog(
                 tool.handle_policy, self._clock or asyncio.get_running_loop(), asyncio.current_task())
             context = ToolContext(self.router, handle.conversation_id, tool, handle.arguments,
-                                  handle.message_ids, TurnState(), handle.id, watchdog=watchdog)
+                                  handle.message_ids, TurnState(), handle.id, watchdog=watchdog,
+                                  approved_tiers=execution.approved_tiers)
             execution.activity = self.router.activity.start(
                 conversation_id=handle.conversation_id, tool=tool.name,
                 summary=summarize(tool.name, handle.arguments),
@@ -357,4 +362,5 @@ class HandleManager:
         for handle in self.repo.list(Handle, status="queued"):
             self.repo.transition_handle(handle.id, "cancelled", error=HandleStop.CANCELLED.value)
         self._handle_seq.clear()
+        self._executions.clear()
         self._resource_locks.clear()

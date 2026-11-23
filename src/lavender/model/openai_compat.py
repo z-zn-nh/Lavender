@@ -197,6 +197,10 @@ def build_messages(request: ChatRequest) -> list[dict[str, Any]]:
     for item in memory.get("summaries") or []:
         system.append(f"## Earlier summary (epoch {item['epoch']}, events #{item['first_event_id']}-#{item['last_event_id']})\n"
                       + str(item["summary"]))
+    plugin_index = request.context.get("router_plugin_index")
+    if request.phase == "act" and plugin_index:
+        system.append("Router plugins (load only when needed; loading grants no permissions):\n"
+                      + "\n".join(plugin_index))
     if request.revoked_scopes:
         system.append("Revoked permissions (never use): " + ", ".join(request.revoked_scopes))
     active = [h for h in request.handles if h.status in {"queued", "running"}]
@@ -285,9 +289,12 @@ def build_tools(request: ChatRequest) -> tuple[list[dict], Any]:
         "parameters": t.parameters or {"type": "object", "properties": {}}}} for t in request.tools]
     if request.role == "worker":
         return tools, "auto"
-    tools.append({"type": "function", "function": {
+    ask_tool = {"type": "function", "function": {
         "name": ASK_TOOL, "description": "Ask the user a question you cannot continue without.",
-        "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}})
+        "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}}
+    # Keep the complete core prefix stable as optional schemas come and go.
+    plugin_count = request.context.get("router_plugin_tool_count", 0)
+    tools.insert(len(tools) - plugin_count, ask_tool)
     return tools, "auto"
 
 

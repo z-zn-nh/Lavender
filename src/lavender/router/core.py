@@ -1,5 +1,6 @@
 import asyncio
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime
 import json
 import logging
@@ -15,6 +16,7 @@ from lavender.db import Repository
 from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
 from lavender.model.budget import BudgetBlocked
+from lavender.model.openai_compat import ASK_TOOL, CLASSIFY_TOOL
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.automations import AUTOMATION_APPROVAL
 from lavender.models import Approval, Handle, Message, Result, Run, Task
@@ -29,6 +31,7 @@ from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_
 
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
+from .plugins import LOAD_PLUGIN, PluginRegistry, RouterPlugin, load_plugin_tool
 from .security import SecurityGuard
 from .text import chat_text, format_router_error, plain_reply
 from .tools import (
@@ -58,12 +61,19 @@ class Router:
     def __init__(self, repo: Repository, model: ModelClient, tools: list[Tool] = (),
                  workspace: str | Path = ".", scheduler: Scheduler | None = None,
                  memory: MemoryStore | None = None,
-                 router_workspace: str | Path | None = None) -> None:
+                 router_workspace: str | Path | None = None, *,
+                 plugins: Iterable[RouterPlugin] = ()) -> None:
         self.repo = repo
         self.model = model
         self.tools = {tool.name: tool for tool in tools}
         if len(self.tools) != len(tools):
             raise ValueError("Duplicate tool name")
+        if LOAD_PLUGIN in self.tools:
+            raise ValueError(f"Reserved Router tool: {LOAD_PLUGIN}")
+        self._plugins = PluginRegistry(plugins, reserved_names=set(self.tools) | {
+            LOAD_PLUGIN, ASK_TOOL, CLASSIFY_TOOL, OUTLINE_TOOL, OUTSOURCE_TOOL, EDIT_TOOL, AUTOMATION_APPROVAL,
+        })
+        self._plugin_loader = load_plugin_tool(self._plugins) if self._plugins.index else None
         self.workspace = Path(workspace).resolve()
         # Persistent, confined home for the Router's own files; never under the
         # tasks directory and never touched by task cleanup.
@@ -176,7 +186,8 @@ class Router:
         return cards
 
     def _request(self, conversation_id: str, phase: str, messages: list[Message],
-                 results: list[ToolResult] = ()) -> ChatRequest:
+                 results: list[ToolResult] = (), *, tools: Iterable[Tool] | None = None,
+                 plugin_count: int = 0) -> ChatRequest:
         non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
         hot_ids = {task.id for task in hot_dossiers}
         context: dict = {
@@ -186,17 +197,20 @@ class Router:
                       if task.status not in {"completed", "cancelled"} or task.id in hot_ids],
             "created_tasks": self._created_tasks(conversation_id, results),
             "clock": {
-                "local_time": utcnow().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
+                "local_time": self._now().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
                 "timezone": constants.DREAM_TIMEZONE,
             },
         }
         if non_empty_desk and hot_dossiers:
             context["fact_cards"] = self._fact_cards(conversation_id, hot_dossiers)
+        if phase == "act" and self._plugins.index:
+            context["router_plugin_index"] = list(self._plugins.index)
+            context["router_plugin_tool_count"] = plugin_count
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
             handles=self.repo.list(Handle, conversation_id=conversation_id),
             events=self._epoch_events(conversation_id),
-            tools=[tool.describe() for tool in self.tools.values()],
+            tools=[tool.describe() for tool in (self.tools.values() if tools is None else tools)],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
             context=context,
         )
@@ -560,33 +574,37 @@ class Router:
             hit = ", ".join(outcome.matches) or ", ".join(outcome.paths)
             severe_kind = "protected_path" if outcome.reason == "protected" else None
             raise SecurityDenied(f"Refused by the security policy ({hit})", severe_kind=severe_kind)
+        plugin_id = self._plugins.owner(context.tool.name)
+        if plugin_id is not None:
+            # Approval must cover BOTH the policy outcome and the tool's action tiers.
+            tiers = self._tiers(context) | set(outcome.tiers)
+            if not tiers <= context.approved_tiers:
+                self._block_for_approval(context, tiers, outcome, plugin_id=plugin_id)
+            return
         if outcome.decision == "approve":
-            approval = self.repo.add(Approval(
-                conversation_id=context.conversation_id, tool_name=context.tool.name,
-                arguments=self.security.approval_arguments(context, outcome),
-                action_tiers=sorted(outcome.tiers),
-                message_ids=context.message_ids, handle_id=context.handle_id,
-                task_id=self._approval_task(context.arguments, context.conversation_id),
-            ))
-            self.repo.append_event(context.conversation_id, "tool.blocked",
-                                   {"tool_name": context.tool.name, "reason": "approval_required",
-                                    "approval_id": approval.id})
-            notice = self._security_notice(context.conversation_id, outcome.reason)
-            raise ApprovalRequired(
-                f"Approval {approval.id} required for {', '.join(outcome.categories)}",
-                notice=notice)
+            self._block_for_approval(context, outcome.tiers, outcome)
         tiers = self._tiers(context)
         if tiers:
-            approval = self.repo.add(Approval(
-                conversation_id=context.conversation_id, tool_name=context.tool.name,
-                arguments=context.arguments, action_tiers=sorted(tiers),
-                message_ids=context.message_ids, handle_id=context.handle_id,
-                task_id=self._approval_task(context.arguments, context.conversation_id),
-            ))
-            self.repo.append_event(context.conversation_id, "tool.blocked",
-                                   {"tool_name": context.tool.name, "reason": "approval_required",
-                                    "approval_id": approval.id})
-            raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
+            self._block_for_approval(context, tiers, outcome)
+
+    def _block_for_approval(self, context: ToolContext, tiers, outcome, *, plugin_id: str | None = None) -> None:
+        security_check = outcome.decision == "approve"
+        arguments = self.security.approval_arguments(context, outcome) if security_check else context.arguments
+        approval = self.repo.add(Approval(
+            conversation_id=context.conversation_id, tool_name=context.tool.name,
+            arguments=arguments, action_tiers=sorted(tiers),
+            message_ids=context.message_ids, handle_id=context.handle_id,
+            task_id=self._approval_task(context.arguments, context.conversation_id),
+        ))
+        receipt = {"tool_name": context.tool.name, "reason": "approval_required", "approval_id": approval.id}
+        if plugin_id is not None:
+            receipt.update(plugin_id=plugin_id, security_check=security_check,
+                           approval_digest=fingerprint(approval.model_dump(mode="json", exclude={"status"})).hex())
+        self.repo.append_event(context.conversation_id, "tool.blocked", receipt)
+        if security_check:
+            raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(outcome.categories)}",
+                                   notice=self._security_notice(context.conversation_id, outcome.reason))
+        raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
 
     def _security_notice(self, conversation_id: str, reason: str | None) -> str | None:
         if reason not in {"bulk", "dangerous", "breaker", "taint"}:
@@ -616,12 +634,9 @@ class Router:
         return task_id if task.conversation_id == conversation_id else None
 
     async def apply_approval(self, approval: Approval) -> bool:
-        """Run the approved side effect of a conversation approval.
+        """Apply a verified plugin decision or resume an existing core approval.
 
-        Persona edits write ``SOUL.md``; a security approval (bulk delete, a
-        destructive-looking command, the breaker or taint) re-runs the stored
-        tool call here, after the user approved it. Other approvals stay pending
-        stubs. Returns True when a side effect was carried out.
+        Other approval types keep their existing stub behavior.
         """
         if approval.status != "approved":
             return False
@@ -635,6 +650,8 @@ class Router:
             return apply_outsourcing_approval(self.repo, approval, workspace=self.workspace)
         if approval.tool_name == EDIT_TOOL:
             applied = await self._apply_soul_edit(approval)
+        elif (plugin_id := self._plugins.owner(approval.tool_name)) is not None:
+            applied = await self._apply_plugin_approval(approval, plugin_id)
         elif isinstance(approval.arguments, dict) and isinstance(approval.arguments.get("security"), dict):
             applied = await self._apply_security(approval)
         else:
@@ -642,6 +659,64 @@ class Router:
         if applied and self.scheduler is not None:
             self.scheduler.wake_pi_approval(approval)
         return applied
+
+    async def _apply_plugin_approval(self, approval: Approval, plugin_id: str) -> bool:
+        tool = self._plugins.registered_tool(approval.tool_name)
+        try:
+            stored = self.repo.get(Approval, approval.id)
+        except KeyError:
+            return False
+        if tool is None or stored != approval or not approval.action_tiers:
+            return False
+        # Correlate the exact registered action with the core gate receipt and
+        # a later, direct user decision. Loading a plugin is not authorization.
+        gated = None
+        decided = False
+        payload = approval.model_dump(mode="json")
+        digest = fingerprint({key: value for key, value in payload.items() if key != "status"}).hex()
+        for event in self.repo.events(conversation_id=approval.conversation_id):
+            fact = event.payload
+            if (event.kind == "tool.blocked" and event.trust == "core"
+                    and fact.get("approval_id") == approval.id and fact.get("plugin_id") == plugin_id
+                    and fact.get("tool_name") == tool.name and fact.get("reason") == "approval_required"
+                    and fact.get("approval_digest") == digest):
+                gated = fact
+            if gated and event.kind == "approval.decided" and event.trust == "user_typed" and fact == payload:
+                decided = True
+            if (event.kind == "plugin.approval_dispatched" and event.trust == "core"
+                    and fact.get("approval_id") == approval.id):
+                return False
+        if not decided:
+            return False
+        arguments = dict(approval.arguments)
+        if gated.get("security_check"):
+            arguments.pop("security", None)
+        tiers = frozenset(approval.action_tiers)
+        # Claim before awaiting: retries cannot replay an effect or queue it twice.
+        self.repo.append_event(approval.conversation_id, "plugin.approval_dispatched",
+                               {"approval_id": approval.id, "tool_name": tool.name})
+        ids = list(approval.message_ids)
+        try:
+            if tool.slow:
+                self.handles.submit(Handle(conversation_id=approval.conversation_id, tool_name=tool.name,
+                                           arguments=arguments, message_ids=ids,
+                                           resource_keys=self.resource_keys(tool, arguments)),
+                                    tool=tool, approved_tiers=tiers)
+                return True
+            context = ToolContext(self, approval.conversation_id, tool, arguments, ids, TurnState(),
+                                  approved_tiers=tiers)
+            await self._execute_plugin_fast(context)
+        except Exception as exc:
+            log.warning("could not apply the approved plugin tool %s (%s)", tool.name, type(exc).__name__)
+            self.repo.reply(approval.conversation_id,
+                            self._say(approval.conversation_id, "没做成，这一步没有完成。",
+                                      "That step did not complete."),
+                            ids, waiting_user=isinstance(exc, ApprovalRequired), trust="core")
+            return False
+        self.repo.reply(approval.conversation_id,
+                        self._say(approval.conversation_id, "好了，按你说的做完了。",
+                                  "Done — that's carried out now."), ids, trust="core")
+        return True
 
     async def _apply_soul_edit(self, approval: Approval) -> bool:
         content = approval.arguments.get("new_content")
@@ -666,6 +741,10 @@ class Router:
 
     async def _apply_security(self, approval: Approval) -> bool:
         """Run an approved security action and write its ``security.action`` event."""
+        if any(event.kind == "tool.blocked" and event.trust == "core"
+               and event.payload.get("approval_id") == approval.id and "plugin_id" in event.payload
+               for event in self.repo.events(conversation_id=approval.conversation_id)):
+            return False  # A removed plugin cannot fall back to a same-name core tool.
         tool = self.tools.get(approval.tool_name)
         if tool is None or tool.slow:
             return False
@@ -694,6 +773,10 @@ class Router:
 
     async def execute_fast(self, context: ToolContext):
         return await self._execute_fast(context)
+
+    async def _execute_plugin_fast(self, context: ToolContext):
+        async with self.handles.acquire(self.resource_keys(context.tool, context.arguments)):
+            return await self.execute_fast(context)
 
     async def _execute_fast(self, context: ToolContext, *, gated: bool = False):
         summary = summarize(context.tool.name, context.arguments)
@@ -904,7 +987,15 @@ class Router:
         applied_routed: set[str] = set()
         watchdog = TurnWatchdog()
         while True:
-            request = self._request(conversation_id, "act", messages, results)
+            # Snapshot the exact advertised tools before calling the model. A
+            # load and a guessed action in the same response cannot expand it.
+            visible_tools = self.tools.copy()
+            plugin_tools = tuple(self._plugins.active_tools(turn.loaded_plugins))
+            if self._plugin_loader is not None:
+                visible_tools[LOAD_PLUGIN] = self._plugin_loader
+                visible_tools.update((t.name, t) for t in plugin_tools)
+            request = self._request(conversation_id, "act", messages, results,
+                                    tools=visible_tools.values(), plugin_count=len(plugin_tools))
             response = await self._chat(request)
             if not response.tool_calls:
                 ids = response.message_ids or list(available)
@@ -974,7 +1065,7 @@ class Router:
                             "(tune/turn/overturn) on the routed target dossier"
                         )
                 signature = watchdog.before_call(call.name, call.arguments)
-                tool = self.tools.get(call.name)
+                tool = visible_tools.get(call.name)
                 if tool is None:
                     watchdog.observe(Observation(signature, error=fingerprint("Unknown tool")))
                     results.append(ToolResult(name=call.name, error="Unknown tool"))
@@ -982,7 +1073,10 @@ class Router:
                 context = ToolContext(self, conversation_id, tool, call.arguments, ids, turn)
                 context.observe_result = True
                 try:
-                    stop_tool = can_wait_for_pi_stop(context)
+                    is_plugin = self._plugins.owner(tool.name) is not None
+                    if is_plugin and "security" in call.arguments:
+                        raise ValueError("security is reserved for approval metadata")
+                    stop_tool = not is_plugin and can_wait_for_pi_stop(context)
                     target_run_id = pi_stop_target(context) if stop_tool else None
                     gated = tool.slow or stop_tool
                     if gated:
@@ -999,7 +1093,7 @@ class Router:
                             conversation_id=conversation_id, tool_name=tool.name,
                             arguments=arguments, message_ids=ids,
                             resource_keys=self.resource_keys(tool, call.arguments),
-                        ))
+                        ), tool=tool if is_plugin else None)
                         if call.name == "give_feedback":
                             applied_routed.update(mid for mid in ids if mid in routed_targets)
                         text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
@@ -1007,7 +1101,10 @@ class Router:
                         self.repo.reply(conversation_id, text,
                                         ids, preserve_wait=True)
                         return
-                    value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
+                    if is_plugin:
+                        value = await self._execute_plugin_fast(context)
+                    else:
+                        value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
                 except (PermissionRevoked, ApprovalRequired) as exc:
                     if isinstance(exc, ApprovalRequired) and exc.notice:
                         text = exc.notice
