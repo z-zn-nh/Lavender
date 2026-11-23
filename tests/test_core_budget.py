@@ -23,7 +23,7 @@ from lavender.model import openai_compat as compat
 from lavender.model.budget import BudgetBlocked, UsdLimits, UsdUpperBound
 from lavender.model.rate_limit import ProviderLimits, ProviderRateLimiter, ProviderWaitCancelled
 from lavender.model.usage_guard import TaskUsageGuard, UsageGuardLimits
-from lavender.models import Approval, Task
+from lavender.models import Approval, Brief, Task
 from lavender.router import Router
 from lavender.router.text import format_router_error
 from lavender.server import create_app
@@ -397,10 +397,67 @@ def test_server_exposes_budget_blocked_for_flash_dreaming_and_router_without_adv
             router_error, = [e for e in repo.events() if e.kind == "router.error"]
             deferred, = [e for e in repo.events() if e.kind == "dream.deferred"]
             assert router_error.payload["code"] == deferred.payload["code"] == "budget_blocked"
-            assert app.state.coordinator.model is app.state.flash_judge.client
+            assert app.state.flash_judge.client is not None
+
 
         api.portal.call(check)
         assert not sends
+
+
+def test_w5n_legacy_owner_and_rss_binding_are_zero_token_flash_is_exactly_once(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("LAVENDER_MODEL_API_KEY", "test-key")
+    monkeypatch.setenv("LAVENDER_MODEL_BASE_URL", HOST)
+    monkeypatch.setenv("LAVENDER_FLASH_MODEL", "flash-test-model")
+    clock = datetime(2026, 2, 1, tzinfo=UTC)
+    monkeypatch.setattr("lavender.server.utcnow", lambda: clock)
+    app = create_app(tmp_path / "core.db", compat.OpenAICompatClient(HOST, "test-key", "main"),
+                     workspace=tmp_path)
+    feed_a, feed_b = "https://feed.test/legacy", "https://feed.test/flash"
+    xml_a = '<rss><channel><item><guid>old</guid><title>Old</title><author>old@example.test</author></item></channel></rss>'
+    xml_b = '<rss><channel><item><guid>base</guid><title>Baseline</title></item></channel></rss>'
+    app.state.rss_fetch = lambda url: xml_a if url == feed_a else xml_b
+    sent = wire(monkeypatch, reply("HANDLE release"), reply("HANDLE second"))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as api:
+        for background in (app.state.router, app.state.scheduler, app.state.dreamer):
+            api.portal.call(background.close)
+        assert not hasattr(app.state, "coordinator")
+        repo = app.state.repo
+        guard = app.state.usage_guard
+        guard.clock = guard.ledger.clock = WallClock()
+        task = api.portal.call(lambda: repo.add(Task(
+            conversation_id="default", goal="Legacy feed", coordinator_enabled=True)))
+        api.portal.call(lambda: repo.add(Brief(task_id=task.id, version=1, goal=task.goal)))
+        api.portal.call(lambda: repo.register_event_owner(task.id, "rss", "old@example.test"))
+
+        # Baseline has no calls. Install an explicit W5m feed binding via HTTP.
+        assert api.post("/sources/rss/poll", params={"url": feed_a}).status_code == 200
+        rebound = api.post("/sources/rss/bindings", json={
+            "feed_url": feed_a, "scope": "item", "item_id": "fresh", "task_id": task.id,
+        })
+        assert rebound.status_code == 200
+        xml_a = '<rss><channel><item><guid>fresh</guid><title>Fresh</title><author>old@example.test</author></item></channel></rss>'
+        clock += MIN_POLL_INTERVAL
+        response = api.post("/sources/rss/poll", params={"url": feed_a})
+        assert response.status_code == 200 and response.json()["events"][0]["owner_task_id"] == task.id
+        assert api.portal.call(lambda: rows(repo)) == [] and sent == []
+
+        # An unbound manual feed still uses the independent Flash judge. Every
+        # actual fake HTTP request has exactly one sent ledger projection.
+        api.portal.call(lambda: repo.add_automation(_event_automation()))
+        assert api.post("/sources/rss/poll", params={"url": feed_b}).status_code == 200
+        xml_b = '<rss><channel><item><guid>first</guid><title>Lavender first</title></item></channel></rss>'
+        clock += MIN_POLL_INTERVAL
+        first = api.post("/sources/rss/poll", params={"url": feed_b})
+        assert first.status_code == 200
+        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 1
+        xml_b = '<rss><channel><item><guid>second</guid><title>Lavender second</title></item></channel></rss>'
+        clock += MIN_POLL_INTERVAL
+        second = api.post("/sources/rss/poll", params={"url": feed_b})
+        assert second.status_code == 200
+        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 2
+        assert all(row["sent"] == 1 for row in api.portal.call(lambda: rows(repo)))
 
 
 async def test_parked_router_turn_does_not_hold_other_conversations(repo, tmp_path, monkeypatch):

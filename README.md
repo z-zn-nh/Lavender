@@ -35,6 +35,15 @@ Invoke-RestMethod http://127.0.0.1:8000/messages -Method Post -ContentType appli
 Invoke-RestMethod 'http://127.0.0.1:8000/events?after=0'
 ```
 
+The legacy LLM Coordinator has been retired. Existing `coordinator_enabled` fields,
+`event_owners`, and historical Coordinator events remain readable; owner rows are
+shown as disabled under `GET /sources/legacy-bindings`. Old source/thread keys are
+not inferred as RSS identities. Rebind explicitly from the Connectors settings.
+`POST /tasks` with `coordinator: true` returns 409 without creating a Task. RSS
+continues through explicit W5m bindings and the independent Flash judge. Rollback
+must stop ingest first and preserve newly received facts; do not run an old binary
+against a newer schema or restore an old database over new facts without review.
+
 ## Model API (TASK-11 / TASK-12)
 
 The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set

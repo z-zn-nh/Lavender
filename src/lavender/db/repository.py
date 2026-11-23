@@ -306,8 +306,7 @@ class Repository:
         values.pop("id")
         if isinstance(row, Task):
             # Task.model_dump omits default-valued late columns (TASK-28 F); an
-            # UPDATE must still be able to reset them (e.g. unarchive, disable
-            # the Coordinator) whenever the column actually exists.
+            # UPDATE must still be able to reset them when the column exists.
             columns = {r[1] for r in self.connection.execute("PRAGMA table_info(tasks)")}
             for key in LATE_TASK_COLUMN_DEFAULTS:
                 if key in columns and key not in values:
@@ -1549,7 +1548,7 @@ class Repository:
         if binding is None:
             if self.connection.execute("SELECT 1 FROM rss_bindings WHERE feed_url = ? LIMIT 1",
                                        (feed_url,)).fetchone() is None:
-                return None  # Legacy manual polling remains available until W5n.
+                return None  # Unbound manual polling may continue through rules/judge.
             return self.finish_source_event(delivery_key, "received", verdict="no binding for RSS item")
         try:
             task = self._rss_owner_task(binding["task_id"], now=now)
@@ -1559,8 +1558,7 @@ class Repository:
                                         verdict="delivered to RSS owner dossier", owner_task_id=task.id,
                                         rss_fact=(task, event))
 
-    # TASK-28 E: event_owners registers the one coordinator-enabled Task that
-    # owns a (source, thread_key) thread; the pipeline hands its events over.
+    # Legacy event_owners are retained for history and the rebind list only.
 
     @staticmethod
     def _event_owner(row: sqlite3.Row) -> EventOwner:
@@ -1592,6 +1590,7 @@ class Repository:
         if task_id is not None:
             sql += " WHERE task_id = ?"
             params.append(task_id)
+        sql += " ORDER BY source, thread_key"
         return [self._event_owner(row) for row in self.connection.execute(sql, params)]
 
     def find_source_event(self, source: str, external_id: str, *, feed_url: str | None = None) -> SourceEventRecord | None:

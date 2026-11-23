@@ -21,7 +21,7 @@ class CreateTaskRequest(Model):
     goal: str = Field(min_length=1, max_length=4_000)
     instructions: str | None = Field(default=None, max_length=20_000)
     schedule: ScheduleSpec | None = None
-    # TASK-28 E: opt in a Coordinator as long-lived owner of event threads.
+    # Legacy compatibility field; POST /tasks rejects true before any writes.
     coordinator: bool = False
 
 

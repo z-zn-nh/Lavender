@@ -12,7 +12,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lavender.automations import build_automation
-from lavender.coordinator import Coordinator, thread_key
 from lavender.db import Repository, schema
 from lavender.events import (
     FlashJudge, PassJudge, SourceEvent, SourceEventRecord, ingest,
@@ -236,29 +235,16 @@ async def test_ingest_skips_disabled_and_archived(repo):
     assert not repo.list(Task)
 
 
-async def test_ingest_hands_to_registered_owner(repo):
-    delivered = []
-
-    async def owner_handler(repository, event):
-        delivered.append(event.external_id)
-        return "task-1"
-
-    # A matching automation exists but the owner wins and no action runs.
+async def test_ingest_legacy_owner_registration_does_not_bypass_rules(repo):
     repo.add_automation(_event_automation())
-    record = await ingest(repo, _event(), owner_handler=owner_handler)
-    assert record.stage == "routed" and record.owner_task_id == "task-1"
-    assert record.automation_id is None
-    assert delivered == [ _event().external_id ]
-    assert not [event for event in repo.events() if event.kind == "reply.created"]
-
-
-async def test_ingest_owner_handler_miss_falls_through(repo):
-    async def owner_handler(repository, event):
-        return None
-
-    repo.add_automation(_event_automation())
-    record = await ingest(repo, _event(), owner_handler=owner_handler)
+    record = await ingest(repo, _event())
     assert record.stage == "routed" and record.owner_task_id is None
+    assert record.automation_id is not None
+
+
+async def test_ingest_legacy_owner_without_rules_is_ignored(repo):
+    record = await ingest(repo, _event())
+    assert record.stage == "ignored" and record.owner_task_id is None
 
 
 async def test_ingest_rejects_blank_identity(repo):
@@ -281,10 +267,8 @@ async def _empty_rss_baseline(repo, feed, now):
                       now=now - MIN_POLL_INTERVAL) == []
 
 
-@pytest.mark.parametrize("phase", ["owner", "judge"])
-async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
-    if phase == "judge":
-        await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
+async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path):
+    await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
     repo.add_automation(_event_automation(trigger={"source": "rss"}))
     entered, resume = asyncio.Event(), asyncio.Event()
     calls = []
@@ -300,15 +284,7 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
             await pause(event)
             return True, "yes"
 
-    async def owner(repository, event):
-        await pause(event)
-        repository.append_event("chat", "coordinator.note", {"external_id": event.external_id})
-        return "task-1"
-
     async def run_poll():
-        if phase == "owner":
-            return await ingest(repo, parse_feed(ATOM_SAMPLE, now=W5L_NOW)[0],
-                                judge=BlockingJudge(), owner_handler=owner, now=W5L_NOW)
         return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
                           judge=BlockingJudge(), now=W5L_NOW)
 
@@ -319,7 +295,7 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
             assert not repo.connection.in_transaction
             assert repo.source_events() == []
             (key, state), = _pending(repo)
-            assert state == f"{phase}_started"
+            assert state == "judge_started"
             # A separate connection sees the committed receipt and can even
             # take the write lock while the external callback is suspended.
             with closing(sqlite3.connect(tmp_path / "core.db", timeout=0)) as other:
@@ -327,19 +303,13 @@ async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path, phase):
                 assert other.execute("SELECT id, external_id FROM source_events").fetchone() == (
                     key, "urn:uuid:1234")
             duplicate = await run_poll()
-            if phase == "owner":
-                assert duplicate.id == key and duplicate.stage == "dropped"
-            else:
-                assert duplicate == []  # W5p skips the overlapping fetch entirely.
+            assert duplicate == []
             assert calls == ["urn:uuid:1234"]
     finally:
         resume.set()
-        record = await first
-        if phase == "judge":
-            record, = record
+        record, = await first
     assert record.id == key and record.stage == "routed"
-    kind = "coordinator.note" if phase == "owner" else "reply.created"
-    assert [event.kind for event in repo.events()] == [kind]
+    assert [event.kind for event in repo.events()] == ["reply.created"]
     assert repo.source_events() == [record] and not _pending(repo)
 
 
@@ -378,13 +348,12 @@ async def test_w5l_receipt_atomicity_and_recovery_use_first_payload(tmp_path, mo
         assert distinct.id != key
 
 
-@pytest.mark.parametrize("phase", ["owner", "judge"])
 @pytest.mark.parametrize("error", [
     BudgetBlocked("USD cap", periods=("day",)),
     ProviderWaitCancelled("wait cancelled"),
     TaskUsagePaused("task paused"),
 ], ids=["usd", "wait-cancelled", "task-paused"])
-async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, error):
+async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, error):
     path = tmp_path / "core.db"
     event, = parse_feed(ATOM_SAMPLE, now=W5L_NOW)
 
@@ -392,46 +361,31 @@ async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, phase, err
         raise error
 
     async def run_poll(repo, model, now=W5L_NOW):
-        owner = Coordinator(repo, model).owner_handler if phase == "owner" else None
-        judge = FlashJudge(model, "m")
-        if owner is not None:
-            return [await ingest(repo, event, now=now, judge=judge, owner_handler=owner)]
         return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=now,
-                          judge=judge)
+                          judge=FlashJudge(model, "m"))
 
     with closing(Repository(path)) as repo:
-        if phase == "judge":
-            await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
+        await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
         repo.add_automation(_event_automation(trigger={"source": "rss"}))
         task_id = None
-        if phase == "owner":
-            task = repo.add(Task(conversation_id="chat", goal="track", coordinator_enabled=True))
-            task_id = task.id
-            repo.add(Brief(task_id=task_id, version=1, goal=task.goal))
-            Coordinator(repo, None).register(task.id, event.source, thread_key(event))
         before = repo.events()
         denied = FakeModelClient([block])
         with pytest.raises(type(error)) as caught:
             await run_poll(repo, denied)
         assert caught.value is error and len(denied.requests) == 1
         (key, state), = _pending(repo)
-        assert state == ("received" if phase == "owner" else "rules")
+        assert state == "rules"
         assert repo.source_events() == [] and repo.events() == before
         assert repo.source_event_judgments(key) == {} and not repo.connection.in_transaction
 
     with closing(Repository(path)) as restarted:
-        allowed = FakeModelClient([ChatResponse(text="NOTE update" if phase == "owner" else "HANDLE yes")])
+        allowed = FakeModelClient([ChatResponse(text="HANDLE yes")])
         record, = await run_poll(restarted, allowed, W5L_NOW + MIN_POLL_INTERVAL)
-        assert record.id == key and record.stage == "routed" and record.owner_task_id == task_id
+        assert record.id == key and record.stage == "routed" and record.owner_task_id is None
         emitted = restarted.events()[len(before):]
-        assert [e.kind for e in emitted] == (
-            ["coordinator.note", "coordinator.notice"] if phase == "owner" else ["reply.created"])
+        assert [e.kind for e in emitted] == ["reply.created"]
         duplicates = await run_poll(restarted, allowed, W5L_NOW + 2 * MIN_POLL_INTERVAL)
-        if phase == "owner":
-            duplicate, = duplicates
-            assert duplicate.stage == "dropped"
-        else:
-            assert duplicates == []
+        assert duplicates == []
         assert len(allowed.requests) == 1
         assert restarted.events() == before + emitted and not _pending(restarted)
 
@@ -608,24 +562,25 @@ async def test_w5l_interrupted_owner_is_never_replayed_or_falls_through(tmp_path
     event = _event(received_at=W5L_NOW)
     with closing(Repository(path)) as repo:
         repo.add_automation(_event_automation())
+        record = repo.record_source_event(event, stage="ignored", verdict="awaiting routing")
+        with repo.connection:
+            repo.connection.execute(
+                "INSERT INTO source_event_pending(source_event_id, state) VALUES (?, 'owner_started')",
+                (record.id,))
 
-        async def interrupted_owner(repository, received):
-            assert not repository.connection.in_transaction
-            repository.append_event("chat", "coordinator.note", {"external_id": received.external_id})
-            raise asyncio.CancelledError
-
-        with pytest.raises(asyncio.CancelledError):
-            await ingest(repo, event, owner_handler=interrupted_owner, now=W5L_NOW)
-        assert _pending(repo)[0][1] == "owner_started"
-
-    async def never_call(*args):
-        pytest.fail("owner may already have acted")
+    class NeverJudge:
+        async def judge(self, event, context):
+            pytest.fail("uncertain legacy owner events must not fall through to judge")
 
     with closing(Repository(path)) as restarted:
-        record = await ingest(restarted, event, owner_handler=never_call, now=W5L_NOW)
-        assert record.stage == "ignored" and "uncertain legacy owner" in record.verdict
-        assert [e.kind for e in restarted.events()] == ["coordinator.note"]
-        assert restarted.source_events() == [record] and not _pending(restarted)
+        (key, state), = _pending(restarted)
+        assert key == record.id and state == "owner_started"
+        recovered = await ingest(restarted, event, judge=NeverJudge(), now=W5L_NOW)
+        assert recovered.id == key and recovered.stage == "ignored"
+        assert "uncertain legacy owner" in recovered.verdict and recovered.automation_id is None
+        assert not _pending(restarted)
+        assert restarted.source_events() == [recovered]
+        assert not [item for item in restarted.events() if item.kind == "reply.created"]
 
 
 async def test_w5l_upgrade_preserves_old_final_rows_without_replaying(tmp_path, monkeypatch):
@@ -638,13 +593,10 @@ async def test_w5l_upgrade_preserves_old_final_rows_without_replaying(tmp_path, 
                                                  stage="routed", verdict="original owner outcome",
                                                  owner_task_id="legacy-task")
 
-    async def never_call(*args):
-        pytest.fail("must not dispatch historical input")
-
     with closing(Repository(path)) as upgraded:
         upgraded.add_automation(_event_automation())
         schema.migrate(upgraded.connection)
-        duplicate = await ingest(upgraded, event, owner_handler=never_call, now=W5L_NOW)
+        duplicate = await ingest(upgraded, event, now=W5L_NOW)
         assert duplicate.stage == "dropped" and duplicate.id == old_record.id
         assert upgraded.find_source_event(" RSS ", event.external_id) == old_record
         assert upgraded.source_events() == [old_record]
@@ -658,12 +610,6 @@ async def test_w5m_rss_bindings_use_feed_and_upstream_item_identity(repo):
     repo.add(Brief(task_id=task.id, version=1, goal=task.goal))
     repo.set_rss_binding(RssBindingRequest(feed_url=feed_a, scope="item",
                                           item_id="https://blog.example.com/post-1", task_id=task.id))
-    owner_calls = []
-
-    async def legacy_owner(*args):
-        owner_calls.append(args[-1].external_id)
-        return task.id
-
     class CountingJudge:
         calls = 0
         async def judge(self, event, context):
@@ -673,26 +619,25 @@ async def test_w5m_rss_bindings_use_feed_and_upstream_item_identity(repo):
     judge = CountingJudge()
     await _empty_rss_baseline(repo, feed_a, W5L_NOW)
     await _empty_rss_baseline(repo, feed_b, W5L_NOW)
-    first = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+    first = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE,
                        judge=judge, now=W5L_NOW)
     assert first[0].stage == "routed" and first[0].owner_task_id == task.id
-    assert first[1].stage == "ignored"
-    assert not owner_calls and judge.calls == 0
+    assert first[1].stage == "ignored" and judge.calls == 0
     facts = [event for event in repo.events(conversation_id="chat")
              if event.kind == "external.source_item"]
     assert len(facts) == 1 and facts[0].trust == "untrusted"
     assert facts[0].payload["thread_key"] == rss_thread_key(canonical_rss_feed(feed_a), first[0].external_id)
 
-    replay = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+    replay = await poll(repo, feed_a, fetch=lambda _: RSS_SAMPLE,
                         judge=judge, now=W5L_NOW + MIN_POLL_INTERVAL)
     assert replay == []
     assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
 
     # The author/domain and item GUID are the same, but a different resource
     # cannot inherit the item-scoped owner or fall into the legacy Coordinator.
-    other = await poll(repo, feed_b, fetch=lambda _: RSS_SAMPLE, owner_handler=legacy_owner,
+    other = await poll(repo, feed_b, fetch=lambda _: RSS_SAMPLE,
                        judge=judge, now=W5L_NOW + 2 * MIN_POLL_INTERVAL)
-    assert other[0].owner_task_id is None and not owner_calls
+    assert other[0].owner_task_id is None and judge.calls == 0
     assert len([event for event in repo.events() if event.kind == "external.source_item"]) == 1
 
 

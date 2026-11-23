@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
-import type { AutomationItem, RssBinding, TaskView } from "./api";
+import { getLegacyBindings, getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
+import type { AutomationItem, LegacyBinding, RssBinding, TaskView } from "./api";
 
 export type PageKind = "library" | "automation" | "connectors";
 
@@ -42,6 +42,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	const isAutomation = kind === "automation";
 	const isConnectors = kind === "connectors";
 	const [rssBindings, setRssBindings] = useState<RssBinding[]>([]);
+	const [legacyBindings, setLegacyBindings] = useState<LegacyBinding[]>([]);
 	const [rssUrl, setRssUrl] = useState("");
 	const [rssScope, setRssScope] = useState<"" | "item" | "feed">("");
 	const [rssItem, setRssItem] = useState("");
@@ -63,9 +64,10 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	useEffect(() => {
 		if (!isConnectors) return;
 		let active = true;
-		void Promise.all([getRssBindings(), getRssWatches()]).then(([bindings, watches]) => {
+		void Promise.all([getRssBindings(), getRssWatches(), getLegacyBindings()]).then(([bindings, watches, legacy]) => {
 			if (active) {
 				setRssBindings(bindings.bindings);
+				setLegacyBindings(legacy.bindings);
 				setRssWatches(watches.watches.filter(item => item.archived_at === null));
 				setRssLoaded(true);
 			}
@@ -245,6 +247,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	} else if (isConnectors) {
 		const showBindings = filter !== "未连接";
 		const showSetup = filter !== "已连接";
+		const showLegacyBindings = filter === "全部" || filter === "未连接";
 		const feeds = new Map<string, RssBinding[]>();
 		for (const binding of rssBindings) {
 			const group = feeds.get(binding.feed_url);
@@ -261,6 +264,14 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 			<button type="button" disabled={rssSaving || !rssUrl.trim() || !rssTarget || !rssScope || (rssScope === "item" && !rssItem.trim())} onClick={() => void saveRssBinding()} className="rounded border border-border px-3 py-1.5 text-xs text-ink disabled:opacity-50">{rssSaving ? "保存中…" : "保存绑定"}</button>
 			</>}
 			{rssError && <p role="alert" className="mt-2 text-xs text-destructive">{rssError}</p>}
+			{showLegacyBindings && legacyBindings.length > 0 && <div className="mt-5 border-t border-border pt-3">
+				<h2 className="mb-2 text-sm font-medium text-ink">已停用的旧绑定</h2>
+				{legacyBindings.map(binding => <div key={`${binding.source}:${binding.thread_key}`} className="border-b border-border py-2 text-xs">
+					<p className="text-ink">{binding.source} · {binding.thread_key}</p>
+					<p className="mt-1 text-dim">原目标：{binding.target ?? "目标已不存在"} · {binding.reason}</p>
+					<button type="button" onClick={() => { setFilter("全部"); setRssUrl(""); setRssScope(""); setRssItem(""); setRssTask(""); }} className="mt-1 text-ink underline underline-offset-2">手动重绑到 RSS 资源</button>
+				</div>)}
+			</div>}
 			{showBindings && <div className="mt-5 border-t border-border pt-3">
 				{[...feeds].map(([feedUrl, bindings]) => rssFeedRow(feedUrl, bindings))}
 				{rssLoaded && !feeds.size && !rssError && <p className="text-xs text-dim">尚无 RSS 绑定</p>}

@@ -308,6 +308,20 @@ export function setRssWatch(payload: RssWatchRequest): Promise<AutomationItem> {
   });
 }
 
+export interface LegacyBinding {
+  task_id: string;
+  source: string;
+  thread_key: string;
+  created_at: string;
+  target: string | null;
+  reason: string;
+  disabled: true;
+}
+
+export function getLegacyBindings(): Promise<{ bindings: LegacyBinding[] }> {
+  return request<{ bindings: LegacyBinding[] }>("/sources/legacy-bindings");
+}
+
 export interface RssBinding {
   feed_url: string;
   scope: "item" | "feed";

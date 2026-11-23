@@ -191,7 +191,7 @@ upstream item ID without changing public `source` or `external_id`. Historical
 IDs, outcomes, and unfinished W5l state are preserved. Unscoped historical RSS
 IDs are not inferred from item URLs or replayed by the new connector.
 
-`rss_bindings` stores user-confirmed ownership independently of the old
+`rss_bindings` stores user-confirmed ownership independently of the retired
 Coordinator registry. The key is the canonical requested feed URL plus either
 an opaque RSS GUID/Atom ID or an explicit whole-feed scope. Exact item takes
 precedence, even if its target is no longer eligible. Configured-feed misses,

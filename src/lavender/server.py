@@ -18,7 +18,6 @@ from lavender.automations import (
     build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
     parse_time_trigger, set_rss_watch as set_rss_watch_config, validate_action, validate_event_trigger,
 )
-from lavender.coordinator import Coordinator
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
 from lavender.events.models import RssBindingRequest
@@ -253,9 +252,6 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.router = router
         app.state.scheduler = task_scheduler
         app.state.dreamer = Dreamer(repo, chosen, memory)
-        # Older databases can still contain owner registrations. They must not
-        # use a separate unmanaged Flash client while W5n is not yet present.
-        app.state.coordinator = Coordinator(repo, flash_client)
         heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
         try:
             await task_scheduler.recover_usage_stops()
@@ -547,6 +543,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         Without a schedule the Run is queued immediately; with one a Schedule row
         is created and the Scheduler fires a fresh Run each time it is due.
         """
+        if request.coordinator:
+            raise HTTPException(status_code=409, detail="Legacy Coordinator is disabled; rebind this source manually")
         repo = app.state.repo
         goal = request.goal.strip()
         if not goal:
@@ -562,8 +560,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 "misfire_policy": "run_once",
             }
         task = repo.add(Task(conversation_id=request.conversation_id, goal=goal,
-                             kind="single_step", one_shot=one_shot,
-                             coordinator_enabled=request.coordinator))
+                             kind="single_step", one_shot=one_shot))
         brief = repo.add(Brief(task_id=task.id, version=1, goal=goal, context=context))
         if one_shot:
             repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
@@ -681,6 +678,24 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
 
     # -- W5p: manual and scheduled polls share the same baseline and receipt pipeline. -- #
 
+    @app.get("/sources/legacy-bindings")
+    async def get_legacy_bindings() -> dict:
+        repo = app.state.repo
+        bindings = []
+        for owner in repo.event_owners():
+            task = repo.connection.execute("SELECT * FROM tasks WHERE id = ?", (owner.task_id,)).fetchone()
+            if task is None:
+                reason = "目标卷宗不存在"
+            elif task["status"] in {"cancelled", "failed"}:
+                reason = "目标卷宗已取消" if task["status"] == "cancelled" else "目标卷宗已失败"
+            else:
+                target = repo.get(Task, owner.task_id)
+                reason = ("目标卷宗已冷却" if dossier_stage(repo, target, utcnow()) == "cold"
+                          else "旧绑定键无法验证为受支持来源的资源身份")
+            bindings.append({**owner.model_dump(mode="json"), "target": task["goal"] if task else None,
+                             "reason": f"{reason}；需手动重绑", "disabled": True})
+        return {"bindings": bindings}
+
     @app.get("/sources/rss/bindings")
     async def get_rss_bindings() -> dict:
         return {"bindings": [binding.model_dump(mode="json") for binding in app.state.repo.rss_bindings()]}
@@ -709,7 +724,6 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             records = await poll_rss_feed(app.state.repo, url,
                                           fetch=getattr(app.state, "rss_fetch", None),
                                           judge=app.state.flash_judge,
-                                          owner_handler=app.state.coordinator.owner_handler,
                                           now=utcnow())
         except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
             raise _admission_http_error(exc) from None

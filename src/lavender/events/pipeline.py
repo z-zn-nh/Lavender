@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -15,16 +14,8 @@ from .judge import Judge, PassJudge
 from .models import SourceEvent, SourceEventRecord
 from .rules import match
 
-# Owner handoff hook (TASK-28 E wires Coordinator.handle_event through this):
-# given an event, return the owning Task id after delivering it, or None when
-# no Task is registered as the event's owner (by source + thread key). Admission
-# errors must not be thrown after committing owner effects.
-OwnerHandler = Callable[["Repository", SourceEvent], Awaitable[str | None]]
-
-
 async def ingest(repo: Repository, event: SourceEvent, *,
                  judge: Judge | None = None,
-                 owner_handler: OwnerHandler | None = None,
                  now: datetime | None = None,
                  _rss_feed: str | None = None, _rss_owner_only: bool = False) -> SourceEventRecord:
     # budget imports the repository, which imports the events package.
@@ -65,19 +56,6 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                     return routed
                 if _rss_owner_only:
                     return repo.finish_source_event(key, state, verdict="no binding for RSS watch item")
-            if owner_handler is not None and _rss_feed is None:
-                repo.advance_source_event(key, state, "owner_started")
-                state = "owner_started"
-                try:
-                    owner_task_id = await owner_handler(repo, event)
-                except admission_errors as exc:
-                    if not getattr(exc, "prior_attempt_sent", False):
-                        repo.advance_source_event(key, state, "received")
-                    raise
-                if owner_task_id is not None:
-                    return repo.finish_source_event(
-                        key, state, stage="routed", verdict=f"handed to owner task {owner_task_id}",
-                        owner_task_id=owner_task_id)
             repo.advance_source_event(key, state, "rules")
             state = "rules"
 

@@ -15,7 +15,7 @@ from lavender.models.common import utcnow
 
 from ..judge import Judge
 from ..models import SourceEvent, SourceEventRecord, canonical_rss_feed, rss_thread_key
-from ..pipeline import OwnerHandler, ingest
+from ..pipeline import ingest
 
 Fetch = Callable[[str], str | bytes | FetchResult]
 MIN_POLL_INTERVAL = timedelta(minutes=5)
@@ -121,7 +121,7 @@ def parse_feed(text: str | bytes, *, now: datetime | None = None,
 
 
 async def poll(repo: Repository, url: str, *, fetch: Fetch | None = None,
-               judge: Judge | None = None, owner_handler: OwnerHandler | None = None,
+               judge: Judge | None = None,
                now: datetime | None = None, scheduled: bool = False,
                should_continue: Callable[[], bool] = lambda: True) -> list[SourceEventRecord]:
     """Baseline once, then send new identities through the existing receipt pipeline."""
@@ -178,7 +178,7 @@ async def poll(repo: Repository, url: str, *, fetch: Fetch | None = None,
                 return results
             owner_only = (scheduled or repo.rss_watch_automation(feed_url) is not None
                           or any(binding.feed_url == feed_url for binding in repo.rss_bindings()))
-            record = await ingest(repo, event, judge=judge, owner_handler=owner_handler, now=now,
+            record = await ingest(repo, event, judge=judge, now=now,
                                   _rss_feed=feed_url, _rss_owner_only=owner_only)
             if record.stage != "dropped":
                 results.append(record)
