@@ -1,7 +1,7 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import math
@@ -19,7 +19,7 @@ from lavender.model.budget import BudgetBlocked
 from lavender.model.openai_compat import ASK_TOOL, CLASSIFY_TOOL
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.automations import AUTOMATION_APPROVAL
-from lavender.models import Approval, Handle, Message, Result, Run, Task
+from lavender.models import Approval, Event, Handle, Message, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.redaction import redact
@@ -41,7 +41,7 @@ from .tools import (
 from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint, supervise_service
 from .workspace import WebTool, router_workspace as default_router_workspace
 
-INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
+INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped", "automation.queued", "automation.waiting"}
 WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
@@ -900,9 +900,15 @@ class Router:
             if len(events) < 1000:
                 return
 
-    def has_work(self, conversation_id: str) -> bool:
+    def _has_chat_work(self, conversation_id: str) -> bool:
         return bool(self.repo.list(Message, conversation_id=conversation_id, state="open")
                     or self.repo.pending_completions(conversation_id))
+
+    def has_work(self, conversation_id: str) -> bool:
+        if self._has_chat_work(conversation_id):
+            return True
+        immediate, batches, _ = self._automation_plan(conversation_id, self._now())
+        return bool(immediate or batches)
 
     def _watchdog_reply_ids(self, conversation_id: str) -> set[int]:
         return {event.payload["abort"]["reply_event_id"]
@@ -1189,12 +1195,71 @@ class Router:
                 self._turns.pop(conversation_id, None)
                 listener.set()
 
-    def _dispatch_automation(self, conversation_id: str) -> None:
-        queued = self.repo.automation_work(conversation_id)
+    def _dispatch_automation(self, conversation_id: str, *, queued: Event | None = None) -> None:
+        """Settle one occurrence. The service supplies an already selected immediate fact."""
+        if queued is None:
+            queued = self.repo.automation_work(conversation_id)
         if queued is None:
             return
         decision = self.repo.automation_approval(queued)
         self.repo.settle_automation_work(queued, launch=decision is not None)
+
+    @staticmethod
+    def _delayable_source(queued: Event) -> bool:
+        payload = queued.payload
+        rule = payload.get("rule")
+        source_id = payload.get("source_event_id")
+        return (queued.trust == "untrusted" and type(source_id) is int and source_id > 0
+                and payload.get("due_at") is None and isinstance(rule, dict)
+                and rule.get("trigger_kind") == "event" and rule.get("action_kind") == "router_work"
+                and isinstance(rule.get("action"), dict)
+                and not any(rule["action"].get(flag) is True for flag in ("immediate", "sensitive")))
+
+    def _automation_plan(self, conversation_id: str, now: datetime
+                         ) -> tuple[list[Event], list[list[Event]], datetime | None]:
+        immediate, ready = [], []
+        groups: dict[str | None, tuple[list[Event], datetime]] = {}
+        quiet = timedelta(seconds=constants.ROUTER_SOURCE_BATCH_QUIET_S)
+        max_wait = timedelta(seconds=constants.ROUTER_SOURCE_BATCH_MAX_WAIT_S)
+        for queued, has_approval in self.repo.automation_occurrences(conversation_id):
+            if has_approval or not self._delayable_source(queued):
+                immediate.append(queued)
+                continue
+            # Only the persisted rule action can name a group or mark priority;
+            # the external payload is never consulted for scheduling.
+            raw_group = queued.payload["rule"]["action"].get("batch_group")
+            group = raw_group.strip() if isinstance(raw_group, str) else None
+            group = group or None
+            batch, deadline = groups.get(group, ([], queued.created_at))
+            if batch and queued.created_at >= deadline:
+                # A later arrival cannot reopen a window that expired while the
+                # service slept or was down. The old window is ready separately.
+                ready.append(batch)
+                batch = []
+            if not batch:
+                deadline = queued.created_at + quiet
+            else:
+                deadline = min(max(deadline, queued.created_at + quiet), batch[0].created_at + max_wait)
+            batch.append(queued)
+            groups[group] = batch, deadline
+        next_due = None
+        for batch, deadline in groups.values():
+            if deadline <= now:
+                ready.append(batch)
+            elif next_due is None or deadline < next_due:
+                next_due = deadline
+        ready.sort(key=lambda batch: batch[0].id)
+        return immediate, ready, next_due
+
+    async def _wait_for_work(self, listener: asyncio.Event, deadline: datetime | None) -> None:
+        if deadline is None:
+            await listener.wait()
+            return
+        try:
+            async with asyncio.timeout(max(0, (deadline - self._now()).total_seconds())):
+                await listener.wait()
+        except TimeoutError:
+            pass
 
     async def _serve(self, listener: asyncio.Event) -> None:
         if not self._activity_ready:
@@ -1205,13 +1270,29 @@ class Router:
         while not self._closing:
             listener.clear()
             self._sync_task_activities()
+            now = self._now()
+            ready = []
+            next_due = None
             for conversation_id in self.repo.conversations():
-                self._dispatch_automation(conversation_id)
-                if conversation_id not in self._turns and self.has_work(conversation_id):
+                immediate, batches, due = self._automation_plan(conversation_id, now)
+                for queued in immediate:
+                    self._dispatch_automation(conversation_id, queued=queued)
+                if conversation_id not in self._turns and self._has_chat_work(conversation_id):
                     self._turns[conversation_id] = asyncio.create_task(
                         self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
+                ready.extend(batches)
+                if due is not None and (next_due is None or due < next_due):
+                    next_due = due
+            if ready:
+                # Let chat/completion turns start first; reconsider if priority
+                # work arrived before beginning the next background transaction.
+                await asyncio.sleep(0)
+                for batch in ready:
+                    if listener.is_set():
+                        break
+                    self.repo.settle_automation_batch(batch)
             # Active turns may legitimately be awaiting a model, tool or permit.
-            await listener.wait()
+            await self._wait_for_work(listener, next_due)
 
     async def _supervise(self) -> None:
         listener = self.repo.subscribe()

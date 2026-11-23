@@ -1558,20 +1558,29 @@ class Repository:
         return True
 
     def automation_work(self, conversation_id: str) -> Event | None:
-        row = self.connection.execute("""
-            SELECT q.* FROM events q
+        """Return the first unsettled occurrence, without applying Router timing."""
+        return next((event for event, _ in self.automation_occurrences(conversation_id, limit=1)), None)
+
+    def automation_occurrences(self, conversation_id: str, *, limit: int = -1) -> Iterator[tuple[Event, bool]]:
+        """Yield dispatchable W5o facts and whether they already have an approval path."""
+        rows = self.connection.execute("""
+            SELECT q.*, w.id AS waiting_event_id FROM events q
+            LEFT JOIN events w ON w.conversation_id = q.conversation_id
+                AND w.kind = 'automation.waiting' AND w.trust = 'core'
+                AND json_extract(w.payload, '$.queued_event_id') = q.id
+            LEFT JOIN approvals a ON a.id = json_extract(w.payload, '$.approval_id')
             WHERE q.conversation_id = ? AND q.kind = 'automation.queued'
-            AND NOT EXISTS (
+            AND a.status IS NOT 'pending' AND NOT EXISTS (
                 SELECT 1 FROM events f WHERE f.conversation_id = q.conversation_id
                 AND f.kind = 'automation.finished' AND f.trust = 'core'
                 AND json_extract(f.payload, '$.queued_event_id') = q.id
-            ) AND NOT EXISTS (
-                SELECT 1 FROM events w JOIN approvals a ON a.id = json_extract(w.payload, '$.approval_id')
-                WHERE w.conversation_id = q.conversation_id AND w.kind = 'automation.waiting' AND w.trust = 'core'
-                AND json_extract(w.payload, '$.queued_event_id') = q.id AND a.status = 'pending'
-            ) ORDER BY q.id LIMIT 1
-            """, (conversation_id,)).fetchone()
-        return None if row is None else Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+            ) ORDER BY q.id LIMIT ?
+            """, (conversation_id, limit))
+        for row in rows:
+            values = dict(row)
+            has_approval = values.pop("waiting_event_id") is not None
+            values["payload"] = json.loads(values["payload"])
+            yield Event.model_validate(values), has_approval
 
     def automation_approval(self, queued: Event) -> Approval | None:
         row = self.connection.execute(
@@ -1629,106 +1638,121 @@ class Repository:
         return rule, setting, *source
 
     def settle_automation_work(self, queued: Event, *, launch: bool) -> bool:
+        return self._settle_automation_occurrences([(queued, launch)])
+
+    def settle_automation_batch(self, batch: Sequence[Event]) -> bool:
+        # These are pre-approval facts only; every occurrence still gets its own
+        # verification, approval or inbox settlement. No group-wide receipt.
+        return self._settle_automation_occurrences([(queued, False) for queued in batch])
+
+    def _settle_automation_occurrences(self, work: Sequence[tuple[Event, bool]]) -> bool:
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            changed = False
+            for queued, launch in work:
+                changed = self._settle_automation_occurrence(queued, launch=launch) or changed
+        if changed:
+            self._notify()
+        return changed
+
+    def _settle_automation_occurrence(self, queued: Event, *, launch: bool) -> bool:
         """Revalidate the persisted occurrence, setting and decision under the write lock."""
         from lavender.automations import AUTOMATION_APPROVAL
         from lavender.tasks.tools import automation_dossier
 
         conversation_id = queued.conversation_id
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
-            row = self.connection.execute("SELECT * FROM events WHERE id = ? AND kind = 'automation.queued'",
-                                          (queued.id,)).fetchone()
-            if row is None or Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) != queued:
-                return False
-            if self.connection.execute(
-                "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.finished' AND trust = 'core'"
-                " AND json_extract(payload, '$.queued_event_id') = ?", (conversation_id, queued.id),
-            ).fetchone():
-                return False
-            details = {"queued_event_id": queued.id}
-            trigger_key = queued.payload.get("trigger_key")
-            if isinstance(trigger_key, str):
-                details["trigger_key"] = trigger_key
-            approval = self.automation_approval(queued)
-            waiting = self.connection.execute(
-                "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.waiting' AND trust = 'core'"
-                " AND json_extract(payload, '$.queued_event_id') = ? LIMIT 1", (conversation_id, queued.id),
-            ).fetchone()
-            if (approval is None and waiting is not None) or (approval is None) == launch \
-                    or (approval is not None and approval.status == "pending"):
-                return False  # A repeated call cannot create another card or launch before the decision.
-            verified = self._automation_launch_source(queued)
-            if verified is None:
-                # A stale or malformed occurrence says nothing about the current rule.
-                self._event(conversation_id, "automation.finished", {**details, "reason": "setting unavailable"})
-                self._return_external_work_to_inbox(queued)
+        row = self.connection.execute("SELECT * FROM events WHERE id = ? AND kind = 'automation.queued'",
+                                      (queued.id,)).fetchone()
+        if row is None or Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) != queued:
+            return False
+        if self.connection.execute(
+            "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.finished' AND trust = 'core'"
+            " AND json_extract(payload, '$.queued_event_id') = ?", (conversation_id, queued.id),
+        ).fetchone():
+            return False
+        details = {"queued_event_id": queued.id}
+        trigger_key = queued.payload.get("trigger_key")
+        if isinstance(trigger_key, str):
+            details["trigger_key"] = trigger_key
+        approval = self.automation_approval(queued)
+        waiting = self.connection.execute(
+            "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.waiting' AND trust = 'core'"
+            " AND json_extract(payload, '$.queued_event_id') = ? LIMIT 1", (conversation_id, queued.id),
+        ).fetchone()
+        if (approval is None and waiting is not None) or (approval is None) == launch \
+                or (approval is not None and approval.status == "pending"):
+            return False  # A repeated call cannot create another card or launch before the decision.
+        verified = self._automation_launch_source(queued)
+        if verified is None:
+            # A stale or malformed occurrence says nothing about the current rule.
+            self._event(conversation_id, "automation.finished", {**details, "reason": "setting unavailable"})
+            self._return_external_work_to_inbox(queued)
+        else:
+            rule, setting, ids, quote = verified
+            arguments = self.automation_approval_arguments(queued, rule, quote)
+            if not launch:
+                if approval is not None:
+                    return False
+                approval = Approval(conversation_id=conversation_id, tool_name=AUTOMATION_APPROVAL,
+                                    action_tiers=[], arguments=arguments)
+                self._insert(approval)
+                self._event(conversation_id, "approvals.created", approval.model_dump(mode="json"), "untrusted")
+                self._event(conversation_id, "automation.waiting", {**details, "approval_id": approval.id})
             else:
-                rule, setting, ids, quote = verified
-                arguments = self.automation_approval_arguments(queued, rule, quote)
-                if not launch:
-                    if approval is not None:
-                        return False
-                    approval = Approval(conversation_id=conversation_id, tool_name=AUTOMATION_APPROVAL,
-                                        action_tiers=[], arguments=arguments)
-                    self._insert(approval)
-                    self._event(conversation_id, "approvals.created", approval.model_dump(mode="json"), "untrusted")
-                    self._event(conversation_id, "automation.waiting", {**details, "approval_id": approval.id})
+                anchor = self.automation_approval_anchor(approval)
+                if (anchor is None or approval.conversation_id != conversation_id or approval.task_id is not None
+                        or approval.tool_name != AUTOMATION_APPROVAL or approval.arguments != arguments
+                        or approval.action_tiers):
+                    details["reason"] = "approval was not verified"
                 else:
-                    anchor = self.automation_approval_anchor(approval)
-                    if (anchor is None or approval.conversation_id != conversation_id or approval.task_id is not None
-                            or approval.tool_name != AUTOMATION_APPROVAL or approval.arguments != arguments
-                            or approval.action_tiers):
-                        details["reason"] = "approval was not verified"
-                    else:
-                        task, brief, mandate, run = automation_dossier(rule, queued, ids, quote)
-                        if (task.id != mandate.task_id or task.conversation_id != conversation_id
-                                or task.kind != "single_step" or not task.one_shot or task.parent_task_id is not None
-                                or task.goal != rule.action["prompt"].strip()
-                                or brief.task_id != task.id or brief.goal != task.goal
-                                or brief.context.get("source_message_ids") != ids
-                                or run.task_id != task.id or run.brief_id != brief.id
-                                or run.status != "pending" or mandate.source_message_ids != ids
-                                or mandate.original_quote != quote or mandate.goal != quote
-                                or mandate.read_paths or mandate.write_paths or mandate.proposed_write_paths
-                                or mandate.account_bounds or mandate.security_level != "standard"
-                                or mandate.field_trust != {
-                                    "original_quote": "user_typed", "goal": "user_typed",
-                                    "read_paths": "core", "write_paths": "core",
-                                    "account_bounds": "core", "security_level": "core",
-                                    "goal_summary": "untrusted", "proposed_write_paths": "untrusted",
-                                }
-                                or mandate.created_by != "user_typed"
-                                or brief.permissions.tools != ["read_file", "list_dir"]
-                                or brief.permissions.write_paths or brief.permissions.actions):
-                            raise ValueError("Automation dossier does not match its verified read-only mandate")
-                        checked_ids, checked_quote, _ = self._validate_mandate_source(
-                            task, source_message_ids=mandate.source_message_ids, source_event_id=None,
-                            created_by="user_typed", source_trust="user_typed", origin="user",
-                            worker_origin=False, attempted_goal=mandate.goal)
-                        if checked_ids != ids or checked_quote != quote:
-                            raise ValueError("Automation mandate source changed before commit")
-                        self._insert(task)
-                        self._event(conversation_id, "tasks.created", task.model_dump(mode="json"))
-                        self._insert_mandate(mandate)
-                        self._event(conversation_id, "mandates.created", mandate.model_dump(mode="json"), "user_typed")
-                        for item in (brief, run):
-                            self._insert(item)
-                            self._event(conversation_id, f"{TABLES[type(item)]}.created", item.model_dump(mode="json"))
-                        if (source_id := queued.payload.get("source_event_id")) is not None:
-                            source = self.connection.execute("SELECT payload FROM source_events WHERE id = ?",
-                                                             (source_id,)).fetchone()
-                            if source is not None:
-                                event = SourceEvent.model_validate_json(source["payload"])
-                                self._event(conversation_id, EXTERNAL_SOURCE_FACT, {
-                                    "task_id": task.id, "source_event_id": source_id,
-                                    **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
-                                }, "untrusted")
-                        details.update(task_id=task.id, reason="authorized dossier created",
-                                       setting_event_id=setting.id, approval_event_id=anchor)
-                    self._event(conversation_id, "automation.finished", details)
-                    if "task_id" not in details:
-                        self._return_external_work_to_inbox(queued)
-        self._notify()
+                    task, brief, mandate, run = automation_dossier(rule, queued, ids, quote)
+                    if (task.id != mandate.task_id or task.conversation_id != conversation_id
+                            or task.kind != "single_step" or not task.one_shot or task.parent_task_id is not None
+                            or task.goal != rule.action["prompt"].strip()
+                            or brief.task_id != task.id or brief.goal != task.goal
+                            or brief.context.get("source_message_ids") != ids
+                            or run.task_id != task.id or run.brief_id != brief.id
+                            or run.status != "pending" or mandate.source_message_ids != ids
+                            or mandate.original_quote != quote or mandate.goal != quote
+                            or mandate.read_paths or mandate.write_paths or mandate.proposed_write_paths
+                            or mandate.account_bounds or mandate.security_level != "standard"
+                            or mandate.field_trust != {
+                                "original_quote": "user_typed", "goal": "user_typed",
+                                "read_paths": "core", "write_paths": "core",
+                                "account_bounds": "core", "security_level": "core",
+                                "goal_summary": "untrusted", "proposed_write_paths": "untrusted",
+                            }
+                            or mandate.created_by != "user_typed"
+                            or brief.permissions.tools != ["read_file", "list_dir"]
+                            or brief.permissions.write_paths or brief.permissions.actions):
+                        raise ValueError("Automation dossier does not match its verified read-only mandate")
+                    checked_ids, checked_quote, _ = self._validate_mandate_source(
+                        task, source_message_ids=mandate.source_message_ids, source_event_id=None,
+                        created_by="user_typed", source_trust="user_typed", origin="user",
+                        worker_origin=False, attempted_goal=mandate.goal)
+                    if checked_ids != ids or checked_quote != quote:
+                        raise ValueError("Automation mandate source changed before commit")
+                    self._insert(task)
+                    self._event(conversation_id, "tasks.created", task.model_dump(mode="json"))
+                    self._insert_mandate(mandate)
+                    self._event(conversation_id, "mandates.created", mandate.model_dump(mode="json"), "user_typed")
+                    for item in (brief, run):
+                        self._insert(item)
+                        self._event(conversation_id, f"{TABLES[type(item)]}.created", item.model_dump(mode="json"))
+                    if (source_id := queued.payload.get("source_event_id")) is not None:
+                        source = self.connection.execute("SELECT payload FROM source_events WHERE id = ?",
+                                                         (source_id,)).fetchone()
+                        if source is not None:
+                            event = SourceEvent.model_validate_json(source["payload"])
+                            self._event(conversation_id, EXTERNAL_SOURCE_FACT, {
+                                "task_id": task.id, "source_event_id": source_id,
+                                **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
+                            }, "untrusted")
+                    details.update(task_id=task.id, reason="authorized dossier created",
+                                   setting_event_id=setting.id, approval_event_id=anchor)
+                self._event(conversation_id, "automation.finished", details)
+                if "task_id" not in details:
+                    self._return_external_work_to_inbox(queued)
         return True
 
     def _return_external_work_to_inbox(self, queued: Event) -> None:
