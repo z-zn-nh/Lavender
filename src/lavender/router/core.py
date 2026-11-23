@@ -16,6 +16,7 @@ from lavender.memory import MemoryStore
 from lavender.model import ChatRequest, ChatResponse, ModelClient, ToolResult
 from lavender.model.budget import BudgetBlocked
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
+from lavender.automations import AUTOMATION_APPROVAL
 from lavender.models import Approval, Handle, Message, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
@@ -1049,6 +1050,13 @@ class Router:
                 self._turns.pop(conversation_id, None)
                 listener.set()
 
+    def _dispatch_automation(self, conversation_id: str) -> None:
+        queued = self.repo.automation_work(conversation_id)
+        if queued is None:
+            return
+        decision = self.repo.automation_approval(queued)
+        self.repo.settle_automation_work(queued, launch=decision is not None)
+
     async def _serve(self, listener: asyncio.Event) -> None:
         if not self._activity_ready:
             # Never replay history as live activity; only wake up for new work.
@@ -1059,6 +1067,7 @@ class Router:
             listener.clear()
             self._sync_task_activities()
             for conversation_id in self.repo.conversations():
+                self._dispatch_automation(conversation_id)
                 if conversation_id not in self._turns and self.has_work(conversation_id):
                     self._turns[conversation_id] = asyncio.create_task(
                         self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")

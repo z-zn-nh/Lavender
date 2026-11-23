@@ -26,7 +26,8 @@ from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.model.budget import BudgetBlocked
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
-from lavender.models import Automation, Brief, Run, Task
+from lavender.router import Router
+from lavender.models import Approval, Automation, Brief, Mandate, Run, Task
 from lavender.models.common import utcnow
 from lavender.server import create_app
 from lavender.tasks.lifecycle import WARM_WINDOW, stage
@@ -193,17 +194,19 @@ async def test_ingest_routes_matching_automation_and_records(repo):
     assert repo.get_automation(automation.id).last_fired_at is not None
 
 
-async def test_ingest_ignores_unmatched_and_judge_rejected(repo):
+async def test_ingest_reminders_do_not_use_flash_even_when_configured(repo):
     repo.add_automation(_event_automation(trigger={"source": "github"}))
     record = await ingest(repo, _event())
     assert record.stage == "ignored" and record.verdict == "no automation matched"
     assert record.automation_id is None
 
-    repo.add_automation(_event_automation(name="会被 judge 否决"))
-    judge = FakeModelClient([ChatResponse(text="IGNORE 不相关")])
+    repo.add_automation(_event_automation(name="纯提醒"))
+    judge = FakeModelClient([ChatResponse(text="IGNORE irrelevant")])
     record = await ingest(repo, _event(external_id="post-2"), judge=FlashJudge(judge, "m"))
-    assert record.stage == "ignored" and "不相关" in record.verdict
-    assert not [event for event in repo.events() if event.kind == "reply.created"]
+    assert record.stage == "routed"
+    assert not judge.requests
+
+    assert len([event for event in repo.events() if event.kind == "reply.created"]) == 1
 
 
 async def test_ingest_dedupes_without_double_acting(repo):
@@ -217,14 +220,485 @@ async def test_ingest_dedupes_without_double_acting(repo):
     assert len([e for e in repo.events() if e.kind == "reply.created"]) == 1
 
 
-async def test_ingest_router_work_opens_task(repo):
-    repo.add_automation(_event_automation(
-        action_kind="router_work", action={"prompt": "总结一下这篇文章"}))
+async def test_ingest_router_work_is_silent_inbox_candidate_without_screening(repo):
+    rule = _event_automation(
+        action_kind="router_work", action={"prompt": "总结一下这篇文章"})
+    repo.add_automation(rule)
+    judge = FakeModelClient([ChatResponse(text="HANDLE should not be screened in W5o")])
+    record = await ingest(repo, _event(), judge=FlashJudge(judge, "m"))
+    assert record.stage == "ignored" and "awaiting candidate screening" in record.verdict
+    assert not repo.list(Task)
+    blocked = [event for event in repo.events(conversation_id="default")
+               if event.kind == "automation.blocked"]
+    assert len(blocked) == 1 and blocked[0].trust == "core"
+    inbox = [event for event in repo.events(conversation_id="events")
+             if event.kind == "external.inbox_pending"]
+    assert len(inbox) == 1 and inbox[0].trust == "untrusted"
+    assert inbox[0].payload["candidate_rule_ids"] == [rule.id]
+    assert judge.requests == []
+
+
+async def test_w5o_router_requires_explicit_approval_and_pins_only_real_user_anchor(repo, tmp_path):
+    message, _ = repo.receive_message("default", "关注 Lavender 发布；只读查看并生成摘要")
+    rule = _event_automation(
+        action_kind="router_work",
+        action={"prompt": "总结匹配的文章", "source_message_ids": [message.id]})
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    now = utcnow()
+    timed = Automation.model_validate({
+        **rule.model_dump(), "trigger_kind": "time", "trigger": {"kind": "interval", "seconds": 60},
+        "next_fire_at": now - timedelta(seconds=1),
+    })
+    repo.save_automation(timed, user_configured=True)
+    assert fire_due(repo, now) == [rule.id]
+    queued = repo.automation_work("default")
+    assert queued is not None
+
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        approval = repo.automation_approval(queued)
+        assert approval is not None and approval.status == "pending"
+        assert approval.action_tiers == []
+        assert not repo.list(Task)
+
+        decided = repo.decide_approval(approval.id, "approved", trust="user_typed")
+        router._dispatch_automation("default")
+        tasks = repo.list(Task)
+        assert len(tasks) == 1
+        task = tasks[0]
+        mandate = repo.current_mandate(task.id)
+        assert mandate is not None
+        assert mandate.source_message_ids == [message.id]
+        assert mandate.original_quote == message.content
+        assert mandate.write_paths == [] and mandate.account_bounds == []
+        assert repo.list(Run, task_id=task.id)[0].status == "pending"
+        assert repo.automation_approval_anchor(decided) is not None
+        router._dispatch_automation("default")
+        assert len(repo.list(Task)) == 1
+    finally:
+        await router.close()
+
+
+async def test_w5o_legacy_router_work_is_visibly_blocked_and_not_counted_as_fired(repo, tmp_path):
+    rule = _event_automation(action_kind="router_work", action={"prompt": "do work"})
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    now = utcnow()
+    timed = Automation.model_validate({
+        **rule.model_dump(), "trigger_kind": "time", "trigger": {"kind": "interval", "seconds": 60},
+        "next_fire_at": now - timedelta(seconds=1),
+    })
+    repo.save_automation(timed, user_configured=True)
+    assert fire_due(repo, now) == []
+    blocked = repo.latest_automation_block(rule.id)
+    assert blocked is not None and "缺少可验证的用户设定" in blocked.payload["reason"]
+    updated = repo.get_automation(rule.id)
+    assert updated.enabled is False and updated.last_fired_at is None and updated.next_fire_at is None
+    assert repo.automation_block_reason(updated) is not None
+    assert repo.latest_user_anchor("default") is None
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        assert not repo.list(Approval) and not repo.list(Task)
+    finally:
+        await router.close()
+
+
+async def test_w5o_once_schedule_survives_scheduler_retirement_until_router_approval(repo, tmp_path):
+    message, _ = repo.receive_message("default", "每天查看这个项目，只读给我摘要")
+    due = utcnow() - timedelta(seconds=2)
+    rule = _event_automation(
+        trigger_kind="time", trigger={"kind": "once", "at": due.isoformat()},
+        action_kind="router_work",
+        action={"prompt": "查看项目摘要", "source_message_ids": [message.id]},
+        next_fire_at=due,
+    )
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, utcnow()) == [rule.id]
+    queued = repo.automation_work("default")
+    assert queued is not None
+    spent = repo.get_automation(rule.id)
+    assert spent.enabled is False and spent.next_fire_at is None and spent.last_fired_at is not None
+
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        approval = repo.automation_approval(queued)
+        assert approval is not None and approval.status == "pending"
+        assert not repo.list(Task)
+        repo.decide_approval(approval.id, "approved", trust="user_typed")
+        router._dispatch_automation("default")
+        assert len(repo.list(Task)) == 1
+    finally:
+        await router.close()
+
+
+async def test_w5o_event_approval_replay_restart_and_forged_decisions(tmp_path):
+    path = tmp_path / "core.db"
+    with closing(Repository(path)) as repo:
+        message, _ = repo.receive_message("default", "关注 Lavender 发布，只读总结")
+        rule = _event_automation(
+            trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                     "from": [], "deterministic": True},
+            action_kind="router_work",
+            action={"prompt": "总结文章", "source_message_ids": [message.id]})
+        repo.add_automation(rule, user_configured=True)
+        record = await ingest(repo, _event())
+        queued = repo.automation_work("default")
+        assert queued is not None and queued.payload["source_event_id"] == record.id
+        router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+        try:
+            router._dispatch_automation("default")
+            approval = repo.automation_approval(queued)
+            assert approval is not None
+            repo.decide_approval(approval.id, "approved", trust="core")
+            router._dispatch_automation("default")
+            assert not repo.list(Task)
+            assert any(event.kind == "automation.finished" and event.payload.get("reason") == "approval was not verified"
+                       for event in repo.events(conversation_id="default"))
+        finally:
+            await router.close()
+
+    with closing(Repository(path)) as repo:
+        # A consumed untrusted decision cannot be upgraded after process restart.
+        queued = repo.automation_work("default")
+        assert queued is None
+        assert len(repo.list(Task)) == 0
+
+
+
+
+@pytest.mark.parametrize("decision", ["denied", "disabled", "archived"])
+async def test_w5o_once_occurrence_is_not_consumed_after_user_stops_it(repo, tmp_path, decision):
+    message, _ = repo.receive_message("default", "scheduled read-only summary")
+    due = utcnow() - timedelta(seconds=2)
+    rule = _event_automation(
+        trigger_kind="time", trigger={"kind": "once", "at": due.isoformat()},
+        action_kind="router_work", action={"prompt": "summarize", "source_message_ids": [message.id]},
+        next_fire_at=due)
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, utcnow()) == [rule.id]
+    queued = repo.automation_work("default")
+    assert queued is not None
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        approval = repo.automation_approval(queued)
+        assert approval is not None
+        if decision == "denied":
+            repo.decide_approval(approval.id, "denied", trust="user_typed")
+        else:
+            update = {"enabled": False} if decision == "disabled" else {"archived_at": utcnow()}
+            repo.save_automation(rule.model_copy(update=update), user_configured=True)
+            repo.decide_approval(approval.id, "approved", trust="user_typed")
+        router._dispatch_automation("default")
+        assert not repo.list(Task)
+        assert any(event.kind == "automation.finished" for event in repo.events(conversation_id="default"))
+    finally:
+        await router.close()
+
+
+async def test_w5o_stale_queued_work_does_not_apply_historical_block(repo, tmp_path):
+    due = utcnow() - timedelta(seconds=1)
+    rule = _event_automation(
+        trigger_kind="time", trigger={"kind": "interval", "seconds": 60},
+        action_kind="router_work", action={"prompt": "old"}, next_fire_at=due)
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, utcnow()) == []
+    assert repo.latest_automation_block(rule.id) is not None
+    message, _ = repo.receive_message("default", "anchor after initial block")
+    repaired = rule.model_copy(update={"enabled": True, "next_fire_at": due,
+        "action": {**rule.action, "source_message_ids": [message.id]}})
+    repo.save_automation(repaired, user_configured=True)
+    assert fire_due(repo, utcnow()) == [rule.id]
+    stale = repo.automation_work("default")
+    assert stale is not None
+    current = repo.get_automation(rule.id).model_copy(update={
+        "action": {**repaired.action, "prompt": "user revised prompt"},
+    })
+    repo.save_automation(current, user_configured=True)
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        latest = repo.get_automation(rule.id)
+        assert latest.enabled is True and latest.next_fire_at is not None
+        assert latest.action["prompt"] == "user revised prompt"
+        assert not repo.list(Task)
+    finally:
+        await router.close()
+
+
+
+    message, _ = repo.receive_message("default", "read-only anchor")
+    due = utcnow() - timedelta(seconds=1)
+    rule = _event_automation(
+        trigger_kind="time", trigger={"kind": "interval", "seconds": 60},
+        action_kind="router_work", action={"prompt": "old", "source_message_ids": [message.id]},
+        next_fire_at=due)
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, utcnow()) == [rule.id]
+    stale = repo.automation_work("default")
+    assert stale is not None
+    changed = rule.model_copy(update={"action": {**rule.action, "prompt": "new"},
+                                      "next_fire_at": utcnow() + timedelta(minutes=1)})
+    repo.save_automation(changed, user_configured=True)
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        assert repo.get_automation(rule.id).enabled
+        assert repo.get_automation(rule.id).next_fire_at == changed.next_fire_at
+        malformed = repo.append_event("default", "automation.queued", {"rule": []}, "core")
+        router._dispatch_automation("default")
+        # Valid stale work settles; malformed work is deliberately ignored by the queue selector.
+        assert repo.get_automation(rule.id).enabled
+        assert malformed.kind == "automation.queued"
+    finally:
+        await router.close()
+
+
+
+    path = tmp_path / "core.db"
+    with closing(Repository(path)) as repo:
+        message, _ = repo.receive_message("default", "关注 Lavender 发布，只读总结")
+        rule = _event_automation(
+            trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                     "from": [], "deterministic": True},
+            action_kind="router_work",
+            action={"prompt": "总结文章", "source_message_ids": [message.id]})
+        repo.add_automation(rule, user_configured=True)
+        record = await ingest(repo, _event())
+        queued = repo.automation_work("default")
+        assert queued is not None and queued.payload["source_event_id"] == record.id
+        router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+        try:
+            router._dispatch_automation("default")
+            approval = repo.automation_approval(queued)
+            assert approval is not None and not repo.list(Task)
+            repo.decide_approval(approval.id, "approved", trust="user_typed")
+        finally:
+            await router.close()
+
+    with closing(Repository(path)) as repo:
+        queued = repo.automation_work("default")
+        assert queued is not None
+        router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+        try:
+            router._dispatch_automation("default")
+            router._dispatch_automation("default")
+            assert len(repo.list(Task)) == 1
+            task, = repo.list(Task)
+            mandate = repo.current_mandate(task.id)
+            assert mandate is not None and mandate.source_message_ids
+            assert mandate.write_paths == mandate.proposed_write_paths == mandate.account_bounds == []
+            brief = repo.current_brief(task.id)
+            assert brief is not None and brief.permissions.tools == ["read_file", "list_dir"]
+            assert repo.list(Run, task_id=task.id)[0].status == "pending"
+            assert not repo.automation_work("default")
+            assert (await ingest(repo, _event(), judge=pytest.fail)).stage == "dropped"
+            assert len(repo.list(Task)) == 1
+        finally:
+            await router.close()
+
+@pytest.mark.parametrize("change", ["disable", "edit", "archive"])
+async def test_w5o_rechecks_rule_after_approval_before_building_dossier(repo, tmp_path, change):
+    message, _ = repo.receive_message("default", "关注 Lavender，只读摘要")
+    rule = _event_automation(
+        trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                 "from": [], "deterministic": True},
+        action_kind="router_work",
+        action={"prompt": "总结文章", "source_message_ids": [message.id]})
+    repo.add_automation(rule, user_configured=True)
+    await ingest(repo, _event())
+    queued = repo.automation_work("default")
+    assert queued is not None
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        approval = repo.automation_approval(queued)
+        assert approval is not None
+        repo.decide_approval(approval.id, "approved", trust="user_typed")
+        updates = {
+            "disable": {"enabled": False},
+            "edit": {"action": {**rule.action, "prompt": "changed"}},
+            "archive": {"archived_at": utcnow()},
+        }[change]
+        repo.save_automation(rule.model_copy(update=updates), user_configured=True)
+        router._dispatch_automation("default")
+        assert not repo.list(Task)
+        assert repo.connection.execute("SELECT COUNT(*) FROM mandates").fetchone()[0] == 0
+        assert any(event.kind == "automation.finished" and event.payload.get("reason") == "setting unavailable"
+                   for event in repo.events(conversation_id="default"))
+    finally:
+        await router.close()
+
+
+async def test_w5o_repository_rejects_widened_mandate_atomically(repo, tmp_path, monkeypatch):
+    from lavender.tasks.tools import automation_dossier as build_dossier
+
+    message, _ = repo.receive_message("default", "请只读查看 Lavender")
+    rule = _event_automation(
+        trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                 "from": [], "deterministic": True},
+        action_kind="router_work",
+        action={"prompt": "总结文章", "source_message_ids": [message.id]})
+    repo.add_automation(rule, user_configured=True)
+    await ingest(repo, _event())
+    queued = repo.automation_work("default")
+    assert queued is not None
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        approval = repo.automation_approval(queued)
+        repo.decide_approval(approval.id, "approved", trust="user_typed")
+
+        def invalid(rule, queued, ids, quote):
+            task, brief, mandate, run = build_dossier(rule, queued, ids, quote)
+            return task, brief, mandate.model_copy(update={"write_paths": ["*"]}), run
+
+        monkeypatch.setattr("lavender.tasks.tools.automation_dossier", invalid)
+        with pytest.raises(ValueError, match="read-only mandate"):
+            router._dispatch_automation("default")
+        assert not repo.connection.in_transaction
+        assert not repo.list(Task)
+        assert repo.connection.execute("SELECT COUNT(*) FROM mandates").fetchone()[0] == 0
+        assert not [event for event in repo.events(conversation_id="default")
+                    if event.kind == "automation.finished"]
+        monkeypatch.setattr("lavender.tasks.tools.automation_dossier", build_dossier)
+        router._dispatch_automation("default")
+        assert len(repo.list(Task)) == 1
+        assert len([event for event in repo.events(conversation_id="default")
+                    if event.kind == "automation.finished"]) == 1
+    finally:
+        await router.close()
+
+
+
+@pytest.mark.parametrize("source_kind", ["missing", "foreign_conversation", "revoked_message"])
+async def test_w5o_rejects_unverified_mandate_anchors(repo, source_kind):
+    if source_kind == "foreign_conversation":
+        message, _ = repo.receive_message("other", "summarize")
+        source_ids = [message.id]
+    elif source_kind == "revoked_message":
+        message, _ = repo.receive_message("default", "summarize")
+        repo.classify(message.id, "revoke", revoke_scope="*")
+        source_ids = [message.id]
+    else:
+        source_ids = ["not-a-real-user-message"]
+    rule = _event_automation(
+        trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                 "from": [], "deterministic": True},
+        action_kind="router_work",
+        action={"prompt": "summarize", "source_message_ids": source_ids})
+    repo.add_automation(rule, user_configured=True)
     record = await ingest(repo, _event())
+    assert record.stage == "ignored"
+    assert not repo.list(Task) and repo.automation_work("default") is None
+    blocked = [event for event in repo.events(conversation_id="default")
+               if event.kind == "automation.blocked"]
+    assert len(blocked) == 1 and "缺少可验证的用户设定" in blocked[0].payload["reason"]
+
+
+async def test_w5o_malformed_queued_payload_does_not_break_router(repo, tmp_path):
+    malformed = repo.append_event("broken", "automation.queued", {"rule": []}, "core")
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("broken")
+        assert not repo.list(Task)
+        assert any(event.kind == "automation.finished" and event.payload.get("queued_event_id") == malformed.id
+                   for event in repo.events(conversation_id="broken"))
+        assert repo.settle_automation_work(malformed, launch=False) is False
+    finally:
+        await router.close()
+
+
+
+
+async def test_w5o_duplicate_settlement_and_malformed_queue_are_safe(repo, tmp_path):
+    message, _ = repo.receive_message("default", "user setting for read-only work")
+    due = utcnow() - timedelta(seconds=1)
+    rule = _event_automation(
+        trigger_kind="time", trigger={"kind": "interval", "seconds": 60},
+        action_kind="router_work", action={"prompt": "summarize", "source_message_ids": [message.id]},
+        next_fire_at=due)
+    repo.add_automation(rule, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, utcnow()) == [rule.id]
+    queued = repo.automation_work("default")
+    assert queued is not None
+
+    async def settle():
+        return repo.settle_automation_work(queued, launch=False)
+
+    results = await asyncio.gather(settle(), settle())
+    assert sum(results) == 1
+    assert len([event for event in repo.events(conversation_id="default")
+                if event.kind == "approvals.created"]) == 1
+    assert repo.settle_automation_work(queued, launch=False) is False
+
+    malformed = repo.append_event("broken", "automation.queued", {"rule": []}, "core")
+    router = Router(repo, FakeModelClient([]), workspace=tmp_path)
+    try:
+        router._dispatch_automation("broken")
+        assert not repo.list(Task)
+        assert repo.settle_automation_work(malformed, launch=False) is False
+        assert any(event.kind == "automation.finished" and event.payload.get("queued_event_id") == malformed.id
+                   for event in repo.events(conversation_id="broken"))
+    finally:
+        await router.close()
+
+
+async def test_w5o_configured_reminder_is_zero_token(repo):
+    rule = _event_automation(action={"text": "有新文章"})
+    repo.add_automation(rule, user_configured=True)
+    assert repo.automation_setting(rule) is not None
+    assert repo.automation_setting(rule).payload["source_message_ids"] == []
+
+    class NeverJudge:
+        async def judge(self, event, context):
+            pytest.fail("configured reminders must stay on the zero-token path")
+
+    record = await ingest(repo, _event(), judge=NeverJudge())
     assert record.stage == "routed"
-    tasks = repo.list(Task)
-    assert len(tasks) == 1 and tasks[0].goal == "总结一下这篇文章"
-    assert repo.list(Run, task_id=tasks[0].id)[0].status == "pending"
+    replies = [event for event in repo.events(conversation_id="default")
+               if event.kind == "reply.created"]
+    assert len(replies) == 1 and "有新文章" in replies[0].payload["text"]
+
+
+async def test_w5o_deterministic_event_rule_queues_from_verified_user_setting(repo):
+    message, _ = repo.receive_message("default", "关注 Lavender 的版本发布，只读摘要即可")
+    rule = _event_automation(
+        trigger={"source": "rss", "include": ["Lavender"], "exclude": [],
+                 "from": [], "deterministic": True},
+        action_kind="router_work",
+        action={"prompt": "总结这篇文章", "source_message_ids": [message.id]})
+    repo.add_automation(rule, user_configured=True)
+
+    class NeverJudge:
+        async def judge(self, event, context):
+            pytest.fail("deterministic configured rule must bypass W5aa screening")
+
+    record = await ingest(repo, _event(), judge=NeverJudge())
+    assert record.stage == "routed"
+    duplicate = await ingest(repo, _event(), judge=NeverJudge())
+    assert duplicate.stage == "dropped"
+    assert not repo.list(Task)
+    queued = [event for event in repo.events(conversation_id="default")
+              if event.kind == "automation.queued"]
+    assert len(queued) == 1
+    assert queued[0].trust == "untrusted"
+    assert queued[0].payload["source_event_id"] == record.id
+    assert queued[0].payload["setting_event_id"] is not None
+    assert queued[0].payload["trigger_key"] == f"{rule.id}:source:{record.id}"
+    assert not [event for event in repo.events(conversation_id="default")
+                if event.kind.startswith("reply.")]
+
+
 
 
 async def test_ingest_skips_disabled_and_archived(repo):
@@ -267,49 +741,19 @@ async def _empty_rss_baseline(repo, feed, now):
                       now=now - MIN_POLL_INTERVAL) == []
 
 
-async def test_w5l_concurrent_polls_share_one_delivery(repo, tmp_path):
+async def test_w5l_concurrent_polls_share_one_delivery(repo):
     await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
     repo.add_automation(_event_automation(trigger={"source": "rss"}))
-    entered, resume = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def pause(event):
-        calls.append(event.external_id)
-        entered.set()
-        await resume.wait()
-        assert not repo.connection.in_transaction
-
-    class BlockingJudge:
-        async def judge(self, event, context):
-            await pause(event)
-            return True, "yes"
 
     async def run_poll():
         return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE,
-                          judge=BlockingJudge(), now=W5L_NOW)
+                          now=W5L_NOW)
 
-    first = asyncio.create_task(run_poll())
-    try:
-        async with asyncio.timeout(5):
-            await entered.wait()
-            assert not repo.connection.in_transaction
-            assert repo.source_events() == []
-            (key, state), = _pending(repo)
-            assert state == "judge_started"
-            # A separate connection sees the committed receipt and can even
-            # take the write lock while the external callback is suspended.
-            with closing(sqlite3.connect(tmp_path / "core.db", timeout=0)) as other:
-                other.execute("BEGIN IMMEDIATE")
-                assert other.execute("SELECT id, external_id FROM source_events").fetchone() == (
-                    key, "urn:uuid:1234")
-            duplicate = await run_poll()
-            assert duplicate == []
-            assert calls == ["urn:uuid:1234"]
-    finally:
-        resume.set()
-        record, = await first
-    assert record.id == key and record.stage == "routed"
-    assert [event.kind for event in repo.events()] == ["reply.created"]
+    first, second = await asyncio.gather(run_poll(), run_poll())
+    assert len(first) + len(second) == 1
+    record = (first or second)[0]
+    assert record.stage == "routed"
+    assert [event.kind for event in repo.events() if event.kind == "reply.created"] == ["reply.created"]
     assert repo.source_events() == [record] and not _pending(repo)
 
 
@@ -346,168 +790,6 @@ async def test_w5l_receipt_atomicity_and_recovery_use_first_payload(tmp_path, mo
         # Opaque upstream identifiers are not case-folded or rewritten.
         distinct = await ingest(restarted, _event(external_id=event.external_id.upper()), now=W5L_NOW)
         assert distinct.id != key
-
-
-@pytest.mark.parametrize("error", [
-    BudgetBlocked("USD cap", periods=("day",)),
-    ProviderWaitCancelled("wait cancelled"),
-    TaskUsagePaused("task paused"),
-], ids=["usd", "wait-cancelled", "task-paused"])
-async def test_w5l_presend_admission_blocks_can_resume_poll(tmp_path, error):
-    path = tmp_path / "core.db"
-    event, = parse_feed(ATOM_SAMPLE, now=W5L_NOW)
-
-    def block(request):
-        raise error
-
-    async def run_poll(repo, model, now=W5L_NOW):
-        return await poll(repo, "https://feed.test/", fetch=lambda url: ATOM_SAMPLE, now=now,
-                          judge=FlashJudge(model, "m"))
-
-    with closing(Repository(path)) as repo:
-        await _empty_rss_baseline(repo, "https://feed.test/", W5L_NOW)
-        repo.add_automation(_event_automation(trigger={"source": "rss"}))
-        task_id = None
-        before = repo.events()
-        denied = FakeModelClient([block])
-        with pytest.raises(type(error)) as caught:
-            await run_poll(repo, denied)
-        assert caught.value is error and len(denied.requests) == 1
-        (key, state), = _pending(repo)
-        assert state == "rules"
-        assert repo.source_events() == [] and repo.events() == before
-        assert repo.source_event_judgments(key) == {} and not repo.connection.in_transaction
-
-    with closing(Repository(path)) as restarted:
-        allowed = FakeModelClient([ChatResponse(text="HANDLE yes")])
-        record, = await run_poll(restarted, allowed, W5L_NOW + MIN_POLL_INTERVAL)
-        assert record.id == key and record.stage == "routed" and record.owner_task_id is None
-        emitted = restarted.events()[len(before):]
-        assert [e.kind for e in emitted] == ["reply.created"]
-        duplicates = await run_poll(restarted, allowed, W5L_NOW + 2 * MIN_POLL_INTERVAL)
-        assert duplicates == []
-        assert len(allowed.requests) == 1
-        assert restarted.events() == before + emitted and not _pending(restarted)
-
-
-async def test_w5l_resumes_partially_judged_event_across_restart(tmp_path):
-    path = tmp_path / "core.db"
-    event = _event(received_at=W5L_NOW)
-
-    def block(request):
-        assert "third rule" in request.messages[0].content
-        raise BudgetBlocked("USD cap", periods=("day",))
-
-    with closing(Repository(path)) as repo:
-        first, second, third = [repo.add_automation(_event_automation(name=label, action={"text": label}))
-                                for label in ("first rule", "second rule", "third rule")]
-        partial = FakeModelClient([ChatResponse(text="HANDLE first"), ChatResponse(text="IGNORE second"), block])
-        with pytest.raises(BudgetBlocked):
-            await ingest(repo, event, judge=FlashJudge(partial, "m"), now=W5L_NOW)
-        (key, state), = _pending(repo)
-        assert state == "rules" and len(partial.requests) == 3
-        progress = repo.source_event_judgments(key)
-        assert list(progress) == [first.id, second.id]
-        assert progress[first.id][0]["id"] == first.id and progress[second.id] == (None, "second")
-        assert repo.source_events() == repo.events() == []
-
-    with closing(Repository(path)) as restarted:
-        remaining = FakeModelClient([ChatResponse(text="HANDLE third")])
-        record = await ingest(restarted, event, judge=FlashJudge(remaining, "m"), now=W5L_NOW)
-        assert record.id == key and record.stage == "routed" and record.automation_id == first.id
-        assert record.verdict == "routed to 2 automation(s); judge ignored 1: second"
-        request, = remaining.requests
-        assert "third rule" in request.messages[0].content
-        assert [restarted.get_automation(a.id).last_fired_at for a in (first, second, third)] == [
-            W5L_NOW, None, W5L_NOW]
-        assert [e.kind for e in restarted.events()] == ["reply.created", "reply.created"]
-        assert restarted.source_event_judgments(key) == {} and not _pending(restarted)
-
-
-@pytest.mark.parametrize("fault", [
-    "before_plan", "pass_before_plan", "before_judgment_checkpoint", "during_actions", "before_confirm", "after_commit",
-])
-async def test_w5l_recovery_at_judgment_and_delivery_boundaries(tmp_path, monkeypatch, fault):
-    path = tmp_path / "core.db"
-    event = _event(received_at=W5L_NOW)
-    calls = []
-
-    class Judge:
-        async def judge(self, event, context):
-            calls.append(context)
-            return True, "yes"
-
-    class NoReplayJudge:
-        async def judge(self, event, context):
-            pytest.fail("must not repeat an ambiguous or recorded judgment")
-
-    with closing(Repository(path)) as repo:
-        reminder = repo.add_automation(_event_automation())
-        worker = repo.add_automation(_event_automation(action_kind="router_work", action={"prompt": "work"}))
-        if fault in {"before_plan", "pass_before_plan"}:
-            advance = repo.advance_source_event
-
-            def fail_before_plan(key, previous, state, **kwargs):
-                if fault == "pass_before_plan":
-                    assert state != "judge_started"
-                if state == "ready":
-                    raise RuntimeError(fault)
-                advance(key, previous, state, **kwargs)
-
-            monkeypatch.setattr(repo, "advance_source_event", fail_before_plan)
-        elif fault == "after_commit":
-            finish = repo.finish_source_event
-
-            def fail_after_commit(*args, **kwargs):
-                finish(*args, **kwargs)
-                raise RuntimeError(fault)
-
-            monkeypatch.setattr(repo, "finish_source_event", fail_after_commit)
-        else:
-            table, operation = {
-                "before_judgment_checkpoint": ("source_event_judgments", "INSERT"),
-                "during_actions": ("runs", "INSERT"),
-                "before_confirm": ("source_events", "UPDATE"),
-            }[fault]
-            repo.connection.execute(f"""
-                CREATE TEMP TRIGGER delivery_fault BEFORE {operation} ON {table}
-                BEGIN SELECT RAISE(ABORT, '{fault}'); END
-            """)
-
-        judge = PassJudge() if fault == "pass_before_plan" else Judge()
-        with pytest.raises((RuntimeError, sqlite3.IntegrityError), match=fault):
-            await ingest(repo, event, judge=judge, now=W5L_NOW)
-        assert calls == {
-            "pass_before_plan": [], "before_judgment_checkpoint": ["\u6709\u65b0\u6587\u7ae0"],
-        }.get(fault, ["\u6709\u65b0\u6587\u7ae0", "work"])
-        assert not repo.connection.in_transaction
-        if fault == "after_commit":
-            assert len(repo.list(Task)) == 1 and not _pending(repo)
-        else:
-            (key, state), = _pending(repo)
-            assert state == {
-                "before_judgment_checkpoint": "judge_started", "before_plan": "rules", "pass_before_plan": "rules",
-            }.get(fault, "ready")
-            if fault in {"pass_before_plan", "before_judgment_checkpoint"}:
-                assert repo.source_event_judgments(key) == {}
-            assert repo.source_events() == repo.events() == repo.list(Task) == []
-            assert repo.search_archive(reminder.name) == []
-            assert all(repo.get_automation(a.id).last_fired_at is None for a in (reminder, worker))
-
-    with closing(Repository(path)) as restarted:
-        recovery_judge = PassJudge() if fault == "pass_before_plan" else NoReplayJudge()
-        record = await ingest(restarted, event, judge=recovery_judge, now=W5L_NOW)
-        assert not _pending(restarted)
-        if fault == "before_judgment_checkpoint":
-            assert record.stage == "ignored" and "uncertain judge" in record.verdict
-            assert restarted.events() == [] and restarted.source_events() == [record]
-        else:
-            assert record.stage == ("dropped" if fault == "after_commit" else "routed")
-            assert [e.kind for e in restarted.events()] == [
-                "reply.created", "tasks.created", "briefs.created", "runs.created"]
-            assert len(restarted.list(Task)) == len(restarted.list(Run)) == 1
-            assert all(restarted.get_automation(a.id).last_fired_at == W5L_NOW for a in (reminder, worker))
-        assert (await ingest(restarted, event, judge=NoReplayJudge(), now=W5L_NOW)).stage == "dropped"
 
 
 async def test_w5l_saved_plan_respects_disabled_rules_and_newer_fire_times(repo, monkeypatch):

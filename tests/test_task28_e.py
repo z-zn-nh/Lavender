@@ -10,10 +10,12 @@ from fastapi.testclient import TestClient
 from lavender.automations import build_automation
 from lavender.db import Repository, schema
 from lavender.db.schema import MIGRATIONS, migrate
+from lavender.events import FlashJudge, ingest
 from lavender.events.models import SourceEvent
-from lavender.model import FakeModelClient
-from lavender.models import Brief, Task
+from lavender.model import ChatResponse, FakeModelClient, ToolCall
+from lavender.models import Brief, Budget, Permissions, Task, Ticket
 from lavender.server import create_app
+from lavender.worker.loop import Worker
 
 
 def _close_background(app, client):
@@ -72,22 +74,34 @@ def test_ingest_never_routes_or_calls_model_for_legacy_owner(repo):
     assert not [item for item in repo.events() if item.kind.startswith("coordinator.")]
 
 
-async def test_legacy_owner_cannot_suppress_independent_flash_judge(repo):
+async def test_legacy_owner_does_not_suppress_zero_token_reminder_or_independent_judge(repo):
     task = repo.add(Task(conversation_id="chat", goal="Old owner", coordinator_enabled=True))
     repo.add(Brief(task_id=task.id, version=1, goal=task.goal))
     repo.register_event_owner(task.id, "rss", "author@example.test")
     repo.add_automation(build_automation("new rule", {"source": "rss"}, {"text": "handled"},
                                          trigger_kind="event"))
-    calls = []
-    class FakeJudge:
-        async def judge(self, event, context):
-            calls.append(event.external_id)
-            return True, "accepted"
-    from lavender.events import ingest
-    record = await ingest(repo, SourceEvent(source="rss", external_id="item-2",
-                                            author="author@example.test"), judge=FakeJudge())
+    model = FakeModelClient([ChatResponse(text="HANDLE accepted")])
+    judge = FlashJudge(model, "fake-flash")
+    event = SourceEvent(source="rss", external_id="item-2", author="author@example.test")
+    record = await ingest(repo, event, judge=judge)
     assert record.stage == "routed" and record.owner_task_id is None
-    assert calls == ["item-2"]
+    assert model.requests == []
+    reminder, = [item for item in repo.events() if item.kind == "reply.created"]
+    assert "handled" in reminder.payload["text"]
+    assert (await judge.judge(event, "independent screen"))[0] is True
+    assert len(model.requests) == 1
+    assert not [item for item in repo.events() if item.kind.startswith("coordinator.")]
+
+
+async def test_automation_read_only_ticket_rejects_write_file(tmp_path):
+    ticket = Ticket(goal="read-only summary", verify=[], permissions=Permissions(tools=["read_file", "list_dir"]),
+                    budget=Budget(), context={})
+    worker = Worker(ticket, tmp_path / "worker", FakeModelClient([]))
+    result, report, effect = await worker._execute(ToolCall(
+        name="write_file", arguments={"path": "draft.txt", "content": "must not write"}))
+    assert report is None and effect is None
+    assert result.error == "This Run has no file write authorization"
+    assert not (tmp_path / "worker" / "draft.txt").exists()
 
 
 def test_schema_keeps_legacy_fields_and_events_without_new_migration(repo):

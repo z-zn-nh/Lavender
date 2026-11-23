@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from lavender.automations import (
-    build_automation, derive_action_kind, derive_trigger_kind, fire_due,
+    automation_trigger_key, build_automation, derive_action_kind, derive_trigger_kind, fire_due,
     validate_action, validate_event_trigger,
 )
 from lavender.model import FakeModelClient
@@ -132,26 +132,32 @@ def test_fire_due_skips_disabled_archived_event_and_future(repo):
     assert repo.events() == []
 
 
-def test_fire_due_router_work_creates_task(repo):
+def test_fire_due_router_work_queues_once_without_creating_task(repo):
     now = utcnow()
+    message, _ = repo.receive_message("chat", "汇总今天的 GitHub 动态，只读总结")
     automation = repo.add_automation(_automation(
         action_kind="router_work",
-        action={"prompt": "汇总今天的 GitHub 动态", "conversation_id": "chat"},
-        next_fire_at=now - timedelta(seconds=1)))
+        action={"prompt": "汇总今天的 GitHub 动态", "conversation_id": "chat",
+                "source_message_ids": [message.id]},
+        next_fire_at=now - timedelta(seconds=1)), user_configured=True)
     assert fire_due(repo, now) == [automation.id]
     tasks = repo.list(Task)
-    assert len(tasks) == 1
-    task = tasks[0]
-    assert task.kind == "single_step" and task.one_shot is True
-    assert task.conversation_id == "chat"
-    assert task.goal == "汇总今天的 GitHub 动态"
-    brief = repo.current_brief(task.id)
-    assert brief is not None and brief.version == 1 and brief.goal == task.goal
-    assert brief.context["automation_id"] == automation.id
-    runs = repo.list(Run, task_id=task.id)
-    assert len(runs) == 1 and runs[0].status == "pending" and runs[0].brief_id == brief.id
-    # router_work runs do not write a chat line.
-    assert [event.kind for event in repo.events()].count("reply.created") == 0
+    assert tasks == []
+    queued = [event for event in repo.events(conversation_id="chat")
+              if event.kind == "automation.queued"]
+    assert len(queued) == 1
+    assert queued[0].payload["trigger_key"] == automation_trigger_key(
+        automation, due_at=automation.next_fire_at)
+    assert queued[0].trust == "core"
+    next_fire = repo.get_automation(automation.id).next_fire_at
+    assert next_fire is not None
+    assert not repo.list(Run)
+    assert fire_due(repo, now) == []
+
+    # Replaying the same due occurrence is idempotent even if a caller retries it.
+    assert not repo.fire_time_automation(automation, now, next_fire)
+    assert len([event for event in repo.events(conversation_id="chat")
+                if event.kind == "automation.queued"]) == 1
 
 
 def test_scheduler_tick_fires_due_automation(repo, tmp_path):
@@ -175,7 +181,7 @@ def _app(tmp_path):
 
 def test_automations_api_create_list_patch_archive(tmp_path):
     app = _app(tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50001)) as client:
         _close_background(app, client)
 
         created = client.post("/automations", json={
@@ -190,18 +196,39 @@ def test_automations_api_create_list_patch_archive(tmp_path):
         assert body["output_kind"] == "line" and body["enabled"] is True
         assert body["next_fire_at"] is not None
 
+        source = client.post("/messages", json={
+            "conversation_id": "chat", "content": "关注 RSS 发布，只读摘要",
+        }).json()["message"]
+        missing_source = client.post("/automations", json={
+            "name": "RSS 缺来源", "trigger": {"source": "rss", "include": ["发布"]},
+            "action": {"prompt": "总结一下这条 RSS", "conversation_id": "chat"},
+        })
+        assert missing_source.status_code == 422
         event_rule = client.post("/automations", json={
             "name": "RSS 关键词",
             "trigger": {"source": "rss", "include": ["发布"], "exclude": ["广告"],
                         "from": ["bob"]},
-            "action": {"prompt": "总结一下这条 RSS", "conversation_id": "chat"},
+            "action": {"prompt": "总结一下这条 RSS", "conversation_id": "chat",
+                       "source_message_ids": [source["id"]]},
             "output": "result",
         })
         assert event_rule.status_code == 201
         body = event_rule.json()
         assert body["trigger_kind"] == "event" and body["action_kind"] == "router_work"
         assert body["output_kind"] == "result" and body["next_fire_at"] is None
-
+        event_rule_id = body["id"]
+        event_rule_item = next(item for item in client.get("/automations").json()["automations"]
+                               if item["id"] == event_rule_id)
+        assert event_rule_item["source_status"] == "verified" and event_rule_item["blocked_reason"] is None
+        paused_rule = client.patch(f"/automations/{event_rule_id}", json={"enabled": False})
+        assert paused_rule.status_code == 200
+        paused_item = next(item for item in client.get("/automations").json()["automations"]
+                           if item["id"] == event_rule_id)
+        assert paused_item["source_status"] == "verified" and paused_item["blocked_reason"] is None
+        missing_patch = client.patch(f"/automations/{event_rule_id}", json={
+            "action": {"prompt": "no verified anchor", "conversation_id": "chat"},
+        })
+        assert missing_patch.status_code == 422
         listed = client.get("/automations").json()["automations"]
         ids = [item["id"] for item in listed]
         assert automation_id in ids and event_rule.json()["id"] in ids
@@ -220,7 +247,10 @@ def test_automations_api_create_list_patch_archive(tmp_path):
         assert re_enabled.json()["enabled"] is True
         assert re_enabled.json()["next_fire_at"] is not None
         patched_action = client.patch(f"/automations/{automation_id}",
-                                      json={"action": {"prompt": "帮我写晚报"}, "output": "result"})
+                                      json={"action": {"prompt": "帮我写晚报",
+                                                        "source_message_ids": [client.post("/messages", json={
+                                                            "conversation_id": "default", "content": "请总结晚报"
+                                                        }).json()["message"]["id"]]}, "output": "result"})
         assert patched_action.json()["action_kind"] == "router_work"
         assert patched_action.json()["output_kind"] == "result"
 
@@ -249,9 +279,123 @@ def test_automations_api_create_list_patch_archive(tmp_path):
         assert client.post("/automations/nope/archive").status_code == 404
 
 
+
+def test_blocked_legacy_rule_exposes_reason_and_local_reanchor_path(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1",
+                     client=("127.0.0.1", 50321)) as client:
+        _close_background(app, client)
+        repo = app.state.repo
+        now = utcnow()
+        rule = client.portal.call(lambda: repo.add_automation(_automation(
+            action_kind="router_work", action={"prompt": "summarize", "conversation_id": "chat"},
+            next_fire_at=now - timedelta(seconds=1))))
+        from lavender.automations import fire_due
+        assert client.portal.call(lambda: fire_due(repo, now)) == []
+        blocked = client.get("/automations").json()["automations"]
+        item = next(item for item in blocked if item["id"] == rule.id)
+        assert item["source_status"] == "blocked"
+        assert "缺少可验证的用户设定" in item["blocked_reason"]
+        assert item["reanchor_message_id"] is None
+        assert client.post(f"/automations/{rule.id}/reanchor").status_code == 422
+
+        response = client.post("/messages", json={
+            "conversation_id": "chat", "content": "请留意这个自动化事项，严格只读",
+        })
+        message_id = response.json()["message"]["id"]
+        assert client.post(f"/automations/{rule.id}/reanchor", json={
+            "source_message_id": message_id,
+        }).status_code == 200
+        refreshed = client.get("/automations").json()["automations"]
+        item = next(item for item in refreshed if item["id"] == rule.id)
+        assert item["source_status"] == "verified" and item["blocked_reason"] is None
+        assert item["action"]["source_message_ids"] == [message_id]
+        assert item["reanchor_message_id"] is None
+
+        converted = client.patch(f"/automations/{rule.id}", json={
+            "action": {"text": "提醒我检查自动化事项", "conversation_id": "chat"},
+        })
+        assert converted.status_code == 200 and converted.json()["action_kind"] == "remind"
+        rows = client.get("/automations").json()["automations"]
+        item = next(item for item in rows if item["id"] == rule.id)
+        assert item["source_status"] == "not_required"
+
+
+
+
+def test_automation_write_endpoints_require_local_user_and_host_origin(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50321)) as client:
+        _close_background(app, client)
+        repo = app.state.repo
+        anchor_id = client.portal.call(lambda: repo.receive_message("chat", "real anchor"))[0].id
+        rule = client.portal.call(lambda: repo.add_automation(_automation(
+            action_kind="router_work", action={"prompt": "summarize", "conversation_id": "chat",
+                                                   "source_message_ids": [anchor_id]},
+        )))
+        payload = {"name": "local reminder", "trigger": {"kind": "interval", "seconds": 60},
+                   "action": {"text": "notice"}}
+        unsafe = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.9", 50322))
+        bad_host = TestClient(app, base_url="http://evil.example", client=("127.0.0.1", 50323))
+        bad_origin = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50324),
+                                headers={"Origin": "https://evil.example"})
+        remote = (unsafe, bad_host, bad_origin)
+        try:
+            for remote_client in remote:
+                assert remote_client.post("/automations", json=payload).status_code == 403
+                assert remote_client.patch(f"/automations/{rule.id}", json={"name": "tampered"}).status_code == 403
+                assert remote_client.post(f"/automations/{rule.id}/archive").status_code == 403
+                assert remote_client.post(f"/automations/{rule.id}/reanchor", json={
+                    "source_message_id": anchor_id,
+                }).status_code == 403
+        finally:
+            for remote_client in remote:
+                remote_client.close()
+
+
+def test_reanchor_is_bound_to_confirmed_message_and_does_not_replay_old_due_time(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50331)) as client:
+        _close_background(app, client)
+        repo = app.state.repo
+        now = utcnow()
+        rule = client.portal.call(lambda: repo.add_automation(_automation(
+            action_kind="router_work", action={"prompt": "summarize", "conversation_id": "chat"},
+            next_fire_at=now - timedelta(seconds=1))))
+        from lavender.automations import fire_due
+        assert client.portal.call(lambda: fire_due(repo, now)) == []
+        first = client.post("/messages", json={"conversation_id": "chat", "content": "confirmed setting A"})
+        first_id = first.json()["message"]["id"]
+        assert client.post("/messages", json={"conversation_id": "chat", "content": "later unrelated note"}).status_code == 202
+        assert client.post(f"/automations/{rule.id}/reanchor", json={"source_message_id": first_id}).status_code == 200
+        repaired = client.portal.call(lambda: repo.get_automation(rule.id))
+        due = repaired.next_fire_at
+        assert due == rule.next_fire_at
+        assert due is not None and client.portal.call(lambda: fire_due(repo, due)) == [rule.id]
+        assert client.portal.call(lambda: repo.automation_work("chat")) is not None
+        assert client.post(f"/automations/{rule.id}/reanchor", json={"source_message_id": first_id}).status_code == 200
+        again = client.portal.call(lambda: repo.get_automation(rule.id))
+        assert again.next_fire_at is not None and again.next_fire_at > due
+        assert client.portal.call(lambda: fire_due(repo, again.next_fire_at)) == [rule.id]
+        work = client.portal.call(lambda: repo.automation_work("chat"))
+        assert work is not None
+        queued_keys = client.portal.call(lambda: [
+            event.payload["trigger_key"] for event in repo.events(conversation_id="chat")
+            if event.kind == "automation.queued"
+        ])
+        assert len(queued_keys) == 2 and len(set(queued_keys)) == 2
+
+        archived = again.model_copy(update={"archived_at": now})
+        client.portal.call(lambda: repo.save_automation(archived, user_configured=True))
+        response = client.post(f"/automations/{rule.id}/reanchor", json={"source_message_id": first_id})
+        assert response.status_code == 409
+        assert client.portal.call(lambda: repo.get_automation(rule.id)).archived_at is not None
+
+
+
 def test_automations_api_lists_legacy_schedules_read_only(tmp_path):
     app = _app(tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50001)) as client:
         _close_background(app, client)
         assert client.get("/automations").json()["automations"] == []
 
@@ -279,7 +423,7 @@ def test_automations_api_lists_legacy_schedules_read_only(tmp_path):
 
 def test_automation_api_roundtrip_fires_via_scheduler_tick(tmp_path):
     app = _app(tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50001)) as client:
         _close_background(app, client)
         repo = app.state.repo
         created = client.post("/automations", json={

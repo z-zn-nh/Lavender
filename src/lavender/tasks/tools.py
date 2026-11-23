@@ -4,8 +4,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from lavender.models import Approval, Brief, Budget, Feedback, Handle, Message, Run, Schedule, Task
-from lavender.models.common import Trust, utcnow
+from lavender.models import Approval, Automation, Brief, Budget, Event, Feedback, Handle, Mandate, Message, Run, Schedule, Task
+from lavender.models.common import Permissions, Trust, utcnow
 from lavender.models.multistep import MultiStepBrief
 from lavender.models.script import ScriptBrief
 from lavender.router.shared_lookup import lookup_task_shared
@@ -326,6 +326,21 @@ async def create_script_task(context, arguments):
     return {"task_id": task.id, "brief_id": brief.id,
             "run_id": run.id if run is not None else None,
             "next_fire_at": next_at.isoformat() if next_at is not None else None}
+
+
+def automation_dossier(rule: Automation, queued: Event, source_ids: list[str],
+                       quote: str) -> tuple[Task, Brief, Mandate, Run]:
+    """Build a read-only initial dossier from already verified launch inputs."""
+    prompt = rule.action["prompt"].strip()
+    task = Task(conversation_id=queued.conversation_id, goal=prompt, kind="single_step", one_shot=True)
+    brief = Brief(task_id=task.id, version=1, goal=prompt,
+                  permissions=Permissions(tools=["read_file", "list_dir"]), context={
+        "automation_id": rule.id, "automation_trigger_key": queued.payload["trigger_key"],
+        "source_message_ids": source_ids,
+    })
+    mandate = Mandate(task_id=task.id, source_message_ids=source_ids, original_quote=quote,
+                      goal=quote, goal_summary=prompt)
+    return task, brief, mandate, Run(task_id=task.id, brief_id=brief.id, status="pending")
 
 
 async def create_worker_task(context, arguments):

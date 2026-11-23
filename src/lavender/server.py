@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
 from lavender.automations import (
-    build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
+    _conversation_id, build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
     parse_time_trigger, set_rss_watch as set_rss_watch_config, validate_action, validate_event_trigger,
 )
 from lavender.db import Repository
@@ -37,7 +37,7 @@ from lavender.models import (
     Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
 from lavender.models.api import (
-    AutomationPatch, AutomationRequest, CreateTaskRequest, ProfileRevertRequest,
+    AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, ProfileRevertRequest,
     RssWatchRequest, VersionRestoreRequest,
 )
 from lavender.models.common import utcnow
@@ -576,16 +576,29 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.get("/automations")
     async def get_automations(archived: Annotated[bool, Query()] = False) -> dict:
         repo = app.state.repo
-        items = [{**automation.model_dump(mode="json"), "legacy": False}
-                 for automation in repo.automations()
-                 if (automation.archived_at is not None) == archived]
+        items = []
+        for automation in repo.automations():
+            if (automation.archived_at is not None) != archived:
+                continue
+            item = {**automation.model_dump(mode="json"), "legacy": False}
+            setting = repo.automation_setting(automation)
+            source = repo.automation_mandate_source(automation, setting)
+            reason = repo.automation_block_reason(automation)
+            item["source_status"] = "not_required" if automation.action_kind != "router_work" else (
+                "verified" if source is not None and reason is None else "blocked")
+            item["blocked_reason"] = reason
+            anchor = repo.latest_user_anchor(_conversation_id(automation)) if reason is not None else None
+            item["reanchor_message_id"] = anchor[0] if anchor else None
+            item["reanchor_quote"] = anchor[1] if anchor else None
+            items.append(item)
         if not archived:
             # Legacy per-Task schedules keep running unchanged; listed read-only.
             items.extend(legacy_entries(repo))
         return {"automations": items}
 
     @app.post("/automations", status_code=201)
-    async def create_automation(request: AutomationRequest) -> dict:
+    async def create_automation(request: AutomationRequest, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以配置自动化。")
         repo = app.state.repo
         try:
             automation = build_automation(
@@ -596,11 +609,15 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=422, detail=str(exc)) from None
         if automation.action_kind == "rss_watch":
             raise HTTPException(status_code=422, detail="RSS 监听须通过订阅设置配置")
-        repo.add_automation(automation)
+        if automation.action_kind == "router_work" and repo.automation_user_source(
+                automation, automation.action.get("source_message_ids")) is None:
+            raise HTTPException(status_code=422, detail="router_work 必须绑定真实用户消息；可先发送用户设定，再配置自动化。")
+        repo.add_automation(automation, user_configured=True)
         return automation.model_dump(mode="json")
 
     @app.patch("/automations/{automation_id}")
-    async def patch_automation(automation_id: str, request: AutomationPatch) -> dict:
+    async def patch_automation(automation_id: str, request: AutomationPatch, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以配置自动化。")
         repo = app.state.repo
         try:
             automation = repo.get_automation(automation_id)
@@ -623,6 +640,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             action_kind = (derive_action_kind(action) if request.action is not None
                            else automation.action_kind)
             validate_action(action_kind, action)
+            if action_kind == "router_work" and request.enabled is not False:
+                candidate = automation.model_copy(update={"trigger_kind": trigger_kind,
+                    "trigger": trigger, "action_kind": action_kind, "action": action})
+                if repo.automation_user_source(candidate, action.get("source_message_ids")) is None:
+                    raise HTTPException(status_code=422, detail="router_work 必须绑定真实用户消息；可重新锚定或改为纯提醒。")
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         if request.name is not None and not request.name.strip():
@@ -643,11 +665,41 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             "output_kind": request.output if request.output is not None else automation.output_kind,
             "next_fire_at": next_at,
         })
-        repo.save_automation(updated)
+        repo.save_automation(updated, user_configured=True)
         return updated.model_dump(mode="json")
 
+    @app.post("/automations/{automation_id}/reanchor")
+    async def reanchor_automation(automation_id: str, request: AutomationReanchorRequest,
+                                  http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以重锚定自动化。")
+        repo = app.state.repo
+        try:
+            automation = repo.get_automation(automation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Automation not found") from None
+        if automation.archived_at is not None:
+            raise HTTPException(status_code=409, detail="已归档的自动化不能重锚定")
+        if automation.action_kind != "router_work":
+            raise HTTPException(status_code=422, detail="只有 router_work 需要用户来源")
+        ids = [request.source_message_id]
+        if repo.automation_user_source(automation, ids) is None:
+            raise HTTPException(status_code=409, detail="所确认的用户消息无法验证，请刷新后重新选择")
+        next_at = None
+        if automation.trigger_kind == "time":
+            next_at = (repo.blocked_automation_due(automation)
+                       or next_fire(parse_time_trigger(automation.trigger), utcnow()))
+            if next_at is None:
+                raise HTTPException(status_code=409, detail="定时规则没有下一次触发，请先修改触发时间")
+        updated = automation.model_copy(update={
+            "action": {**automation.action, "source_message_ids": ids},
+            "enabled": True, "next_fire_at": next_at,
+        })
+        repo.save_automation(updated, user_configured=True)
+        return {**updated.model_dump(mode="json"), "legacy": False}
+
     @app.post("/automations/{automation_id}/archive")
-    async def archive_automation(automation_id: str) -> dict:
+    async def archive_automation(automation_id: str, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以归档自动化。")
         repo = app.state.repo
         try:
             automation = repo.get_automation(automation_id)
@@ -657,7 +709,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=422, detail="请通过订阅设置停用 RSS 监听")
         if automation.archived_at is None:
             automation = repo.save_automation(Automation.model_validate(
-                {**automation.model_dump(), "archived_at": utcnow()}))
+                {**automation.model_dump(), "archived_at": utcnow()}), user_configured=True)
         return automation.model_dump(mode="json")
 
     @app.get("/sources/rss/watches")

@@ -114,7 +114,7 @@ export function useWorkspace() {
       if (disposed) return;
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (/^approvals?\./.test(event.kind)) feed.refresh();
-      if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|dossier\.stage)/.test(event.kind)) scheduleRefresh();
+      if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
       if (disposed) return;

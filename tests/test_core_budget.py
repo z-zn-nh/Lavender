@@ -18,7 +18,7 @@ from lavender.events import FlashJudge, ingest
 from lavender.events.sources.rss import MIN_POLL_INTERVAL
 from lavender.memory import MemoryStore, dreaming
 from lavender.memory.dreaming import Dreamer
-from lavender.model import ChatRequest
+from lavender.model import ChatRequest, FakeModelClient
 from lavender.model import openai_compat as compat
 from lavender.model.budget import BudgetBlocked, UsdLimits, UsdUpperBound
 from lavender.model.rate_limit import ProviderLimits, ProviderRateLimiter, ProviderWaitCancelled
@@ -107,15 +107,60 @@ async def wait_for_queue(limiter, predicate):
         limiter.unsubscribe(changed)
 
 
-async def test_router_phases_dreaming_and_flash_use_same_default_no_price_ledger(repo, tmp_path, monkeypatch):
+async def test_idle_router_does_not_call_model(repo, tmp_path):
+    model = FakeModelClient([])
+    router = Router(repo, model, workspace=tmp_path)
+    router.start()
+    try:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert model.requests == []
+    finally:
+        await router.close()
+
+
+async def test_w5o_no_request_paths_are_unbilled_and_one_flash_call_is_counted(repo, tmp_path, monkeypatch):
     guard, _, wall = managed(repo)
-    main, flash = client(guard), client(guard, "flash")
-    # A model-only string inside the prompt cannot assign the call to a task.
+    model = client(guard, "flash")
+    sends = wire(monkeypatch, reply("HANDLE relevant"))
+    reminder = repo.add_automation(_event_automation())
+    record = await ingest(repo, _event(), judge=FlashJudge(model, "flash"), now=wall())
+    assert record.stage == "routed"
+    assert not sends and not rows(repo)
+
+    message, _ = repo.receive_message("default", "启用只读的定时摘要")
+    due = wall() - timedelta(seconds=1)
+    work = _event_automation(
+        trigger_kind="time", trigger={"kind": "interval", "seconds": 60},
+        action_kind="router_work", action={"prompt": "总结", "source_message_ids": [message.id]},
+        next_fire_at=due)
+    repo.add_automation(work, user_configured=True)
+    from lavender.automations import fire_due
+    assert fire_due(repo, wall()) == [work.id]
+    assert len(rows(repo)) == 0 and len(sends) == 0
+    router = Router(repo, model, workspace=tmp_path)
+    try:
+        router._dispatch_automation("default")
+        router._dispatch_automation("default")
+        assert len(rows(repo)) == 0 and len(sends) == 0
+        assert not repo.list(Task)
+    finally:
+        await router.close()
+
+    await FlashJudge(model, "flash").judge(_event(external_id="manual-flash"), "explicit check")
+    row, = rows(repo)
+    assert len(sends) == 1 and row["sent"] == 1
+    assert repo.model_usage_request(row["request_id"]) is not None
+
+
+async def test_router_phases_dreaming_and_configured_reminders_share_default_no_price_ledger(repo, tmp_path, monkeypatch):
+    guard, _, wall = managed(repo)
+    main = client(guard)
     msg, _ = repo.receive_message("chat", "I like tea")
     bodies = wire(monkeypatch,
                   reply(call=(compat.CLASSIFY_TOOL, {"classifications": [{"message_id": msg.id, "kind": "question"}]})),
                   reply("answer"), reply("epoch summary"),
-                  reply(call=("submit_memory", {"profile": None, "topics": []})), reply("HANDLE relevant"))
+                  reply(call=("submit_memory", {"profile": None, "topics": []})))
     router = Router(repo, main, workspace=tmp_path)
     try:
         await router.classify_unread("chat")
@@ -126,23 +171,22 @@ async def test_router_phases_dreaming_and_flash_use_same_default_no_price_ledger
         dream = await Dreamer(repo, main, memory).run()
         assert memory.watermark()["last_event_id"] == dream["watermark"]
         repo.add_automation(_event_automation())
-        assert (await ingest(repo, _event(), judge=FlashJudge(flash, "flash"), now=wall())).stage == "routed"
+        assert (await ingest(repo, _event(), now=wall())).stage == "routed"
     finally:
         await router.close()
-    a, b, c, d, e = rows(repo)
-    assert [(r["conversation_id"], r["model"], r["background"]) for r in (a, b, c, d, e)] == [
+    a, b, c, d = rows(repo)
+    assert [(r["conversation_id"], r["model"], r["background"]) for r in (a, b, c, d)] == [
         ("chat", "main", 0), ("chat", "main", 0), ("chat", "main", 0),
-        ("dreaming", "main", 1), ("events", "flash", 1),
+        ("dreaming", "main", 1),
     ]
     assert all(r["provider"] == "chatflowsai" and r["cost_nanos"] is None for r in rows(repo))
     assert d["run_id"] == dream["run_id"]
-    assert len({r["request_id"] for r in rows(repo)}) == 5
+    assert len({r["request_id"] for r in rows(repo)}) == 4
     assert [ev.payload["request_id"] for ev in repo.events() if ev.kind == "model.usage"] == [
         r["request_id"] for r in (a, b, c)]
     assert bodies[0]["tool_choice"]["function"]["name"] == compat.CLASSIFY_TOOL
-    assert "tool_choice" not in bodies[2] and "tool_choice" not in bodies[4]
-    assert len(bodies[4]["messages"]) == 1 and "<untrusted>" in bodies[4]["messages"][0]["content"]
-    assert sum(t.observed_tokens for t in guard.ledger.totals("day")) == 40
+    assert "tool_choice" not in bodies[2]
+    assert sum(t.observed_tokens for t in guard.ledger.totals("day")) == 32
 
 
 async def test_real_429_attempt_requeues_at_shared_rpm_boundary(repo, monkeypatch):
@@ -268,53 +312,32 @@ async def test_invalid_stream_and_tool_payload_settle_available_usage(repo, monk
     assert (row["input_tokens"], row["cached_tokens"], row["output_tokens"]) == known
 
 
-async def test_flash_finishes_judging_before_event_or_action_progress(repo, monkeypatch):
-    guard, _, wall = managed(repo, usd=UsdLimits(daily_usd=1))
-    model = client(guard, usd_bound=BOUND)
+async def test_flash_is_not_called_for_configured_reminders(repo, monkeypatch):
+    guard, _, wall = managed(repo, usd=UsdLimits(daily_usd=0))
     first = repo.add_automation(_event_automation())
     second = repo.add_automation(_event_automation(name="second"))
-    sends = wire(monkeypatch, reply("HANDLE yes"), reply("HANDLE again"))
-    with pytest.raises(BudgetBlocked) as caught:
-        await ingest(repo, _event(), judge=FlashJudge(model, "main"), now=wall())
-    assert caught.value.reset_at is not None and len(sends) == 1
-    assert repo.source_events() == [] and not [e for e in repo.events() if e.kind == "reply.created"]
-    assert all(repo.get_automation(a.id).last_fired_at is None for a in (first, second))
-
-    wall.at = caught.value.reset_at
-    record = await ingest(repo, _event(), judge=FlashJudge(model, "main"), now=wall())
+    sends = wire(monkeypatch)
+    record = await ingest(repo, _event(), judge=FlashJudge(client(guard), "main"), now=wall())
     assert record.stage == "routed" and record.automation_id == first.id
-    assert len(sends) == len(rows(repo)) == 2
-    assert all(repo.get_automation(a.id).last_fired_at == wall() for a in (first, second))
+    assert not sends and not rows(repo)
+    assert all(repo.get_automation(rule.id).last_fired_at == wall() for rule in (first, second))
     assert [e.kind for e in repo.events()] == ["reply.created", "reply.created"]
 
 
-async def test_flash_admission_after_sent_transport_retry_is_not_replayed(repo, monkeypatch):
-    guard, _, wall = managed(repo, usd=UsdLimits(daily_usd=1))
-    repo.add_automation(_event_automation())
-
-    def retryable(req):
-        raise HTTPError(req.full_url, 429, "retry requested", {}, io.BytesIO(b'{"error":{"message":"quota"}}'))
-
-    sends = wire(monkeypatch, retryable)
-    judge = FlashJudge(client(guard, usd_bound=BOUND, retries=1), "main")
-    with pytest.raises(BudgetBlocked) as caught:
-        await ingest(repo, _event(), judge=judge, now=wall())
-    assert caught.value.reset_at is not None and len(sends) == len(rows(repo)) == 1
-    assert repo.source_events() == repo.events() == []
-
-    wall.at = caught.value.reset_at
-    record = await ingest(repo, _event(), judge=judge, now=wall())
-    assert record.stage == "ignored" and "uncertain judge outcome" in record.verdict
-    assert len(sends) == 1 and repo.events() == []
+async def test_explicit_flash_judge_attempt_is_counted_once(repo, monkeypatch):
+    guard, _, _ = managed(repo, usd=UsdLimits(daily_usd=1))
+    sends = wire(monkeypatch, reply("HANDLE yes"))
+    await FlashJudge(client(guard, usd_bound=BOUND), "main").judge(_event(), "context")
+    assert len(sends) == len(rows(repo)) == 1
+    assert rows(repo)[0]["sent"] == 1
 
 
-async def test_invalid_flash_verdict_is_settled_without_consuming_event(repo, monkeypatch):
+async def test_invalid_flash_verdict_is_settled_once(repo, monkeypatch):
     guard, _, _ = managed(repo)
-    repo.add_automation(_event_automation())
     wire(monkeypatch, reply("HANDLEBARS is not a verdict"))
     with pytest.raises(compat.ModelError, match="Flash verdict"):
-        await ingest(repo, _event(), judge=FlashJudge(client(guard), "main"))
-    assert repo.source_events() == [] and rows(repo)[0]["output_tokens"] == 2
+        await FlashJudge(client(guard), "main").judge(_event(), "context")
+    assert len(rows(repo)) == 1 and rows(repo)[0]["output_tokens"] == 2
 
 
 def test_server_exposes_budget_blocked_for_flash_dreaming_and_router_without_advancing(tmp_path, monkeypatch):
@@ -371,37 +394,27 @@ def test_server_exposes_budget_blocked_for_flash_dreaming_and_router_without_adv
         feed_xml = RSS_SAMPLE.replace("</channel>",
             f"<item><guid>{new_id}</guid><title>Lavender v3</title></item></channel>")
         clock.advance(MIN_POLL_INTERVAL.total_seconds())
-        local = clock().astimezone(ZoneInfo("Asia/Shanghai"))
-        next_midnight = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        blocked = api.post("/sources/rss/poll", params={"url": feed})
-        assert blocked.status_code == 409
-        details = blocked.json()["detail"]
-        assert details["code"] == "budget_blocked" and not details["retryable"]
-        assert details["reset_at"] == next_midnight.isoformat()
-        assert judge.await_count == 1 and judge.await_args.args[0].external_id == new_id
-
-        async def check():
-            assert repo.source_events() == [] and rows(repo) == []
-            # Admission can leave a retryable receipt, but no judgment, plan or delivery.
-            receipt, = repo.connection.execute(
-                "SELECT e.id, e.external_id, e.rss_feed, p.state, p.plan FROM source_events e"
-                " LEFT JOIN source_event_pending p ON p.source_event_id = e.id"
-            )
-            assert tuple(receipt)[1:] == (new_id, feed, "rules", None)
-            assert repo.source_event_judgments(receipt["id"]) == {}
-            assert dict(repo.rss_poll_state(feed)) == {
-                **baseline, "status": "failed", "attempted_at": clock().isoformat(),
-            }
-            assert repo.get_automation(rule.id).last_fired_at is None and repo.events() == before
-            assert app.state.dreamer.memory.watermark() == {}
-            router_error, = [e for e in repo.events() if e.kind == "router.error"]
-            deferred, = [e for e in repo.events() if e.kind == "dream.deferred"]
-            assert router_error.payload["code"] == deferred.payload["code"] == "budget_blocked"
-            assert app.state.flash_judge.client is not None
-
-
-        api.portal.call(check)
+        result = api.post("/sources/rss/poll", params={"url": feed})
+        assert result.status_code == 200 and len(result.json()["events"]) == 1
+        judge.assert_not_awaited()
         assert not sends
+
+        def check_zero_cost_event_reminder():
+            source, = repo.source_events()
+            assert source.stage == "routed" and source.automation_id == rule.id
+            assert repo.connection.execute(
+                "SELECT COUNT(*) FROM source_event_pending").fetchone()[0] == 0
+            assert repo.get_automation(rule.id).last_fired_at == clock()
+            assert rows(repo) == []
+            assert any(e.kind == "reply.created" for e in repo.events())
+            assert dict(repo.rss_poll_state(feed))["status"] == "processed"
+            assert app.state.dreamer.memory.watermark() == {}
+            router_errors = [e for e in repo.events() if e.kind == "router.error"]
+            deferred = [e for e in repo.events() if e.kind == "dream.deferred"]
+            assert router_errors and deferred
+            assert router_errors[-1].payload["code"] == deferred[-1].payload["code"] == "budget_blocked"
+
+        api.portal.call(check_zero_cost_event_reminder)
 
 
 def test_w5n_legacy_owner_and_rss_binding_are_zero_token_flash_is_exactly_once(tmp_path, monkeypatch):
@@ -418,7 +431,7 @@ def test_w5n_legacy_owner_and_rss_binding_are_zero_token_flash_is_exactly_once(t
     xml_a = '<rss><channel><item><guid>old</guid><title>Old</title><author>old@example.test</author></item></channel></rss>'
     xml_b = '<rss><channel><item><guid>base</guid><title>Baseline</title></item></channel></rss>'
     app.state.rss_fetch = lambda url: xml_a if url == feed_a else xml_b
-    sent = wire(monkeypatch, reply("HANDLE release"), reply("HANDLE second"))
+    sent = wire(monkeypatch)
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as api:
         for background in (app.state.router, app.state.scheduler, app.state.dreamer):
             api.portal.call(background.close)
@@ -443,21 +456,20 @@ def test_w5n_legacy_owner_and_rss_binding_are_zero_token_flash_is_exactly_once(t
         assert response.status_code == 200 and response.json()["events"][0]["owner_task_id"] == task.id
         assert api.portal.call(lambda: rows(repo)) == [] and sent == []
 
-        # An unbound manual feed still uses the independent Flash judge. Every
-        # actual fake HTTP request has exactly one sent ledger projection.
+        # Pure reminders do not use the event Flash judge and therefore do not spend tokens.
         api.portal.call(lambda: repo.add_automation(_event_automation()))
         assert api.post("/sources/rss/poll", params={"url": feed_b}).status_code == 200
         xml_b = '<rss><channel><item><guid>first</guid><title>Lavender first</title></item></channel></rss>'
         clock += MIN_POLL_INTERVAL
         first = api.post("/sources/rss/poll", params={"url": feed_b})
         assert first.status_code == 200
-        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 1
+        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 0
         xml_b = '<rss><channel><item><guid>second</guid><title>Lavender second</title></item></channel></rss>'
         clock += MIN_POLL_INTERVAL
         second = api.post("/sources/rss/poll", params={"url": feed_b})
         assert second.status_code == 200
-        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 2
-        assert all(row["sent"] == 1 for row in api.portal.call(lambda: rows(repo)))
+        assert len(api.portal.call(lambda: rows(repo))) == len(sent) == 0
+        assert api.portal.call(lambda: all(record.stage == "routed" for record in repo.source_events()))
 
 
 async def test_parked_router_turn_does_not_hold_other_conversations(repo, tmp_path, monkeypatch):

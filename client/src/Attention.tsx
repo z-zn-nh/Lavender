@@ -17,8 +17,13 @@ export function ApprovalBody({ approval }: { approval: Approval }) {
 			{preview.subject && <p className="mb-1.5 text-sm font-medium text-ink">{preview.subject}</p>}
 			<p className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs leading-relaxed text-dim">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
 		</> : <>
+			{approval.tool_name === "automation_launch" ? <>
+				<span className="text-xs text-dim">自动化触发的新档案袋</span>
+				<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{String(approval.arguments.user_setting ?? "")}<br />本次自动化任务：{String(approval.arguments.goal ?? "")}</p>
+			</> : <>
 			<span className="text-xs text-dim">{approval.tool_name}</span>
 			<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{preview.description || "请确认是否允许这项操作。"}</p>
+			</>}
 		</>}
 	</div>;
 }

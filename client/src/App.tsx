@@ -16,7 +16,7 @@ import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon, TaskBall } from "./ui";
-import { patchAutomation } from "./api";
+import { patchAutomation, reanchorAutomation } from "./api";
 import type { AutomationItem } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
@@ -298,6 +298,31 @@ export default function App() {
 			setActionError(errorText(exc));
 		}
 	}
+	async function reanchorAutomationRule(item: AutomationItem) {
+		if (!item.reanchor_message_id) return;
+		if (!window.confirm(`确认将“${item.reanchor_quote ?? ""}”绑定为自动化设定吗？`)) return;
+		setActionError(null);
+		try {
+			await reanchorAutomation(item.id, item.reanchor_message_id);
+			await data.refresh();
+		} catch (exc) {
+			setActionError(errorText(exc));
+		}
+	}
+	async function convertAutomationToReminder(item: AutomationItem) {
+		setActionError(null);
+		try {
+			const prompt = typeof item.action.prompt === "string" ? item.action.prompt : item.name;
+			const conversationId = [item.action.conversation_id, item.trigger.conversation_id]
+				.find((id): id is string => typeof id === "string" && Boolean(id.trim()));
+			await patchAutomation(item.id, {
+				action: { text: prompt, conversation_id: conversationId },
+			});
+			await data.refresh();
+		} catch (exc) {
+			setActionError(errorText(exc));
+		}
+	}
 	async function stop() {
 		if (!running || stopping) return;
 		setStopping(true); setActionError(null);
@@ -413,7 +438,9 @@ export default function App() {
 			<div className={`grid h-full min-h-0 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
 				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
 					archivedTasks={data.archivedTasks} automations={data.automations}
-					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)} />}
+					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
+					onReanchorAutomation={item => void reanchorAutomationRule(item)}
+					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)} />}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
 					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
 						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />

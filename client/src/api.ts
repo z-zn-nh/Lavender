@@ -278,13 +278,19 @@ export interface AutomationItem {
   last_fired_at: string | null;
   archived_at: string | null;
   legacy: boolean;
+  source_status?: "verified" | "blocked" | "not_required";
+  blocked_reason?: string | null;
+  reanchor_message_id?: string | null;
+  reanchor_quote?: string | null;
 }
 
 export interface CreateAutomationRequest {
   name: string;
   enabled?: boolean;
   trigger: ScheduleSpec | EventTrigger;
-  action: { text: string; conversation_id?: string } | { prompt: string; conversation_id?: string };
+  action: { text: string; conversation_id?: string } | {
+    prompt: string; conversation_id?: string; source_message_ids: string[];
+  };
   output?: "line" | "result";
   trigger_kind?: "time" | "event";
   action_kind?: "remind" | "router_work";
@@ -378,6 +384,14 @@ export function patchAutomation(automationId: string,
     method: "PATCH",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
+  });
+}
+
+export function reanchorAutomation(automationId: string, sourceMessageId: string): Promise<AutomationItem> {
+  return request<AutomationItem>(`/automations/${encodeURIComponent(automationId)}/reanchor`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ source_message_id: sourceMessageId }),
   });
 }
 

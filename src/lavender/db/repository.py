@@ -1226,7 +1226,7 @@ class Repository:
         data["action"] = json.loads(data["action"])
         return Automation.model_validate(data)
 
-    def add_automation(self, automation: Automation) -> Automation:
+    def add_automation(self, automation: Automation, *, user_configured: bool = False) -> Automation:
         with self.connection:
             self.connection.execute(
                 "INSERT INTO automations(id, name, created_at, enabled, trigger_kind, trigger,"
@@ -1238,10 +1238,12 @@ class Repository:
                  automation.next_fire_at.isoformat() if automation.next_fire_at else None,
                  automation.last_fired_at.isoformat() if automation.last_fired_at else None,
                  automation.archived_at.isoformat() if automation.archived_at else None))
+            if user_configured:
+                self._record_automation_setting(automation)
         self._notify()
         return automation
 
-    def save_automation(self, automation: Automation) -> Automation:
+    def save_automation(self, automation: Automation, *, user_configured: bool = False) -> Automation:
         with self.connection:
             self.connection.execute(
                 "UPDATE automations SET name = ?, enabled = ?, trigger_kind = ?, trigger = ?,"
@@ -1254,8 +1256,150 @@ class Repository:
                  automation.last_fired_at.isoformat() if automation.last_fired_at else None,
                  automation.archived_at.isoformat() if automation.archived_at else None,
                  automation.id))
+            if user_configured:
+                self._record_automation_setting(automation)
         self._notify()
         return automation
+
+    def _record_automation_setting(self, automation: Automation) -> None:
+        from lavender.automations import _conversation_id, rule_snapshot
+
+        raw_ids = automation.action.get("source_message_ids")
+        source_ids, quote = self.automation_user_source(automation, raw_ids) or ([], "")
+        self._event(_conversation_id(automation), "automation.configured", {
+            "rule": rule_snapshot(automation), "enabled": automation.enabled,
+            "source_message_ids": source_ids, "quote": quote,
+        }, "core")
+
+    def automation_user_source(self, automation: Automation, ids) -> tuple[list[str], str] | None:
+        from lavender.automations import _conversation_id
+
+        if not isinstance(ids, list) or not ids or not all(isinstance(mid, str) for mid in ids):
+            return None
+        try:
+            verified = self.verify_user_messages(_conversation_id(automation), ids)
+        except ValueError:
+            return None
+        return verified if verified[1].strip() else None
+
+    def _latest_automation_setting(self, automation_id: str) -> Event | None:
+        row = self.connection.execute(
+            "SELECT * FROM events WHERE kind = 'automation.configured' AND trust = 'core'"
+            " AND json_extract(payload, '$.rule.id') = ? ORDER BY id DESC LIMIT 1",
+            (automation_id,)).fetchone()
+        return None if row is None else Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+
+    def automation_setting(self, automation: Automation) -> Event | None:
+        from lavender.automations import _conversation_id, rule_snapshot
+
+        event = self._latest_automation_setting(automation.id)
+        if (event is not None and event.conversation_id == _conversation_id(automation)
+                and event.payload.get("rule") == rule_snapshot(automation)):
+            return event
+        return None
+
+    def automation_mandate_source(self, automation: Automation, setting: Event | None) -> tuple[list[str], str] | None:
+        if setting is None:
+            return None
+        source = self.automation_user_source(automation, setting.payload.get("source_message_ids"))
+        return source if source and source[1] == setting.payload.get("quote") else None
+
+    def latest_user_anchor(self, conversation_id: str) -> tuple[str, str] | None:
+        row = self.connection.execute(
+            "SELECT json_extract(payload, '$.message.id') AS message_id"
+            " FROM events WHERE kind = 'message.received' AND trust = 'user_typed'"
+            " AND conversation_id = ? ORDER BY id DESC LIMIT 1", (conversation_id,)).fetchone()
+        if row is None or not row["message_id"]:
+            return None
+        try:
+            ids, quote = self.verify_user_messages(conversation_id, [row["message_id"]])
+        except ValueError:
+            return None
+        return (ids[0], quote) if quote.strip() else None
+
+    def automation_block_reason(self, automation: Automation) -> str | None:
+        if automation.action_kind != "router_work" or automation.archived_at is not None:
+            return None
+        setting = self.automation_setting(automation)
+        if self.automation_mandate_source(automation, setting) is None:
+            return "缺少可验证的用户设定，不能启动档案袋。可重新绑定原用户消息，或改为纯提醒。"
+        return None
+
+    def latest_automation_block(self, automation_id: str) -> Event | None:
+        row = self.connection.execute(
+            "SELECT * FROM events WHERE kind = 'automation.blocked' AND trust = 'core'"
+            " AND json_extract(payload, '$.automation_id') = ? ORDER BY id DESC LIMIT 1",
+            (automation_id,)).fetchone()
+        return None if row is None else Event.model_validate(
+            {**dict(row), "payload": json.loads(row["payload"])})
+
+    def blocked_automation_due(self, rule: Automation) -> datetime | None:
+        from lavender.automations import _conversation_id, automation_trigger_key, rule_snapshot
+
+        if (rule.enabled or rule.next_fire_at is not None or rule.trigger_kind != "time"
+                or not self.automation_block_reason(rule)):
+            return None
+        block = self.latest_automation_block(rule.id)
+        setting = self._latest_automation_setting(rule.id)
+        blocked_snapshot = block.payload.get("rule") if block is not None else None
+        current_snapshot = rule_snapshot(rule)
+        if isinstance(blocked_snapshot, dict):
+            blocked_snapshot = {**blocked_snapshot,
+                                "action": {key: value for key, value in blocked_snapshot.get("action", {}).items()
+                                           if key != "source_message_ids"}}
+        current_snapshot = {**current_snapshot,
+                            "action": {key: value for key, value in current_snapshot.get("action", {}).items()
+                                       if key != "source_message_ids"}}
+        if (block is None or block.conversation_id != _conversation_id(rule)
+                or blocked_snapshot != current_snapshot
+                or (setting is not None and setting.id >= block.id)):
+            return None
+        raw_due = block.payload.get("due_at")
+        if not isinstance(raw_due, str):
+            return None
+        try:
+            due = datetime.fromisoformat(raw_due)
+        except ValueError:
+            return None
+        if due.utcoffset() is None or (rule.last_fired_at is not None and due <= rule.last_fired_at):
+            return None
+        key = automation_trigger_key(rule, due_at=due)
+        return due if block.payload.get("trigger_key") == key and not self._automation_queued(key) else None
+
+    def _automation_queued(self, trigger_key: str) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM events WHERE kind = 'automation.queued'"
+            " AND json_extract(payload, '$.trigger_key') = ?", (trigger_key,),
+        ).fetchone() is not None
+
+    def fire_time_automation(self, rule: Automation, fired_at: datetime,
+                             next_at: datetime | None) -> bool:
+        from lavender.automations import automation_trigger_key
+
+        due_at = rule.next_fire_at
+        if due_at is None or due_at > fired_at or rule.trigger_kind != "time":
+            return False
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            if self.get_automation(rule.id) != rule or not rule.enabled or rule.archived_at is not None:
+                return False
+            blocked_reason = self.automation_block_reason(rule)
+            replayed = rule.action_kind == "router_work" and self._automation_queued(
+                automation_trigger_key(rule, due_at=due_at))
+            if blocked_reason:
+                self._block_automation(rule, blocked_reason, due_at=due_at)
+                fired = False
+            else:
+                fired = not replayed and (rule.action_kind == "rss_watch" or
+                                          self._apply_automation_action(rule, due_at=due_at))
+                if fired or replayed:
+                    self.connection.execute(
+                        "UPDATE automations SET last_fired_at = ?, next_fire_at = ?, enabled = ? WHERE id = ?",
+                        (fired_at.isoformat() if fired else rule.last_fired_at.isoformat() if rule.last_fired_at else None,
+                         next_at.isoformat() if next_at else None, int(next_at is not None), rule.id))
+        if fired or replayed or blocked_reason is not None:
+            self._notify()
+        return fired
 
     def get_automation(self, automation_id: str) -> Automation:
         row = self.connection.execute(
@@ -1374,29 +1518,217 @@ class Repository:
                     " VALUES (?, ?, ?, ?)",
                     (delivery_key, automation_id, json.dumps(approved) if approved is not None else None, reason))
 
-    def _apply_source_event_automation(self, automation: Automation, fired_at: datetime) -> None:
-        from lavender.automations import _conversation_id
+    def _block_automation(self, rule: Automation, reason: str, *, due_at: datetime | None = None,
+                          source_event_id: int | None = None) -> None:
+        from lavender.automations import _conversation_id, automation_trigger_key, rule_snapshot
 
-        # Unlike the timer path, this is part of the delivery transaction. Do
-        # not call the standalone committing methods here.
+        self._event(_conversation_id(rule), "automation.blocked", {
+            "automation_id": rule.id, "rule": rule_snapshot(rule), "reason": reason,
+            "trigger_key": automation_trigger_key(rule, due_at=due_at, source_event_id=source_event_id),
+            "due_at": due_at.isoformat() if due_at else None, "source_event_id": source_event_id,
+        })
+        self.connection.execute("UPDATE automations SET enabled = 0, next_fire_at = NULL WHERE id = ?",
+                                (rule.id,))
+
+    def _apply_automation_action(self, automation: Automation, *, due_at: datetime | None = None,
+                                 source_event_id: int | None = None) -> bool:
+        from lavender.automations import _conversation_id, automation_trigger_key, rule_snapshot
+
+        # Both trigger paths own the surrounding transaction and notify on commit.
         conversation_id = _conversation_id(automation)
         if automation.action_kind == "remind":
-            text = str(automation.action.get("text", "")).strip()
+            text = automation.action["text"].strip()
             self._event(conversation_id, "reply.created", {
                 "text": f"\u23f0 {automation.name}\uff1a{text}", "message_ids": [], "waiting_user": False,
             })
+        elif automation.action_kind == "router_work":
+            setting = self.automation_setting(automation)
+            if setting is None or setting.payload.get("enabled") is not True:
+                return False
+            key = automation_trigger_key(automation, due_at=due_at, source_event_id=source_event_id)
+            if self._automation_queued(key):
+                return False
+            self._event(conversation_id, "automation.queued", {
+                "trigger_key": key, "rule": rule_snapshot(automation),
+                "setting_event_id": setting.id,
+                "due_at": due_at.isoformat() if due_at else None, "source_event_id": source_event_id,
+            }, "untrusted" if source_event_id is not None else "core")
         else:
-            prompt = str(automation.action.get("prompt", "")).strip()
-            task = Task(conversation_id=conversation_id, goal=prompt, kind="single_step", one_shot=True)
-            brief = Brief(task_id=task.id, version=1, goal=prompt,
-                          context={"automation_id": automation.id, "source_message_ids": []})
-            run = Run(task_id=task.id, brief_id=brief.id, status="pending")
-            for row in (task, brief, run):
-                self._insert(row)
-                self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"))
-        if automation.last_fired_at is None or fired_at > automation.last_fired_at:
-            self.connection.execute("UPDATE automations SET last_fired_at = ? WHERE id = ?",
-                                    (fired_at.isoformat(), automation.id))
+            return False
+        return True
+
+    def automation_work(self, conversation_id: str) -> Event | None:
+        row = self.connection.execute("""
+            SELECT q.* FROM events q
+            WHERE q.conversation_id = ? AND q.kind = 'automation.queued'
+            AND NOT EXISTS (
+                SELECT 1 FROM events f WHERE f.conversation_id = q.conversation_id
+                AND f.kind = 'automation.finished' AND f.trust = 'core'
+                AND json_extract(f.payload, '$.queued_event_id') = q.id
+            ) AND NOT EXISTS (
+                SELECT 1 FROM events w JOIN approvals a ON a.id = json_extract(w.payload, '$.approval_id')
+                WHERE w.conversation_id = q.conversation_id AND w.kind = 'automation.waiting' AND w.trust = 'core'
+                AND json_extract(w.payload, '$.queued_event_id') = q.id AND a.status = 'pending'
+            ) ORDER BY q.id LIMIT 1
+            """, (conversation_id,)).fetchone()
+        return None if row is None else Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+
+    def automation_approval(self, queued: Event) -> Approval | None:
+        row = self.connection.execute(
+            "SELECT json_extract(payload, '$.approval_id') FROM events"
+            " WHERE conversation_id = ? AND kind = 'automation.waiting' AND trust = 'core'"
+            " AND json_extract(payload, '$.queued_event_id') = ?",
+            (queued.conversation_id, queued.id)).fetchone()
+        return self.get(Approval, row[0]) if row else None
+
+    def automation_approval_anchor(self, approval: Approval) -> int | None:
+        row = self.connection.execute(
+            "SELECT id, payload FROM events WHERE conversation_id = ? AND kind = 'approval.decided'"
+            " AND trust = 'user_typed' AND json_extract(payload, '$.id') = ? ORDER BY id DESC LIMIT 1",
+            (approval.conversation_id, approval.id)).fetchone()
+        return row["id"] if row and approval.status == "approved" and (
+            json.loads(row["payload"]) == approval.model_dump(mode="json")) else None
+
+    def automation_approval_arguments(self, queued: Event, rule: Automation, quote: str) -> dict:
+        return {"queued_event_id": queued.id, "trigger_key": queued.payload["trigger_key"],
+                "goal": rule.action["prompt"], "user_setting": quote}
+
+    def _automation_launch_source(self, queued: Event) -> tuple[Automation, Event, list[str], str] | None:
+        from lavender.automations import _conversation_id, automation_trigger_key, rule_snapshot
+
+        payload = queued.payload
+        snapshot = payload.get("rule")
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("id"), str):
+            return None
+        try:
+            rule = self.get_automation(snapshot["id"])
+            raw_due = payload.get("due_at")
+            due_at = datetime.fromisoformat(raw_due) if raw_due is not None else None
+            source_id = payload.get("source_event_id")
+            if ((due_at is not None and due_at.utcoffset() is None)
+                    or (source_id is not None and (type(source_id) is not int or source_id <= 0))):
+                return None
+            key = automation_trigger_key(rule, due_at=due_at, source_event_id=source_id)
+        except (KeyError, TypeError, ValueError):
+            return None
+        spent_once = (due_at is not None and rule.trigger.get("kind") == "once"
+                      and rule.next_fire_at is None and rule.last_fired_at is not None
+                      and rule.last_fired_at >= due_at)
+        if (rule.action_kind != "router_work" or rule.archived_at is not None
+                or not (rule.enabled or spent_once) or rule_snapshot(rule) != payload["rule"]
+                or queued.conversation_id != _conversation_id(rule) or payload.get("trigger_key") != key
+                or queued.trust != ("core" if due_at is not None else "untrusted")):
+            return None
+        setting = self.automation_setting(rule)
+        if setting is None or setting.id != payload.get("setting_event_id") or setting.payload["enabled"] is not True:
+            return None
+        source = self.automation_mandate_source(rule, setting)
+        if (source is None or "*" in self.revoked_scopes(queued.conversation_id)
+                or self.revoked_scopes(queued.conversation_id) & {"automation", "router_work"}):
+            return None
+        return rule, setting, *source
+
+    def settle_automation_work(self, queued: Event, *, launch: bool) -> bool:
+        """Revalidate the persisted occurrence, setting and decision under the write lock."""
+        from lavender.automations import AUTOMATION_APPROVAL
+        from lavender.tasks.tools import automation_dossier
+
+        conversation_id = queued.conversation_id
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute("SELECT * FROM events WHERE id = ? AND kind = 'automation.queued'",
+                                          (queued.id,)).fetchone()
+            if row is None or Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) != queued:
+                return False
+            if self.connection.execute(
+                "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.finished' AND trust = 'core'"
+                " AND json_extract(payload, '$.queued_event_id') = ?", (conversation_id, queued.id),
+            ).fetchone():
+                return False
+            details = {"queued_event_id": queued.id}
+            trigger_key = queued.payload.get("trigger_key")
+            if isinstance(trigger_key, str):
+                details["trigger_key"] = trigger_key
+            approval = self.automation_approval(queued)
+            waiting = self.connection.execute(
+                "SELECT 1 FROM events WHERE conversation_id = ? AND kind = 'automation.waiting' AND trust = 'core'"
+                " AND json_extract(payload, '$.queued_event_id') = ? LIMIT 1", (conversation_id, queued.id),
+            ).fetchone()
+            if (approval is None and waiting is not None) or (approval is None) == launch \
+                    or (approval is not None and approval.status == "pending"):
+                return False  # A repeated call cannot create another card or launch before the decision.
+            verified = self._automation_launch_source(queued)
+            if verified is None:
+                # A stale or malformed occurrence says nothing about the current rule.
+                self._event(conversation_id, "automation.finished", {**details, "reason": "setting unavailable"})
+            else:
+                rule, setting, ids, quote = verified
+                arguments = self.automation_approval_arguments(queued, rule, quote)
+                if not launch:
+                    if approval is not None:
+                        return False
+                    approval = Approval(conversation_id=conversation_id, tool_name=AUTOMATION_APPROVAL,
+                                        action_tiers=[], arguments=arguments)
+                    self._insert(approval)
+                    self._event(conversation_id, "approvals.created", approval.model_dump(mode="json"), "untrusted")
+                    self._event(conversation_id, "automation.waiting", {**details, "approval_id": approval.id})
+                else:
+                    anchor = self.automation_approval_anchor(approval)
+                    if (anchor is None or approval.conversation_id != conversation_id or approval.task_id is not None
+                            or approval.tool_name != AUTOMATION_APPROVAL or approval.arguments != arguments
+                            or approval.action_tiers):
+                        details["reason"] = "approval was not verified"
+                    else:
+                        task, brief, mandate, run = automation_dossier(rule, queued, ids, quote)
+                        if (task.id != mandate.task_id or task.conversation_id != conversation_id
+                                or task.kind != "single_step" or not task.one_shot or task.parent_task_id is not None
+                                or task.goal != rule.action["prompt"].strip()
+                                or brief.task_id != task.id or brief.goal != task.goal
+                                or brief.context.get("source_message_ids") != ids
+                                or run.task_id != task.id or run.brief_id != brief.id
+                                or run.status != "pending" or mandate.source_message_ids != ids
+                                or mandate.original_quote != quote or mandate.goal != quote
+                                or mandate.read_paths or mandate.write_paths or mandate.proposed_write_paths
+                                or mandate.account_bounds or mandate.security_level != "standard"
+                                or mandate.field_trust != {
+                                    "original_quote": "user_typed", "goal": "user_typed",
+                                    "read_paths": "core", "write_paths": "core",
+                                    "account_bounds": "core", "security_level": "core",
+                                    "goal_summary": "untrusted", "proposed_write_paths": "untrusted",
+                                }
+                                or mandate.created_by != "user_typed"
+                                or brief.permissions.tools != ["read_file", "list_dir"]
+                                or brief.permissions.write_paths or brief.permissions.actions):
+                            raise ValueError("Automation dossier does not match its verified read-only mandate")
+                        checked_ids, checked_quote, _ = self._validate_mandate_source(
+                            task, source_message_ids=mandate.source_message_ids, source_event_id=None,
+                            created_by="user_typed", source_trust="user_typed", origin="user",
+                            worker_origin=False, attempted_goal=mandate.goal)
+                        if checked_ids != ids or checked_quote != quote:
+                            raise ValueError("Automation mandate source changed before commit")
+                        self._insert(task)
+                        self._event(conversation_id, "tasks.created", task.model_dump(mode="json"))
+                        self._insert_mandate(mandate)
+                        self._event(conversation_id, "mandates.created", mandate.model_dump(mode="json"), "user_typed")
+                        for item in (brief, run):
+                            self._insert(item)
+                            self._event(conversation_id, f"{TABLES[type(item)]}.created", item.model_dump(mode="json"))
+                        if (source_id := queued.payload.get("source_event_id")) is not None:
+                            source = self.connection.execute("SELECT payload FROM source_events WHERE id = ?",
+                                                             (source_id,)).fetchone()
+                            if source is not None:
+                                event = SourceEvent.model_validate_json(source["payload"])
+                                self._event(conversation_id, EXTERNAL_SOURCE_FACT, {
+                                    "task_id": task.id, "source_event_id": source_id,
+                                    **{key: getattr(event, key) for key in EXTERNAL_SOURCE_FIELDS},
+                                }, "untrusted")
+                        details.update(task_id=task.id, reason="authorized dossier created",
+                                       setting_event_id=setting.id, approval_event_id=anchor)
+                    self._event(conversation_id, "automation.finished", details)
+        self._notify()
+        return True
+
+
 
     def finish_source_event(self, delivery_key: int, state: str, *, stage: str = "ignored",
                             verdict: str = "", owner_task_id: str | None = None,
@@ -1426,7 +1758,19 @@ class Repository:
             if state == "ready" and not discard_plan:
                 plan = json.loads(pending["plan"])
                 fired_at = datetime.fromisoformat(plan["fired_at"])
+                from lavender.automations import deterministic_rule
+
                 fired = []
+                candidate_ids = set(plan.get("inbox_candidates", []))
+                for candidate in plan.get("blocked_rules", []):
+                    try:
+                        rule = self.get_automation(candidate)
+                    except KeyError:
+                        candidate_ids.discard(candidate)
+                        continue
+                    if rule.enabled and (reason := self.automation_block_reason(rule)):
+                        self._block_automation(rule, reason, source_event_id=delivery_key)
+                candidates = sorted(candidate_ids)
                 for snapshot in plan["approved"]:
                     try:
                         current = self.get_automation(snapshot["id"])
@@ -1434,14 +1778,37 @@ class Repository:
                         continue
                     if current.model_dump(mode="json", exclude={"last_fired_at"}) != snapshot:
                         continue  # Never execute a changed or disabled rule on an old approval.
-                    self._apply_source_event_automation(current, fired_at)
+                    if not current.enabled or current.archived_at is not None:
+                        continue
+                    if current.action_kind == "router_work":
+                        setting = self.automation_setting(current)
+                        if (not plan.get("w5o") or not deterministic_rule(current) or setting is None
+                                or setting.payload.get("enabled") is not True
+                                or setting.id != plan.get("direct_settings", {}).get(current.id)
+                                or self.automation_mandate_source(current, setting) is None):
+                            reason = self.automation_block_reason(current)
+                            if reason:
+                                self._block_automation(current, reason, source_event_id=delivery_key)
+                            candidates.append(current.id)
+                            continue  # A legacy judge receipt cannot authorize W5o execution.
+                    if not self._apply_automation_action(current, source_event_id=delivery_key):
+                        continue
+                    if current.last_fired_at is None or fired_at > current.last_fired_at:
+                        self.connection.execute("UPDATE automations SET last_fired_at = ? WHERE id = ?",
+                                                (fired_at.isoformat(), current.id))
                     fired.append(current.id)
+                if candidates or (not fired and not plan["approved"] and not plan["rejections"]):
+                    self._event("events", "external.inbox_pending", {
+                        "source_event_id": delivery_key, "candidate_rule_ids": list(dict.fromkeys(candidates)),
+                    }, "untrusted")
                 rejected = plan["rejections"]
                 if fired:
                     stage, automation_id = "routed", fired[0]
                     verdict = f"routed to {len(fired)} automation(s)"
                     if rejected:
                         verdict += f"; judge ignored {len(rejected)}: " + " | ".join(rejected)
+                elif candidates:
+                    verdict = "awaiting candidate screening"
                 elif plan["approved"]:
                     verdict = "approved automations changed before delivery"
                 elif rejected:

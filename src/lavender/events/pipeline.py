@@ -10,7 +10,7 @@ from lavender.models.common import utcnow
 if TYPE_CHECKING:
     from lavender.db import Repository
 
-from .judge import Judge, PassJudge
+from .judge import Judge
 from .models import SourceEvent, SourceEventRecord
 from .rules import match
 
@@ -18,11 +18,9 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                  judge: Judge | None = None,
                  now: datetime | None = None,
                  _rss_feed: str | None = None, _rss_owner_only: bool = False) -> SourceEventRecord:
-    # budget imports the repository, which imports the events package.
-    from lavender.model.budget import BudgetBlocked
-    from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
+    # Keep the judge argument for existing connectors; W5aa will own screening.
+    from lavender.automations import deterministic_rule
 
-    admission_errors = (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused)
     # Merely setting a field on a SourceEvent is not connector provenance.
     if _rss_feed is None and event.thread_key is not None:
         raise ValueError("thread_key requires trusted connector metadata")
@@ -59,36 +57,37 @@ async def ingest(repo: Repository, event: SourceEvent, *,
             repo.advance_source_event(key, state, "rules")
             state = "rules"
 
-        judge = judge if judge is not None else PassJudge()
-        local_judge = type(judge) is PassJudge
         now = now or utcnow()
-        judgments = repo.source_event_judgments(key)
+        approved, candidates, blocked = [], [], []
+        direct_settings = {}
         for automation in repo.automations():
-            if (automation.id in judgments or not automation.enabled or automation.archived_at is not None
+            if (not automation.enabled or automation.archived_at is not None
                     or automation.trigger_kind != "event" or not match(automation.trigger, event)):
                 continue
             snapshot = automation.model_dump(mode="json", exclude={"last_fired_at"})
-            context = str(automation.action.get("prompt")
-                          or automation.action.get("text") or automation.name)
-            if not local_judge:
-                repo.advance_source_event(key, "rules", "judge_started")
-            try:
-                handle, reason = await judge.judge(event, context)
-            except admission_errors as exc:
-                if not local_judge and not getattr(exc, "prior_attempt_sent", False):
-                    repo.advance_source_event(key, "judge_started", "rules")
-                raise
-            approved = snapshot if handle else None
-            if not local_judge:
-                repo.advance_source_event(key, "judge_started", "rules",
-                                          judgment=(automation.id, approved, reason))
-            judgments[automation.id] = approved, reason
+            if automation.action_kind == "remind":
+                # Reminder text is an explicit user-configured action; it never needs a judge or Mandate.
+                approved.append(snapshot)
+                continue
+            if automation.action_kind == "router_work":
+                setting = repo.automation_setting(automation)
+                if (setting is None or setting.payload["enabled"] is not True
+                        or repo.automation_mandate_source(automation, setting) is None):
+                    blocked.append(automation.id)
+                    candidates.append(automation.id)
+                elif deterministic_rule(automation):
+                    approved.append(snapshot)
+                    direct_settings[automation.id] = setting.id
+                else:
+                    candidates.append(automation.id)
 
-        # No action before all judgements have returned. Once the plan is
-        # durable, the local delivery can retry without another judge call.
         repo.advance_source_event(key, "rules", "ready", plan={
-            "approved": [snapshot for snapshot, _ in judgments.values() if snapshot is not None],
-            "rejections": [reason for snapshot, reason in judgments.values() if snapshot is None],
+            "approved": approved,
+            "rejections": [],
             "fired_at": now.isoformat(),
+            "w5o": True,
+            "inbox_candidates": candidates,
+            "blocked_rules": blocked,
+            "direct_settings": direct_settings,
         })
         return repo.finish_source_event(key, "ready")

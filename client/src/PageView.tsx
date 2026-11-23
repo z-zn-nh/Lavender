@@ -31,13 +31,16 @@ function triggerSummary(item: AutomationItem): string {
 
 /** Generic main-area page (TASK-26 / TASK-31): aligned title, centered filter
     tabs with a sliding pill, lightweight borderless list rows, and 16px bottom margin. */
-export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation }: {
+export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation,
+    onReanchorAutomation, onConvertAutomationToReminder }: {
 	kind: PageKind;
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
 	automations: AutomationItem[];
 	onTask: (taskId: string) => void;
 	onToggleAutomation?: (item: AutomationItem) => void;
+	onReanchorAutomation?: (item: AutomationItem) => void;
+	onConvertAutomationToReminder?: (item: AutomationItem) => void;
 }) {
 	const isAutomation = kind === "automation";
 	const isConnectors = kind === "connectors";
@@ -175,7 +178,21 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 			</span>
 			{paused && <span className="pageview-paused shrink-0 text-xs text-dim">已暂停</span>}
 			{item.action_kind === "rss_watch" && <span className="text-xs text-dim">在连接器中管理</span>}
-			{item.action_kind !== "rss_watch" && onToggleAutomation && <button type="button" onClick={() => onToggleAutomation(item)}
+			{item.action_kind === "router_work" && item.source_status === "blocked" && <div
+				className="min-w-0 flex-[2] rounded-md border border-warning/40 px-3 py-2 text-xs text-warning">
+				<p>{item.blocked_reason || "缺少可验证的用户设定，自动启动已阻止。"}</p>
+				{item.reanchor_quote && <p className="mt-1 whitespace-pre-wrap break-words text-foreground/75">用户设定：{item.reanchor_quote}</p>}
+				{!item.reanchor_message_id && <p className="mt-1">请先在原会话中发送这条自动化的用户设定。</p>}
+				<div className="mt-2 flex flex-wrap gap-2">
+					{item.reanchor_message_id && onReanchorAutomation && <button type="button"
+						onClick={() => onReanchorAutomation(item)}
+						className="rounded px-2 py-1 text-ink hover:bg-foreground/[0.08]">确认并重锚定</button>}
+					{onConvertAutomationToReminder && <button type="button"
+						onClick={() => onConvertAutomationToReminder(item)}
+						className="rounded px-2 py-1 text-ink hover:bg-foreground/[0.08]">改为纯提醒</button>}
+				</div>
+			</div>}
+			{item.action_kind !== "rss_watch" && onToggleAutomation && (!paused || item.source_status !== "blocked") && <button type="button" onClick={() => onToggleAutomation(item)}
 				className="shrink-0 rounded-full px-2.5 py-1 text-xs text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
 				{paused ? "启用" : "暂停"}
 			</button>}

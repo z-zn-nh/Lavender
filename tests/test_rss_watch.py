@@ -204,7 +204,7 @@ def test_watch_api_auth_bounds_binding_and_archived_visibility(tmp_path, monkeyp
 def test_generic_automation_endpoints_reject_rss_watch_edits(tmp_path):
     now = utcnow()
     app = create_app(db_path=tmp_path / "core.db", workspace=tmp_path, model=FakeModelClient([]))
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as client:
         client.portal.call(app.state.router.close)
         client.portal.call(app.state.scheduler.close)
         client.portal.call(app.state.dreamer.close)

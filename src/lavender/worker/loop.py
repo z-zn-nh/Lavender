@@ -296,6 +296,9 @@ class Worker:
 
         if call.name not in {"read_file", "write_file", "list_dir"}:
             return ToolResult(name=call.name, error=f"Unknown tool: {call.name}"), None, None
+        if call.name == "write_file" and self.ticket.permissions.tools \
+                and "write_file" not in self.ticket.permissions.tools:
+            return ToolResult(name=call.name, error="This Run has no file write authorization"), None, None
 
         value = arguments.get("path", "." if call.name == "list_dir" else None)
         if not isinstance(value, str) or not value:

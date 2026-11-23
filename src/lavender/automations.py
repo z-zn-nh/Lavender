@@ -10,13 +10,13 @@ unchanged and surface through ``legacy_entries`` as read-only items.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import TypeAdapter
 
 from lavender.db import Repository
-from lavender.models import Automation, Brief, Run, Task
+from lavender.models import Automation, Task
 from lavender.models.common import utcnow
 from lavender.models.script import ScheduleSpec
 from lavender.tasks.schedule import next_fire
@@ -120,29 +120,28 @@ def _conversation_id(automation: Automation) -> str:
     return "default"
 
 
-def _execute(repo: Repository, automation: Automation) -> None:
-    if automation.action_kind == "rss_watch":
-        raise ValueError("RSS watch requires the time scheduler")
-    conversation_id = _conversation_id(automation)
-    if automation.action_kind == "remind":
-        text = str(automation.action.get("text", "")).strip()
-        # A one-line Router chat message, reusing the Router's reply event.
-        repo.reply(conversation_id, f"⏰ {automation.name}：{text}", [], trust="core")
-        return
-    # router_work: open a real Task through the same path as POST /tasks; only
-    # these automation runs show up in the Task list.
-    prompt = str(automation.action.get("prompt", "")).strip()
-    task = repo.add(Task(conversation_id=conversation_id, goal=prompt,
-                         kind="single_step", one_shot=True))
-    brief = repo.add(Brief(task_id=task.id, version=1, goal=prompt,
-                           context={"automation_id": automation.id, "source_message_ids": []}))
-    repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+AUTOMATION_APPROVAL = "automation_launch"
 
 
-def execute_action(repo: Repository, automation: Automation) -> None:
-    """Run an automation's action; used by the scheduler tick and by the
-    event pipeline (TASK-28 D) for event-triggered rules."""
-    _execute(repo, automation)
+def rule_snapshot(automation: Automation) -> dict:
+    return automation.model_dump(mode="json", exclude={"last_fired_at", "next_fire_at", "enabled"})
+
+
+def deterministic_rule(automation: Automation) -> bool:
+    # Source alone is not a precise match. Never read this flag from the event.
+    return (automation.trigger.get("deterministic") is True and any(
+        item.strip() for field in ("include", "from") for item in automation.trigger.get(field, [])
+        if isinstance(item, str)
+    ))
+
+
+def automation_trigger_key(automation: Automation, *, due_at: datetime | None = None,
+                           source_event_id: int | None = None) -> str:
+    if due_at is not None and source_event_id is None and automation.trigger_kind == "time":
+        return f"{automation.id}:time:{due_at.astimezone(UTC).isoformat()}"
+    if source_event_id is not None and due_at is None and automation.trigger_kind == "event":
+        return f"{automation.id}:source:{source_event_id}"
+    raise ValueError("Automation trigger must identify exactly one matching occurrence")
 
 
 def fire_due(repo: Repository, now: datetime, *,
@@ -163,16 +162,9 @@ def fire_due(repo: Repository, now: datetime, *,
             url = automation.action.get("feed_url")
             if queue_rss is None or not isinstance(url, str) or not queue_rss(url, now):
                 continue
-        else:
-            _execute(repo, automation)
         next_at = next_fire(parse_time_trigger(automation.trigger), now)
-        repo.save_automation(Automation.model_validate({
-            **automation.model_dump(),
-            "last_fired_at": now,
-            "next_fire_at": next_at,
-            "enabled": next_at is not None,
-        }))
-        fired.append(automation.id)
+        if repo.fire_time_automation(automation, now, next_at):
+            fired.append(automation.id)
     return fired
 
 

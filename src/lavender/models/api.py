@@ -58,6 +58,10 @@ class AutomationPatch(Model):
     output: Literal["line", "result"] | None = None
 
 
+class AutomationReanchorRequest(Model):
+    source_message_id: str = Field(min_length=1, max_length=200)
+
+
 class PostMessageResponse(Model):
     message: Message
     event_id: int
