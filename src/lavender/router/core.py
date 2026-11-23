@@ -771,6 +771,10 @@ class Router:
     async def apply_soul_edit(self, approval: Approval) -> bool:
         return await self.apply_approval(approval)
 
+    async def promote_handle(self, handle_id: str, *, conversation_id: str = "default") -> dict:
+        """Promote a running or queued workspace Handle into a single-step dossier without model calls."""
+        return await self.handles.promote(handle_id, conversation_id=conversation_id)
+
     async def execute_fast(self, context: ToolContext):
         return await self._execute_fast(context)
 
@@ -784,15 +788,21 @@ class Router:
             conversation_id=context.conversation_id, tool=context.tool.name,
             summary=summary, message_ids=list(context.message_ids), arguments=context.arguments)
         context.activity = activity
+        step_entered = False
         try:
             if not gated:
                 await self.gate(context)
+            self.handles.before_fast_step(context)
+            step_entered = True
             raw = await context.tool.execute(context, context.arguments)
             result = self._tool_output(raw, context)
             self.security.after(context, raw)
+            self.handles.after_fast_step(context, result)
             if context.observe_result:
                 context.result_fingerprint = fingerprint(raw)
-        except BaseException:
+        except BaseException as exc:
+            if step_entered:
+                self.handles.fail_fast_step(context, exc)
             self.activity.finish(activity, False)
             raise
         finally:

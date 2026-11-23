@@ -296,6 +296,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         # A click may race a grant. Never cancel or release an already claimed permit.
         return {"cancelled": app.state.provider_rate_limiter.cancel_wait(wait_id)}
 
+    @app.post("/conversations/{conversation_id}/handles/{handle_id}/promote")
+    async def promote_conversation_handle(conversation_id: str, handle_id: str,
+                                          http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以升档后台操作。")
+        try:
+            result = await app.state.router.promote_handle(handle_id, conversation_id=conversation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Handle not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        task_id = result.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            task = app.state.repo.get(Task, task_id)
+            result = {**result, "task": task.model_dump(mode="json")}
+        return result
+
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
         message, event = app.state.repo.receive_message(request.conversation_id, request.content)

@@ -1,9 +1,18 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import type { Approval, CooldownAction, LavenderEvent, ProviderWait } from "./api";
+import type { Approval, ChatHandleView, CooldownAction, HandlePromotionButtonState, LavenderEvent, ProviderWait } from "./api";
 import { chatWallpaperSrc, errorText, providerWaitLabel, record, text } from "./workspaceModel";
 import type { ChatBgPreset } from "./workspaceModel";
-import { cancelProviderWait, postInboxAction, postMessage, workspaceRawUrl } from "./api";
+import {
+	cancelProviderWait,
+	chatHandles,
+	handlePromotionFeedback,
+	postInboxAction,
+	postMessage,
+	promoteHandle,
+	resolveHandlePromotionState,
+	workspaceRawUrl,
+} from "./api";
 import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
 import type { ActivityItem } from "./activity";
@@ -255,6 +264,56 @@ function ProviderWaitRow({ wait }: { wait: ProviderWait }) {
 	</li>;
 }
 
+export function HandlePromotionRow({
+	handle,
+	onInteracted,
+}: {
+	handle: ChatHandleView;
+	onInteracted?: (handleId: string) => void;
+}) {
+	const [state, setState] = useState<HandlePromotionButtonState>(
+		handle.status === "promoted" ? "promoted" : handle.status === "completed" ? "completed" : "idle",
+	);
+	const [taskId, setTaskId] = useState<string | null>(handle.taskId);
+	const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+	const effectiveState = resolveHandlePromotionState(state, null, handle.status);
+	const effectiveTaskId = handle.taskId ?? taskId;
+	const feedback = handlePromotionFeedback(effectiveState, effectiveTaskId, errorMsg);
+
+	async function promote() {
+		if (feedback.disabled) return;
+		onInteracted?.(handle.id);
+		setState("busy");
+		setErrorMsg(null);
+		try {
+			const response = await promoteHandle(handle.id, "default");
+			if (response.task_id) {
+				setTaskId(response.task_id);
+			}
+			setState(resolveHandlePromotionState("idle", response, handle.status));
+		} catch (exc) {
+			setErrorMsg(errorText(exc));
+			setState("error");
+		}
+	}
+
+	return <li data-handle-promotion={handle.id} data-promotion-state={effectiveState}
+		className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-dim">
+		<span className="min-w-0 break-all" role="status">
+			{handle.label}
+			{effectiveState !== "error" && feedback.statusText && ` · ${feedback.statusText}`}
+		</span>
+		<Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs"
+			disabled={feedback.disabled}
+			aria-label={`转入后台任务：${handle.label}`}
+			onClick={() => void promote()}>{feedback.buttonLabel}</Button>
+		{effectiveState === "error" && feedback.statusText && (
+			<span role="alert" className="w-full">{feedback.statusText}</span>
+		)}
+	</li>;
+}
+
 export default function Chat({
 	events,
 	activities,
@@ -286,6 +345,15 @@ export default function Chat({
 }) {
 	const entries = useMemo(() => buildEntries(events), [events]);
 	const chatApprovalState = useMemo(() => chatApprovals(events), [events]);
+	const promotableHandles = useMemo(() => chatHandles(events), [events]);
+	const [interactedHandles, setInteractedHandles] = useState<Record<string, boolean>>({});
+	const visibleHandles = useMemo(
+		() => promotableHandles.filter(
+			item => item.status === "queued" || item.status === "running"
+				|| Boolean(interactedHandles[item.id]),
+		),
+		[promotableHandles, interactedHandles],
+	);
 	const { approvalByEntry, leftovers } = useMemo(() => {
 		const byEntry = new Map<number, Approval[]>();
 		const assigned = new Set<string>();
@@ -423,6 +491,19 @@ export default function Chat({
 
 		<div className="shrink-0 min-w-0 pb-5 pt-2">
 			<div className="chat-column">
+				{visibleHandles.length > 0 && <section className="mb-2 rounded-md border border-border bg-background px-3 py-2"
+					aria-label="轻后台操作">
+					<h3 className="text-xs font-medium text-ink">正在执行的轻后台操作</h3>
+					<ul className="mt-1 max-h-32 overflow-y-auto">
+						{visibleHandles.map(handle => (
+							<HandlePromotionRow
+								key={handle.id}
+								handle={handle}
+								onInteracted={id => setInteractedHandles(prev => (prev[id] ? prev : { ...prev, [id]: true }))}
+							/>
+						))}
+					</ul>
+				</section>}
 				{providerWaits.length > 0 && <section className="mb-2 rounded-md border border-border bg-background px-3 py-2"
 					aria-label="供应商排队">
 					<h3 className="text-xs font-medium text-ink">供应商排队中</h3>

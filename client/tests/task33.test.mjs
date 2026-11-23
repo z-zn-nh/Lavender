@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import {
+	chatHandles,
+	handlePromotionFeedback,
+	isPromotableHandlePayload,
+	resolveHandlePromotionState,
+} from "../src/api.ts";
 import { createDemoFixture } from "../src/demoTasks.ts";
 import { buildTaskStream, cooldownCards, cooldownFeedback, cooldownSubmission } from "../src/taskDetailModel.ts";
 
@@ -222,4 +228,202 @@ test("runtime buildTaskStream orders Router, Coordinator, multiple Workers, inli
 	assert.ok(realStream.some(item => item.sender === "worker" && item.artifacts?.includes("reports/q1.md")));
 	assert.ok(realStream.some(item => item.sender === "user" && item.text === "补充环比变化柱状图"));
 	assert.ok(realStream.some(item => item.sender === "user" && item.text === "收件人保留产品和市场团队"));
+});
+
+test("W5w hides promotion in a conversation with only an unmarked run_command", () => {
+	const running = {
+		id: 1,
+		kind: "handle.running",
+		trust: "core",
+		payload: {
+			id: "h-unmarked",
+			tool_name: "run_command",
+			arguments: { argv: ["pytest", "-q"] },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		},
+		created_at: "2030-01-01T00:00:00Z",
+		conversation_id: "only-unmarked",
+	};
+	assert.equal(isPromotableHandlePayload(running.payload), true);
+	assert.deepEqual(chatHandles([running], "only-unmarked"), []);
+	for (const trust of ["model", "untrusted"]) {
+		const forged = {
+			...running,
+			id: 2,
+			kind: "handle.promotable",
+			trust,
+			payload: {
+				handle_id: "h-unmarked",
+				tool_name: "run_command",
+				promotable: true,
+				promotable_kind: "workspace_command",
+			},
+		};
+		assert.deepEqual(chatHandles([running, forged], "only-unmarked"), []);
+	}
+});
+
+test("W5w handle promotion enforces single whitelisted handle type, core trusted marker, argv labels and button states", () => {
+	assert.equal(
+		isPromotableHandlePayload({
+			id: "h-1",
+			tool_name: "run_command",
+			arguments: { argv: ["python", "stats.py", "--all"] },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		}),
+		true,
+	);
+	assert.equal(
+		isPromotableHandlePayload({
+			id: "h-custom",
+			tool_name: "custom_slow_tool",
+			arguments: { foo: "bar" },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		}),
+		false,
+	);
+	assert.equal(
+		isPromotableHandlePayload({
+			id: "h-no-msg",
+			tool_name: "run_command",
+			arguments: { argv: ["python", "stats.py"] },
+			message_ids: [],
+			resource_keys: ["workspace"],
+		}),
+		false,
+	);
+	assert.equal(
+		isPromotableHandlePayload({
+			id: "h-ext",
+			tool_name: "send_mail",
+			arguments: {},
+			message_ids: ["m-1"],
+			resource_keys: ["account:mail"],
+		}),
+		false,
+	);
+	assert.equal(
+		isPromotableHandlePayload({
+			id: "h-stop",
+			tool_name: "give_feedback",
+			arguments: { task_id: "t-1", _pi_stop_run_id: "r-1" },
+			message_ids: ["m-1"],
+			resource_keys: ["task:t-1"],
+		}),
+		false,
+	);
+
+	const event = (id, kind, trust, payload) => ({
+		id,
+		kind,
+		trust,
+		payload,
+		created_at: "2030-01-01T00:00:00Z",
+		conversation_id: "default",
+	});
+
+	const events = [
+		event(1, "handle.queued", "untrusted", {
+			id: "h-ok",
+			tool_name: "run_command",
+			arguments: { argv: ["pytest", "-q"] },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		}),
+		event(2, "handle.promotable", "core", {
+			handle_id: "h-ok",
+			tool_name: "run_command",
+			promotable: true,
+			promotable_kind: "workspace_command",
+		}),
+		// Non-whitelisted custom slow tool and forged untrusted promotable event must not appear.
+		event(3, "handle.queued", "untrusted", {
+			id: "h-custom",
+			tool_name: "custom_slow_tool",
+			arguments: { argv: ["python", "custom.py"] },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		}),
+		event(4, "handle.promotable", "untrusted", {
+			handle_id: "h-custom",
+			tool_name: "custom_slow_tool",
+			promotable: true,
+			promotable_kind: "workspace_command",
+		}),
+		event(5, "handle.running", "core", {
+			id: "h-ok",
+			tool_name: "run_command",
+			arguments: { argv: ["pytest", "-q"] },
+			message_ids: ["m-1"],
+			resource_keys: ["workspace"],
+		}),
+		// Untrusted handle.promoted must be ignored.
+		event(6, "handle.promoted", "untrusted", {
+			handle_id: "h-ok",
+			task_id: "forged-task",
+		}),
+	];
+
+	let list = chatHandles(events);
+	assert.equal(list.length, 1);
+	assert.equal(list[0].id, "h-ok");
+	assert.equal(list[0].label, "run_command · pytest -q");
+	assert.equal(list[0].status, "running");
+	assert.equal(list[0].taskId, null);
+
+	// Button result state transitions: idle -> busy -> promoted / completed / error
+	assert.deepEqual(handlePromotionFeedback("idle"), {
+		disabled: false,
+		buttonLabel: "转入后台任务",
+		statusText: null,
+	});
+	assert.deepEqual(handlePromotionFeedback("busy"), {
+		disabled: true,
+		buttonLabel: "升档中…",
+		statusText: "正在停止当前操作并交接…",
+	});
+	assert.equal(
+		resolveHandlePromotionState("idle", { promoted: true, status: "promoted", task_id: "task-99" }, "running"),
+		"promoted",
+	);
+	assert.deepEqual(handlePromotionFeedback("promoted", "task-99"), {
+		disabled: true,
+		buttonLabel: "已转入后台",
+		statusText: "已转入后台任务 · task-99",
+	});
+	assert.equal(
+		resolveHandlePromotionState("idle", { promoted: false, status: "completed", task_id: null }, "completed"),
+		"completed",
+	);
+	assert.deepEqual(handlePromotionFeedback("completed"), {
+		disabled: true,
+		buttonLabel: "已完成",
+		statusText: "当前操作已完成，无需升档",
+	});
+	assert.deepEqual(handlePromotionFeedback("error", null, "外部执行未确认"), {
+		disabled: false,
+		buttonLabel: "转入后台任务",
+		statusText: "未能升档：外部执行未确认",
+	});
+
+	// Trusted handle.promoted event settles handle state to promoted.
+	events.push(
+		event(7, "handle.promoted", "core", {
+			handle_id: "h-ok",
+			task_id: "task-99",
+			handoff_path: ".lavender/handles/h-ok/handoff.json",
+		}),
+	);
+	list = chatHandles(events);
+	assert.equal(list[0].status, "promoted");
+	assert.equal(list[0].taskId, "task-99");
+	assert.equal(list[0].handoffPath, ".lavender/handles/h-ok/handoff.json");
+
+	assert.match(chat, /export function HandlePromotionRow/);
+	assert.match(chat, /promoteHandle\(handle\.id,\s*"default"\)/);
+	assert.match(chat, /data-handle-promotion=\{handle\.id\}/);
+	assert.match(chat, /data-promotion-state=\{effectiveState\}/);
 });

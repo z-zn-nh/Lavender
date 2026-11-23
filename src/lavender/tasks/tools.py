@@ -343,6 +343,87 @@ def automation_dossier(rule: Automation, queued: Event, source_ids: list[str],
     return task, brief, mandate, Run(task_id=task.id, brief_id=brief.id, status="pending")
 
 
+PROMOTED_HANDLE_KIND = "workspace_command"
+PROMOTABLE_HANDLE_TOOL = "run_command"
+
+
+def promoted_handle_dossier(
+    handle: Handle,
+    source_ids: list[str],
+    quote: str,
+    *,
+    permissions: Permissions | None = None,
+    handoff_path: str,
+    shared_handoff_path: str | None = None,
+    handoff_note: str | None = None,
+    handoff_payload: dict | None = None,
+    side_effects: list[dict] | None = None,
+) -> tuple[Task, Brief, Mandate, Run]:
+    """Build a single-step dossier from verified user quote and on-disk handle handoff (0 model calls)."""
+    goal = quote.strip()
+    if not goal:
+        raise ValueError("Promoted handle dossier requires a non-empty user quote")
+    clean_handoff = str(handoff_path or "").strip().replace("\\", "/")
+    if not clean_handoff:
+        raise ValueError("Promoted handle dossier requires a persisted handoff_path")
+    shared_rel = (shared_handoff_path or f"shared/handle-{handle.id}.json").strip().replace("\\", "/")
+    base_permissions = (
+        permissions.model_copy(deep=True)
+        if permissions is not None
+        else Permissions(tools=["read_file", "list_dir"])
+    )
+    if base_permissions.actions:
+        raise ValueError("Promoted handle dossier cannot carry external action_tiers")
+    task = Task(conversation_id=handle.conversation_id, goal=goal, kind="single_step", one_shot=True)
+    effect_list = list(side_effects or ())
+    note = handoff_note or (
+        f"Promoted from stopped handle {handle.id} ({handle.tool_name}). "
+        f"Read persisted handoff state at {shared_rel} (workspace copy: {clean_handoff}) "
+        f"and continue without replaying already completed side effects."
+    )
+    context: dict = {
+        "source_message_ids": list(source_ids),
+        "promoted_handle_id": handle.id,
+        "promoted_handle_kind": PROMOTED_HANDLE_KIND,
+        "handoff_path": clean_handoff,
+        "shared_handoff_path": shared_rel,
+        "handoff_note": note,
+        "side_effects": effect_list,
+        "promoted_handle": dict(handoff_payload) if isinstance(handoff_payload, dict) else {
+            "handle_id": handle.id,
+            "kind": PROMOTED_HANDLE_KIND,
+            "tool_name": handle.tool_name,
+            "arguments": dict(handle.arguments),
+            "handoff_path": clean_handoff,
+            "shared_handoff_path": shared_rel,
+            "side_effects": effect_list,
+        },
+    }
+    brief = Brief(
+        task_id=task.id,
+        version=1,
+        goal=goal,
+        permissions=base_permissions,
+        context=context,
+        created_by="core",
+    )
+    mandate = Mandate(
+        task_id=task.id,
+        version=1,
+        source_message_ids=list(source_ids),
+        original_quote=quote,
+        goal=quote,
+        goal_summary=goal,
+        read_paths=list(base_permissions.read_paths),
+        write_paths=list(base_permissions.write_paths),
+        proposed_write_paths=list(base_permissions.write_paths),
+        account_bounds=[],
+        security_level="standard",
+        created_by="user_typed",
+    )
+    return task, brief, mandate, Run(task_id=task.id, brief_id=brief.id, status="pending")
+
+
 async def create_worker_task(context, arguments):
     repo = context.router.repo
     _scheduler(context)

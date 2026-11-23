@@ -2566,6 +2566,15 @@ class WorkerRunner(ScriptRunner):
             context["step"] = brief.context["step"]
         if "delegate" in brief.context:
             context["delegate"] = brief.context["delegate"]
+        for key in (
+            "promoted_handle",
+            "promoted_handle_id",
+            "promoted_handle_kind",
+            "handoff_path",
+            "shared_handoff_path",
+        ):
+            if key in brief.context:
+                context[key] = brief.context[key]
         delegate_results = [
             item
             for item in self.repo.inbox(task.id, task=task, events=events, unconsumed_feedback=feedback)

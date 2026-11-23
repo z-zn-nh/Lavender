@@ -501,6 +501,218 @@ export function cancelProviderWait(id: string): Promise<{ cancelled: boolean }> 
   return request(`/model/rate-limit/waits/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 }
 
+export interface PromoteHandleResponse {
+  handle_id: string;
+  promoted: boolean;
+  status: "promoted" | "completed";
+  task_id: string | null;
+  brief_id: string | null;
+  run_id: string | null;
+  handoff_path: string | null;
+  shared_handoff_path?: string | null;
+  task?: TaskView | null;
+}
+
+export function promoteHandle(handleId: string, conversationId = "default"): Promise<PromoteHandleResponse> {
+  return request<PromoteHandleResponse>(
+    `/conversations/${encodeURIComponent(conversationId)}/handles/${encodeURIComponent(handleId)}/promote`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export type HandlePromotionButtonState = "idle" | "busy" | "promoted" | "completed" | "error";
+
+export interface ChatHandleView {
+  id: string;
+  toolName: string;
+  label: string;
+  status: "queued" | "running" | "completed" | "cancelled" | "failed" | "promoted";
+  taskId: string | null;
+  handoffPath: string | null;
+  promotable: boolean;
+}
+
+const PROMOTABLE_HANDLE_TOOLS = new Set(["run_command"]);
+
+export function isPromotableHandlePayload(payload: Record<string, unknown>): boolean {
+  if (payload.promotable === false) {
+    return false;
+  }
+  const toolName = typeof payload.tool_name === "string" ? payload.tool_name.trim() : "";
+  if (!PROMOTABLE_HANDLE_TOOLS.has(toolName)) {
+    return false;
+  }
+  if (typeof payload.promotable_kind === "string" && payload.promotable_kind !== "workspace_command") {
+    return false;
+  }
+  const args = payload.arguments && typeof payload.arguments === "object" && !Array.isArray(payload.arguments)
+    ? (payload.arguments as Record<string, unknown>)
+    : {};
+  if ("_pi_stop_run_id" in args) {
+    return false;
+  }
+  const messageIds = Array.isArray(payload.message_ids)
+    ? payload.message_ids.filter(id => typeof id === "string" && id.trim().length > 0)
+    : [];
+  if (messageIds.length === 0) {
+    return false;
+  }
+  const resourceKeys = Array.isArray(payload.resource_keys) ? payload.resource_keys : [];
+  for (const key of resourceKeys) {
+    if (typeof key !== "string") return false;
+    if (key !== "workspace" && !key.startsWith("workspace:") && !key.startsWith("file:") && !key.startsWith("cmd:")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function summarizeHandleLabel(toolName: string, args: Record<string, unknown>): string {
+  if (Array.isArray(args.argv)) {
+    const argvText = args.argv
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .join(" ")
+      .trim();
+    if (argvText) {
+      return `${toolName} · ${argvText.slice(0, 60)}`;
+    }
+  }
+  const command = typeof args.command === "string" ? args.command.trim() : "";
+  if (command) {
+    return `${toolName} · ${command.slice(0, 60)}`;
+  }
+  const path = typeof args.path === "string" ? args.path.trim() : "";
+  if (path) {
+    return `${toolName} · ${path}`;
+  }
+  return toolName;
+}
+
+export function chatHandles(events: LavenderEvent[], conversationId = "default"): ChatHandleView[] {
+  const byId = new Map<string, ChatHandleView>();
+  const corePromotableIds = new Set<string>();
+  for (const event of events) {
+    if (event.conversation_id !== conversationId) continue;
+    if (event.kind === "handle.promotable" && event.trust === "core") {
+      const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+      const handleId = typeof payload.handle_id === "string" ? payload.handle_id : "";
+      const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
+      const kind = typeof payload.promotable_kind === "string" ? payload.promotable_kind : "";
+      if (handleId && payload.promotable === true && PROMOTABLE_HANDLE_TOOLS.has(toolName) && kind === "workspace_command") {
+        corePromotableIds.add(handleId);
+      }
+    }
+  }
+  for (const event of events) {
+    if (event.conversation_id !== conversationId) continue;
+    const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+    if (event.kind === "handle.queued" || event.kind === "handle.running") {
+      const id = typeof payload.id === "string" ? payload.id : "";
+      const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
+      if (!id || !toolName) continue;
+      const args = payload.arguments && typeof payload.arguments === "object" && !Array.isArray(payload.arguments)
+        ? (payload.arguments as Record<string, unknown>)
+        : {};
+      const prior = byId.get(id);
+      if (prior && (prior.status === "promoted" || prior.status === "completed" || prior.status === "cancelled" || prior.status === "failed")) {
+        continue;
+      }
+      const payloadOk = isPromotableHandlePayload(payload);
+      const promotable = payloadOk && corePromotableIds.has(id);
+      byId.set(id, {
+        id,
+        toolName,
+        label: summarizeHandleLabel(toolName, args),
+        status: event.kind === "handle.running" ? "running" : "queued",
+        taskId: prior?.taskId ?? null,
+        handoffPath: prior?.handoffPath ?? null,
+        promotable,
+      });
+    } else if (event.kind === "handle.completed" || event.kind === "handle.failed" || event.kind === "handle.cancelled") {
+      const id = typeof payload.id === "string" ? payload.id : "";
+      const current = byId.get(id);
+      if (!current || current.status === "promoted") continue;
+      current.status = event.kind === "handle.completed"
+        ? "completed"
+        : event.kind === "handle.cancelled"
+          ? "cancelled"
+          : "failed";
+    } else if (event.kind === "handle.promoted" && event.trust === "core") {
+      const id = typeof payload.handle_id === "string" ? payload.handle_id : "";
+      if (!id) continue;
+      const taskId = typeof payload.task_id === "string" ? payload.task_id : null;
+      const handoffPath = typeof payload.handoff_path === "string" ? payload.handoff_path : null;
+      const current = byId.get(id);
+      if (current) {
+        current.status = "promoted";
+        current.taskId = taskId;
+        current.handoffPath = handoffPath;
+        current.promotable = true;
+      } else {
+        const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "run_command";
+        byId.set(id, {
+          id,
+          toolName,
+          label: toolName,
+          status: "promoted",
+          taskId,
+          handoffPath,
+          promotable: PROMOTABLE_HANDLE_TOOLS.has(toolName),
+        });
+      }
+    }
+  }
+  return [...byId.values()].filter(item => item.promotable);
+}
+
+export function resolveHandlePromotionState(
+  current: HandlePromotionButtonState,
+  response?: { promoted?: boolean; status?: string; task_id?: string | null } | null,
+  handleStatus?: ChatHandleView["status"],
+): HandlePromotionButtonState {
+  if (handleStatus === "promoted" || response?.promoted === true || response?.status === "promoted") {
+    return "promoted";
+  }
+  if (response?.status === "completed" || handleStatus === "completed") {
+    return "completed";
+  }
+  return current;
+}
+
+export function handlePromotionFeedback(
+  state: HandlePromotionButtonState,
+  taskId?: string | null,
+  error?: string | null,
+): { disabled: boolean; buttonLabel: string; statusText: string | null } {
+  if (state === "busy") {
+    return { disabled: true, buttonLabel: "升档中…", statusText: "正在停止当前操作并交接…" };
+  }
+  if (state === "promoted") {
+    return {
+      disabled: true,
+      buttonLabel: "已转入后台",
+      statusText: taskId ? `已转入后台任务 · ${taskId}` : "已转入后台任务",
+    };
+  }
+  if (state === "completed") {
+    return {
+      disabled: true,
+      buttonLabel: "已完成",
+      statusText: "当前操作已完成，无需升档",
+    };
+  }
+  if (state === "error") {
+    return {
+      disabled: false,
+      buttonLabel: "转入后台任务",
+      statusText: error ? `未能升档：${error}` : "未能升档，请重试。",
+    };
+  }
+  return { disabled: false, buttonLabel: "转入后台任务", statusText: null };
+}
+
 export function websocketUrl(after: number, activityAfter = 0): string {
   return `${API_BASE.replace(/^http/i, "ws")}/ws?after=${after}&activity_after=${activityAfter}&provider_waits=true`;
 }
