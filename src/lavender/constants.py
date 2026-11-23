@@ -63,6 +63,7 @@ ROUTER_COMMAND_TIMEOUT_S = 120.0   # hard ceiling for run_command
 ROUTER_COMMAND_OUTPUT_LIMIT = 20_000  # bytes kept per stream after the run
 ROUTER_FETCH_TIMEOUT_S = 15.0
 ROUTER_FETCH_BYTES = 2_000_000     # 2 MB body cap for web_fetch
+ROUTER_NETWORK_FRONT_WAIT_S = 1.0  # 待实验：超出前台等待阈值后交接给 HandleManager。
 ROUTER_SEARCH_LIMIT = 10
 
 # Router live activity (TASK-20). Transient, in-memory only: never in core.db.

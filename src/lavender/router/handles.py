@@ -104,6 +104,7 @@ class _Execution:
     performed_steps: list[dict] = field(default_factory=list)
     pending_side_effects: list[SideEffect] = field(default_factory=list)
     partial_result: object = None
+    adopted_operation: asyncio.Task | None = None
     active_processes: int = 0
     in_flight_fast: int = 0
     unconfirmed_external: bool = False
@@ -358,7 +359,8 @@ class HandleManager:
         return PROMOTED_HANDLE_KIND
 
     def submit(self, handle: Handle, *, tool: Tool | None = None,
-               approved_tiers: frozenset[str] = frozenset()) -> Handle:
+               approved_tiers: frozenset[str] = frozenset(),
+               adopted_operation: asyncio.Task | None = None) -> Handle:
         if self._closing:
             raise RuntimeError("Handle manager is closing")
         self.repo.start_handle(handle)
@@ -376,10 +378,25 @@ class HandleManager:
                     },
                     "core",
                 )
-        self._executions[handle.id] = _Execution(handle, tool=tool, approved_tiers=approved_tiers)
+        if adopted_operation is not None:
+            # A queued operation may fail before any Handle can await it.
+            adopted_operation.add_done_callback(self._consume_operation_error)
+        self._executions[handle.id] = _Execution(
+            handle, tool=tool, approved_tiers=approved_tiers, adopted_operation=adopted_operation)
         self._handle_seq[handle.id] = self._resource_locks.next_seq()
         self._drain()
         return self.repo.get(Handle, handle.id)
+
+    @staticmethod
+    def _consume_operation_error(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    @staticmethod
+    def _cancel_adopted(execution: _Execution) -> None:
+        task = execution.adopted_operation
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
 
     def bind_context(self, context: ToolContext) -> None:
         """Hook output and subprocess lifecycle on a handle or fast sub-action context."""
@@ -1255,6 +1272,7 @@ class HandleManager:
                 task = asyncio.create_task(callback, name=f"handle:{handle.id}")
             except Exception:
                 callback.close()
+                self._cancel_adopted(execution)
                 self._executions.pop(handle.id)
                 for key in keys:
                     del self._locks[key]
@@ -1282,13 +1300,22 @@ class HandleManager:
                 summary=summarize(tool.name, handle.arguments),
                 message_ids=list(handle.message_ids), arguments=handle.arguments)
             context.activity = execution.activity
-            # Recheck when queued work actually starts, not only when submitted.
-            await self.router.gate(context)
+            adopted = execution.adopted_operation
+            if adopted is None:
+                # Recheck when queued work actually starts, not only when submitted.
+                await self.router.gate(context)
+            else:
+                # The foreground already gated the request before starting I/O.
+                await self.router.check_revocations(context)
             watchdog.check()
             watchdog.start()
-            result = await tool.execute(context, handle.arguments)
+            raw = await tool.execute(context, handle.arguments) if adopted is None else await adopted
+            if adopted is not None:
+                await self.router.check_revocations(context)
             watchdog.check()
-            result = self.router._tool_output(result, context)
+            result = self.router._tool_output(raw, context)
+            if adopted is not None:
+                self.router.security.after(context, raw)
             execution.summary = short_result(tool.name, result)
             execution.result = result
             execution.status = "completed"
@@ -1303,6 +1330,7 @@ class HandleManager:
         except Exception as exc:
             execution.error = str(exc)
         finally:
+            self._cancel_adopted(execution)
             if watchdog is not None:
                 if watchdog.reason is not None:
                     reason = watchdog.reason
@@ -1319,6 +1347,7 @@ class HandleManager:
         if execution.finished:
             return
         execution.finished = True
+        self._cancel_adopted(execution)
         handle = execution.handle
         try:
             if task.cancelled():
@@ -1327,7 +1356,8 @@ class HandleManager:
                 execution.status, execution.error = "failed", str(error)
             if not (execution.defer_db_transition and execution.status == "cancelled"):
                 self.repo.transition_handle(handle.id, execution.status,
-                                            result=execution.result, error=execution.error)
+                                            result=execution.result if execution.status == "completed" else None,
+                                            error=execution.error)
         finally:
             try:
                 if execution.activity is not None:
@@ -1341,6 +1371,11 @@ class HandleManager:
 
     async def close(self) -> None:
         tasks = list(self._running.items())
+        operations = []
+        for execution in self._executions.values():
+            if execution.adopted_operation is not None:
+                self._cancel_adopted(execution)
+                operations.append(execution.adopted_operation)
         if not self._closing:
             self._closing = True
             for handle_id, task in tasks:
@@ -1350,7 +1385,7 @@ class HandleManager:
                 if watchdog is not None:
                     watchdog.stop(HandleStop.CANCELLED)
                 task.cancel()
-        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+        await asyncio.gather(*(task for _, task in tasks), *operations, return_exceptions=True)
         for handle_id, task in list(self._running.items()):
             self._finish(self._executions[handle_id], task)
         for handle in self.repo.list(Handle, status="queued"):

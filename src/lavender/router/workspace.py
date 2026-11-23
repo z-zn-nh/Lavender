@@ -1,7 +1,7 @@
 """Router workspace: confined file tools, sandboxed commands and web tools.
 
-TASK-19 tier 1 ("on the spot"). Everything here runs inline inside a normal
-Router turn: no Task, no Handle, no Inbox entry. Paths are confined to
+TASK-19 tier 1 tools normally run inline inside a Router turn; slow web
+requests can hand their existing transport to a Handle. Paths are confined to
 ``router-workspace`` by :func:`safe_workspace_path`; ``run_command`` reuses the
 existing Low-integrity + Job Object sandbox; ``web_fetch`` only reaches public
 hosts and returns ``[untrusted]`` text.
@@ -10,7 +10,9 @@ hosts and returns ``[untrusted]`` text.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import ipaddress
 import json
 import os
@@ -490,8 +492,26 @@ def fetch(url: str) -> dict:
             "text": "[untrusted]\n" + text, "truncated": result.truncated}
 
 
-async def _web_fetch(context: ToolContext, arguments: dict):
-    return fetch(_text(arguments.get("url"), "url"))
+@dataclass(frozen=True)
+class WebTool(Tool):
+    # Runs only the transport. The Router or adopting Handle owns the result.
+    transport: Callable[[dict], Awaitable[dict]] = field(kw_only=True, repr=False)
+
+
+async def _check_network_revocations(context: ToolContext | None) -> None:
+    checker = getattr(getattr(context, "router", None), "check_revocations", None)
+    if callable(checker):
+        await checker(context)
+
+
+async def _fetch_transport(arguments: dict) -> dict:
+    return await asyncio.to_thread(fetch, _text(arguments.get("url"), "url"))
+
+
+async def _web_fetch(context: ToolContext | None, arguments: dict):
+    result = await _fetch_transport(arguments)
+    await _check_network_revocations(context)
+    return result
 
 
 class SearchProvider:
@@ -529,19 +549,25 @@ def search_provider(env=None) -> SearchProvider | None:
     return factory()
 
 
-def _search_tool(provider: SearchProvider) -> Tool:
-    async def execute(context: ToolContext, arguments: dict):
+def _search_tool(provider: SearchProvider) -> WebTool:
+    async def transport(arguments: dict) -> dict:
         query = _text(arguments.get("query"), "query")
         limit = _integer(arguments.get("limit"), "limit", 5, 1, constants.ROUTER_SEARCH_LIMIT)
-        return {"query": query, "provider": provider.name, "results": provider.search(query, limit)}
+        results = await asyncio.to_thread(provider.search, query, limit)
+        return {"query": query, "provider": provider.name, "results": results}
 
-    return Tool("web_search", execute,
-                "Search the web through the configured provider. Results are [untrusted] data.",
-                {"type": "object", "properties": {"query": {"type": "string"},
-                                                  "limit": {"type": "integer", "minimum": 1,
-                                                            "maximum": constants.ROUTER_SEARCH_LIMIT}},
-                 "required": ["query"]},
-                network=True, ledger=False)
+    async def execute(context: ToolContext | None, arguments: dict):
+        result = await transport(arguments)
+        await _check_network_revocations(context)
+        return result
+
+    return WebTool("web_search", execute,
+                   "Search the web through the configured provider. Results are [untrusted] data.",
+                   {"type": "object", "properties": {"query": {"type": "string"},
+                                                     "limit": {"type": "integer", "minimum": 1,
+                                                               "maximum": constants.ROUTER_SEARCH_LIMIT}},
+                    "required": ["query"]},
+                   network=True, ledger=False, transport=transport)
 
 
 def workspace_tools(env=None) -> list[Tool]:
@@ -575,9 +601,9 @@ def workspace_tools(env=None) -> list[Tool]:
              {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}},
                                                "timeout_s": {"type": "number"}},
               "required": ["argv"]}, ledger=False),
-        Tool("web_fetch", _web_fetch, "Fetch one public http(s) URL and return [untrusted] plain text.",
-             {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
-             network=True, ledger=False),
+        WebTool("web_fetch", _web_fetch, "Fetch one public http(s) URL and return [untrusted] plain text.",
+                {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+                network=True, ledger=False, transport=_fetch_transport),
     ]
     provider = search_provider(env)
     if provider is not None:

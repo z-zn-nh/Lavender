@@ -39,7 +39,7 @@ from .tools import (
     TurnState, resource_key,
 )
 from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint, supervise_service
-from .workspace import router_workspace as default_router_workspace
+from .workspace import WebTool, router_workspace as default_router_workspace
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped"}
 WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
@@ -782,7 +782,8 @@ class Router:
         async with self.handles.acquire(self.resource_keys(context.tool, context.arguments)):
             return await self.execute_fast(context)
 
-    async def _execute_fast(self, context: ToolContext, *, gated: bool = False):
+    async def _execute_fast(self, context: ToolContext, *, gated: bool = False,
+                            operation: asyncio.Task | None = None):
         summary = summarize(context.tool.name, context.arguments)
         activity = self.activity.start(
             conversation_id=context.conversation_id, tool=context.tool.name,
@@ -794,7 +795,11 @@ class Router:
                 await self.gate(context)
             self.handles.before_fast_step(context)
             step_entered = True
-            raw = await context.tool.execute(context, context.arguments)
+            if operation is None:
+                raw = await context.tool.execute(context, context.arguments)
+            else:
+                raw = await operation
+                await self.check_revocations(context)
             result = self._tool_output(raw, context)
             self.security.after(context, raw)
             self.handles.after_fast_step(context, result)
@@ -812,6 +817,25 @@ class Router:
                                    {"tool_name": context.tool.name, "result": result}, "untrusted")
         self.activity.finish(activity, True, short_result(context.tool.name, result))
         return result
+
+    async def _start_web_operation(self, context: ToolContext, tool: WebTool) -> asyncio.Task | None:
+        """Return a finished transport to the foreground, or transfer it to a Handle."""
+        await self.gate(context)
+        operation = asyncio.create_task(tool.transport(context.arguments), name=f"transport:{tool.name}")
+        try:
+            done, _ = await asyncio.wait({operation}, timeout=constants.ROUTER_NETWORK_FRONT_WAIT_S)
+            if operation in done:
+                return operation
+            self.handles.submit(Handle(
+                conversation_id=context.conversation_id, tool_name=tool.name,
+                arguments=dict(context.arguments), message_ids=context.message_ids,
+                resource_keys=self.resource_keys(tool, context.arguments),
+            ), tool=tool, adopted_operation=operation)
+        except BaseException:
+            operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+            raise
+        return None
 
     def _task_goal(self, task_id) -> tuple[str, str] | None:
         if not isinstance(task_id, str) or not task_id:
@@ -1113,6 +1137,14 @@ class Router:
                         return
                     if is_plugin:
                         value = await self._execute_plugin_fast(context)
+                    elif isinstance(tool, WebTool):
+                        operation = await self._start_web_operation(context, tool)
+                        if operation is None:
+                            text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
+                                conversation_id, "我还在处理，完成后会告诉你。", "I’m still working on that and will let you know when it’s done.")
+                            self.repo.reply(conversation_id, text, ids, preserve_wait=True)
+                            return
+                        value = await self._execute_fast(context, gated=True, operation=operation)
                     else:
                         value = await self._execute_fast(context, gated=True) if gated else await self.execute_fast(context)
                 except (PermissionRevoked, ApprovalRequired) as exc:
