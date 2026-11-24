@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from lavender import constants
 from lavender.db import Repository
 from lavender.events.judge import Judge
+from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import GitHubNotificationsSource
 from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import Fetch, poll as poll_rss_feed
@@ -146,6 +147,7 @@ class Scheduler:
         self._source_polls: dict[tuple[str, str], asyncio.Task] = {}
         self.rss_fetch = rss_fetch
         self.github_source: GitHubNotificationsSource | None = None
+        self.mail_source: MailboxSource | None = None
         self.local_dir_watches: list[LocalDirectoryWatch] = []
         self.event_judge: Judge | None = None
         self.main_event_judge: Judge | None = None
@@ -319,6 +321,11 @@ class Scheduler:
         if github is not None and github.due(self.repo, current):
             self._queue_source_poll(("github", "notifications"), lambda: github.poll(
                 self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=current,
+                should_continue=lambda: not self._closing))
+        mail = self.mail_source
+        if mail is not None and mail.due(self.repo, current):
+            self._queue_source_poll((mail.name, "gmail"), lambda: mail.poll(
+                self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=now, clock=self._now,
                 should_continue=lambda: not self._closing))
         fire_due(self.repo, current, queue_rss=self._queue_rss)
         for watch in tuple(self.local_dir_watches):

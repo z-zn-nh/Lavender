@@ -1,8 +1,4 @@
-"""External event sources (TASK-28 D).
-
-Only RSS is implemented (parse + injectable poll). GitHub notifications and
-email are protocol-level stubs waiting on their connectors.
-"""
+"""External event sources. The scheduler drives RSS, GitHub, local directory and mail polls."""
 
 from .base import Source
 from .rss import Fetch, parse_feed, poll

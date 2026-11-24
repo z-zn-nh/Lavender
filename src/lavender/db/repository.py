@@ -18,7 +18,7 @@ from lavender.models import (
 )
 from lavender.events.models import (
     EXTERNAL_SOURCE_FACT, EXTERNAL_SOURCE_FIELDS, EventOwner, GitHubBinding, GitHubBindingRequest,
-    GitHubPollState, LocalDirPollState, RssBinding, RssBindingRequest, SourceEvent, SourceEventRecord,
+    GitHubPollState, LocalDirPollState, MailPollState, RssBinding, RssBindingRequest, SourceEvent, SourceEventRecord,
     canonical_rss_feed, rss_thread_key, valid_github_thread,
 )
 from lavender.models.common import Trust, lowest_trust, new_id, utcnow
@@ -2202,6 +2202,17 @@ class Repository:
                 "INSERT INTO local_dir_poll_state(watch_key, state) VALUES (?, ?)"
                 " ON CONFLICT(watch_key) DO UPDATE SET state = excluded.state",
                 (watch_key, state.model_dump_json()))
+
+    def mail_poll_state(self) -> MailPollState:
+        row = self.connection.execute("SELECT state FROM mail_poll_state WHERE slot = 1").fetchone()
+        return MailPollState.model_validate_json(row["state"]) if row is not None else MailPollState()
+
+    def save_mail_poll_state(self, state: MailPollState) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO mail_poll_state(slot, state) VALUES (1, ?)"
+                " ON CONFLICT(slot) DO UPDATE SET state = excluded.state",
+                (state.model_dump_json(),))
 
     def github_bindings(self) -> list[GitHubBinding]:
         return [GitHubBinding.model_validate(dict(row)) for row in self.connection.execute(

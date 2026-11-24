@@ -72,6 +72,15 @@ class SourceEvent(Model):
     received_at: AwareDatetime = Field(default_factory=utcnow)
 
 
+class MailPollState(Model):
+    credential_id: str | None = None
+    history_id: str | None = None
+    next_poll_at: AwareDatetime | None = None
+    failures: int = 0
+    status: str = "idle"
+    http_status: int | None = None
+
+
 class LocalDirPollState(Model):
     generation: int = 0
     seen: dict[str, tuple[int, int]] | None = None

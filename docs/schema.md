@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 26.
+then regenerate this document. Schema version: 27.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -222,6 +222,10 @@ receipt key. The first snapshot establishes a baseline without receipts.
 
 Migration 26 adds `browser_connectors` for browser connector metadata without
 persisting credentials or cookies.
+
+Migration 27 adds `mail_poll_state` for the Gmail history cursor and retry
+schedule. The cursor is bound to a random local authorization identifier;
+OAuth tokens and client secrets never go in SQLite.
 
 ## Migration 1
 
@@ -865,5 +869,15 @@ CREATE TABLE browser_connectors (
     first_login_at TEXT NOT NULL,
     profile TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out'))
+) WITHOUT ROWID;
+```
+
+## Migration 27
+
+```sql
+-- P5: Gmail cursor and polling schedule, never OAuth credentials.
+CREATE TABLE mail_poll_state (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    state TEXT NOT NULL CHECK (json_type(state) = 'object')
 ) WITHOUT ROWID;
 ```

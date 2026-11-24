@@ -470,3 +470,49 @@ Nightly distillation and the memory store continue independently. The existing
 The ID is required (422 if missing); stale, edited or already reverted targets
 return 409 without changing an earlier version. Only `PROFILE.md` is committed
 by undo. [TASK-14](docs/TASK-14.md) supersedes TASK-10's memory UI.
+
+## Gmail mail source (P5)
+
+The optional Gmail connector uses the official Gmail REST API and only requests
+`gmail.readonly`. P5 was tested with fake Google HTTP responses; a real Google
+Cloud project or account is not needed for development or tests.
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), select your own
+   project and enable **Gmail API**. In **Google Auth Platform**, configure the
+   consent screen (Branding, Audience, and Data Access). For an External app in
+   Testing, add your Gmail account as a test user. Testing refresh tokens for
+   Gmail typically expire after seven days. Add the `gmail.readonly` scope.
+2. In **Clients**, create an OAuth client with application type **Desktop app**.
+   Use its client ID and secret only in the environment that starts Lavender.
+   A fixed redirect URI is not needed: Lavender binds a random port on `127.0.0.1`.
+
+   ```powershell
+   $env:LAVENDER_GMAIL_CLIENT_ID = '<desktop client ID>'
+   $env:LAVENDER_GMAIL_CLIENT_SECRET = '<desktop client secret>'
+   uv run lavender
+   ```
+
+3. From the same machine, send `POST /sources/mail/authorize` (for example,
+   `Invoke-RestMethod -Method Post http://127.0.0.1:8000/sources/mail/authorize`).
+   Open the returned `authorization_url` yourself and grant access within five
+   minutes. Do not share the URL. `GET /sources/mail/status` shows authorization
+   and poll status. `POST /sources/mail/revoke` cancels pending consent and
+   deletes local credentials; it does not revoke access in your Google account
+   or delete previously received events. Manage the Google-side grant separately
+   in your Google Account settings.
+
+The core removes both configuration variables from its own environment on
+startup. The refresh token is stored in `.lavender/gmail/refresh-token.json` in
+Lavender's data workspace, not SQLite. The dedicated directory and file use a
+current-user-only Windows ACL (NTFS or an equivalent ACL-capable volume is
+required), or modes `0700` and `0600` on POSIX. The file is not separately
+encrypted; do not share or back it up to an untrusted location. The access token
+is memory-only. Without configuration and authorization there is no polling.
+
+The connector polls at most once per 60 seconds, with exponential backoff for
+rate limits and server failures and support for `Retry-After`. The first poll
+and recovery from an expired Gmail history cursor only establish a baseline.
+Restarts resume the saved cursor; Gmail message IDs deduplicate receipts. Mail
+arrives as untrusted `email` events with the sender, subject, a cleaned snippet
+(up to 400 characters), and a Gmail thread link. No full body, attachments, or
+mail write operations are used.

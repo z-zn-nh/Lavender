@@ -599,6 +599,13 @@ CREATE TABLE browser_connectors (
     status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out'))
 ) WITHOUT ROWID;
 """,
+    """
+-- P5: Gmail cursor and polling schedule, never OAuth credentials.
+CREATE TABLE mail_poll_state (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    state TEXT NOT NULL CHECK (json_type(state) = 'object')
+) WITHOUT ROWID;
+""",
 ]
 
 
@@ -852,6 +859,10 @@ receipt key. The first snapshot establishes a baseline without receipts.
 
 Migration 26 adds `browser_connectors` for browser connector metadata without
 persisting credentials or cookies.
+
+Migration 27 adds `mail_poll_state` for the Gmail history cursor and retry
+schedule. The cursor is bound to a random local authorization identifier;
+OAuth tokens and client secrets never go in SQLite.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

@@ -23,7 +23,10 @@ from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
 from lavender.events.models import GitHubBindingRequest, RssBindingRequest, SourceEvent, SourceEventRecord
 from lavender.events.pipeline import ingest
+from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import TOKEN_ENV as GITHUB_TOKEN_ENV, GitHubNotificationsSource
+from lavender.events.sources.gmail import GmailProvider
+from lavender.events.sources.gmail_oauth import GmailOAuth, OAuthUnavailable
 from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
@@ -239,6 +242,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             github_source = GitHubNotificationsSource.from_env(fetch=getattr(app.state, "github_fetch", None))
             # Keep this core-only secret out of inherited shell/worker environments.
             os.environ.pop(GITHUB_TOKEN_ENV, None)
+        mail_oauth = app.state.mail_oauth = GmailOAuth.from_env(Path(workspace) / ".lavender" / "gmail")
         # The same admission authority also serves the adapter integrations in W5u/v.
         guard_limits = UsageGuardLimits.from_env()
         usd_limits = UsdLimits.from_env()
@@ -260,6 +264,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.main_event_judge = (None if isinstance(chosen, _OfflineModel) else
                                       FlashJudge(chosen, getattr(chosen, "model", "main")))
         task_scheduler.github_source = github_source
+        task_scheduler.mail_source = MailboxSource(GmailProvider(mail_oauth))
         task_scheduler.event_judge = flash_judge
         task_scheduler.main_event_judge = app.state.main_event_judge
         router_home = resolve_router_workspace(workspace)
@@ -302,7 +307,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                     await app.state.dreamer.close()
                     await task_scheduler.close()
                 finally:
-                    await router.close()
+                    try:
+                        await mail_oauth.close()
+                    finally:
+                        await router.close()
             finally:
                 try:
                     await browser.close()
@@ -804,6 +812,28 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 {**automation.model_dump(), "archived_at": utcnow()}), user_configured=True)
         return automation.model_dump(mode="json")
 
+    @app.get("/sources/mail/status")
+    async def get_mail_status(http_request: Request) -> JSONResponse:
+        _require_local_user(http_request, detail="Mail source management requires a local user.")
+        status = app.state.scheduler.mail_source.status(app.state.repo, app.state.mail_oauth.status)
+        return JSONResponse(status, headers={"Cache-Control": "no-store"})
+
+    @app.post("/sources/mail/authorize")
+    async def start_mail_authorization(http_request: Request) -> JSONResponse:
+        _require_local_user(http_request, detail="Mail source management requires a local user.")
+        try:
+            url = await app.state.mail_oauth.start()
+        except OAuthUnavailable:
+            raise HTTPException(status_code=409, detail="Mail authorization is not available.") from None
+        return JSONResponse({"authorization_url": url}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/sources/mail/revoke")
+    async def revoke_mail_authorization(http_request: Request) -> JSONResponse:
+        _require_local_user(http_request, detail="Mail source management requires a local user.")
+        if not await app.state.mail_oauth.revoke():
+            raise HTTPException(status_code=500, detail="Local mail credentials could not be removed.")
+        return JSONResponse({"revoked": True}, headers={"Cache-Control": "no-store"})
+
     @app.get("/sources/github/status")
     async def get_github_status() -> dict:
         return app.state.scheduler.github_source.status(app.state.repo)
@@ -924,7 +954,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             source_event_id=record.id, source=record.source, received_at=record.received_at,
             title=record.payload.get("title", "")[:600], author=record.payload.get("author", "")[:300],
             body=record.payload.get("body", "")[:4000], retryable=retryable,
-            url=record.payload.get("url", "") if record.source == "github" else "",
+            url=record.payload.get("url", "") if record.source in {"github", "email"} else "",
             thread_key=record.payload.get("thread_key") if record.source == "github" else None,
         ) for record, retryable, _ in repo.external_inbox()]
         return InboxResponse(tasks=items, external_events=external_events)

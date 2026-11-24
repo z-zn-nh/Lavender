@@ -155,7 +155,8 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int, truncate: boo
 
 def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_networks,
          headers: dict[str, str] | None, *, allow_not_modified: bool = False,
-         return_statuses: frozenset[int] = frozenset()) -> FetchResult | str:
+         return_statuses: frozenset[int] = frozenset(), form: bytes | None = None,
+         read_error_statuses: frozenset[int] = frozenset()) -> FetchResult | str:
     parsed = parse_url(url)
     host, port = _origin(parsed)
     addresses = _validated_addresses(host, port, extra_networks)
@@ -172,12 +173,13 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
         target = parsed.path or "/"
         if parsed.query:
             target += "?" + parsed.query
-        conn.request("GET", target, headers={"User-Agent": "Lavender/0.1", "Connection": "close",
-                                             **(headers or {})})
+        conn.request("GET" if form is None else "POST", target, body=form,
+                     headers={"User-Agent": "Lavender/0.1", "Connection": "close", **(headers or {})})
         with conn.getresponse() as response:
             if response.status == 304 and allow_not_modified:
                 return FetchResult(url, response.headers, b"", False, not_modified=True, status=304)
-            if response.status in return_statuses:
+            returned_error = response.status in return_statuses
+            if returned_error and response.status not in read_error_statuses:
                 return FetchResult(url, response.headers, b"", False, status=response.status)
             if response.status in _REDIRECTS:
                 locations = response.headers.get_all("Location", [])
@@ -185,14 +187,24 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
                         ord(char) <= 32 or ord(char) == 127 for char in locations[0]):
                     raise ValueError("redirect requires one valid Location")
                 return urljoin(url, locations[0])
-            if not 200 <= response.status < 300:
+            if not returned_error and not 200 <= response.status < 300:
                 raise OSError(f"HTTP {response.status}")
             if not truncate and (response.status == 206 or "Content-Range" in response.headers):
                 raise ValueError("partial HTTP response is not allowed")
-            if not truncate and any(value.lower().strip() != "identity" for value in
-                                    response.headers.get_all("Content-Encoding", [])):
+            unsupported = not truncate and any(value.lower().strip() != "identity" for value in
+                                               response.headers.get_all("Content-Encoding", []))
+            if unsupported:
+                if returned_error:
+                    return FetchResult(url, response.headers, b"", True, status=response.status)
                 raise ValueError("unsupported response content encoding")
-            body, truncated = _read_body(response, max_bytes, truncate)
+            if returned_error:
+                # Preserve status and Retry-After even if the optional error body is too large or malformed.
+                try:
+                    body, truncated = _read_body(response, max_bytes, truncate)
+                except (OSError, ValueError, http.client.HTTPException):
+                    body, truncated = b"", True
+            else:
+                body, truncated = _read_body(response, max_bytes, truncate)
             return FetchResult(url, response.headers, body, truncated, status=response.status)
     finally:
         conn.close()
@@ -215,12 +227,14 @@ def fetch_bytes(url: str, *, timeout: float, max_bytes: int = BODY_LIMIT, trunca
 
 
 def fetch_authenticated(url: str, *, timeout: float, max_bytes: int, headers: dict[str, str],
-                        return_statuses: frozenset[int]) -> FetchResult:
-    """Direct HTTPS only. Never send connector credentials to a redirect or proxy."""
+                        return_statuses: frozenset[int], form: bytes | None = None,
+                        read_error_statuses: frozenset[int] = frozenset()) -> FetchResult:
+    """Direct HTTPS GET (or a connector's explicit form POST), without redirects or proxies."""
     if parse_url(url).scheme != "https":
         raise ValueError("authenticated fetch requires HTTPS")
     result = _get(url, timeout, max_bytes, False, (), headers,
-                  allow_not_modified="If-Modified-Since" in headers, return_statuses=return_statuses)
+                  allow_not_modified="If-Modified-Since" in headers, return_statuses=return_statuses,
+                  form=form, read_error_statuses=read_error_statuses)
     if isinstance(result, str):
         raise ValueError("authenticated fetch does not follow redirects")
     return result
