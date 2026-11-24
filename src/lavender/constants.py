@@ -21,6 +21,7 @@ HEARTBEAT_S = 60.0
 PI_SETTLEMENT_STALL_S = HEARTBEAT_S
 OUTLINE_SECONDS = 300.0  # W4m: experimental first-Run planning threshold.
 OUTLINE_TOOL = "lead_outline"
+WORKSPACE_DELIVERY_TOOL = "workspace_delivery"
 RESULT_SUMMARY_LIMIT = 4000
 VERIFY_TIMEOUT_S = 60.0
 

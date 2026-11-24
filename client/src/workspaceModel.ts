@@ -211,7 +211,11 @@ export function approvalPreview(approval: Approval) {
   const subject = text(args.subject ?? args.title);
   const outbound = approval.action_tiers.includes("send");
   const fields = Object.entries(args).filter(([key]) => !["task_id", "run_id", "handle_id"].includes(key));
-  const description = fields.map(([key, value]) => `${key}：${text(value) || JSON.stringify(value, null, 2)}`).join("\n");
+  const description = approval.tool_name === "workspace_delivery"
+    ? [args.operation === "overwrite" ? "覆盖工作区文件" : "新建工作区文件", text(args.path),
+       `${Number(args.size)} 字节` + (typeof args.baseline_size === "number" ? `（原文件 ${args.baseline_size} 字节）` : ""),
+       text(args.preview) || "（空文件）"].join("\n")
+    : fields.map(([key, value]) => `${key}：${text(value) || JSON.stringify(value, null, 2)}`).join("\n");
   return { recipient, draft, subject, outbound, description };
 }
 
@@ -262,6 +266,7 @@ export function buildCards(events: LavenderEvent[], tasks: TaskView[], details: 
     }
   }
   for (const approval of approvals.values()) {
+    if (approval.task_id && taskStates.get(approval.task_id) === "cancelled") continue;
     if ((decisions[approval.id] ?? approval.status) !== "pending") continue;
     if (approval.task_id == null && approval.conversation_id !== "default") continue;
     const preview = approvalPreview(approval);

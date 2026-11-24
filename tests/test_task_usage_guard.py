@@ -289,6 +289,9 @@ def test_http_pause_replay_and_trusted_control(tmp_path, monkeypatch):
         detail = client.get(f"/inbox/{task_id}").json()
         assert detail["cards"] == [] and detail["task"]["status"] == "cancelled"
         assert [(run["id"], run["status"]) for run in detail["runs"]] == [(run_id, "cancelled")]
+        state = client.get(f"/tasks/{task_id}").json()["dossier_state"]
+        assert state["state"] == state["reason"] == "cancelled"
+        assert all(item["task_id"] != task_id for item in client.get("/inbox").json()["tasks"])
 
 
 def test_startup_recovers_durable_stop_before_pending_dispatch(tmp_path):

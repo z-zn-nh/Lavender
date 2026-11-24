@@ -209,9 +209,9 @@ def dossier_state(
     schedule: Schedule | None | object = _UNSET,
     pending_approvals: Sequence[Approval] | None = None,
 ) -> DossierCell:
-    """Compute a Task's 7-cell status solely from structured repository records."""
+    """Compute a Task's status solely from structured repository records."""
     if task.status == "cancelled":
-        return DossierCell(state="waiting", reason="cancelled")
+        return DossierCell(state="cancelled", reason="cancelled")
 
     run_list = repo.list(Run, task_id=task.id) if runs is None else runs
     latest_run = run_list[-1] if run_list else None

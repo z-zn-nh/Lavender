@@ -334,7 +334,7 @@ def test_state_precedence(repo: Repository) -> None:
     repo.append_event("chat", "dossier.stage", {
         "task_id": cancelled_task.id, "stage": "warm_unmerged",
     }, "core")
-    assert dossier_state(repo, cancelled_task) == DossierCell(state="waiting", reason="cancelled")
+    assert dossier_state(repo, cancelled_task) == DossierCell(state="cancelled", reason="cancelled")
 
 
 def test_get_tasks_reads_events_once_per_conversation(tmp_path, monkeypatch) -> None:

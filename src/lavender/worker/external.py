@@ -216,6 +216,9 @@ def build_prompt(ticket: Ticket) -> str:
                   json.dumps(ctx["inbox"], ensure_ascii=False)]
     if ctx.get("step"):
         lines += ["", "## Step", json.dumps(ctx["step"], ensure_ascii=False)]
+    if ctx.get("workspace_delivery"):
+        lines += ["", "## Private artifacts for workspace delivery",
+                  json.dumps(ctx["workspace_delivery"], ensure_ascii=False)]
     lines += ["", "## Finishing",
               f"End with exactly one line: {REPORT_PREFIX}" + '{"status": "delivered", "summary": "...", "artifacts": ["path"]}',
               f'If you are blocked and need the user, end with {REPORT_PREFIX}' + '{"status": "stuck", "question": "..."}',

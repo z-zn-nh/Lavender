@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import hashlib
 import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
-from lavender.constants import OUTLINE_TOOL
+from lavender.constants import OUTLINE_TOOL, WORKSPACE_DELIVERY_TOOL
 from lavender.models import (
     Approval, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
 )
@@ -36,6 +37,11 @@ JSON_FIELDS = {
 }
 TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled",
                    "background.completed", "background.failed"}
+
+
+def workspace_delivery_binding(approval: Approval) -> str:
+    payload = approval.model_dump(mode="json", exclude={"status"})
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def replay_messages(events: list[Event]) -> dict[str, Message]:
@@ -1101,6 +1107,7 @@ class Repository:
             runs = self.list(Run, task_id=task.id)
             if any(run.status in {"pending", "running"} for run in runs):
                 return None
+            self._close_workspace_delivery_approvals(task)
             if task.status == "waiting_user":
                 if runs and runs[-1].status != "stuck":
                     return None
@@ -1116,6 +1123,12 @@ class Repository:
         self._notify()
         return run
 
+    def _close_workspace_delivery_approvals(self, task: Task) -> None:
+        for approval in self.list(Approval, task_id=task.id, status="pending", tool_name=WORKSPACE_DELIVERY_TOOL):
+            decided = Approval.model_validate({**approval.model_dump(), "status": "denied"})
+            self._update(decided)
+            self._event(task.conversation_id, "approval.decided", decided.model_dump(mode="json"), "core")
+
     def wake_stuck_run(self, task: Task, brief: Brief, *, fact_kind: str | None = None,
                        fact: dict | None = None, trust: Trust = "core") -> Run | None:
         runs = self.list(Run, task_id=task.id)
@@ -1124,6 +1137,7 @@ class Repository:
             return None
         run = Run(task_id=task.id, brief_id=brief.id)
         with self.connection:
+            self._close_workspace_delivery_approvals(task)
             self._insert(run)
             self._update(task.model_copy(update={"status": "open"}))
             if fact_kind is not None:
@@ -2113,7 +2127,8 @@ class Repository:
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
                    feedback_ids: tuple[str, ...] | list[str] = (),
-                   outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None) -> Run:
+                   outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None,
+                   workspace_delivery: tuple[Result, dict, list[Approval]] | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -2148,6 +2163,30 @@ class Repository:
                     "task_id": task.id, "run_id": run.id, "correction_run_id": retry.id,
                     "outline_error": reason,
                 })
+            if workspace_delivery is not None:
+                result, result_payload, approvals = workspace_delivery
+                task = self.get(Task, run.task_id)
+                if (status != "delivered" or run.status != "running" or task.status != "running"
+                        or not task.one_shot or result.task_id != task.id or result.run_id != run.id):
+                    raise ValueError("Cannot propose workspace delivery for this Run")
+                self._close_workspace_delivery_approvals(task)
+                self._insert(result)
+                self._event(task.conversation_id, "result.created", result_payload, "untrusted")
+                completed = task.model_copy(update={"status": "completed", "unarchived_at": None})
+                self._update(completed)
+                self._event(task.conversation_id, "task.updated", completed.model_dump(mode="json"))
+                for approval in approvals:
+                    if (approval.tool_name != WORKSPACE_DELIVERY_TOOL or approval.task_id != task.id
+                            or approval.conversation_id != task.conversation_id or approval.status != "pending"
+                            or approval.arguments.get("run_id") != run.id):
+                        raise ValueError("Workspace approval does not belong to this Run")
+                    self._insert(approval)
+                    payload = approval.model_dump(mode="json")
+                    self._event(task.conversation_id, "workspace.delivery_proposed", {
+                        "task_id": task.id, "run_id": run.id, "approval_id": approval.id,
+                        "binding": workspace_delivery_binding(approval),
+                    })
+                    self._event(task.conversation_id, "approvals.created", payload, "untrusted")
             if pi_checkpoint is not None or inbox_cursor is not None:
                 task = self.get(Task, run.task_id)
                 for feedback in self.unconsumed_feedback(task.id):

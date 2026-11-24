@@ -64,6 +64,16 @@ test("external send preview preserves recipient and full draft before approval",
   assert.equal(preview.outbound, true);
 });
 
+test("workspace delivery preview shows the target, operation, size and excerpt without exposing hashes", () => {
+  const delivery = { ...approval, tool_name: "workspace_delivery", action_tiers: [], task_id: "task-one",
+    arguments: { path: "reports/research.md", operation: "overwrite", size: 20, baseline_size: 12,
+      preview: "Research summary", sha256: "private-hash" } };
+  assert.equal(approvalPreview(delivery).description,
+    "覆盖工作区文件\nreports/research.md\n20 字节（原文件 12 字节）\nResearch summary");
+  const events = [event(1, "approvals.created", delivery), event(2, "task.updated", { id: "task-one", status: "cancelled" })];
+  assert.deepEqual(buildCards(events, [], [], new Set()), []);
+});
+
 test("connection failures keep the connection action without displaying raw diagnostics", () => {
   assert.equal(needsConnection("Missing account credentials"), true);
   assert.equal(needsConnection("未连接邮箱账号"), true);

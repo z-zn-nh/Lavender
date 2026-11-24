@@ -4,7 +4,7 @@ import type { Approval, Brief, InboxDetail, LavenderEvent, TaskView } from "./ap
 import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, userPill } from "./Chat";
 import { taskBallColor } from "./demoTasks";
 import { Markdown } from "./markdown";
-import { buildTaskStream } from "./taskDetailModel";
+import { buildTaskStream, persistedApprovalDecision } from "./taskDetailModel";
 import { Avatar, Icon } from "./ui";
 import { errorText, record, text } from "./workspaceModel";
 
@@ -177,7 +177,7 @@ export default function TaskDetail({
 													{item.artifacts.map(path => <AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />)}
 												</div>}
 												{item.approval && <div className="mt-2.5">
-													<ActionApprovalCard approval={item.approval} decision={decisions[item.approval.id] ?? null} onDecide={onDecide} />
+													<ActionApprovalCard approval={item.approval} decision={persistedApprovalDecision(item.approval, decisions[item.approval.id])} onDecide={onDecide} />
 												</div>}
 											</div>
 										</div>;
@@ -197,7 +197,7 @@ export default function TaskDetail({
 												{item.artifacts.map(path => <AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />)}
 											</div>}
 											{item.approval && <div className="mt-2.5">
-												<ActionApprovalCard approval={item.approval} decision={decisions[item.approval.id] ?? null} onDecide={onDecide} />
+												<ActionApprovalCard approval={item.approval} decision={persistedApprovalDecision(item.approval, decisions[item.approval.id])} onDecide={onDecide} />
 											</div>}
 										</div>
 									</div>;

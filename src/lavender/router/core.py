@@ -28,6 +28,7 @@ from lavender.tasks.cooldown_actions import apply_cooldown_switch
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL, apply_outsourcing_approval, resume_outline
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
+from lavender.tasks.workspace_delivery import WorkspaceDelivery
 
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
@@ -72,6 +73,7 @@ class Router:
             raise ValueError(f"Reserved Router tool: {LOAD_PLUGIN}")
         self._plugins = PluginRegistry(plugins, reserved_names=set(self.tools) | {
             LOAD_PLUGIN, ASK_TOOL, CLASSIFY_TOOL, OUTLINE_TOOL, OUTSOURCE_TOOL, EDIT_TOOL, AUTOMATION_APPROVAL,
+            constants.WORKSPACE_DELIVERY_TOOL,
         })
         self._plugin_loader = load_plugin_tool(self._plugins) if self._plugins.index else None
         self.workspace = Path(workspace).resolve()
@@ -83,9 +85,10 @@ class Router:
         # unstarted one here, it would silently diverge from the running processes.
         self.handles = HandleManager(self)
         self._scheduler: Scheduler | None = None
-        self.scheduler = scheduler
         # TASK-22: policy file, trash/versions, breaker window and audit ids.
         self.security = SecurityGuard(self.workspace, self.router_workspace)
+        self.workspace_delivery = WorkspaceDelivery(self)
+        self.scheduler = scheduler
         # Read-only here; the store is created and versioned by the server (ensure()).
         self.memory = memory if memory is not None else MemoryStore.from_env(self.workspace)
         # The editable persona lives in the memory directory; the repo holds the default.
@@ -115,8 +118,10 @@ class Router:
             if getattr(value, "handles", None) is None:
                 value.handles = self.handles
             worker_runner = getattr(value, "worker_runner", None)
-            if worker_runner is not None and getattr(worker_runner, "handles", None) is None:
-                worker_runner.handles = value.handles
+            if worker_runner is not None:
+                if getattr(worker_runner, "handles", None) is None:
+                    worker_runner.handles = value.handles
+                worker_runner.workspace_delivery = self.workspace_delivery
 
     def _epoch_events(self, conversation_id: str) -> list:
         # Denials are security audit, not completed effects or reusable tool context.
@@ -640,6 +645,12 @@ class Router:
         """
         if approval.status != "approved":
             return False
+        if approval.tool_name == constants.WORKSPACE_DELIVERY_TOOL:
+            try:
+                outcome = await self.workspace_delivery.decide(approval)
+            except (KeyError, ValueError):
+                return False
+            return outcome["status"] == "written"
         if approval.tool_name == OUTLINE_TOOL:
             if approval.task_id is None:
                 return False

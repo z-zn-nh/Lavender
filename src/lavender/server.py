@@ -55,6 +55,7 @@ from lavender.router.workspace import (
     router_workspace as resolve_router_workspace, workspace_tools,
 )
 from lavender.tasks import Scheduler
+from lavender.constants import WORKSPACE_DELIVERY_TOOL
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL
 from lavender.tasks.dossier import dossier_state
@@ -191,6 +192,8 @@ def _task_events(repo: Repository, task: Task) -> list:
 
 
 def _pending_approvals(repo: Repository, task: Task) -> list[Approval]:
+    if task.status == "cancelled":
+        return []
     return repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id, status="pending")
 
 
@@ -199,6 +202,8 @@ def _needs_user(repo: Repository, task: Task) -> bool:
 
 
 def _unhandled_cards(repo: Repository, task: Task) -> list:
+    if task.status == "cancelled":
+        return []
     events = _task_events(repo, task)
     guard = repo.task_usage_guard(task.id)
     decisions = {e.payload.get("episode") for e in events
@@ -952,6 +957,18 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 approval = repo.get(Approval, approval_id)
                 if approval.task_id != task.id or approval.conversation_id != task.conversation_id:
                     raise ValueError("Approval belongs to another Task")
+                if approval.tool_name == WORKSPACE_DELIVERY_TOOL:
+                    _require_local_user(http_request, detail="仅受信的本地用户可以确认写入工作区。")
+                    decision = "approved" if request.action == "approve" else "denied"
+                    if approval.status == "pending":
+                        if task.status == "cancelled":
+                            raise ValueError("Task is cancelled")
+                        approval = repo.decide_approval(approval_id, decision, trust="user_typed")
+                    elif approval.status != decision:
+                        raise ValueError("Approval already has a different decision")
+                    delivery = await router.workspace_delivery.decide(approval)
+                    return InboxActionResponse(task_id=task.id, action=request.action,
+                                               result={**approval.model_dump(mode="json"), "delivery": delivery})
                 if request.action == "approve" and approval.tool_name == SPEND_TOOL:
                     result = approve_spend(router.scheduler, task, approval, trust="user_typed")
                     return InboxActionResponse(task_id=task.id, action=request.action, result=result)

@@ -29,6 +29,7 @@ from lavender.models.multistep import MultiStepBrief, Step, matches
 
 from .runner import LEASE_GRACE_S
 from .snapshots import IGNORE, rmtree_writable, safe_task_path, walk_plain_files
+from .workspace_delivery import run_paths
 
 POLL_S = 0.2
 _STEP_IGNORE_ROOTS = frozenset({"drafts", "shared", ".lavender", "snapshots"})
@@ -93,7 +94,7 @@ class MultiStepRunner:
             return self._fail(run, task, f"invalid step table: {exc.errors()[0]['msg']}", retryable=False)
         self.task_dir(task.id).mkdir(parents=True, exist_ok=True)
         merged = {event.payload.get("step_id") for event in self.repo.events(conversation_id=task.conversation_id)
-                  if event.kind == "step.merged" and event.payload.get("parent_task_id") == task.id}
+                  if event.kind == "step.merged" and event.trust == "core" and event.payload.get("parent_task_id") == task.id}
         self._resume_failed_children(task)
         last_renew = asyncio.get_running_loop().time()
         while True:
@@ -165,11 +166,16 @@ class MultiStepRunner:
         path = self._manifest_path(child.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(manifest), encoding="utf-8")
+        context = {"step": {"id": step.id, "role": step.role, "parent_task_id": parent.id,
+                            "write_globs": step.write_globs, "inputs": inputs}}
+        if table.extra.get("worker_kind") == "pi_rpc":
+            context["worker"] = {"kind": "pi_rpc"}
+        delivery = [path for path in run_paths(self.repo, parent, brief) if matches(path, step.write_globs)]
+        if delivery:
+            context["workspace_delivery_artifacts"] = delivery
         child_brief = Brief(
             task_id=child.id, version=1, goal=goal, verify=step.verify,
-            permissions=brief.permissions, budget=step.budget or brief.budget,
-            context={"step": {"id": step.id, "role": step.role, "parent_task_id": parent.id,
-                              "write_globs": step.write_globs, "inputs": inputs}},
+            permissions=brief.permissions, budget=step.budget or brief.budget, context=context,
         )
         # Publish the child and its executable state atomically, after disk preparation.
         existing_brief = self.repo.current_brief(child.id)
@@ -224,12 +230,12 @@ class MultiStepRunner:
         self.repo.append_event(parent.conversation_id, "step.merged", {
             "parent_task_id": parent.id, "step_id": step.id, "task_id": child.id,
             "merged": merged, "deleted": deleted, "out_of_scope": ignored,
-        }, "untrusted")
+        }, "core")
 
     # Outcomes ------------------------------------------------------------------
 
     def _deliver(self, run: Run, task: Task, table: MultiStepBrief) -> Run:
-        parts, artifacts = [], []
+        parts, artifacts, merged = [], [], set()
         for step_id in table.order():
             child = next(iter(self.repo.list(Task, parent_task_id=task.id, step_id=step_id)))
             results = self.repo.list(Result, task_id=child.id)
@@ -238,7 +244,12 @@ class MultiStepRunner:
                 artifacts.extend(item for item in public_artifacts(results[-1].artifacts) if item not in artifacts)
         budget = max(200, RESULT_SUMMARY_LIMIT // max(1, len(parts)))
         summary = "\n".join(part[:budget] for part in parts)[:RESULT_SUMMARY_LIMIT]
-        return self.worker_runner._deliver(run, task, DeliveredReport(summary=summary, artifacts=artifacts))
+        for event in self.repo.events(conversation_id=task.conversation_id):
+            if event.kind == "step.merged" and event.trust == "core" and event.payload.get("parent_task_id") == task.id:
+                merged.difference_update(event.payload.get("deleted", ()))
+                merged.update(event.payload.get("merged", ()))
+        return self.worker_runner._deliver(run, task, DeliveredReport(summary=summary, artifacts=artifacts),
+                                           merged_artifacts=merged)
 
     def _fail(self, run: Run, task: Task, reason: str, *, retryable: bool) -> Run:
         try:

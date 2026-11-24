@@ -85,6 +85,7 @@ DossierState = Literal[
     "need_approval",
     "blocked",
     "failed",
+    "cancelled",
 ]
 
 

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from lavender.constants import HOT_HOURS
 from lavender.db import Repository
-from lavender.models import Event, Feedback, Result, Run, Task
+from lavender.models import Approval, Event, Feedback, Result, Run, Task
 
 # A finished Task whose last result/event is at least this old is archived even
 # when the user never opened it.
@@ -142,8 +142,12 @@ def archive_due(
     if unconsumed_feedback_by_task is None:
         unconsumed_feedback_by_task = group_by_task_id(repo.list(Feedback, consumed_by_run_id=None))
 
+    pending_approval_tasks = {approval.task_id for approval in repo.list(Approval, status="pending")}
+
     archived: list[str] = []
     for task in candidates:
+        if task.id in pending_approval_tasks:
+            continue
         t_events = task_events_by_id.get(task.id, [])
         t_results = results_by_task.get(task.id, [])
         if task.status == "completed":

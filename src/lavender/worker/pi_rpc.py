@@ -1081,6 +1081,9 @@ def _prompt(ticket: Ticket) -> str:
             lines.append(f"Revised goal: {context['pi_revised_goal']}")
         if instruction := external.outline_instruction(ticket):
             lines.append(instruction)
+        if context.get("workspace_delivery"):
+            lines.append("Private artifacts for workspace delivery: " +
+                         json.dumps(context["workspace_delivery"], ensure_ascii=False))
     else:
         lines = [external.build_prompt(ticket)]
         if context.get("pi_fresh_continuation"):

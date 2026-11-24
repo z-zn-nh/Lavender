@@ -21,27 +21,21 @@ def call(name, arguments=None, message_ids=None):
     return ChatResponse(tool_calls=[ToolCall(name=name, arguments=arguments or {}, message_ids=message_ids or [])])
 
 
-async def test_router_redirects_workspace_write_to_task22_gate(repo, tmp_path):
-    quote = "开个后台任务，在工作区建 w5-guard 目录并写 1.txt。"
-    message, _ = repo.receive_message("chat", quote)
+async def test_router_small_workspace_write_still_uses_task22_gate(repo, tmp_path):
+    message, _ = repo.receive_message("chat", "在工作区写一个很短的文件。")
     path = "w5-guard/1.txt"
     (tmp_path / "security-policy.json").write_text(json.dumps({"actions": {"write": "approve"}}), encoding="utf-8")
 
-    def try_delegate(request):
-        system = build_messages(request)[0]["content"]
-        assert "router-workspace), use ws_write yourself in this turn" in system
-        tool = next(tool for tool in request.tools if tool.name == "create_worker_task")
-        assert "private drafts/shared" in tool.description and "ws_write" in tool.description
-        return call(tool.name, {"goal": quote, "proposed_write_paths": [path]}, [message.id])
-
     def write_in_router(request):
-        error = request.tool_results[-1].error
-        assert "No Task was created" in error and "use ws_write now" in error
-        assert not repo.list(Task) and not repo.list(Brief) and not repo.list(Run)
+        system = build_messages(request)[0]["content"]
+        assert "For small edits in the user workspace (router-workspace), use ws_write directly" in system
+        assert "proposed_write_paths listing exact workspace-relative filenames" in system
+        tool = next(tool for tool in request.tools if tool.name == "create_worker_task")
+        assert "private drafts only" in tool.description and "direct user approval" in tool.description
         return call("ws_write", {"path": path, "content": "静夜思"}, [message.id])
 
     scheduler = Scheduler(repo, tmp_path)
-    router = Router(repo, FakeModelClient([try_delegate, write_in_router]),
+    router = Router(repo, FakeModelClient([write_in_router]),
                     [*workspace_tools(), *worker_task_tools()], workspace=tmp_path,
                     router_workspace=tmp_path / "router-workspace", scheduler=scheduler)
     try:
@@ -61,7 +55,7 @@ async def test_router_redirects_workspace_write_to_task22_gate(repo, tmp_path):
 
 @pytest.mark.parametrize("invalid", [
     "/file.txt", "../file.txt", r"reports\file.txt", "reports/a.txt:stream", "", " reports/a.txt",
-    "reports/a\x00.txt", "reports/a\x7f.txt", "reports/ a.txt", None,
+    "reports/a\x00.txt", "reports/a\x7f.txt", "reports/ a.txt", "reports/*.md", "reports/NUL.txt", None,
 ])
 async def test_create_worker_task_rejects_invalid_workspace_write_targets(core, repo, tmp_path, invalid):
     router = core([], worker_task_tools())
@@ -69,7 +63,7 @@ async def test_create_worker_task_rejects_invalid_workspace_write_targets(core, 
     tool = router.tools["create_worker_task"]
     args = {"goal": "Write a workspace file", "proposed_write_paths": [invalid] if invalid is not None else "not a list"}
     try:
-        with pytest.raises(ValueError, match="workspace-relative POSIX paths.*use ws_write"):
+        with pytest.raises(ValueError, match="exact workspace-relative"):
             await tool.execute(ToolContext(router, "chat", tool, args, [], TurnState()), args)
         assert not repo.list(Task) and not repo.list(Brief) and not repo.list(Run)
     finally:

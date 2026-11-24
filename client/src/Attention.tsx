@@ -21,8 +21,8 @@ export function ApprovalBody({ approval }: { approval: Approval }) {
 				<span className="text-xs text-dim">自动化触发的新档案袋</span>
 				<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{String(approval.arguments.user_setting ?? "")}<br />本次自动化任务：{String(approval.arguments.goal ?? "")}</p>
 			</> : <>
-			<span className="text-xs text-dim">{approval.tool_name}</span>
-			<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{preview.description || "请确认是否允许这项操作。"}</p>
+			<span className="text-xs text-dim">{approval.tool_name === "workspace_delivery" ? "落盘提议" : approval.tool_name}</span>
+			<p className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{preview.description || "请确认是否允许这项操作。"}</p>
 			</>}
 		</>}
 	</div>;

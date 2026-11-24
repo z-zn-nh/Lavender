@@ -22,6 +22,7 @@ from lavender.router import Router
 from lavender.router.tools import ToolContext, TurnState
 from lavender.tasks import Scheduler
 from lavender.tasks.lifecycle import HOT_WINDOW, WARM_WINDOW, stage, sync_dossier_stages
+from lavender.tasks.archive import archive_due
 from lavender.tasks.tools import worker_task_tools
 
 
@@ -697,6 +698,18 @@ def test_cancelled_cold_stays_cold_across_ticks_with_real_clock(
     scheduler.tick()
     assert stage(repo, repo.get(Task, task.id), clock()) == "cold"
     assert [e.payload["stage"] for e in _stage_events(repo, task.id)] == ["cold"]
+
+
+def test_pending_workspace_delivery_approval_prevents_archive(repo: Repository, monkeypatch) -> None:
+    t0 = utcnow()
+    clock, _ = _install_clock(monkeypatch, t0)
+    task = _complete_at_clock(repo, clock, goal="pending-delivery")
+    repo.add(Approval(conversation_id=task.conversation_id, task_id=task.id,
+                      tool_name="workspace_delivery", arguments={}, action_tiers=[]))
+    repo.update_task(task.id, viewed_at=t0 - timedelta(days=2))
+    archived = archive_due(repo, t0 + timedelta(days=3))
+    assert task.id not in archived
+    assert repo.get(Task, task.id).archived_at is None
 
 
 def test_delayed_archive_due_does_not_postpone_completed_cold(

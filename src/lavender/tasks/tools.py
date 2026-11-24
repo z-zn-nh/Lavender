@@ -19,6 +19,7 @@ from .lifecycle import stage
 from .schedule import next_fire
 from .pi_lifecycle import pi_brief, pi_owner_unconfirmed
 from .worker_runner import external_queues_tune
+from .workspace_delivery import PATHS_KEY, delivery_paths
 
 PI_STOP_RUN_ARG = "_pi_stop_run_id"
 
@@ -41,15 +42,20 @@ CREATE_PARAMETERS = {
     "required": ["goal", "script"],
 }
 
+WORKSPACE_PATHS_PARAMETER = {
+    "type": "array", "items": {"type": "string"},
+    "description": "Exact workspace-relative filenames (no globs). The Worker delivers artifacts with the same "
+                   "relative names; only core can save them to the workspace after direct user approval.",
+}
+PI_WORKER_PARAMETER = {
+    "type": "string", "enum": ["pi_rpc"], "description": "Use Pi RPC instead of the built-in Worker.",
+}
+
 WORKER_PARAMETERS = {
     "type": "object",
     "properties": {
         "goal": {"type": "string"},
-        "proposed_write_paths": {
-            "type": "array", "items": {"type": "string"},
-            "description": "Compatibility field only. Non-empty workspace write targets are rejected. "
-                           "Use ws_write directly for user workspace files; omit this field for private drafts.",
-        },
+        "proposed_write_paths": WORKSPACE_PATHS_PARAMETER,
         "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
         "budget": {"type": ["object", "null"]},
         "handoff_note": {"type": "string"},
@@ -66,6 +72,8 @@ MULTI_STEP_PARAMETERS = {
     "type": "object",
     "properties": {
         "goal": {"type": "string"},
+        "proposed_write_paths": WORKSPACE_PATHS_PARAMETER,
+        "worker_kind": PI_WORKER_PARAMETER,
         "steps": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "string"}, "goal": {"type": "string"}, "role": {"type": "string"},
             "depends_on": {"type": "array", "items": {"type": "string"}},
@@ -149,17 +157,17 @@ def worker_task_tools() -> list[Tool]:
                  "artifact": {"type": "string", "description": "Exact promoted name relative to shared/."},
              }}, ledger=False),
         Tool("create_worker_task", create_worker_task,
-             description="Create a single-step Worker Task and queue its first Run only if output can stay "
-                         "in the Task's private drafts/shared artifacts. Never use this for direct writes or edits "
-                         "in the user workspace (router-workspace), even when requested in the background. "
-                         "Use ws_write in this turn and wait for any approval required by the security gate. "
-                         "Do not sidestep this by omitting proposed_write_paths. "
+             description="Queue a single-step Worker for time-consuming work. It writes its private drafts only. "
+                         "Use proposed_write_paths when finished artifacts must be saved in the user workspace; "
+                         "core proposes the save after delivery and waits for direct user approval. "
+                         "For small immediate workspace edits, use ws_write instead. "
                          "Answer current time/date questions directly from context.clock; never put them "
                          "or a date command in the goal or handoff. The built-in Worker has file tools, no shell.",
              parameters=WORKER_PARAMETERS),
         Tool("create_multi_step_task", create_multi_step_task,
              description="Create a multi-step Task from a step table. Independent steps run in parallel; "
                          "each step may only write files matching its write_globs, which must not overlap. "
+                         "Set proposed_write_paths separately for exact final files to save after user approval. "
                          "Answer current time/date questions directly from context.clock; never delegate them.",
              parameters=MULTI_STEP_PARAMETERS),
         Tool("answer_task", answer_task,
@@ -440,24 +448,19 @@ async def create_worker_task(context, arguments):
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("goal is required")
 
-    proposed_write_paths = arguments.get("proposed_write_paths", [])
-    if not isinstance(proposed_write_paths, list) or any(
-        not isinstance(path, str) or not path or "\\" in path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
-        or any(not part or part != part.strip() or part.endswith(".") or ":" in part for part in path.split("/"))
-        for path in proposed_write_paths
-    ):
-        raise ValueError("proposed_write_paths must be a list of workspace-relative POSIX paths or globs. "
-                         "For direct workspace writes, use ws_write and follow its security gate.")
+    proposed_write_paths = delivery_paths(arguments.get("proposed_write_paths", []))
     if proposed_write_paths:
-        raise ValueError("No Task was created: Workers can only produce private drafts/shared artifacts. "
-                         "For direct workspace writes, use ws_write now and wait for any required approval; "
-                         "do not retry without proposed_write_paths.")
+        repo.verify_user_messages(context.conversation_id, list(context.message_ids))
+        if arguments.get("worker_cli") is not None:
+            raise ValueError("Workspace delivery supports only the built-in and Pi RPC Workers")
 
     verify = _verify_commands(context.router.workspace, arguments.get("verify", []))
     budget_value = arguments.get("budget")
     budget = Budget.model_validate(budget_value or {})
 
     context_fields = {"source_message_ids": list(context.message_ids)}
+    if proposed_write_paths:
+        context_fields[PATHS_KEY] = proposed_write_paths
     for name in ("handoff_note", "heartbeat_s", "verify_timeout_s"):
         if name in arguments:
             context_fields[name] = arguments[name]
@@ -488,11 +491,13 @@ async def create_worker_task(context, arguments):
             task.id,
             source_message_ids=list(context.message_ids or ()),
             goal_summary=task.goal,
+            proposed_write_paths=proposed_write_paths,
             created_by="user_typed",
             source_trust="user_typed",
         )
     except ValueError:
-        pass
+        if proposed_write_paths:
+            raise
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
 
@@ -545,11 +550,21 @@ async def create_multi_step_task(context, arguments):
     except ValidationError as exc:
         raise ValueError(f"invalid step table: {exc.errors()[0]['msg']}") from None
     budget = Budget.model_validate(arguments.get("budget") or {})
+    paths = delivery_paths(arguments.get("proposed_write_paths", []))
+    if paths:
+        repo.verify_user_messages(context.conversation_id, list(context.message_ids))
+    kind = arguments.get("worker_kind")
+    if kind is not None and kind != "pi_rpc":
+        raise ValueError("worker_kind must be pi_rpc")
+    fields = table.model_dump(mode="json")
+    if paths:
+        fields["extra"][PATHS_KEY] = paths
+    if kind:
+        fields["extra"]["worker_kind"] = kind
     task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(),
                          kind="multi_step", one_shot=True))
-    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, budget=budget,
-                           context=table.model_dump(mode="json")))
-    proposed_write_paths = list(dict.fromkeys(
+    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, budget=budget, context=fields))
+    proposed_write_paths = paths or list(dict.fromkeys(
         glob for step in table.steps for glob in step.write_globs
     ))
     try:
@@ -562,7 +577,8 @@ async def create_multi_step_task(context, arguments):
             source_trust="user_typed",
         )
     except ValueError:
-        pass
+        if paths:
+            raise
     run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": table.order()}
 
@@ -603,6 +619,7 @@ async def _answer_task(context, arguments, trust: Trust = "untrusted"):
         if run is None:
             raise ValueError("Task is not stuck")
     else:
+        repo._close_workspace_delivery_approvals(task)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         repo.append_event(task.conversation_id, "task.answer", {
             "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
@@ -640,6 +657,7 @@ async def _retry_task(context, arguments, trust: Trust = "core"):
 
     run = repo.add(Run(task_id=task.id, brief_id=brief.id,
                        status="pending", retry_count=0))
+    repo._close_workspace_delivery_approvals(task)
     repo.append_event(task.conversation_id, "task.retried",
                       {"task_id": task.id, "run_id": run.id}, trust)
     repo.update_task(task.id, status="open")
@@ -743,6 +761,9 @@ def _validate_overturn_preconditions(repo, task: Task) -> None:
 def _cancel_task_without_scheduler(repo, task_id: str, *, trust: Trust = "core") -> Task:
     task = repo.get(Task, task_id)
     repo.update_task(task_id, status="cancelled")
+    for approval in repo.list(Approval, task_id=task_id, status="pending"):
+        if approval.tool_name == "workspace_delivery":
+            repo.decide_approval(approval.id, "denied", trust="core")
     for child in repo.list(Task, parent_task_id=task_id):
         if child.status not in {"completed", "cancelled"}:
             _cancel_task_without_scheduler(repo, child.id, trust=trust)
@@ -1042,6 +1063,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         if pi_run_id is None:
             await scheduler.cancel_run(task.id)
         brief = _current_brief(repo, task.id)
+        repo._close_workspace_delivery_approvals(task)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         task = repo.update_task(task.id, status="open", archived_at=None)
         repo.append_event(task.conversation_id, "feedback.applied", {

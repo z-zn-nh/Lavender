@@ -116,10 +116,11 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 
 	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
 		const cooldownSwitch = approval.tool_name === "external_outsource" && Boolean(text(approval.arguments.cooldown_episode));
+		const delivery = approval.tool_name === "workspace_delivery";
 		return <p className="mt-2 text-xs text-dim" role="status">
 			{decision === "router_approved" ? "已由 Lavender 代为确认"
-				: decision === "approved" ? (cooldownSwitch ? "已同意" : "已同意 · 继续执行")
-					: "已拒绝 · 已取消这一步"}
+				: decision === "approved" ? (cooldownSwitch || delivery ? "已同意" : "已同意 · 继续执行")
+					: delivery ? "已拒绝 · 未落盘" : "已拒绝 · 已取消这一步"}
 		</p>;
 	}
 

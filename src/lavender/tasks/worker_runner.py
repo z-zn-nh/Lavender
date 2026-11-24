@@ -68,6 +68,7 @@ from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import PiDispatch, fallback_note, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir, unread_facts
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
+from .workspace_delivery import run_paths
 from .worktree import (
     coding_base_branch, coding_config, coding_repo_path, coding_worktree_dir,
     merge as merge_coding_worktree, prepare as prepare_coding_worktree,
@@ -813,6 +814,7 @@ class WorkerRunner(ScriptRunner):
         self._now = now
         self._monotonic = monotonic
         self.handles = None
+        self.workspace_delivery = None
         self.subscriptions = SubscriptionLedger(repo, now, monotonic)
         self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
@@ -2208,7 +2210,8 @@ class WorkerRunner(ScriptRunner):
             }, "core")
             raise
 
-    def _deliver(self, run: Run, task: Task, report: DeliveredReport, **finish_options) -> Run:
+    def _deliver(self, run: Run, task: Task, report: DeliveredReport, *,
+                 merged_artifacts: set[str] | None = None, **finish_options) -> Run:
         summary = redact(report.summary)[:RESULT_SUMMARY_LIMIT]
         artifacts = public_artifacts(report.artifacts)
         if task.kind == "background":
@@ -2219,17 +2222,21 @@ class WorkerRunner(ScriptRunner):
             return self._deliver_background(run, task, result, **finish_options)
         brief = self.repo.get(Brief, run.brief_id)
         stored_run = self.repo.get(Run, run.id)
+        paths = run_paths(self.repo, task, brief)
+        is_multi = task.kind == "multi_step"
+        publishable = (artifacts if not is_multi else
+                       [path for path in paths if path in artifacts and path in (merged_artifacts or ())])
         promotion: _StagedPromotion | None = None
-        if (stored_run.status == "running" and task.kind == "single_step"
-                and not self._is_background_workdir(task, brief) and artifacts):
+        if (stored_run.status == "running" and (task.kind == "single_step" or is_multi)
+                and not self._is_background_workdir(task, brief) and publishable):
             try:
                 promotion = _promote_artifacts(
                     self.repo,
                     self.workspace,
                     task,
                     stored_run,
-                    artifacts,
-                    source_dir=self._workdir(task, brief, stored_run),
+                    publishable,
+                    source_dir=self._task_dir(task) if is_multi else self._workdir(task, brief, stored_run),
                     allow_running_admission=True,
                 )
                 if promotion is None:
@@ -2258,7 +2265,27 @@ class WorkerRunner(ScriptRunner):
                 self._failed_card(task, failed, reason)
                 self._notify_delegate_parent(task, failed, status="failed", reason=reason)
                 return failed
+        waiting = self._waiting(task)
+
+        def result_payload() -> dict:
+            return {
+                "result": result.model_dump(mode="json"), "task_id": task.id, "run_id": run.id,
+                "waiting_user": waiting, "waiting": waiting,
+                "card": {"kind": "task_result", "summary": summary, "artifacts": artifacts, "waiting_user": waiting},
+            }
+
         try:
+            if paths:
+                approvals, skipped = (self.workspace_delivery.propose(task, run, paths, promotion.promoted if promotion else [])
+                                      if self.workspace_delivery is not None else ([], paths))
+                note = "工作区尚未写入。"
+                if approvals:
+                    note += f"{len(approvals)} 个文件等待落盘审批。"
+                if skipped:
+                    note += f"{len(skipped)} 个目标未生成提议（缺少对应的已验收产物或未通过安全检查）。"
+                summary = summary[:RESULT_SUMMARY_LIMIT - len(note) - 1] + "\n" + note
+                result = result.model_copy(update={"summary": summary})
+                finish_options["workspace_delivery"] = (result, result_payload(), approvals)
             finished = self.repo.finish_run(run.id, "delivered", **finish_options)
         except ValueError:
             if promotion is not None:
@@ -2280,20 +2307,11 @@ class WorkerRunner(ScriptRunner):
             _emit_shared_promoted(
                 self.repo, task, finished, promotion.promoted, promotion.hashes, promotion.events,
             )
-        waiting = self._waiting(task)
-        self.repo.record_result(result, "result.created", {
-            "result": result.model_dump(mode="json"),
-            "task_id": task.id, "run_id": run.id,
-            "waiting_user": waiting, "waiting": waiting,
-            "card": {
-                "kind": "task_result", "summary": summary,
-                "artifacts": artifacts, "waiting_user": waiting,
-            },
-        }, "untrusted")
-        # A recurring subscription (TASK-23) stays open so its Schedule keeps
-        # firing; every other Worker Task completes as before.
-        recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
-        self.repo.update_task(task.id, status="open" if recurring else "completed")
+        if not paths:
+            self.repo.record_result(result, "result.created", result_payload(), "untrusted")
+            # Recurring subscriptions stay open; all other Worker Tasks complete.
+            recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
+            self.repo.update_task(task.id, status="open" if recurring else "completed")
         self._notify_delegate_parent(
             task,
             finished,
@@ -2638,6 +2656,13 @@ class WorkerRunner(ScriptRunner):
         mandate = self._current_mandate(task)
         if mandate is not None:
             context["mandate"] = {**mandate.model_dump(mode="json"), "read_only": True}
+        export_paths = run_paths(self.repo, task, brief) or brief.context.get("workspace_delivery_artifacts")
+        if export_paths:
+            context["workspace_delivery"] = {
+                "artifact_paths": export_paths,
+                "instruction": "Produce and report matching relative files in your private work directory. "
+                               "Do not write the user's workspace. Core will request approval after acceptance.",
+            }
         if "step" in brief.context:
             context["step"] = brief.context["step"]
         if "delegate" in brief.context:

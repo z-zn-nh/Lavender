@@ -86,8 +86,9 @@ async def test_parallel_steps_merge_by_write_globs(repo, tmp_path, monkeypatch):
     result, = repo.list(Result, task_id=task.id)
     assert "[a] step a done" in result.summary and "[b] step b done" in result.summary
     assert result.artifacts == ["a/out.txt", "c/out.txt", "b/out.txt"]
-    merges = [e.payload for e in repo.events() if e.kind == "step.merged"]
-    assert all(m["out_of_scope"] == ["stray.txt"] for m in merges)
+    merges = [e for e in repo.events() if e.kind == "step.merged"]
+    assert all(e.trust == "core" for e in merges)
+    assert all(e.payload["out_of_scope"] == ["stray.txt"] for e in merges)
     children = repo.list(Task, parent_task_id=task.id)
     assert sorted(c.step_id for c in children) == ["a", "b", "c"]
     assert all(c.status == "completed" for c in children)
@@ -106,8 +107,9 @@ async def test_deletes_inside_globs_are_merged(repo, tmp_path, monkeypatch):
     finally:
         await scheduler.close()
     assert not (parent_dir / "a" / "old.txt").exists()
-    merge, = [e.payload for e in repo.events() if e.kind == "step.merged"]
-    assert merge["deleted"] == ["a/old.txt"]
+    merge_event, = [e for e in repo.events() if e.kind == "step.merged"]
+    assert merge_event.trust == "core"
+    assert merge_event.payload["deleted"] == ["a/old.txt"]
 
 
 async def test_invalid_table_fails_without_retry(repo, tmp_path, monkeypatch):

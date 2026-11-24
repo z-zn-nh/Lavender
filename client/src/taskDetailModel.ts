@@ -1,5 +1,13 @@
 import type { Approval, Brief, CooldownAction, InboxDetail, LavenderEvent, Run, TaskView } from "./api";
 
+export function persistedApprovalDecision(
+	approval: Pick<Approval, "status">,
+	sessionDecision: string | null | undefined,
+): "approved" | "denied" | null {
+	if (sessionDecision === "approved" || sessionDecision === "denied") return sessionDecision;
+	return approval.status === "pending" ? null : approval.status;
+}
+
 export type TaskSenderRole = "router" | "worker" | "coordinator" | "user";
 
 export interface TaskCollaborationItem {
@@ -262,6 +270,13 @@ export function buildTaskStream(
 				workerKey: workerKey(taskId, run, index),
 				workerActive: run?.status === "running",
 			});
+			continue;
+		}
+
+		if (ev.kind === "workspace.delivery_finished" && ev.trust === "core") {
+			const summary = text(p.summary);
+			if (summary) items.push({ id: `event:${ev.id}`, sender: "router", senderLabel: "Router",
+				createdAt: ev.created_at, sortOrder: seq++, text: summary });
 			continue;
 		}
 

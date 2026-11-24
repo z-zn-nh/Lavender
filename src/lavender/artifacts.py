@@ -16,4 +16,13 @@ def internal_path(path: str) -> bool:
 
 
 def public_artifacts(paths: list[str]) -> list[str]:
-    return [path for path in paths if not internal_path(path)]
+    normalized = []
+    for path in paths:
+        if not isinstance(path, str):
+            continue
+        clean = path
+        while clean.startswith("./"):
+            clean = clean[2:]
+        if clean and not internal_path(clean) and clean not in normalized:
+            normalized.append(clean)
+    return normalized

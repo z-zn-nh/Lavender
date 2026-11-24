@@ -610,6 +610,9 @@ class Scheduler:
                 except ValueError:
                     pass
         task = self.repo.update_task(task_id, status="cancelled")
+        for approval in self.repo.list(Approval, task_id=task_id, status="pending",
+                                       tool_name=constants.WORKSPACE_DELIVERY_TOOL):
+            self.repo.decide_approval(approval.id, "denied", trust="core")
         self.repo.append_event(task.conversation_id, "task.cancelled",
                                {"task_id": task.id}, trust)
         if task.parent_task_id is not None and is_delegated_child(self.repo, task):
