@@ -219,9 +219,7 @@ class Scheduler:
             sub_events = self.repo.subscription_events()
             runs_by_task = group_by_task_id(self.repo.list(Run))
             results_by_task = group_by_task_id(self.repo.list(Result))
-            approvals_by_task = group_by_task_id(
-                a for a in self.repo.list(Approval, status="pending") if a.task_id is not None
-            )
+            approvals_by_task = group_by_task_id(self.repo.list(Approval, status="pending"))
             feedback_by_task = group_by_task_id(self.repo.list(Feedback, consumed_by_run_id=None))
 
             archived_ids = archive_due(
@@ -231,6 +229,7 @@ class Scheduler:
                 task_events_by_id=task_events_by_id,
                 runs_by_task=runs_by_task,
                 results_by_task=results_by_task,
+                approvals_by_task=approvals_by_task,
                 unconsumed_feedback_by_task=feedback_by_task,
             )
             if archived_ids:

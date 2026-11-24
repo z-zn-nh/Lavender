@@ -114,6 +114,7 @@ def archive_due(
     task_events_by_id: dict[str, list[Event]] | None = None,
     runs_by_task: dict[str, list[Run]] | None = None,
     results_by_task: dict[str, list[Result]] | None = None,
+    approvals_by_task: dict[str, list[Approval]] | None = None,
     unconsumed_feedback_by_task: dict[str, list[Feedback]] | None = None,
 ) -> list[str]:
     """Archive completed/cancelled Tasks that are viewed or quiet for 24 hours.
@@ -142,11 +143,13 @@ def archive_due(
     if unconsumed_feedback_by_task is None:
         unconsumed_feedback_by_task = group_by_task_id(repo.list(Feedback, consumed_by_run_id=None))
 
-    pending_approval_tasks = {approval.task_id for approval in repo.list(Approval, status="pending")}
+    if approvals_by_task is None:
+        approvals_by_task = group_by_task_id(repo.list(Approval, status="pending"))
 
     archived: list[str] = []
     for task in candidates:
-        if task.id in pending_approval_tasks:
+        if any(a.conversation_id == task.conversation_id and a.status == "pending"
+               for a in approvals_by_task.get(task.id, [])):
             continue
         t_events = task_events_by_id.get(task.id, [])
         t_results = results_by_task.get(task.id, [])

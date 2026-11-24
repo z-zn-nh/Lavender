@@ -1107,12 +1107,12 @@ class Repository:
             runs = self.list(Run, task_id=task.id)
             if any(run.status in {"pending", "running"} for run in runs):
                 return None
-            self._close_workspace_delivery_approvals(task)
             if task.status == "waiting_user":
                 if runs and runs[-1].status != "stuck":
                     return None
             elif not runs or runs[-1].status != "delivered":
                 return None
+            self._close_workspace_delivery_approvals_in_transaction(task)
             run = Run(task_id=task.id, brief_id=brief.id, status="pending")
             self._insert(run)
             self._event(task.conversation_id, "runs.created", run.model_dump(mode="json"))
@@ -1123,8 +1123,19 @@ class Repository:
         self._notify()
         return run
 
-    def _close_workspace_delivery_approvals(self, task: Task) -> None:
-        for approval in self.list(Approval, task_id=task.id, status="pending", tool_name=WORKSPACE_DELIVERY_TOOL):
+    def close_workspace_delivery_approvals(self, task: Task) -> None:
+        """Close pending workspace approvals in a standalone transaction."""
+        if self.connection.in_transaction:
+            raise RuntimeError("Workspace approval closure requires its own transaction")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._close_workspace_delivery_approvals_in_transaction(task)
+        self._notify()
+
+    def _close_workspace_delivery_approvals_in_transaction(self, task: Task) -> None:
+        """Close pending workspace approvals; the caller commits and notifies."""
+        for approval in self.list(Approval, task_id=task.id, conversation_id=task.conversation_id,
+                                  status="pending", tool_name=WORKSPACE_DELIVERY_TOOL):
             decided = Approval.model_validate({**approval.model_dump(), "status": "denied"})
             self._update(decided)
             self._event(task.conversation_id, "approval.decided", decided.model_dump(mode="json"), "core")
@@ -1137,7 +1148,7 @@ class Repository:
             return None
         run = Run(task_id=task.id, brief_id=brief.id)
         with self.connection:
-            self._close_workspace_delivery_approvals(task)
+            self._close_workspace_delivery_approvals_in_transaction(task)
             self._insert(run)
             self._update(task.model_copy(update={"status": "open"}))
             if fact_kind is not None:
@@ -2169,7 +2180,7 @@ class Repository:
                 if (status != "delivered" or run.status != "running" or task.status != "running"
                         or not task.one_shot or result.task_id != task.id or result.run_id != run.id):
                     raise ValueError("Cannot propose workspace delivery for this Run")
-                self._close_workspace_delivery_approvals(task)
+                self._close_workspace_delivery_approvals_in_transaction(task)
                 self._insert(result)
                 self._event(task.conversation_id, "result.created", result_payload, "untrusted")
                 completed = task.model_copy(update={"status": "completed", "unarchived_at": None})

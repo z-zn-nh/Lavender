@@ -619,7 +619,7 @@ async def _answer_task(context, arguments, trust: Trust = "untrusted"):
         if run is None:
             raise ValueError("Task is not stuck")
     else:
-        repo._close_workspace_delivery_approvals(task)
+        repo.close_workspace_delivery_approvals(task)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         repo.append_event(task.conversation_id, "task.answer", {
             "task_id": task.id, "run_id": run.id, "answer": answer.strip(),
@@ -657,7 +657,7 @@ async def _retry_task(context, arguments, trust: Trust = "core"):
 
     run = repo.add(Run(task_id=task.id, brief_id=brief.id,
                        status="pending", retry_count=0))
-    repo._close_workspace_delivery_approvals(task)
+    repo.close_workspace_delivery_approvals(task)
     repo.append_event(task.conversation_id, "task.retried",
                       {"task_id": task.id, "run_id": run.id}, trust)
     repo.update_task(task.id, status="open")
@@ -1063,7 +1063,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         if pi_run_id is None:
             await scheduler.cancel_run(task.id)
         brief = _current_brief(repo, task.id)
-        repo._close_workspace_delivery_approvals(task)
+        repo.close_workspace_delivery_approvals(task)
         run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         task = repo.update_task(task.id, status="open", archived_at=None)
         repo.append_event(task.conversation_id, "feedback.applied", {
