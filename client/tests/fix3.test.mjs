@@ -78,6 +78,6 @@ test("the chat shows a live status card with per-step icons and file pills", () 
   assert.match(activityView, /正在\$\{latest\.summary\}/, "the running header names the current step");
   assert.match(activityView, /activityArtifact/, "finished writes surface as file pills");
   assert.match(activityView, /已完成 \{ordered\.length\} 步/, "a finished turn collapses to one summary line");
-  assert.match(chat, /<LiveActivityCard items=\{activities\} thinking=\{busy\}/);
+  assert.match(chat, /<LiveActivityCard items=\{currentTurnActivities\} thinking=\{busy\}/);
   assert.doesNotMatch(chat, /ActivityStrip|FinishedActivities/, "the old strip/completed rows are replaced");
 });

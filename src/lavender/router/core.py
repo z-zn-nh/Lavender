@@ -929,12 +929,61 @@ class Router:
                 for message in self._unclassified(conversation_id):
                     self.repo.classify(message.id, "question")
 
+    def _reply_handoff_once(self, conversation_id: str, text: str, message_ids: list[str]) -> None:
+        ids = set(message_ids)
+        notified_ids = {
+            message_id
+            for event in self.repo.events(conversation_id=conversation_id)
+            if event.kind == "reply.created" and event.payload.get("text") == text
+            for message_id in event.payload.get("message_ids", [])
+        }
+        if ids and ids <= notified_ids:
+            return
+        self.repo.reply(conversation_id, text, message_ids, preserve_wait=True)
+
+    def _stale_approval_waiting_ids(self, conversation_id: str) -> set[str]:
+        approvals = self.repo.list(Approval, conversation_id=conversation_id)
+        pending = {message_id for approval in approvals if approval.status == "pending"
+                   for message_id in approval.message_ids}
+        events = self.repo.events(conversation_id=conversation_id)
+        decisions = {
+            event.payload.get("id"): event.id
+            for event in events
+            if event.kind == "approval.decided" and isinstance(event.payload.get("id"), str)
+        }
+        stale: set[str] = set()
+        for approval in approvals:
+            if approval.status == "pending":
+                continue
+            decided_at = decisions.get(approval.id)
+            if decided_at is None:
+                continue
+            # A legacy waiting row is stale only while it still points at the
+            # approval prompt reply that preceded this decision. A later
+            # clarification reply replaces covered_by and remains resumable.
+            prompt = next((event for event in reversed(events)
+                           if event.kind == "reply.created" and event.id < decided_at
+                           and event.payload.get("waiting_user") is True
+                           and set(approval.message_ids) & set(event.payload.get("message_ids", []))), None)
+            if prompt is not None:
+                for message_id in approval.message_ids:
+                    try:
+                        message = self.repo.get(Message, message_id)
+                    except KeyError:
+                        continue
+                    if message.state == "waiting_user" and message.covered_by == prompt.id:
+                        stale.add(message_id)
+        return stale - pending
+
     def _abort_turn(self, conversation_id: str, messages: list[Message], finished: dict,
                     code: str | None, text: str) -> None:
+        stale_approval_ids = self._stale_approval_waiting_ids(conversation_id)
         ids = []
         for message in messages:
             current = self.repo.get(Message, message.id)
-            if current.state in {"open", "waiting_user"} and current.covered_by == message.covered_by:
+            if (current.state == "open" or
+                    (current.state == "waiting_user" and current.id not in stale_approval_ids)) \
+                    and current.covered_by == message.covered_by:
                 ids.append(message.id)
         reply = self.repo.reply(conversation_id, text, ids, waiting_user=True, trust="core")
         if code is not None:
@@ -965,7 +1014,11 @@ class Router:
                     waiting = self.repo.list(Message, conversation_id=conversation_id, state="waiting_user")
                     if waiting:
                         paused_by = self._watchdog_reply_ids(conversation_id)
-                        messages += [m for m in waiting if m.covered_by not in paused_by]
+                        stale_approval_ids = self._stale_approval_waiting_ids(conversation_id)
+                        messages += [
+                            m for m in waiting
+                            if m.covered_by not in paused_by and m.id not in stale_approval_ids
+                        ]
                 finished["message_ids"] = [m.id for m in messages]
                 prepared = True
                 needs_act = bool(messages or any(event.id not in stopped for event in completions))
@@ -1138,8 +1191,7 @@ class Router:
                             applied_routed.update(mid for mid in ids if mid in routed_targets)
                         text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
                             conversation_id, "好，我来处理，有结果就告诉你。", "I’ll take care of it and let you know how it goes.")
-                        self.repo.reply(conversation_id, text,
-                                        ids, preserve_wait=True)
+                        self._reply_handoff_once(conversation_id, text, ids)
                         return
                     if is_plugin:
                         value = await self._execute_plugin_fast(context)
@@ -1148,7 +1200,7 @@ class Router:
                         if operation is None:
                             text = plain_reply(response.text, "\n".join(m.content for m in messages)) if response.text else self._say(
                                 conversation_id, "我还在处理，完成后会告诉你。", "I’m still working on that and will let you know when it’s done.")
-                            self.repo.reply(conversation_id, text, ids, preserve_wait=True)
+                            self._reply_handoff_once(conversation_id, text, ids)
                             return
                         value = await self._execute_fast(context, gated=True, operation=operation)
                     else:

@@ -42,6 +42,10 @@ export interface ActivityItem {
   output: string;
 }
 
+export function activitiesSince(items: ActivityItem[], boundary: number): ActivityItem[] {
+  return items.filter(item => item.status === "running" || item.startedAt >= boundary);
+}
+
 const MAX_ACTIVITIES = 50;
 const MAX_OUTPUT_CHARS = 70_000;
 

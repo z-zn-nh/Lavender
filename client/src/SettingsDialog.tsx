@@ -155,9 +155,13 @@ export default function SettingsDialog({
 				</div>
 				<label className="flex items-center justify-between gap-3 py-2.5 text-sm text-dim">
 					<span>未配置 Flash 时允许主力模型代审</span>
-					<input type="checkbox" role="switch" checked={allowMainModel === true}
+					<button type="button" role="switch" aria-checked={allowMainModel === true}
+						aria-label="未配置 Flash 时允许主力模型代审"
 						disabled={!connected || allowMainModel === null || screeningBusy}
-						onChange={event => void saveScreening(event.target.checked)} />
+						onClick={() => void saveScreening(!allowMainModel)}
+						className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${allowMainModel ? "bg-primary" : "bg-foreground/[0.14]"}`}>
+						<span className={`pointer-events-none block size-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${allowMainModel ? "translate-x-4" : "translate-x-0.5"}`} />
+					</button>
 				</label>
 				{screeningError && <p role="alert" className="text-xs text-warning">{screeningError}</p>}
 				<div className="flex items-center justify-between py-2.5 text-sm"><span className="text-dim">应用</span><strong className="font-normal text-ink">Lavender</strong></div>

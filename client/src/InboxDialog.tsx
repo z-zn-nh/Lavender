@@ -37,7 +37,7 @@ export default function InboxDialog({ inbox, error, onRefresh, onTask, onClose }
 			{inbox.tasks.length > 0 && <section aria-label="任务" className="divide-y divide-border">
 				{inbox.tasks.map(item => <button key={item.task_id} type="button" onClick={() => onTask(item.task_id)}
 					className="flex w-full items-center justify-between gap-3 py-2 text-left text-sm hover:text-primary">
-					<span className="min-w-0 truncate">{item.name}</span>
+					<span className="min-w-0 truncate" title={item.name}>{item.name}</span>
 					{item.needs_user && <span className="shrink-0 text-xs text-warning">等你处理</span>}
 				</button>)}
 			</section>}
@@ -46,7 +46,7 @@ export default function InboxDialog({ inbox, error, onRefresh, onTask, onClose }
 				<ul className="divide-y divide-border">
 					{external.map(item => <li key={item.source_event_id} className="min-w-0 py-2.5">
 						<details className="break-words text-sm">
-							<summary className="cursor-pointer">{item.title || "无标题"}</summary>
+							<summary title={item.title || "无标题"} className="cursor-pointer"><span className="block truncate">{item.title || "无标题"}</span></summary>
 							{item.body && <p className="mt-1 whitespace-pre-wrap text-xs text-dim">{item.body}</p>}
 						</details>
 						<div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-dim">

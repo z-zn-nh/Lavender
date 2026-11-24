@@ -1155,6 +1155,16 @@ class Repository:
             self._update(updated)
             self._event(updated.conversation_id, "approval.decided",
                         updated.model_dump(mode="json"), trust)
+            # A decided approval normally closes its waiting messages in the
+            # same transaction. Router recovery separately ignores legacy rows
+            # whose covered_by still points to the approval prompt.
+            for message_id in updated.message_ids:
+                try:
+                    message = self.get(Message, message_id)
+                except KeyError:
+                    continue
+                if message.conversation_id == updated.conversation_id and message.state == "waiting_user":
+                    self._message_update(message, state="answered", waiting_handle_id=None)
             if (status == "denied" and trust == "user_typed"
                     and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None):
                 task = self.get(Task, updated.task_id)

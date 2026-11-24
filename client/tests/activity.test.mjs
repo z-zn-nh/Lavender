@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  activityArtifact, elapsedSeconds, finishedActivities, formatDuration, reduceActivity,
+  activityArtifact, activitiesSince, elapsedSeconds, finishedActivities, formatDuration, reduceActivity,
   runningActivities, visibleRunning,
 } from "../src/activity.ts";
 
@@ -15,6 +15,26 @@ const output = (id, chunk, stream = "stdout", seq = 2) => ({
 const finished = (id, extra = {}) => ({
   seq: 3, kind: "activity.finished", activity_id: id, tool: "ws_write",
   ok: true, duration_ms: 420, short_result: "a.txt · 2 字节", ...extra,
+});
+
+test("turn boundary retains message-less task activities from the latest turn", () => {
+  const old = reduceActivity(
+    reduceActivity([], started("task-old", { message_ids: [], started_at: "2026-11-11T11:59:00Z" })),
+    finished("task-old"),
+  );
+  const recent = reduceActivity(old, started("task-current", { message_ids: [], started_at: "2026-11-11T12:01:00Z" }));
+  assert.deepEqual(activitiesSince(recent, Date.parse("2026-11-11T12:00:00Z")).map(item => item.id), ["task-current"]);
+});
+
+test("running activities remain visible across a newer turn boundary", () => {
+  const prior = reduceActivity([], started("still-running", {
+    message_ids: [], started_at: "2026-11-11T11:59:00Z",
+  }));
+  const mixed = reduceActivity(prior, started("finished-earlier", {
+    message_ids: [], started_at: "2026-11-11T11:58:00Z",
+  }));
+  const finishedItems = reduceActivity(mixed, finished("finished-earlier"));
+  assert.deepEqual(activitiesSince(finishedItems, Date.parse("2026-11-11T12:00:00Z")).map(item => item.id), ["still-running"]);
 });
 
 test("start, output and finish reduce into one row", () => {

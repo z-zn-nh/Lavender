@@ -17,6 +17,71 @@ def call(name, arguments=None, message_ids=None):
     return ChatResponse(tool_calls=[ToolCall(name=name, arguments=arguments or {}, message_ids=message_ids or [])])
 
 
+async def test_decided_approval_answers_its_waiting_messages(core, repo):
+    message, _ = repo.receive_message("chat", "Do the gated action")
+    approval = repo.add(Approval(conversation_id="chat", tool_name="gated", arguments={},
+                                 action_tiers=[], message_ids=[message.id]))
+    repo.reply("chat", "Please approve", [message.id], waiting_user=True)
+
+    decided = repo.decide_approval(approval.id, "denied")
+
+    assert decided.status == "denied"
+    closed = repo.get(Message, message.id)
+    assert closed.state == "answered"
+    assert closed.covered_by is not None
+
+
+async def test_stale_approval_waiting_ids_ignores_orphaned_message_id(core, repo):
+    message, _ = repo.receive_message("chat", "Gated action")
+    approval = repo.add(Approval(conversation_id="chat", tool_name="gated", arguments={},
+                                 action_tiers=[], message_ids=[message.id, "orphan-message-id"]))
+    repo.reply("chat", "Please approve", [message.id], waiting_user=True)
+    repo.decide_approval(approval.id, "denied")
+    router = core([])
+
+    assert router._stale_approval_waiting_ids("chat") == set()
+
+
+async def test_repeated_slow_handoff_does_not_duplicate_notice(core, repo):
+    async def slow(context, arguments):
+        return "finished"
+
+    message, _ = repo.receive_message("chat", "Fetch this twice")
+    router = core([call("slow")], [Tool("slow", slow, slow=True)])
+    await router.run_turn("chat")
+    # A second pass through the real handoff notifier for the same message
+    # models a subsequent fetch before the first handle has completed.
+    router._reply_handoff_once("chat", "好，我来处理，有结果就告诉你。", [message.id])
+    notices = [event for event in repo.events(conversation_id="chat")
+               if event.kind == "reply.created" and "好，我来处理" in event.payload.get("text", "")]
+    assert len(notices) == 1
+
+
+async def test_stale_approval_waiting_message_is_not_replayed_or_aborted(core, repo):
+    stale, _ = repo.receive_message("chat", "Old gated action")
+    approval = repo.add(Approval(conversation_id="chat", tool_name="gated", arguments={},
+                                 action_tiers=[], message_ids=[stale.id]))
+    repo.reply("chat", "Please approve", [stale.id], waiting_user=True)
+    prompt_id = repo.get(Message, stale.id).covered_by
+    repo.decide_approval(approval.id, "denied")
+    # Recreate a legacy row that escaped the atomic approval settlement.
+    with repo.connection:
+        repo._message_update(repo.get(Message, stale.id), state="waiting_user", covered_by=prompt_id)
+    fresh, _ = repo.receive_message("chat", "New request")
+    router = core([ChatResponse(text="Done")])
+    await router.run_turn("chat")
+    assert [message.id for message in router.model.requests[-1].messages] == [fresh.id]
+    assert repo.get(Message, stale.id).state == "waiting_user"
+
+    fresh_abort, _ = repo.receive_message("chat", "Another new request")
+    finished = {}
+    router._abort_turn("chat", [repo.get(Message, stale.id), fresh_abort],
+                       finished, "turn_failed", "error")
+    reply = next(event for event in reversed(repo.events(conversation_id="chat"))
+                 if event.kind == "reply.created" and event.payload.get("text") == "error")
+    assert reply.payload["message_ids"] == [fresh_abort.id]
+
+
 async def test_batch_read_one_reply_covers_every_message(core, repo):
     first, _ = repo.receive_message("chat", "Make it blue")
     second, _ = repo.receive_message("chat", "Actually, green")

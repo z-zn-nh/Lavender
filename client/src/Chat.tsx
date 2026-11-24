@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
+import { activitiesSince } from "./activity";
 import type { ActivityItem } from "./activity";
 import { LiveActivityCard } from "./activityView";
 import { ApprovalBody } from "./Attention";
@@ -452,6 +453,14 @@ export default function Chat({
 		}
 	}
 
+	const latestUserAt = events.reduce((latest, event) =>
+		event.conversation_id === "default" && event.kind === "message.received"
+			? Math.max(latest, Date.parse(event.created_at)) : latest, 0);
+	const turnBoundary = events.reduce((latest, event) =>
+		event.conversation_id === "default" && event.kind === "reply.created"
+			&& Date.parse(event.created_at) <= latestUserAt
+			? Math.max(latest, Date.parse(event.created_at)) : latest, 0);
+	const currentTurnActivities = activitiesSince(activities, turnBoundary);
 	const busy = thinking || sending;
 	const canSend = !sending && draft.trim() !== "";
 	const scenic = chatBg !== "none";
@@ -484,7 +493,7 @@ export default function Chat({
 						<MessageList entries={entries} approvalByEntry={approvalByEntry} leftovers={leftovers}
 							decided={chatApprovalState.decided} decisions={decisions} onDecide={onDecide}
 							onOpenArtifact={onOpenArtifact} optimistic={optimistic} />
-						<LiveActivityCard items={activities} thinking={busy} onOpenArtifact={onOpenArtifact} />
+						<LiveActivityCard items={currentTurnActivities} thinking={busy} onOpenArtifact={onOpenArtifact} />
 					</div>}
 			</div>
 		</div>
