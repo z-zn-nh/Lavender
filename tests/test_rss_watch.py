@@ -9,7 +9,7 @@ from lavender.automations import fire_due, set_rss_watch
 from lavender.db import Repository
 from lavender.events.models import RssBindingRequest
 from lavender.events.sources.rss import MIN_POLL_INTERVAL, poll
-from lavender.tasks.scheduler import MAX_RSS_POLLS
+from lavender.tasks.scheduler import MAX_SOURCE_POLLS
 from lavender.external_fetch import FetchResult
 from lavender.model import FakeModelClient
 from lavender.models import Brief, Task
@@ -256,9 +256,9 @@ async def test_scheduler_rss_slots_cap_and_close_cancels_inflight(repo, monkeypa
         await entered.wait()
         assert not scheduler._queue_rss(FEED, utcnow())
         assert sum(scheduler._queue_rss(f"https://feed.test/{i}", utcnow())
-                   for i in range(8)) == scheduler_module.MAX_RSS_POLLS - 1
+                   for i in range(8)) == scheduler_module.MAX_SOURCE_POLLS - 1
         await scheduler.close()
-        assert cancelled == [True] and not scheduler._rss_running
+        assert cancelled == [True] and not scheduler._source_polls
     finally:
         await scheduler.close()
 
@@ -291,7 +291,7 @@ async def test_scheduler_due_rss_is_nonblocking_and_failure_is_isolated(repo, mo
     assert completed == []
     await asyncio.sleep(0)
     release.set()
-    await asyncio.gather(*scheduler._rss_running.values(), return_exceptions=True)
+    await asyncio.gather(*scheduler._source_polls.values(), return_exceptions=True)
     assert completed == ["https://feed.test/good"]
     assert scheduler.last_error is None
     await scheduler.close()

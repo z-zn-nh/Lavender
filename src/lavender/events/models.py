@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Literal
 from urllib.parse import urlunsplit
 
@@ -30,13 +31,35 @@ def rss_thread_key(feed_url: str, item_id: str) -> str:
     return json.dumps([feed_url, item_id], ensure_ascii=False, separators=(",", ":"))
 
 
+def valid_github_thread(thread_id: str) -> bool:
+    return re.fullmatch(r"[0-9]{1,32}", thread_id) is not None
+
+
+class GitHubBindingRequest(Model):
+    thread_id: str = Field(pattern=r"^[0-9]{1,32}$")
+    task_id: str
+
+
+class GitHubBinding(GitHubBindingRequest):
+    created_at: AwareDatetime
+
+
+class GitHubPollState(Model):
+    baseline: list[str] | None = None
+    last_modified: str | None = None
+    poll_interval: int = 60
+    next_poll_at: AwareDatetime | None = None
+    failures: int = 0
+    status: str = "idle"
+    http_status: int | None = None
+
+
 class SourceEvent(Model):
     """One external item (RSS entry, GitHub notification, mail message).
 
     Title/body/author/url are untrusted. A thread key is authoritative only
-    when supplied by the corresponding trusted connector. Future contracts:
-    GitHub uses the canonical PR URL; mail uses a provider/account-scoped
-    Thread-ID. Neither is accepted as a binding by this slice.
+    when supplied by the corresponding trusted connector. GitHub uses the
+    authenticated notification thread ID; RSS scopes its item ID to the feed.
     """
 
     source: str

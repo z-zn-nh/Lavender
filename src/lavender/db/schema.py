@@ -570,6 +570,19 @@ CREATE TABLE rss_poll_state (
     last_modified TEXT
 ) WITHOUT ROWID;
 """,
+    """
+-- P2: GitHub-only polling state and explicit notification-thread ownership.
+CREATE TABLE github_poll_state (
+    participating INTEGER PRIMARY KEY CHECK (participating IN (0, 1)),
+    state TEXT NOT NULL CHECK (json_type(state) = 'object')
+) WITHOUT ROWID;
+
+CREATE TABLE github_bindings (
+    thread_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    created_at TEXT NOT NULL
+) WITHOUT ROWID;
+""",
 ]
 
 
@@ -807,6 +820,13 @@ stable IDs from the first successful snapshot, never source receipts or facts.
 Manual and scheduled polls share the last-attempt record and HTTP validators;
 ordinary W5l/W5m receipts deduplicate later items. The polling status overwrites
 one row per feed and never records response bodies or exception messages.
+
+Migration 24 adds GitHub notification polling state per participating filter
+and user-confirmed bindings keyed by the upstream notification thread ID.
+Receipts use the thread ID and canonical update timestamp as the external ID;
+owner delivery uses the same untrusted fact and terminal receipt as RSS.
+Polling state stores a baseline, conditional validator and retry deadline,
+never credentials or raw HTTP bodies.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

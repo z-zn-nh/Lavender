@@ -44,6 +44,35 @@ continues through explicit W5m bindings and the independent Flash judge. Rollbac
 must stop ingest first and preserve newly received facts; do not run an old binary
 against a newer schema or restore an old database over new facts without review.
 
+## GitHub notifications (P2)
+
+Supply `LAVENDER_GITHUB_TOKEN` in the core's private launch environment, like a
+model API key. Do not put it in a committed config or in the command line. Use a
+classic PAT or fine-grained PAT with only read access to notifications; no `repo`
+scope is required. Lavender treats the token as an opaque bearer credential and
+never logs or persists it. Without a token the source is disabled; remove it from the launch environment
+and restart the core to turn polling off. Set `LAVENDER_GITHUB_PARTICIPATING=1`
+to limit polling to participating notifications; the default is all unread
+notifications, including watched repositories.
+
+`GET /sources/github/status` reports enablement, last outcome, HTTP status and
+next eligible poll without disclosing the token. The first successful poll for
+that filter only records a baseline; new thread versions thereafter go through
+existing event rules, optional screening and the external inbox. Use `github`
+as the event rule's source. A local user can bind an exact notification thread
+ID (`thread_key` from the inbox) to an existing Lead dossier with
+`POST /sources/github/bindings` and JSON `{"thread_id":"123","task_id":"…"}`;
+`GET /sources/github/bindings` lists bindings. Known owners receive an untrusted
+fact without screening. Keep one GitHub account per database; rotating a token
+for the same account keeps the baseline and bindings.
+
+Only `GET /notifications` is called: Lavender never marks threads read or
+fetches comments or subject details. Links to issues and PRs go straight to
+GitHub; a release or check suite without a mappable web URL links to the
+repository's Releases or Actions page. Scans are capped at 20 pages of 50 items;
+if GitHub advertises more pages, the scan fails visibly rather than advancing a
+partial baseline or validator.
+
 ## Model API (TASK-11 / TASK-12)
 
 The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set

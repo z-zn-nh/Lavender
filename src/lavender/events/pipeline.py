@@ -20,15 +20,16 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                  judge: Judge | None = None, main_judge: Judge | None = None,
                  now: datetime | None = None,
                  _rss_feed: str | None = None, _rss_owner_only: bool = False,
+                 _github_thread: str | None = None,
                  _retry_screening: bool = False) -> SourceEventRecord:
     from lavender.automations import deterministic_rule
     from lavender.model.budget import BudgetBlocked
     from lavender.model.openai_compat import ModelError
     from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 
-    if _rss_feed is None and event.thread_key is not None:
+    if _rss_feed is None and _github_thread is None and event.thread_key is not None:
         raise ValueError("thread_key requires trusted connector metadata")
-    record, state = repo.receive_source_event(event, rss_feed=_rss_feed)
+    record, state = repo.receive_source_event(event, rss_feed=_rss_feed, github_thread=_github_thread)
     key = record.id
     with repo.claim_source_event(key) as claimed:
         deferred = state == "rules" and record.verdict in {
@@ -57,6 +58,10 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                     return routed
                 if _rss_owner_only:
                     return repo.finish_source_event(key, state, verdict="no binding for RSS watch item", inbox=True)
+            elif _github_thread is not None:
+                routed = repo.route_github_source_event(key, event, thread_id=_github_thread, now=now)
+                if routed is not None:
+                    return routed
             repo.advance_source_event(key, state, "rules")
 
         approved, ordinary, inbox_ids = [], [], []

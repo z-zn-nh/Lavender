@@ -20,8 +20,9 @@ from lavender.automations import (
 )
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
-from lavender.events.models import RssBindingRequest, SourceEvent, SourceEventRecord
+from lavender.events.models import GitHubBindingRequest, RssBindingRequest, SourceEvent, SourceEventRecord
 from lavender.events.pipeline import ingest
+from lavender.events.sources.github import TOKEN_ENV as GITHUB_TOKEN_ENV, GitHubNotificationsSource
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
 from lavender.memory import MemoryStore
@@ -227,8 +228,15 @@ def _unhandled_cards(repo: Repository, task: Task) -> list:
 def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None,
                tools: list[Tool] = (), workspace: str | Path = ".",
                scheduler: Scheduler | None = None) -> FastAPI:
+    github_source: GitHubNotificationsSource | None = None
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        nonlocal github_source
+        if github_source is None:
+            github_source = GitHubNotificationsSource.from_env(fetch=getattr(app.state, "github_fetch", None))
+            # Keep this core-only secret out of inherited shell/worker environments.
+            os.environ.pop(GITHUB_TOKEN_ENV, None)
         # The same admission authority also serves the adapter integrations in W5u/v.
         guard_limits = UsageGuardLimits.from_env()
         usd_limits = UsdLimits.from_env()
@@ -249,6 +257,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         flash_client = flash_judge.client if flash_judge is not None else None
         app.state.main_event_judge = (None if isinstance(chosen, _OfflineModel) else
                                       FlashJudge(chosen, getattr(chosen, "model", "main")))
+        task_scheduler.github_source = github_source
+        task_scheduler.event_judge = flash_judge
+        task_scheduler.main_event_judge = app.state.main_event_judge
         router_home = resolve_router_workspace(workspace)
         ensure_workspace(router_home)
         router = Router(repo, chosen,
@@ -751,6 +762,25 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 {**automation.model_dump(), "archived_at": utcnow()}), user_configured=True)
         return automation.model_dump(mode="json")
 
+    @app.get("/sources/github/status")
+    async def get_github_status() -> dict:
+        return app.state.scheduler.github_source.status(app.state.repo)
+
+    @app.get("/sources/github/bindings")
+    async def get_github_bindings() -> dict:
+        return {"bindings": [binding.model_dump(mode="json") for binding in app.state.repo.github_bindings()]}
+
+    @app.post("/sources/github/bindings")
+    async def set_github_binding(request: GitHubBindingRequest, http_request: Request) -> dict:
+        _require_local_user(http_request, detail="仅受信的本地用户可以管理 GitHub 订阅绑定。")
+        try:
+            binding = app.state.repo.set_github_binding(request, now=utcnow())
+        except KeyError:
+            raise HTTPException(status_code=404, detail="目标卷宗不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return binding.model_dump(mode="json")
+
     @app.get("/sources/rss/watches")
     async def get_rss_watches() -> dict:
         return {"watches": [{**item.model_dump(mode="json"), "legacy": False}
@@ -852,6 +882,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             source_event_id=record.id, source=record.source, received_at=record.received_at,
             title=record.payload.get("title", "")[:600], author=record.payload.get("author", "")[:300],
             body=record.payload.get("body", "")[:4000], retryable=retryable,
+            url=record.payload.get("url", "") if record.source == "github" else "",
+            thread_key=record.payload.get("thread_key") if record.source == "github" else None,
         ) for record, retryable, _ in repo.external_inbox()]
         return InboxResponse(tasks=items, external_events=external_events)
 
@@ -866,8 +898,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         owner_only = rss_feed is not None and (
             repo.rss_watch_automation(rss_feed) is not None
             or any(binding.feed_url == rss_feed for binding in repo.rss_bindings()))
+        event = SourceEvent.model_validate(record.payload)
         try:
-            return await ingest(repo, SourceEvent.model_validate(record.payload), _rss_feed=rss_feed,
+            return await ingest(repo, event, _rss_feed=rss_feed,
+                                _github_thread=event.thread_key if event.source == "github" else None,
                                 _rss_owner_only=owner_only, judge=app.state.flash_judge,
                                 main_judge=app.state.main_event_judge, _retry_screening=True)
         except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:

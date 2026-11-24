@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -12,6 +13,8 @@ from pydantic import ValidationError
 
 from lavender import constants
 from lavender.db import Repository
+from lavender.events.judge import Judge
+from lavender.events.sources.github import GitHubNotificationsSource
 from lavender.events.sources.rss import Fetch, poll as poll_rss_feed
 from lavender.model.usage_guard import Decision, TaskUsageGuard
 from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Schedule, Task
@@ -34,7 +37,7 @@ from .pi_lifecycle import EXTERNAL_SOURCE_FACT, pi_brief, unread_facts
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
 LOG = logging.getLogger(__name__)
-MAX_RSS_POLLS = 4
+MAX_SOURCE_POLLS = 4
 
 
 class _SubscriptionConfig(Model):
@@ -139,8 +142,11 @@ class Scheduler:
             else constants.max_active_workers()
         )
         self._running: dict[str, asyncio.Task] = {}
-        self._rss_running: dict[str, asyncio.Task] = {}
+        self._source_polls: dict[tuple[str, str], asyncio.Task] = {}
         self.rss_fetch = rss_fetch
+        self.github_source: GitHubNotificationsSource | None = None
+        self.event_judge: Judge | None = None
+        self.main_event_judge: Judge | None = None
         self._loop: asyncio.Task | None = None
         self._started = False
         self._stopping_tasks: dict[str, int] = {}
@@ -307,27 +313,36 @@ class Scheduler:
                 scheduled_run = self._queue(task, scheduled_for=schedule.next_fire_at)
                 self._spawn(scheduled_run)
             self._advance(schedule, config, current)
+        github = self.github_source
+        if github is not None and github.due(self.repo, current):
+            self._queue_source_poll(("github", "notifications"), lambda: github.poll(
+                self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=current,
+                should_continue=lambda: not self._closing))
         fire_due(self.repo, current, queue_rss=self._queue_rss)
 
     def _queue_rss(self, url: str, now: datetime) -> bool:
-        if self._closing or url in self._rss_running or len(self._rss_running) >= MAX_RSS_POLLS:
+        return self._queue_source_poll(("rss", url), lambda: poll_rss_feed(
+            self.repo, url, fetch=self.rss_fetch, now=now, scheduled=True,
+            should_continue=lambda: not self._closing))
+
+    def _queue_source_poll(self, key: tuple[str, str], poll: Callable[[], Awaitable]) -> bool:
+        if self._closing or key in self._source_polls or len(self._source_polls) >= MAX_SOURCE_POLLS:
             return False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return False
-        self._rss_running[url] = loop.create_task(self._poll_rss(url, now), name="rss-watch")
+        self._source_polls[key] = loop.create_task(self._poll_source(key, poll), name=f"{key[0]}-watch")
         return True
 
-    async def _poll_rss(self, url: str, now: datetime) -> None:
+    async def _poll_source(self, key: tuple[str, str], poll: Callable[[], Awaitable]) -> None:
         try:
-            await poll_rss_feed(self.repo, url, fetch=self.rss_fetch, now=now, scheduled=True,
-                                should_continue=lambda: not self._closing)
+            await poll()
         except Exception:
-            # The per-feed state already records failure, without feed text or secrets.
+            # The connector status records failure without response text or secrets.
             pass
         finally:
-            self._rss_running.pop(url, None)
+            self._source_polls.pop(key, None)
 
     def _wake_unread_leads(
         self,
@@ -491,11 +506,11 @@ class Scheduler:
             self._loop.cancel()
             await asyncio.gather(self._loop, return_exceptions=True)
             self._loop = None
-        rss_tasks = list(self._rss_running.values())
-        for task in rss_tasks:
+        source_tasks = list(self._source_polls.values())
+        for task in source_tasks:
             task.cancel()
-        await asyncio.gather(*rss_tasks, return_exceptions=True)
-        self._rss_running.clear()
+        await asyncio.gather(*source_tasks, return_exceptions=True)
+        self._source_polls.clear()
         owned_tasks = set(self._running)
         tasks = list(self._running.values())
         for task in tasks:

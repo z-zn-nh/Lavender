@@ -29,6 +29,7 @@ class FetchResult:
     body: bytes
     truncated: bool
     not_modified: bool = False
+    status: int = 200
 
 
 def parse_url(url: str) -> SplitResult:
@@ -153,7 +154,8 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int, truncate: boo
 
 
 def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_networks,
-         conditional: dict[str, str] | None) -> FetchResult | str:
+         headers: dict[str, str] | None, *, allow_not_modified: bool = False,
+         return_statuses: frozenset[int] = frozenset()) -> FetchResult | str:
     parsed = parse_url(url)
     host, port = _origin(parsed)
     addresses = _validated_addresses(host, port, extra_networks)
@@ -171,10 +173,12 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
         if parsed.query:
             target += "?" + parsed.query
         conn.request("GET", target, headers={"User-Agent": "Lavender/0.1", "Connection": "close",
-                                             **(conditional or {})})
+                                             **(headers or {})})
         with conn.getresponse() as response:
-            if response.status == 304 and conditional:
-                return FetchResult(url, response.headers, b"", False, not_modified=True)
+            if response.status == 304 and allow_not_modified:
+                return FetchResult(url, response.headers, b"", False, not_modified=True, status=304)
+            if response.status in return_statuses:
+                return FetchResult(url, response.headers, b"", False, status=response.status)
             if response.status in _REDIRECTS:
                 locations = response.headers.get_all("Location", [])
                 if len(locations) != 1 or not locations[0] or any(
@@ -189,7 +193,7 @@ def _get(url: str, timeout: float, max_bytes: int, truncate: bool, extra_network
                                     response.headers.get_all("Content-Encoding", [])):
                 raise ValueError("unsupported response content encoding")
             body, truncated = _read_body(response, max_bytes, truncate)
-            return FetchResult(url, response.headers, body, truncated)
+            return FetchResult(url, response.headers, body, truncated, status=response.status)
     finally:
         conn.close()
 
@@ -203,8 +207,20 @@ def fetch_bytes(url: str, *, timeout: float, max_bytes: int = BODY_LIMIT, trunca
     """
     for _ in range(MAX_REDIRECTS + 1):
         headers = conditional[1] if conditional and conditional[0] == url else None
-        result = _get(url, timeout, max_bytes, truncate, extra_networks, headers)
+        result = _get(url, timeout, max_bytes, truncate, extra_networks, headers, allow_not_modified=bool(headers))
         if isinstance(result, FetchResult):
             return result
         url = result
     raise ValueError("too many redirects")
+
+
+def fetch_authenticated(url: str, *, timeout: float, max_bytes: int, headers: dict[str, str],
+                        return_statuses: frozenset[int]) -> FetchResult:
+    """Direct HTTPS only. Never send connector credentials to a redirect or proxy."""
+    if parse_url(url).scheme != "https":
+        raise ValueError("authenticated fetch requires HTTPS")
+    result = _get(url, timeout, max_bytes, False, (), headers,
+                  allow_not_modified="If-Modified-Since" in headers, return_statuses=return_statuses)
+    if isinstance(result, str):
+        raise ValueError("authenticated fetch does not follow redirects")
+    return result

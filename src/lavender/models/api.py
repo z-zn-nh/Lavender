@@ -130,6 +130,8 @@ class ExternalInboxItem(Model):
     title: str
     author: str
     body: str
+    url: str = ""
+    thread_key: str | None = None
     retryable: bool = False
 
 

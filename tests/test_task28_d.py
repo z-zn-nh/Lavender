@@ -20,7 +20,6 @@ from lavender.events import (
 from lavender.events.models import RssBindingRequest, canonical_rss_feed
 from lavender.events.sources import parse_feed
 from lavender.events.sources.email import MailboxSource
-from lavender.events.sources.github import GitHubNotificationsSource
 from lavender.events.sources.rss import MIN_POLL_INTERVAL, default_fetch, poll, rss_thread_key
 from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
@@ -1114,10 +1113,9 @@ def test_parse_feed_rejects_non_feed():
         parse_feed("not xml at all <<<")
 
 
-def test_connector_sources_are_stubs():
-    for source in (GitHubNotificationsSource(), MailboxSource()):
-        with pytest.raises(NotImplementedError):
-            source.poll()
+def test_mailbox_source_is_stub():
+    with pytest.raises(NotImplementedError):
+        MailboxSource().poll()
 
 
 @pytest.mark.parametrize("sample, encoding, title, chunked", [
