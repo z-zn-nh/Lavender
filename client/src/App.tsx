@@ -9,6 +9,8 @@ import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import InboxDialog from "./InboxDialog";
 import { Inbox } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
 import SearchDialog from "./SearchDialog";
@@ -120,6 +122,8 @@ export default function App() {
 		readSidebarWidth(undefined, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
 	const [resizingSidebar, setResizingSidebar] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [coreFailure, setCoreFailure] = useState<string | null>(null);
+	const [coreInfo, setCoreInfo] = useState<string | null>(null);
 	const [theme, setTheme] = useState<ThemeMode>(() => readTheme());
 	const [chatBg, setChatBg] = useState<ChatBgPreset>(() => readChatBg());
 	const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaperId>(() => readChatWallpaper());
@@ -210,6 +214,23 @@ export default function App() {
 		return () => window.clearTimeout(timer);
 	}, [view]);
 
+	useEffect(() => {
+		if (!desktop) return;
+		let alive = true;
+		let unlistenFailure: (() => void) | undefined;
+		let unlistenInfo: (() => void) | undefined;
+		let unlistenRecovered: (() => void) | undefined;
+		void listen<string>("lavender-core-failure", event => setCoreFailure(event.payload))
+			.then(fn => { if (alive) unlistenFailure = fn; else fn(); }).catch(() => {});
+		void listen<string>("lavender-core-info", event => setCoreInfo(event.payload))
+			.then(fn => { if (alive) unlistenInfo = fn; else fn(); }).catch(() => {});
+		void listen("lavender-core-recovered", () => { setCoreFailure(null); setCoreInfo(null); })
+			.then(fn => { if (alive) unlistenRecovered = fn; else fn(); }).catch(() => {});
+		void invoke<boolean>("core_failure_status").then(failed => {
+			if (alive && failed) setCoreFailure("核心连续重启失败，请检查日志目录。");
+		}).catch(() => {});
+		return () => { alive = false; unlistenFailure?.(); unlistenInfo?.(); unlistenRecovered?.(); };
+	}, []);
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
@@ -376,6 +397,11 @@ export default function App() {
 			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
 		</button>
 		<WindowControls />
+		{(coreFailure || coreInfo) && <div role={coreFailure ? "alert" : "status"}
+			className="fixed left-1/2 top-12 z-[100] -translate-x-1/2 rounded-xl border border-border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-xl">
+			{coreFailure ?? coreInfo}
+			<button type="button" className="ml-4 text-dim underline" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</button>
+		</div>}
 		<Sidebar view={view} collapsed={collapsed}
 			width={sidebarWidth} resizing={resizingSidebar}
 			activeTasks={activeTasks} selectedTaskId={selectedTaskId}
