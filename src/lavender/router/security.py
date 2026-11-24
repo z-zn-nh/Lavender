@@ -735,6 +735,12 @@ class SecurityGuard:
                 categories = ["overwrite" if target is not None and target[0].is_file() else "write"]
             rels = self._collect_rels(context, tool_name)
             paths = list(rels)
+        elif context.tool.approval_preview is not None and tool_name == "browser":
+            action = context.arguments.get("action")
+            if action in ("click", "submit", "type"):
+                categories = ["send"]
+            elif action == "logout":
+                categories = ["delete"]
         elif tool_name == "run_command":
             categories = ["execute"]
         elif context.tool.network:
@@ -745,6 +751,10 @@ class SecurityGuard:
         for category in categories:
             decision = _max_decision(decision, self.decision(category))
         reason = None
+        if (context.tool.approval_preview is not None and tool_name == "browser"
+                and context.arguments.get("action") in ("click", "submit") and decision != "deny"):
+            decision = _max_decision(decision, "approve")
+            reason = "browser_action"
         matches: list[str] = []
 
         protected = None
@@ -786,11 +796,11 @@ class SecurityGuard:
                 reason = reason or "bulk"
 
         if (context.turn is not None and context.turn.tainted
-                and (set(categories) & TAINT_CATEGORIES or context.tool.network)):
+                and (set(categories) & TAINT_CATEGORIES or context.network)):
             if decision != "deny":
                 decision = _max_decision(decision, "approve")
                 reason = reason or "taint"
-            if context.tool.network:
+            if context.network:
                 categories = list(dict.fromkeys([*categories, "send"]))
 
         if self.breaker_open() and (set(categories) & MUTATION_CATEGORIES):
@@ -808,7 +818,7 @@ class SecurityGuard:
         result.categories = tuple(categories)
         result.decision = decision
         result.reason = reason
-        result.tiers = ("delete",) if decision == "approve" else ()
+        result.tiers = (("send",) if reason == "browser_action" else ("delete",)) if decision == "approve" else ()
         result.paths = tuple(paths)
         result.matches = tuple(state["matches"])
         result.details = {"batch": batch}
@@ -853,6 +863,8 @@ class SecurityGuard:
             security["command"] = redact(text)
         if result.details.get("batch"):
             security["batch"] = result.details["batch"]
+        if "browser" in result.details:
+            security["browser"] = result.details["browser"]
         arguments["security"] = security
         return arguments
 

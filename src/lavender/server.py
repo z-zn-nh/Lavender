@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
+from lavender.browser_plugin import Browser
 from lavender.automations import (
     _conversation_id, build_automation, derive_action_kind, derive_trigger_kind, legacy_entries,
     parse_time_trigger, set_rss_watch as set_rss_watch_config, validate_action, validate_event_trigger,
@@ -269,16 +270,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             ))),
         )
         ensure_workspace(router_home)
+        browser = Browser(workspace_path, router_workspace=router_home, repository=repo)
+        app.state.browser = browser
         router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),
                          *workspace_tools(), *memory_tools(), *persona_tools(),
                          *approval_tools()], workspace,
+                        plugins=[browser.plugin()] if browser.status()["enabled"] else [],
                         scheduler=task_scheduler, memory=memory, router_workspace=router_home)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
         app.state.dreamer = Dreamer(repo, chosen, memory)
         heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
+        browser_reaper = asyncio.create_task(browser.reap_periodically(), name="browser-idle-reaper")
         try:
             await task_scheduler.recover_usage_stops()
             task_scheduler.start()
@@ -289,6 +294,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         finally:
             heartbeat.close()
             router.stop_serving()
+            browser_reaper.cancel()
+            with suppress(asyncio.CancelledError):
+                await browser_reaper
             try:
                 try:
                     await app.state.dreamer.close()
@@ -296,11 +304,16 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 finally:
                     await router.close()
             finally:
-                limiter.close()
-                for client in (chosen, flash_client):
-                    if isinstance(client, OpenAICompatClient):
-                        await client.drain()
-                repo.close()
+                try:
+                    await browser.close()
+                finally:
+                    limiter.close()
+                    try:
+                        for client in (chosen, flash_client):
+                            if isinstance(client, OpenAICompatClient):
+                                await client.drain()
+                    finally:
+                        repo.close()
 
     app = FastAPI(title="Lavender core", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
@@ -316,6 +329,26 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         ok = app.state.router.service_available
         return JSONResponse({"ok": ok, **app.state.heartbeat.snapshot()},
                             status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
+
+    @app.get("/browser/status")
+    async def browser_status(http_request: Request) -> dict:
+        _require_local_user(http_request, detail="Browser status is local only")
+        return app.state.browser.status()
+
+    @app.get("/connectors/browser")
+    async def browser_connectors(http_request: Request) -> list[dict]:
+        _require_local_user(http_request, detail="Browser connectors are local only")
+        return app.state.browser.connectors()
+
+    @app.post("/connectors/browser/logout")
+    async def logout_browser_connector(http_request: Request, site: Annotated[str, Query()]) -> dict:
+        _require_local_user(http_request, detail="Browser logout is local only")
+        try:
+            return await app.state.browser.logout(site)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid browser connector site") from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(503, "Browser connector unavailable") from exc
 
     @app.post("/model/rate-limit/waits/{wait_id}/cancel")
     async def cancel_provider_wait(wait_id: str) -> dict[str, bool]:
@@ -345,7 +378,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
 
     @app.post("/conversations/{conversation_id}/approvals/{approval_id}/actions")
     async def conversation_approval(conversation_id: str, approval_id: str,
-                                    request: InboxActionRequest) -> dict:
+                                    request: InboxActionRequest, http_request: Request) -> dict:
         repo = app.state.repo
         try:
             approval = repo.get(Approval, approval_id)
@@ -353,6 +386,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=404, detail="Approval not found") from None
         if approval.conversation_id != conversation_id or approval.task_id is not None:
             raise HTTPException(status_code=409, detail="Approval does not belong to this conversation")
+        if approval.tool_name == "browser":
+            _require_local_user(http_request, detail="Browser approval decisions are local only")
         if request.action not in {"approve", "reject"}:
             raise HTTPException(status_code=422, detail="Expected approve or reject")
         try:

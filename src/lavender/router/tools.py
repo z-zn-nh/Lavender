@@ -40,6 +40,9 @@ class Tool:
     # Tier-1 inline tools do not append tool.completed to the Ledger (TASK-19).
     ledger: bool = True
     handle_policy: HandlePolicy = field(default_factory=HandlePolicy)
+    # Multiplexed tools can declare outbound actions without tagging every result as fetched content.
+    network_actions: frozenset[str] = frozenset()
+    approval_preview: Callable[["ToolContext"], Awaitable[dict]] | None = None
 
     def describe(self) -> ToolDescription:
         return ToolDescription(name=self.name, description=self.description,
@@ -115,6 +118,12 @@ class ToolContext:
         self._watchdog = watchdog
         # Internal continuation state, never taken from tool-call arguments.
         self.approved_tiers = approved_tiers
+        self.approved_preview: dict | None = None
+
+    @property
+    def network(self) -> bool:
+        action = self.arguments.get("action")
+        return self.tool.network or (isinstance(action, str) and action in self.tool.network_actions)
 
     def activity_output(self, stream: str, chunk) -> None:
         """Stream transient output; only nonempty output counts as a heartbeat."""

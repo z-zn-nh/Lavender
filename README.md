@@ -1,5 +1,23 @@
 # Lavender core
 
+## Browser plugin
+
+The optional `browser` Router plugin starts a separate background Chrome only
+when needed. It uses a private `browser-profile/` and loopback CDP. Set
+`LAVENDER_CHROME` to override `E:\Google\Google_1\Chrome\Application\chrome.exe`.
+`GET /browser/status` reports whether the executable is available without
+starting Chrome. HTTP(S) requests to non-public addresses are blocked by default;
+set `LAVENDER_BROWSER_ALLOW_PRIVATE=1` only if you intend to permit LAN access.
+CDP checks are not a substitute for an egress firewall, especially for WebSocket
+and other traffic outside the Fetch domain.
+
+Page text is untrusted. Screenshots are saved under `router-workspace/`. Page
+actions can specify `target_id`, and element actions accept either CSS or an
+accessibility role/name. Clicks and form submissions require approval for the
+specific page and element. `GET /connectors/browser` lists site login records;
+`POST /connectors/browser/logout?site=...` clears that site's cookies. Lavender
+stores only connector metadata, not passwords or exported cookies.
+
 TASK-01 implements the first prototype step in [design-v3](docs/design-v3.md):
 SQLite state and events, typed interfaces, an asyncio Router with background tool
 handles, and a FastAPI client API. TASK-02 adds script Tasks with schedules, a

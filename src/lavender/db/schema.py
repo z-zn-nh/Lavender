@@ -590,6 +590,15 @@ CREATE TABLE local_dir_poll_state (
     state TEXT NOT NULL CHECK (json_type(state) = 'object')
 ) WITHOUT ROWID;
 """,
+    """
+-- P4: browser connector metadata only; never persist credentials or cookies.
+CREATE TABLE browser_connectors (
+    site TEXT PRIMARY KEY,
+    first_login_at TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out'))
+) WITHOUT ROWID;
+""",
 ]
 
 
@@ -840,6 +849,9 @@ configuration. It stores only relative file paths, size and nanosecond mtime,
 change detection state and outstanding metadata-only events. Snapshots and
 outstanding events commit together; retries use the existing unique source
 receipt key. The first snapshot establishes a baseline without receipts.
+
+Migration 26 adds `browser_connectors` for browser connector metadata without
+persisting credentials or cookies.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

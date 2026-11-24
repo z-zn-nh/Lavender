@@ -551,7 +551,7 @@ class Router:
 
     def _tiers(self, context: ToolContext) -> set[str]:
         tiers = set(context.tool.action_tiers)
-        if context.tool.network and context.turn.read_outside_workspace:
+        if context.network and context.turn.read_outside_workspace:
             tiers.add("send")
         arg = context.tool.write_path_arg
         if arg and self._outside(context.arguments[arg]):
@@ -563,7 +563,7 @@ class Router:
         scopes = self.repo.revoked_scopes(context.conversation_id)
         actions = {context.tool.name, *self._tiers(context),
                    *self.resource_keys(context.tool, context.arguments)}
-        if context.tool.network:
+        if context.network:
             actions.add("send")
         if "*" in scopes or scopes & actions:
             self.repo.append_event(context.conversation_id, "tool.blocked",
@@ -584,6 +584,9 @@ class Router:
             # Approval must cover BOTH the policy outcome and the tool's action tiers.
             tiers = self._tiers(context) | set(outcome.tiers)
             if not tiers <= context.approved_tiers:
+                if context.tool.approval_preview is not None and outcome.reason == "browser_action":
+                    outcome.details["browser"] = await context.tool.approval_preview(context)
+                    await self.check_revocations(context)
                 self._block_for_approval(context, tiers, outcome, plugin_id=plugin_id)
             return
         if outcome.decision == "approve":
@@ -612,7 +615,7 @@ class Router:
         raise ApprovalRequired(f"Approval {approval.id} required for {', '.join(sorted(tiers))}")
 
     def _security_notice(self, conversation_id: str, reason: str | None) -> str | None:
-        if reason not in {"bulk", "dangerous", "breaker", "taint"}:
+        if reason not in {"bulk", "dangerous", "breaker", "taint", "browser_action"}:
             return None
         messages = {
             "bulk": ("要删的东西有点多，我先列出来，你确认一下再删。",
@@ -621,6 +624,8 @@ class Router:
                           "That command looks destructive, so I need your confirmation."),
             "breaker": ("短时间内删改太频繁了，我先停一下，需要你确认才继续。",
                         "Too many changes in a short time — I've paused and need your approval to continue."),
+            "browser_action": ("请确认这一步网页操作，审批卡中有页面和目标详情。",
+                               "Please confirm this browser action; the card shows the page and target."),
             "taint": ("刚读过外部内容，这一步我先请你确认。",
                       "I just read outside content, so I'd like your confirmation for this step."),
         }
@@ -700,8 +705,11 @@ class Router:
         if not decided:
             return False
         arguments = dict(approval.arguments)
+        preview = None
         if gated.get("security_check"):
-            arguments.pop("security", None)
+            security = arguments.pop("security", None)
+            if tool.approval_preview is not None and isinstance(security, dict):
+                preview = security.get("browser")
         tiers = frozenset(approval.action_tiers)
         # Claim before awaiting: retries cannot replay an effect or queue it twice.
         self.repo.append_event(approval.conversation_id, "plugin.approval_dispatched",
@@ -716,6 +724,7 @@ class Router:
                 return True
             context = ToolContext(self, approval.conversation_id, tool, arguments, ids, TurnState(),
                                   approved_tiers=tiers)
+            context.approved_preview = preview
             await self._execute_plugin_fast(context)
         except Exception as exc:
             log.warning("could not apply the approved plugin tool %s (%s)", tool.name, type(exc).__name__)
