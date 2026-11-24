@@ -325,21 +325,22 @@ async def create_script_task(context, arguments):
             or not script.is_file()):
         raise ValueError("script must be an existing .py file inside the workspace")
 
-    task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(), kind="script",
-                         one_shot=config.schedule is None or config.schedule.kind == "once"))
-    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal,
-                           context=config.model_dump(mode="json")))
+    task = Task(conversation_id=context.conversation_id, goal=goal.strip(), kind="script",
+                one_shot=config.schedule is None or config.schedule.kind == "once")
+    brief = Brief(task_id=task.id, version=1, goal=task.goal, context=config.model_dump(mode="json"))
     run = None
     next_at = None
-    if config.schedule is None:
-        run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-    else:
-        next_at = next_fire(config.schedule, utcnow())
-        repo.add_schedule(Schedule(task_id=task.id, next_fire_at=next_at,
-                                   last_fire_at=None if next_at else utcnow(),
-                                   enabled=next_at is not None))
+    with repo.task_creation_transaction():
+        repo._add_in_transaction(task)
+        repo._add_in_transaction(brief)
+        if config.schedule is not None:
+            next_at = next_fire(config.schedule, utcnow())
+            repo._add_schedule_in_transaction(Schedule(
+                task_id=task.id, next_fire_at=next_at, last_fire_at=None if next_at else utcnow(),
+                enabled=next_at is not None,
+            ))
         if next_at is None:
-            run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+            run = repo._add_in_transaction(Run(task_id=task.id, brief_id=brief.id, status="pending"))
     return {"task_id": task.id, "brief_id": brief.id,
             "run_id": run.id if run is not None else None,
             "next_fire_at": next_at.isoformat() if next_at is not None else None}
@@ -478,27 +479,14 @@ async def create_worker_task(context, arguments):
         context_fields["worker"] = {"kind": "external", "cli": cli}
         context_fields["external_outsource"] = True
 
-    task = repo.add(Task(
-        conversation_id=context.conversation_id, goal=goal.strip(),
-        kind="single_step", one_shot=True,
-    ))
-    brief = repo.add(Brief(
-        task_id=task.id, version=1, goal=task.goal, verify=verify,
-        budget=budget, context=context_fields,
-    ))
-    try:
-        repo.pin_mandate(
-            task.id,
-            source_message_ids=list(context.message_ids or ()),
-            goal_summary=task.goal,
-            proposed_write_paths=proposed_write_paths,
-            created_by="user_typed",
-            source_trust="user_typed",
-        )
-    except ValueError:
-        if proposed_write_paths:
-            raise
-    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    task = Task(conversation_id=context.conversation_id, goal=goal.strip(), kind="single_step", one_shot=True)
+    brief = Brief(task_id=task.id, version=1, goal=task.goal, verify=verify,
+                  budget=budget, context=context_fields)
+    run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+    repo.create_worker_dossier(
+        task, brief, run, source_message_ids=context_fields["source_message_ids"],
+        proposed_write_paths=proposed_write_paths, require_mandate=bool(proposed_write_paths),
+    )
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id}
 
 
@@ -519,16 +507,19 @@ async def run_background(context, arguments):
     except ValueError:
         raise ValueError(
             "Router workspace must be inside the core workspace for background runs") from None
-    task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(),
-                         kind="background", one_shot=True))
+    task = Task(conversation_id=context.conversation_id, goal=goal.strip(),
+                kind="background", one_shot=True)
     workdir = (base / "bg" / task.id).as_posix()
     prefix = (Path("bg") / task.id).as_posix()
-    brief = repo.add(Brief(
+    brief = Brief(
         task_id=task.id, version=1, goal=task.goal,
         context={"background": True, "workdir": workdir, "artifact_prefix": prefix,
                  "source_message_ids": list(context.message_ids)},
-    ))
-    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+    )
+    run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+    with repo.task_creation_transaction():
+        for row in (task, brief, run):
+            repo._add_in_transaction(row)
     return {"task_id": task.id, "run_id": run.id, "status": "background"}
 
 
@@ -561,26 +552,18 @@ async def create_multi_step_task(context, arguments):
         fields["extra"][PATHS_KEY] = paths
     if kind:
         fields["extra"]["worker_kind"] = kind
-    task = repo.add(Task(conversation_id=context.conversation_id, goal=goal.strip(),
-                         kind="multi_step", one_shot=True))
-    brief = repo.add(Brief(task_id=task.id, version=1, goal=task.goal, budget=budget, context=fields))
+    task = Task(conversation_id=context.conversation_id, goal=goal.strip(), kind="multi_step", one_shot=True)
+    brief = Brief(task_id=task.id, version=1, goal=task.goal, budget=budget, context=fields)
     proposed_write_paths = paths or list(dict.fromkeys(
         glob for step in table.steps for glob in step.write_globs
     ))
-    try:
-        repo.pin_mandate(
-            task.id,
-            source_message_ids=list(context.message_ids or ()),
-            goal_summary=task.goal,
-            proposed_write_paths=proposed_write_paths,
-            created_by="user_typed",
-            source_trust="user_typed",
-        )
-    except ValueError:
-        if paths:
-            raise
-    run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-    return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": table.order()}
+    run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+    order = table.order()
+    repo.create_worker_dossier(
+        task, brief, run, source_message_ids=list(context.message_ids),
+        proposed_write_paths=proposed_write_paths, require_mandate=bool(paths),
+    )
+    return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": order}
 
 
 async def _answer_task(context, arguments, trust: Trust = "untrusted"):
@@ -959,12 +942,12 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         task = repo.update_task(task.id, status="cancelled", archived_at=archived_at)
 
         new_goal = fields.get("goal") or verified_quote
-        new_task = repo.add(Task(
+        new_task = Task(
             conversation_id=task.conversation_id,
             goal=new_goal,
             kind="single_step",
             one_shot=task.one_shot,
-        ))
+        )
         new_context: dict = {"source_message_ids": verified_ids}
         for key in ("heartbeat_s", "verify_timeout_s"):
             if key in brief.context:
@@ -972,32 +955,36 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
         old_worker = brief.context.get("worker")
         if isinstance(old_worker, dict) and old_worker.get("kind") != "builtin_api":
             new_context["worker"] = dict(old_worker)
-        new_brief = repo.add(Brief(
+        new_brief = Brief(
             task_id=new_task.id,
             version=1,
             goal=new_task.goal,
             verify=fields.get("verify", []),
             budget=fields.get("budget") or Budget(),
             context=new_context,
-        ))
-        new_mandate = repo.pin_mandate(
-            new_task.id,
-            source_message_ids=verified_ids,
-            goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
-            goal_summary=new_task.goal,
-            created_by="user_typed",
-            source_trust="user_typed",
-            origin=origin,
-            worker_origin=worker_origin,
         )
-        new_run = repo.add(Run(task_id=new_task.id, brief_id=new_brief.id, status="pending"))
-        repo.append_event(task.conversation_id, "dossier.overturned", {
-            "task_id": task.id,
-            "new_task_id": new_task.id,
-            "mandate_version": new_mandate.version,
-            "source_message_ids": verified_ids,
-            "archived_at": archived_at.isoformat(),
-        }, "core")
+        new_run = Run(task_id=new_task.id, brief_id=new_brief.id, status="pending")
+        with repo.task_creation_transaction():
+            repo._add_in_transaction(new_task)
+            repo._add_in_transaction(new_brief)
+            new_mandate = repo._pin_mandate_in_transaction(
+                new_task.id,
+                source_message_ids=verified_ids,
+                goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
+                goal_summary=new_task.goal,
+                created_by="user_typed",
+                source_trust="user_typed",
+                origin=origin,
+                worker_origin=worker_origin,
+            )
+            repo._add_in_transaction(new_run)
+            repo._event(task.conversation_id, "dossier.overturned", {
+                "task_id": task.id,
+                "new_task_id": new_task.id,
+                "mandate_version": new_mandate.version,
+                "source_message_ids": verified_ids,
+                "archived_at": archived_at.isoformat(),
+            })
         return {
             "task_id": new_task.id,
             "new_task_id": new_task.id,

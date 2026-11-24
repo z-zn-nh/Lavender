@@ -180,19 +180,15 @@ class MultiStepRunner:
         # Publish the child and its executable state atomically, after disk preparation.
         existing_brief = self.repo.current_brief(child.id)
         child_brief = existing_brief or child_brief
-        with self.repo.connection:
+        with self.repo.task_creation_transaction():
             if not self.repo.list(Task, id=child.id):
-                self.repo._insert(child)
-                self.repo._event(parent.conversation_id, "tasks.created", child.model_dump(mode="json"))
+                self.repo._add_in_transaction(child)
             if existing_brief is None:
-                self.repo._insert(child_brief)
-                self.repo._event(parent.conversation_id, "briefs.created", child_brief.model_dump(mode="json"))
+                self.repo._add_in_transaction(child_brief)
             child_run = Run(task_id=child.id, brief_id=child_brief.id, status="pending")
-            self.repo._insert(child_run)
-            self.repo._event(parent.conversation_id, "runs.created", child_run.model_dump(mode="json"))
-        self.repo._notify()
-        self.repo.append_event(parent.conversation_id, "step.started",
-                               {"parent_task_id": parent.id, "step_id": step.id, "task_id": child.id})
+            self.repo._add_in_transaction(child_run)
+            self.repo._event(parent.conversation_id, "step.started",
+                             {"parent_task_id": parent.id, "step_id": step.id, "task_id": child.id})
         return child
 
     def _merge(self, parent: Task, child: Task, step: Step) -> None:

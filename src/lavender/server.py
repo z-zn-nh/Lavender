@@ -583,16 +583,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 "schedule": request.schedule.model_dump(mode="json"),
                 "misfire_policy": "run_once",
             }
-        task = repo.add(Task(conversation_id=request.conversation_id, goal=goal,
-                             kind="single_step", one_shot=one_shot))
-        brief = repo.add(Brief(task_id=task.id, version=1, goal=goal, context=context))
-        if one_shot:
-            repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
-        else:
-            next_at = next_fire(request.schedule, utcnow())
-            repo.add_schedule(Schedule(task_id=task.id, next_fire_at=next_at,
-                                       last_fire_at=None if next_at else utcnow(),
-                                       enabled=next_at is not None))
+        task = Task(conversation_id=request.conversation_id, goal=goal,
+                    kind="single_step", one_shot=one_shot)
+        brief = Brief(task_id=task.id, version=1, goal=goal, context=context)
+        with repo.task_creation_transaction():
+            repo._add_in_transaction(task)
+            repo._add_in_transaction(brief)
+            if one_shot:
+                repo._add_in_transaction(Run(task_id=task.id, brief_id=brief.id, status="pending"))
+            else:
+                next_at = next_fire(request.schedule, utcnow())
+                repo._add_schedule_in_transaction(Schedule(
+                    task_id=task.id, next_fire_at=next_at, last_fire_at=None if next_at else utcnow(),
+                    enabled=next_at is not None,
+                ))
         return _task_view(repo, task)
 
     # -- TASK-28 C: automations (定时任务与订阅 merged) --------------------- #

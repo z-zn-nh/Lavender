@@ -322,7 +322,7 @@ def delegate_tasks(
                     "approval_id": approval.id, "status": approval.status}
 
     created_summary: list[dict] = []
-    with repo.connection:
+    with repo.task_creation_transaction():
         for idx, (spec, verify) in enumerate(zip(specs, verifies, strict=True)):
             child_key = (spec.key or "").strip() or f"child-{idx + 1}"
             step_id = f"{DELEGATE_STEP_PREFIX}{req_id}:{idx}"
@@ -348,9 +348,8 @@ def delegate_tasks(
                 context=child_context,
             )
             child_run = Run(task_id=child_task.id, brief_id=child_brief.id, status="pending")
-            for record, table in ((child_task, "tasks"), (child_brief, "briefs"), (child_run, "runs")):
-                repo._insert(record)
-                repo._event(parent.conversation_id, f"{table}.created", record.model_dump(mode="json"))
+            for record in (child_task, child_brief, child_run):
+                repo._add_in_transaction(record)
             created_summary.append({
                 "task_id": child_task.id, "brief_id": child_brief.id, "run_id": child_run.id,
                 "step_id": step_id, "key": child_key, "goal": spec.goal,
@@ -360,7 +359,6 @@ def delegate_tasks(
             **({"parent_run_id": parent_run_id} if parent_run_id else {}),
             "children": created_summary,
         }, "core")
-    repo._notify()
     return {"request_id": req_id, "parent_task_id": parent.id, "children": created_summary}
 
 

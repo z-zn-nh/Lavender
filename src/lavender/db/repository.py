@@ -53,6 +53,14 @@ def replay_messages(events: list[Event]) -> dict[str, Message]:
     return ledger
 
 
+class _MandateRejected(ValueError):
+    def __init__(self, conversation_id: str, payload: dict, trust: Trust) -> None:
+        super().__init__(payload["reason"])
+        self.conversation_id = conversation_id
+        self.payload = payload
+        self.trust = trust
+
+
 class Repository:
     def __init__(self, path: str | Path = "core.db") -> None:
         from .schema import migrate
@@ -88,8 +96,36 @@ class Repository:
         return Event(id=cursor.lastrowid, conversation_id=conversation_id, kind=kind,
                      trust=trust, payload=payload, created_at=now)
 
+    def _require_no_transaction(self, operation: str) -> None:
+        if self.connection.in_transaction:
+            raise RuntimeError(f"{operation} cannot commit inside an existing transaction")
+
+    @contextmanager
+    def task_creation_transaction(self, *, notify: bool = True) -> Iterator[list[_MandateRejected]]:
+        """Commit a dossier as a unit; publish any rejection audit separately."""
+        self._require_no_transaction("task_creation_transaction")
+        rejections: list[_MandateRejected] = []
+        try:
+            with self.connection:
+                self.connection.execute("BEGIN IMMEDIATE")
+                yield rejections
+        except _MandateRejected as rejection:
+            rejections.append(rejection)
+            raise
+        finally:
+            if rejections:
+                # The business transaction has already committed or rolled back.
+                with self.connection:
+                    for rejection in rejections:
+                        self._event(rejection.conversation_id, "mandate.rejected",
+                                    rejection.payload, rejection.trust)
+                self._notify()
+        if notify and not rejections:
+            self._notify()
+
     def append_event(self, conversation_id: str, kind: str, payload: dict,
                      trust: Trust = "core", sources: tuple[Trust, ...] = ()) -> Event:
+        self._require_no_transaction("append_event")
         with self.connection:
             event = self._event(conversation_id, kind, payload, lowest_trust(trust, *sources))
         self._notify()
@@ -343,19 +379,46 @@ class Repository:
 
     def add(self, row: R) -> R:
         """Create a non-ledger row, retaining a creation event."""
-        if isinstance(row, (Message, Handle)):
-            raise ValueError("Use receive_message/start_handle for ledger rows")
+        self._require_no_transaction("add")
         if isinstance(row, Feedback):
             return self.record_feedback(row)
+        with self.connection:
+            self.connection.execute("BEGIN")
+            self._add_in_transaction(row)
+        self._notify()
+        return row
+
+    def _add_in_transaction(self, row: R) -> R:
+        if not self.connection.in_transaction:
+            raise RuntimeError("_add_in_transaction requires an active transaction")
+        if isinstance(row, (Message, Handle, Feedback)):
+            raise ValueError("Use receive_message/start_handle/record_feedback for ledger rows")
         conversation_id = (row.conversation_id if hasattr(row, "conversation_id")
                            else self.get(Task, row.task_id).conversation_id)
         trust = "untrusted" if isinstance(row, (Approval, SideEffect)) else "core"
-        with self.connection:
-            self._insert(row)
-            self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"),
-                        trust)
-        self._notify()
+        self._insert(row)
+        self._event(conversation_id, f"{TABLES[type(row)]}.created", row.model_dump(mode="json"), trust)
         return row
+
+    def create_worker_dossier(
+        self, task: Task, brief: Brief, run: Run, *, source_message_ids: list[str],
+        proposed_write_paths: list[str], require_mandate: bool,
+    ) -> None:
+        with self.task_creation_transaction() as rejections:
+            self._add_in_transaction(task)
+            self._add_in_transaction(brief)
+            try:
+                self._pin_mandate_in_transaction(
+                    task.id, source_message_ids=source_message_ids, goal_summary=task.goal,
+                    proposed_write_paths=proposed_write_paths, created_by="user_typed",
+                    source_trust="user_typed",
+                )
+            except _MandateRejected as rejection:
+                if require_mandate or source_message_ids:
+                    raise
+                # Keep the existing unanchored, no-mandate mode without losing its audit.
+                rejections.append(rejection)
+            self._add_in_transaction(run)
 
     def record_feedback(self, feedback: Feedback, *, wake_stuck_run_id: str | None = None) -> Feedback:
         conversation_id = self.get(Task, feedback.task_id).conversation_id
@@ -462,8 +525,10 @@ class Repository:
             payload["source_event_id"] = source_event_id
         if attempted_goal is not None:
             payload["goal"] = attempted_goal
-        self.append_event(task.conversation_id, "mandate.rejected", payload, trust=event_trust)
-        raise ValueError(reason)
+        rejection = _MandateRejected(task.conversation_id, payload, event_trust)
+        if not self.connection.in_transaction:
+            self.append_event(task.conversation_id, "mandate.rejected", payload, trust=event_trust)
+        raise rejection
 
     def _verify_user_anchor(
         self,
@@ -803,7 +868,11 @@ class Repository:
         ).fetchall()
         return [self._decode_mandate(row) for row in rows]
 
-    def pin_mandate(
+    def pin_mandate(self, task_id: str, **fields) -> Mandate:
+        with self.task_creation_transaction():
+            return self._pin_mandate_in_transaction(task_id, **fields)
+
+    def _pin_mandate_in_transaction(
         self,
         task_id: str,
         *,
@@ -821,6 +890,8 @@ class Repository:
         origin: str = "user",
         worker_origin: bool = False,
     ) -> Mandate:
+        if not self.connection.in_transaction:
+            raise RuntimeError("_pin_mandate_in_transaction requires an active transaction")
         task = self.get(Task, task_id)
         verified_ids, verified_quote, _verified_event_ids = self._validate_mandate_source(
             task,
@@ -859,11 +930,9 @@ class Repository:
             field_trust=field_trust,
             created_by="user_typed",
         )
-        with self.connection:
-            self._insert_mandate(mandate)
-            self._event(task.conversation_id, "mandates.created",
-                        mandate.model_dump(mode="json"), "user_typed")
-        self._notify()
+        self._insert_mandate(mandate)
+        self._event(task.conversation_id, "mandates.created",
+                    mandate.model_dump(mode="json"), "user_typed")
         return mandate
 
     def version_mandate(
@@ -1219,16 +1288,23 @@ class Repository:
         return updated
 
     def add_schedule(self, schedule: Schedule) -> Schedule:
+        self._require_no_transaction("add_schedule")
         with self.connection:
-            self.connection.execute(
-                "INSERT INTO schedules(task_id, next_fire_at, last_fire_at, enabled) VALUES (?, ?, ?, ?)",
-                (schedule.task_id,
-                 schedule.next_fire_at.isoformat() if schedule.next_fire_at else None,
-                 schedule.last_fire_at.isoformat() if schedule.last_fire_at else None,
-                 int(schedule.enabled)),
-            )
+            self.connection.execute("BEGIN")
+            self._add_schedule_in_transaction(schedule)
         self._notify()
         return schedule
+
+    def _add_schedule_in_transaction(self, schedule: Schedule) -> None:
+        if not self.connection.in_transaction:
+            raise RuntimeError("_add_schedule_in_transaction requires an active transaction")
+        self.connection.execute(
+            "INSERT INTO schedules(task_id, next_fire_at, last_fire_at, enabled) VALUES (?, ?, ?, ?)",
+            (schedule.task_id,
+             schedule.next_fire_at.isoformat() if schedule.next_fire_at else None,
+             schedule.last_fire_at.isoformat() if schedule.last_fire_at else None,
+             int(schedule.enabled)),
+        )
 
     def save_schedule(self, schedule: Schedule) -> Schedule:
         with self.connection:
@@ -1681,8 +1757,7 @@ class Repository:
         return self._settle_automation_occurrences([(queued, False) for queued in batch])
 
     def _settle_automation_occurrences(self, work: Sequence[tuple[Event, bool]]) -> bool:
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
+        with self.task_creation_transaction(notify=False):
             changed = False
             for queued, launch in work:
                 changed = self._settle_automation_occurrence(queued, launch=launch) or changed
