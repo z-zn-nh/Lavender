@@ -12,6 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -705,6 +706,7 @@ class _Outcome:
     attempted_delegation: bool = False
     reported_side_effect: bool = False
     outline: list[str] | None = None
+    outline_invalid: bool = False
     model_block: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused | AdapterRouteBlocked | None = None
     usage_interrupted: bool = False
     planning: bool = False
@@ -757,6 +759,26 @@ class _WorkerModelSession:
                 reply.error, reply.retryable = str(exc), exc.retryable
         reply.waited_s = self.waited_s - waited_before
         return reply
+
+
+def _permission_question(report) -> bool:
+    if not isinstance(report, StuckReport):
+        return False
+    if report.need == "permission":
+        return True
+    # Only for malformed legacy approvals: require a concrete file/directory
+    # access request, not a generic approval or mention of permissions.
+    return report.need == "approval" and bool(re.search(
+        r"(?:请(?:您|你|先)?\s*授权|(?:请(?:您|你|先)?\s*授予|缺少|没有|未获得|需要)"
+        r"(?=[^\r\n。！？]{0,100}权限))"
+        r"(?=[^\r\n。！？]{0,100}(?:读|写|列出|创建|修改))"
+        r"(?=[^\r\n。！？]{0,100}(?:目录|文件))"
+        r"|\b(?:please grant|can you grant|I (?:need|lack)|we (?:need|lack)|missing)\b"
+        r"(?=[^\r\n.!?]{0,120}\b(?:read|write|list|create|edit|modify)\b)"
+        r"(?=[^\r\n.!?]{0,120}\b(?:files?|director(?:y|ies)|folders?)\b)"
+        r"[^\r\n.!?]{0,120}\b(?:permissions?|access|authori[sz]ation)\b",
+        report.question, re.IGNORECASE,
+    ))
 
 
 def _outline_lines(report) -> list[str]:
@@ -951,6 +973,16 @@ class WorkerRunner(ScriptRunner):
         if not self.outline_admitted(task) or not self.external_admitted(task, run, brief):
             return self.repo.get(Run, run.id)
         current = run
+        correction = None
+        if task.kind == "single_step":
+            correction = next((
+                event.payload for event in reversed(self.repo.events(conversation_id=task.conversation_id))
+                if event.kind == "worker.outline_correction_queued" and event.trust == "core"
+                and event.payload.get("task_id") == task.id
+            ), None)
+        # One queued correction exhausts the automatic attempt for this Task,
+        # even if admission pauses it before the corrected prompt is sent.
+        outline_error = correction["outline_error"] if correction is not None else None
         while True:
             task = self.repo.get(Task, task.id)
             if task.status == "cancelled" or (self.usage_guard is not None and self.usage_guard.is_paused(task.id)):
@@ -979,7 +1011,8 @@ class WorkerRunner(ScriptRunner):
                             if self.repo.get(Task, task.id).status == "cancelled":
                                 return self.repo.get(Run, current.id)
                             _, _, planning = self._outline_state(current, task, brief)
-                            outcome = _Outcome(model_block=exc, planning=planning, retryable=False)
+                            outcome = _Outcome(model_block=exc, planning=planning or outline_error is not None,
+                                               retryable=False)
                 if subscription is not None and outcome is None:
                     # Waiting or failing closed is not a subscription probe. Recheck
                     # cooldown admission now that the Run has its provider slot.
@@ -989,6 +1022,8 @@ class WorkerRunner(ScriptRunner):
                     self._subscription_runs[current.id] = meter
                 if outcome is None:
                     options = {} if adapter_usage is None else {"adapter_usage": adapter_usage, "run_buckets": run_buckets}
+                    if outline_error is not None:
+                        options["outline_error"] = outline_error
                     outcome = await self._attempt(current, task, brief, **options)
             except Exception as exc:
                 if not self.is_pi_run(current):
@@ -1037,10 +1072,19 @@ class WorkerRunner(ScriptRunner):
                         conversation_id=task.conversation_id, task_id=task.id, tool_name=OUTLINE_TOOL,
                         action_tiers=[], arguments={"run_id": current.id, "draft": "\n".join(outcome.outline)},
                     ), **outcome.finish_options)
+                if outcome.planning:
+                    self.repo.append_event(task.conversation_id, "worker.outline_deferred", {
+                        "task_id": task.id, "run_id": current.id, "planning": True,
+                    }, "core")
                 return self._stuck(current, task, report, **outcome.finish_options)
             reason = outcome.error
             if reason is None:
                 reason = report.reason if isinstance(report, FailedReport) else "worker failed"
+            # Use the normal rollback/next-Run path, but never repeat a malformed
+            # correction or replay a Run with reported side effects.
+            correct_outline = (outcome.outline_invalid and outline_error is None
+                               and current.retry_count < MAX_RETRIES)
+            outcome.retryable |= correct_outline
             retryable = outcome.retryable and not is_paid(brief) and not (
                 meter and (meter.failure_seen or meter.started.payload["probe"])
             )
@@ -1048,10 +1092,13 @@ class WorkerRunner(ScriptRunner):
             if task.kind == "background":
                 # A one-off background run is not steerable; tell chat once instead of retrying.
                 will_retry = False
-            failed = self._fail(current, task, reason, outcome, retryable, will_retry)
+            outline_retry = self._retry_run(current, task) if correct_outline and will_retry else None
+            failed = self._fail(current, task, reason, outcome, retryable, will_retry, outline_retry=outline_retry)
             if not will_retry or not outcome.retryable:
                 return failed
-            current = self._next_run(current, task)
+            if outline_retry is not None:
+                outline_error = reason
+            current = outline_retry if outline_retry is not None else self._next_run(current, task)
             brief = self.repo.get(Brief, current.brief_id)
 
     async def merge_worktree(
@@ -1264,7 +1311,9 @@ class WorkerRunner(ScriptRunner):
             # A blocked planning Run never reached outline approval; it does not count as first work.
             blocked_plans = {
                 e.payload.get("run_id") for e in self.repo.events(conversation_id=task.conversation_id)
-                if e.trust == "core" and e.kind in {"worker.model_blocked", "worker.usage_interrupted"}
+                if e.trust == "core" and e.kind in {
+                    "worker.model_blocked", "worker.usage_interrupted", "worker.outline_deferred",
+                }
                 and e.payload.get("task_id") == task.id and e.payload.get("planning") is True
             } if any(r.status == "stuck" for r in prior_runs) else set()
             planning = not any(r.status == "delivered" or (r.status == "stuck" and r.id not in blocked_plans)
@@ -1272,9 +1321,10 @@ class WorkerRunner(ScriptRunner):
         return lead, approval, planning
 
     async def _attempt(self, run: Run, task: Task, brief: Brief, *, adapter_usage: AdapterUsage | None = None,
-                       run_buckets: tuple[str, ...] = ()) -> _Outcome:
+                       run_buckets: tuple[str, ...] = (), outline_error: str | None = None) -> _Outcome:
         is_bg = self._is_background_workdir(task, brief)
         lead, approval, planning = self._outline_state(run, task, brief)
+        planning = planning or (outline_error is not None and approval is None)
         approved = approval is not None
         coding_repo = coding_repo_path(brief) if not is_bg else None
         is_coding = coding_repo is not None
@@ -1418,6 +1468,8 @@ class WorkerRunner(ScriptRunner):
             )
             if planning:
                 ticket.context["outline_policy"] = "required"
+                if outline_error is not None:
+                    ticket.context["outline_error"] = outline_error
             elif lead and not approved and is_pi:
                 ticket.context["outline_policy"] = "before_delegate"
             elif approved:
@@ -1577,17 +1629,31 @@ class WorkerRunner(ScriptRunner):
                 outcome.error, outcome.retryable = "; ".join(violations), False
             outcome.planning = planning
             return outcome
-        offered_outline = isinstance(outcome.report, StuckReport) and outcome.report.need == "approval"
-        if outcome.error is None and (planning or outcome.attempted_delegation or (lead and offered_outline)):
+        offered_outline = (is_pi and lead and not approved and isinstance(outcome.report, StuckReport)
+                           and outcome.report.need == "approval")
+        if outcome.error is None and (planning or outcome.attempted_delegation or offered_outline):
+            lines = None
+            outline_failure = None
+            permission_question = False
             try:
-                if approved:
-                    raise ValueError("This task's outline was already approved; continue without another outline")
                 lines = _outline_lines(outcome.report)
-                if outcome.reported_side_effect or draft_changed():
-                    raise ValueError(_OUTLINE_SIDE_EFFECT_ERROR)
-                outcome.outline = lines
             except ValueError as exc:
-                outcome.error, outcome.retryable = str(exc), False
+                outline_failure = str(exc)
+                permission_question = _permission_question(outcome.report)
+            if (planning or outcome.attempted_delegation or not permission_question) and (
+                outcome.reported_side_effect or draft_changed()
+            ):
+                outcome.error, outcome.retryable = _OUTLINE_SIDE_EFFECT_ERROR, False
+            elif permission_question:
+                outcome.planning = planning
+            elif approved:
+                outcome.error = "This task's outline was already approved; continue without another outline"
+                outcome.retryable = False
+            elif outline_failure is not None:
+                outcome.error, outcome.retryable = outline_failure, False
+                outcome.outline_invalid = isinstance(outcome.report, (StuckReport, DeliveredReport))
+            else:
+                outcome.outline = lines
         if outcome.error is None:
             if outcome.report is None:
                 outcome.error = "worker exited without report"
@@ -1617,6 +1683,7 @@ class WorkerRunner(ScriptRunner):
             shared_violation = self._verify_and_restore_shared(task, shared_state)
             shared_state = None
             if shared_violation is not None:
+                outcome.outline_invalid = False
                 outcome.error = (f"{shared_violation}; {outcome.error}"
                                  if outcome.error == _OUTLINE_SIDE_EFFECT_ERROR else shared_violation)
                 outcome.retryable = False
@@ -2286,7 +2353,7 @@ class WorkerRunner(ScriptRunner):
         return finished
 
     def _fail(self, run: Run, task: Task, reason: str, outcome: _Outcome,
-              retryable: bool, will_retry: bool) -> Run:
+              retryable: bool, will_retry: bool, *, outline_retry: Run | None = None) -> Run:
         reason = redact(reason)
         provider_pause = isinstance(outcome.report, FailedReport) and outcome.report.provider_failure is not None
         if task.kind == "background" and not provider_pause:
@@ -2308,9 +2375,14 @@ class WorkerRunner(ScriptRunner):
             reason += "; rollback incomplete"
             retryable = will_retry = outcome.retryable = False
         try:
-            failed = self.repo.finish_run(run.id, "failed")
+            if outline_retry is not None and will_retry:
+                failed = self.repo.finish_run(run.id, "failed", outline_retry=(outline_retry, reason))
+            else:
+                failed = self.repo.finish_run(run.id, "failed")
         except ValueError:
             failed = self.repo.get(Run, run.id)
+            if outline_retry is not None and will_retry:
+                retryable = will_retry = outcome.retryable = False
         stderr = redact(outcome.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))[-3000:]
         self.repo.append_event(task.conversation_id, "run.failed", {
             "task_id": task.id, "run_id": run.id, "reason": reason,
@@ -2323,7 +2395,8 @@ class WorkerRunner(ScriptRunner):
             self._notify_delegate_parent(task, failed, status="failed", reason=reason)
             return failed  # The scheduler owns Task state for an explicit stop.
         if will_retry:
-            self.repo.update_task(task.id, status="open")
+            if outline_retry is None:
+                self.repo.update_task(task.id, status="open")
             return failed
         self.repo.update_task(task.id, status="waiting_user")
         if provider_pause:
@@ -2449,12 +2522,15 @@ class WorkerRunner(ScriptRunner):
             "button_actions": actions,
         }, "untrusted")
 
-    def _next_run(self, run: Run, task: Task) -> Run:
+    def _retry_run(self, run: Run, task: Task) -> Run:
         current = self.repo.current_brief(task.id)
-        return self.repo.add(Run(
+        return Run(
             task_id=task.id, brief_id=current.id if current is not None else run.brief_id,
             status="pending", retry_count=run.retry_count + 1,
-        ))
+        )
+
+    def _next_run(self, run: Run, task: Task) -> Run:
+        return self.repo.add(self._retry_run(run, task))
 
     async def _cancel_run(self, run: Run, task: Task,
                           process: asyncio.subprocess.Process | None = None) -> None:

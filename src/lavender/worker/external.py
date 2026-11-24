@@ -172,13 +172,17 @@ def resolve(argv: list[str]) -> list[str]:
 def outline_instruction(ticket: Ticket) -> str:
     report = (f'End with {REPORT_PREFIX}'
               r'{"status":"stuck","need":"approval","question":"First step\nSecond step\nThird step"}')
+    if error := ticket.context.get("outline_error"):
+        report += f" Correct the previous outline submission: {error}"
+    permission = ' If missing access prevents planning, report status="stuck", need="permission", and the question instead.'
     match ticket.context.get("outline_policy"):
         case "required":
             return ("This Run is for planning only. Do not modify the draft, perform side effects, or delegate. "
-                    "Put a tailored 3-5 line outline with no blank lines in question. " + report)
+                    "Put a tailored 3-5 line outline with no blank lines in question. " + report + permission)
         case "before_delegate":
             return ("Decide whether you need to delegate before doing any work. If you do, do not delegate, "
-                    "modify the draft, or perform side effects yet; give a 3-5 line outline with no blank lines. " + report)
+                    "modify the draft, or perform side effects yet; give a 3-5 line outline with no blank lines. "
+                    + report + permission)
         case "approved":
             return "The user approved the outline. Apply any tune facts and proceed without asking for another outline."
     return ""

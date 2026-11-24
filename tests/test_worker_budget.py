@@ -1,24 +1,29 @@
 """W5u: real Worker pipes, fake provider transports and clocks."""
 
 import asyncio
+from contextlib import closing
 import io
 import json
 from threading import Event
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
+import httpx
 import pytest
 
 from lavender.constants import OUTLINE_SECONDS
+from lavender.db import Repository
 from lavender.model import openai_compat as compat
 from lavender.model.budget import UsdLimits
 from lavender.model.rate_limit import ProviderLimits
 from lavender.model.usage_guard import UsageGuardLimits
 from lavender.models import Approval, Budget, Result, Run, SideEffect, Task
 from lavender.router import Router
+from lavender.server import create_app
 from lavender.tasks import Scheduler
 from lavender.tasks import worker_runner as runner_module
 from lavender.tasks.delegate import OUTLINE_TOOL
+from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import _answer_task
 
 from conftest import until
@@ -276,6 +281,125 @@ async def test_explicit_usd_limit_blocks_unbounded_worker_without_retry(repo, tm
         await scheduler.close()
 
 
+@pytest.mark.parametrize("planning", [False, True])
+@pytest.mark.parametrize(("need", "question"), [
+    ("approval", "请授予在工作区根目录创建 w5-guard 并写入文件的权限后，我才能继续。"),
+    ("approval", "当前权限只允许读取 shared/。请授权读取工作区根目录，或将任务范围限定到 shared/。"),
+    ("permission", "Can I use this directory?"),
+])
+async def test_worker_access_question_uses_inbox(repo, tmp_path, monkeypatch, planning, need, question):
+    scheduler, _, _, _ = setup(repo, tmp_path)
+    task, brief, first = make_task(repo, budget=Budget(max_seconds=OUTLINE_SECONDS + 1) if planning else Budget())
+    outline = "Inspect inputs\nCompare findings\nReview the report"
+    wire(monkeypatch, reply(call=("finish", {"status": "stuck", "need": need, "question": question})),
+         reply(call=("finish", {"status": "stuck", "need": "approval", "question": outline})) if planning else finish())
+    try:
+        scheduler._spawn(first)
+        await asyncio.wait_for(scheduler.drain(), 10)
+        assert repo.get(Run, first.id).status == "stuck"
+        assert not events_of(repo, "run.failed") and not repo.list(Approval, task_id=task.id)
+        card, = events_of(repo, "card.inserted")
+        assert card.trust == "untrusted" and card.payload["kind"] == "task_stuck"
+        assert card.payload["question"] == question
+        assert dossier_state(repo, repo.get(Task, task.id)).state == "need_answer"
+        context = SimpleNamespace(router=SimpleNamespace(repo=repo))
+        answer = await _answer_task(context, {"task_id": task.id, "answer": "Use only the private draft"}, "user_typed")
+        second = repo.get(Run, answer["run_id"])
+        scheduler._spawn(second)
+        await asyncio.wait_for(scheduler.drain(), 10)
+        assert repo.current_brief(task.id).permissions == brief.permissions
+        assert repo.get(Run, second.id).status == ("stuck" if planning else "delivered")
+        approvals = repo.list(Approval, task_id=task.id)
+        assert [approval.tool_name for approval in approvals] == ([OUTLINE_TOOL] if planning else [])
+    finally:
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("corrects", [False, True])
+async def test_builtin_outline_gets_one_correction_with_reason(repo, tmp_path, monkeypatch, corrects):
+    scheduler, _, _, _ = setup(repo, tmp_path)
+    task, _, first = make_task(repo, budget=Budget(max_seconds=OUTLINE_SECONDS + 1))
+    malformed = {"status": "stuck", "need": "approval", "question": "请批准以上计划"}
+    valid = {**malformed, "question": "Inspect inputs\nCompare findings\nReview the report"}
+    sends = wire(monkeypatch, reply(call=("finish", malformed)), reply(call=("finish", valid if corrects else malformed)))
+    try:
+        scheduler._spawn(first)
+        await asyncio.wait_for(scheduler.drain(), 10)
+        assert len(sends) == 2
+        first_failure, *final_failure = events_of(repo, "run.failed")
+        reason = "Outline must contain 3–5 non-empty lines"
+        assert first_failure.payload["reason"] == reason and first_failure.payload["will_retry"]
+        assert f"Correct the previous outline submission: {reason}" in sends[1]["messages"][-1]["content"]
+        previous, correction = repo.list(Run, task_id=task.id)
+        assert previous.status == "failed"
+        if corrects:
+            assert correction.status == "stuck" and not final_failure
+            approval, = repo.list(Approval, task_id=task.id)
+            assert approval.tool_name == OUTLINE_TOOL and approval.arguments["draft"] == valid["question"]
+        else:
+            assert correction.status == "failed" and not repo.list(Approval, task_id=task.id)
+            failure, = final_failure
+            assert failure.payload["reason"] == reason and not failure.payload["retryable"]
+            assert not failure.payload["will_retry"]
+    finally:
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_outline_correction_survives_usage_continue(repo, tmp_path, monkeypatch, restart):
+    limits = UsageGuardLimits(task_tokens=7, task_requests=None, daily_tokens=None)
+    scheduler, guard, _, _ = setup(repo, tmp_path, limits=limits)
+    task, _, first = make_task(repo, budget=Budget(max_seconds=OUTLINE_SECONDS + 1))
+    malformed = ("finish", {"status": "stuck", "need": "approval", "question": "Only one line"})
+    sends = wire(monkeypatch, reply(call=malformed), reply(call=malformed, usage=None))
+    reason = "Outline must contain 3–5 non-empty lines"
+
+    async def resume(active_repo, active_scheduler):
+        assert active_scheduler.usage_guard.active_episode(task.id) == episode
+        app = create_app(workspace=tmp_path)
+        app.state.repo, app.state.scheduler, app.state.router = active_repo, active_scheduler, None
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            response = await client.post(f"/inbox/{task.id}/actions", json={
+                "action": "usage_continue", "episode": episode,
+            })
+        assert response.status_code == 200 and response.json()["result"]["applied"] is True
+        await asyncio.wait_for(active_scheduler.drain(), 10)
+        assert len(sends) == 2
+        assert f"Correct the previous outline submission: {reason}" in sends[1]["messages"][-1]["content"]
+        assert [(run.id, run.status) for run in active_repo.list(Run, task_id=task.id)] == [
+            (first.id, "failed"), (correction.id, "failed"),
+        ]
+        assert events_of(active_repo, "worker.outline_correction_queued") == [queued]
+        assert [event.payload["will_retry"] for event in events_of(active_repo, "run.failed")] == [True, False]
+        assert not active_repo.list(Approval, task_id=task.id)
+
+    try:
+        scheduler._spawn(first)
+        await asyncio.wait_for(scheduler.drain(), 10)
+        assert len(sends) == 1
+        episode = guard.active_episode(task.id)
+        assert episode is not None
+        failed, correction = repo.list(Run, task_id=task.id)
+        assert failed.status == "failed" and correction.status == "pending"
+        queued, = events_of(repo, "worker.outline_correction_queued")
+        assert queued.trust == "core" and queued.payload == {
+            "task_id": task.id, "run_id": first.id, "correction_run_id": correction.id, "outline_error": reason,
+        }
+        if restart:
+            await scheduler.close()
+            with closing(Repository(tmp_path / "core.db")) as reopened:
+                replacement, _, _, _ = setup(reopened, tmp_path, limits=limits)
+                try:
+                    await resume(reopened, replacement)
+                finally:
+                    await replacement.close()
+        else:
+            await resume(repo, scheduler)
+    finally:
+        await scheduler.close()
+
+
 @pytest.mark.parametrize("code", ["budget_blocked", "provider_wait_cancelled"])
 @pytest.mark.parametrize("offer_outline", [False, True], ids=["reject-delivery", "accept-outline"])
 async def test_blocked_planning_run_still_requires_outline_on_answer(repo, tmp_path, monkeypatch, code, offer_outline):
@@ -288,7 +412,7 @@ async def test_blocked_planning_run_still_requires_outline_on_answer(repo, tmp_p
     outline = "Inspect inputs\nCompare findings\nReview the report"
     response = (reply(call=("finish", {"status": "stuck", "need": "approval", "question": outline}))
                 if offer_outline else finish())
-    sends = wire(monkeypatch, response)
+    sends = wire(monkeypatch, response, *([] if offer_outline else [finish()]))
     try:
         if not usd_block:
             # Occupy the RPM slot without making a model request.
@@ -314,11 +438,14 @@ async def test_blocked_planning_run_still_requires_outline_on_answer(repo, tmp_p
         answer = await _answer_task(context, {"task_id": task.id, "answer": "Try again"}, "user_typed")
         second = repo.get(Run, answer["run_id"])
         scheduler._spawn(second)
+        if not usd_block and not offer_outline:
+            await wait_for_queue(guard.limiter, bool)
+            rate.advance_to(120)
         await asyncio.wait_for(scheduler.drain(), 10)
 
         ticket = tmp_path / ".lavender" / "runs" / second.id / "ticket.json"
         assert json.loads(ticket.read_bytes())["context"]["outline_policy"] == "required"
-        assert len(sends) == 1 and not repo.list(Result, task_id=task.id)
+        assert len(sends) == (1 if offer_outline else 2) and not repo.list(Result, task_id=task.id)
         assert events_of(repo, "worker.model_blocked") == [block]
         if offer_outline:
             assert repo.get(Run, second.id).status == "stuck"
@@ -327,9 +454,10 @@ async def test_blocked_planning_run_still_requires_outline_on_answer(repo, tmp_p
         else:
             assert repo.get(Run, second.id).status == "failed"
             assert not repo.list(Approval, task_id=task.id)
-            failure, = events_of(repo, "run.failed")
-            assert "Outline required" in failure.payload["reason"] and failure.payload["will_retry"] is False
-        assert len(repo.list(Run, task_id=task.id)) == 2
+            first_failure, last_failure = events_of(repo, "run.failed")
+            assert "Outline required" in first_failure.payload["reason"] and first_failure.payload["will_retry"]
+            assert "Outline required" in last_failure.payload["reason"] and not last_failure.payload["will_retry"]
+        assert len(repo.list(Run, task_id=task.id)) == (2 if offer_outline else 3)
     finally:
         await scheduler.close()
 

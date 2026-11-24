@@ -63,9 +63,10 @@ for line in sys.stdin:
         report = {"status":"delivered", "summary":"continued saved session" if resumed else "small result"}
     else:
         assert ("Decide whether you need to delegate" if mode == "delegate" else "planning only") in prompt
-        if mode == "dirty":
+        if mode in {"dirty", "dirty_permission"}:
             Path("premature.txt").write_text("work", encoding="utf-8")
-        report = {"status":"stuck", "need":"approval", "question":question, "line_count":4}
+        report = {"status":"stuck", "need":"permission" if mode == "dirty_permission" else "approval",
+                  "question":question, "line_count":4}
     msg = {"role":"assistant", "content":[{"type":"text", "text":"LAVENDER_REPORT " + json.dumps(report)}], "stopReason":"stop"}
     emit("message_end", message=msg)
     emit("turn_end", message=msg, toolResults=[])
@@ -120,6 +121,16 @@ async def test_small_job_no_outline(repo, tmp_path, job):
     assert repo.list(Approval, task_id=task.id) == []
 
 
+@pytest.mark.parametrize(("mode", "seconds"), [("delegate", constants.OUTLINE_SECONDS),
+                                              ("long", constants.OUTLINE_SECONDS + 1)])
+async def test_valid_chinese_outline_with_permission_language_gets_approval(repo, tmp_path, job, mode, seconds):
+    outline = "1. 梳理输入材料\n2. 检查需要哪些权限\n3. 如需读取目录，请授权读取该目录\n4. 汇总结果，请批准后开始执行"
+    task, run = job(mode, seconds, outline)
+    assert (await WorkerRunner(repo, tmp_path).run(run)).status == "stuck"
+    assert card(repo, task).arguments["draft"] == outline
+    assert not [e for e in repo.events() if e.kind in {"card.inserted", "worker.outline_deferred"}]
+
+
 @pytest.mark.parametrize("count", [2, 3, 4, 5, 6])
 async def test_outline_line_count_3_to_5(repo, tmp_path, job, count):
     lines = [f"Step {i + 1}" for i in range(count)]
@@ -131,8 +142,12 @@ async def test_outline_line_count_3_to_5(repo, tmp_path, job, count):
     else:
         assert finished.status == "failed"
         assert repo.list(Approval, task_id=task.id) == []
-        failure, = [e.payload for e in repo.events() if e.kind == "run.failed"]
-        assert "non-empty lines" in failure["reason"] and not failure["will_retry"]
+        _, correction = repo.list(Run, task_id=task.id)
+        failures = [e.payload for e in repo.events() if e.kind == "run.failed"]
+        assert [failure["will_retry"] for failure in failures] == [True, False]
+        assert all("non-empty lines" in failure["reason"] for failure in failures)
+        ticket = json.loads((tmp_path / ".lavender" / "runs" / correction.id / "ticket.json").read_bytes())
+        assert ticket["context"]["outline_error"] == failures[0]["reason"]
 
 
 @pytest.mark.parametrize("recover", [False, True])
@@ -270,8 +285,11 @@ async def test_guarded_direct_external_outlines_before_work(repo, tmp_path, monk
     assert not repo.list(Result, task_id=task.id)
 
 
-async def test_outline_run_cannot_leave_work_behind(repo, tmp_path, job):
-    task, run = job("dirty", constants.OUTLINE_SECONDS + 1)
+@pytest.mark.parametrize("mode", ["dirty", "dirty_permission"])
+async def test_outline_run_cannot_leave_work_behind(repo, tmp_path, job, mode):
+    task, run = job(mode, constants.OUTLINE_SECONDS + 1)
     assert (await WorkerRunner(repo, tmp_path).run(run)).status == "failed"
     assert not (tmp_path / "tasks" / task.id / "premature.txt").exists()
     assert repo.list(Approval, task_id=task.id) == []
+    failure, = [e.payload for e in repo.events() if e.kind == "run.failed"]
+    assert "must not change the draft" in failure["reason"] and not failure["will_retry"]

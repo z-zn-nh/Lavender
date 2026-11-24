@@ -2113,7 +2113,7 @@ class Repository:
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
                    feedback_ids: tuple[str, ...] | list[str] = (),
-                   outline: Approval | None = None) -> Run:
+                   outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -2133,6 +2133,21 @@ class Repository:
                 self._event(task.conversation_id, "task.updated", waiting.model_dump(mode="json"))
                 self._insert(outline)
                 self._event(task.conversation_id, "approvals.created", outline.model_dump(mode="json"), "untrusted")
+            if outline_retry is not None:
+                retry, reason = outline_retry
+                task = self.get(Task, run.task_id)
+                if (status != "failed" or task.status != "running" or retry.task_id != task.id
+                        or retry.status != "pending" or retry.retry_count != run.retry_count + 1):
+                    raise ValueError("Cannot queue an outline correction for this Run")
+                opened = task.model_copy(update={"status": "open"})
+                self._update(opened)
+                self._event(task.conversation_id, "task.updated", opened.model_dump(mode="json"))
+                self._insert(retry)
+                self._event(task.conversation_id, "runs.created", retry.model_dump(mode="json"))
+                self._event(task.conversation_id, "worker.outline_correction_queued", {
+                    "task_id": task.id, "run_id": run.id, "correction_run_id": retry.id,
+                    "outline_error": reason,
+                })
             if pi_checkpoint is not None or inbox_cursor is not None:
                 task = self.get(Task, run.task_id)
                 for feedback in self.unconsumed_feedback(task.id):

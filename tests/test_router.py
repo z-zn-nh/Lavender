@@ -1,12 +1,16 @@
 import asyncio
 from dataclasses import replace
+import json
 
 import pytest
 
 from lavender.db import Repository, replay_messages
 from lavender.model import ChatResponse, Classification, FakeModelClient, ToolCall
+from lavender.model.openai_compat import build_messages
 from lavender.models import Approval, Brief, Feedback, Handle, Message, Run, Task, Usage
 from lavender.router import Router, Tool
+from lavender.router.tools import ToolContext, TurnState
+from lavender.router.workspace import workspace_tools
 from lavender.tasks import Scheduler, scheduler as scheduler_module, worker_runner
 from lavender.tasks.tools import script_task_tools, worker_task_tools
 
@@ -15,6 +19,61 @@ from conftest import classify, until
 
 def call(name, arguments=None, message_ids=None):
     return ChatResponse(tool_calls=[ToolCall(name=name, arguments=arguments or {}, message_ids=message_ids or [])])
+
+
+async def test_router_redirects_workspace_write_to_task22_gate(repo, tmp_path):
+    quote = "开个后台任务，在工作区建 w5-guard 目录并写 1.txt。"
+    message, _ = repo.receive_message("chat", quote)
+    path = "w5-guard/1.txt"
+    (tmp_path / "security-policy.json").write_text(json.dumps({"actions": {"write": "approve"}}), encoding="utf-8")
+
+    def try_delegate(request):
+        system = build_messages(request)[0]["content"]
+        assert "router-workspace), use ws_write yourself in this turn" in system
+        tool = next(tool for tool in request.tools if tool.name == "create_worker_task")
+        assert "private drafts/shared" in tool.description and "ws_write" in tool.description
+        return call(tool.name, {"goal": quote, "proposed_write_paths": [path]}, [message.id])
+
+    def write_in_router(request):
+        error = request.tool_results[-1].error
+        assert "No Task was created" in error and "use ws_write now" in error
+        assert not repo.list(Task) and not repo.list(Brief) and not repo.list(Run)
+        return call("ws_write", {"path": path, "content": "静夜思"}, [message.id])
+
+    scheduler = Scheduler(repo, tmp_path)
+    router = Router(repo, FakeModelClient([try_delegate, write_in_router]),
+                    [*workspace_tools(), *worker_task_tools()], workspace=tmp_path,
+                    router_workspace=tmp_path / "router-workspace", scheduler=scheduler)
+    try:
+        await router.run_turn("chat")
+        approval, = repo.list(Approval)
+        target = router.router_workspace / path
+        assert approval.tool_name == "ws_write" and approval.status == "pending"
+        assert approval.arguments["path"] == path and not target.exists()
+        assert await router.apply_approval(repo.decide_approval(approval.id, "approved"))
+        assert target.read_text(encoding="utf-8") == "静夜思"
+        assert not repo.list(Task) and not repo.list(Brief) and not repo.list(Run)
+        assert any(e.kind == "security.action" and e.payload["decision"] == "approve" for e in repo.events())
+    finally:
+        await router.close()
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("invalid", [
+    "/file.txt", "../file.txt", r"reports\file.txt", "reports/a.txt:stream", "", " reports/a.txt",
+    "reports/a\x00.txt", "reports/a\x7f.txt", "reports/ a.txt", None,
+])
+async def test_create_worker_task_rejects_invalid_workspace_write_targets(core, repo, tmp_path, invalid):
+    router = core([], worker_task_tools())
+    scheduler = router.scheduler = Scheduler(repo, tmp_path)
+    tool = router.tools["create_worker_task"]
+    args = {"goal": "Write a workspace file", "proposed_write_paths": [invalid] if invalid is not None else "not a list"}
+    try:
+        with pytest.raises(ValueError, match="workspace-relative POSIX paths.*use ws_write"):
+            await tool.execute(ToolContext(router, "chat", tool, args, [], TurnState()), args)
+        assert not repo.list(Task) and not repo.list(Brief) and not repo.list(Run)
+    finally:
+        await scheduler.close()
 
 
 async def test_decided_approval_answers_its_waiting_messages(core, repo):

@@ -89,7 +89,7 @@ class StuckReport(Model):
     type: Literal["report"] = "report"
     status: Literal["stuck"] = "stuck"
     question: str = Field(min_length=1)
-    need: Literal["answer", "approval", "blocked"] = "answer"
+    need: Literal["answer", "approval", "blocked", "permission"] = "answer"
     handoff_ref: str | None = None
 
 

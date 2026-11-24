@@ -45,6 +45,11 @@ WORKER_PARAMETERS = {
     "type": "object",
     "properties": {
         "goal": {"type": "string"},
+        "proposed_write_paths": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Compatibility field only. Non-empty workspace write targets are rejected. "
+                           "Use ws_write directly for user workspace files; omit this field for private drafts.",
+        },
         "verify": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
         "budget": {"type": ["object", "null"]},
         "handoff_note": {"type": "string"},
@@ -144,7 +149,11 @@ def worker_task_tools() -> list[Tool]:
                  "artifact": {"type": "string", "description": "Exact promoted name relative to shared/."},
              }}, ledger=False),
         Tool("create_worker_task", create_worker_task,
-             description="Create a single-step Worker Task and queue its first Run. "
+             description="Create a single-step Worker Task and queue its first Run only if output can stay "
+                         "in the Task's private drafts/shared artifacts. Never use this for direct writes or edits "
+                         "in the user workspace (router-workspace), even when requested in the background. "
+                         "Use ws_write in this turn and wait for any approval required by the security gate. "
+                         "Do not sidestep this by omitting proposed_write_paths. "
                          "Answer current time/date questions directly from context.clock; never put them "
                          "or a date command in the goal or handoff. The built-in Worker has file tools, no shell.",
              parameters=WORKER_PARAMETERS),
@@ -431,8 +440,20 @@ async def create_worker_task(context, arguments):
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("goal is required")
 
-    verify = _verify_commands(context.router.workspace, arguments.get("verify", []))
+    proposed_write_paths = arguments.get("proposed_write_paths", [])
+    if not isinstance(proposed_write_paths, list) or any(
+        not isinstance(path, str) or not path or "\\" in path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+        or any(not part or part != part.strip() or part.endswith(".") or ":" in part for part in path.split("/"))
+        for path in proposed_write_paths
+    ):
+        raise ValueError("proposed_write_paths must be a list of workspace-relative POSIX paths or globs. "
+                         "For direct workspace writes, use ws_write and follow its security gate.")
+    if proposed_write_paths:
+        raise ValueError("No Task was created: Workers can only produce private drafts/shared artifacts. "
+                         "For direct workspace writes, use ws_write now and wait for any required approval; "
+                         "do not retry without proposed_write_paths.")
 
+    verify = _verify_commands(context.router.workspace, arguments.get("verify", []))
     budget_value = arguments.get("budget")
     budget = Budget.model_validate(budget_value or {})
 

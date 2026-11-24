@@ -68,7 +68,8 @@ TOOLS = [
                 "summary": {"type": "string"},
                 "artifacts": {"type": "array", "items": {"type": "string"}},
                 "question": {"type": "string"},
-                "need": {"type": "string", "enum": ["answer", "approval", "blocked"]},
+                "need": {"type": "string", "enum": ["answer", "approval", "blocked", "permission"],
+                         "description": "Use permission when asking for access; approval in an outline Run is for the outline."},
                 "reason": {"type": "string"},
                 "handoff_ref": {"type": "string"},
             },
@@ -185,7 +186,10 @@ class Worker:
         outline = ""
         if ticket.context.get("outline_policy") == "required":
             outline = ("This Run is for planning only. Do not write files. Call finish with status=stuck, "
-                       "need=approval, and a 3-5 line outline in question.\n")
+                       "need=approval, and a 3-5 line outline in question. Use need=permission instead "
+                       "if missing access prevents planning.\n")
+        if error := ticket.context.get("outline_error"):
+            outline += f"Correct the previous outline submission: {error}\n"
         self._message = Message(
             conversation_id="worker",
             content=(
