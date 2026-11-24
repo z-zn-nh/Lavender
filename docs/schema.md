@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 24.
+then regenerate this document. Schema version: 25.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -213,6 +213,12 @@ Receipts use the thread ID and canonical update timestamp as the external ID;
 owner delivery uses the same untrusted fact and terminal receipt as RSS.
 Polling state stores a baseline, conditional validator and retry deadline,
 never credentials or raw HTTP bodies.
+
+Migration 25 adds `local_dir_poll_state`, keyed by a digest of the watch
+configuration. It stores only relative file paths, size and nanosecond mtime,
+change detection state and outstanding metadata-only events. Snapshots and
+outstanding events commit together; retries use the existing unique source
+receipt key. The first snapshot establishes a baseline without receipts.
 
 ## Migration 1
 
@@ -834,5 +840,15 @@ CREATE TABLE github_bindings (
     thread_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(id),
     created_at TEXT NOT NULL
+) WITHOUT ROWID;
+```
+
+## Migration 25
+
+```sql
+-- P3: local directory snapshots and their not-yet-delivered events.
+CREATE TABLE local_dir_poll_state (
+    watch_key TEXT PRIMARY KEY,
+    state TEXT NOT NULL CHECK (json_type(state) = 'object')
 ) WITHOUT ROWID;
 ```

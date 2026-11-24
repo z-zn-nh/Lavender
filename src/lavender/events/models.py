@@ -72,6 +72,15 @@ class SourceEvent(Model):
     received_at: AwareDatetime = Field(default_factory=utcnow)
 
 
+class LocalDirPollState(Model):
+    generation: int = 0
+    seen: dict[str, tuple[int, int]] | None = None
+    stable: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    held: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    incomplete: list[str] = Field(default_factory=list)
+    pending: list[SourceEvent] = Field(default_factory=list)
+
+
 class RssBindingRequest(Model):
     feed_url: str
     scope: Literal["item", "feed"]

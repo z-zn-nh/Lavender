@@ -23,6 +23,7 @@ from lavender.events.judge import FlashJudge, judge_from_env
 from lavender.events.models import GitHubBindingRequest, RssBindingRequest, SourceEvent, SourceEventRecord
 from lavender.events.pipeline import ingest
 from lavender.events.sources.github import TOKEN_ENV as GITHUB_TOKEN_ENV, GitHubNotificationsSource
+from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
 from lavender.memory import MemoryStore
@@ -261,6 +262,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         task_scheduler.event_judge = flash_judge
         task_scheduler.main_event_judge = app.state.main_event_judge
         router_home = resolve_router_workspace(workspace)
+        workspace_path = Path(workspace)
+        task_scheduler.local_dir_watches = LocalDirectoryWatch.from_env(
+            Path(db_path), (memory.root, router_home, *(workspace_path / name for name in (
+                ".lavender", ".lavender-cli-tmp", ".lavender-worktrees", ".failed_runs", "tasks", "memory",
+            ))),
+        )
         ensure_workspace(router_home)
         router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),

@@ -73,6 +73,33 @@ repository's Releases or Actions page. Scans are capped at 20 pages of 50 items;
 if GitHub advertises more pages, the scan fails visibly rather than advancing a
 partial baseline or validator.
 
+## Local directory watch (P3)
+
+Set `LAVENDER_LOCAL_DIR_WATCH` in the core's launch environment to a JSON map
+of aliases to absolute local directories. Unset it (or set it to `{}`) to
+silently disable watching. Example in PowerShell:
+
+```powershell
+$env:LAVENDER_LOCAL_DIR_WATCH = '{"notes":"D:/Inbox/Notes","exports":"D:/Reports/Exports"}'
+$env:LAVENDER_LOCAL_DIR_INTERVAL_S = '30'
+$env:LAVENDER_LOCAL_DIR_IGNORE = '["*.bak","drafts/*"]'
+```
+
+The default interval is 30 seconds (minimum 10). Extra globs match names or,
+when they contain `/`, paths relative to the watch root. `.git`, `node_modules`,
+`__pycache__` and common temporary/lock files are ignored by default. Drive and
+home roots, system directories, the database's parent, and Lavender data
+directories are not watchable. Symlinks and Windows junctions are not followed.
+A watch scans up to 2,000 entries in each directory, 10,000 per scan and eight
+subdirectory levels; truncation is logged once per watch per process.
+
+Use `local_dir` as the event rule's source. The first scan establishes a
+SQLite baseline without sending events, and restarts keep that baseline.
+Events contain only the alias, relative path, change type, byte size and
+nanosecond modification time. New and modified files must be unchanged in two
+successive snapshots. Renames are best effort; entries hidden by scan limits
+are not treated as deleted. File contents are never read.
+
 ## Model API (TASK-11 / TASK-12)
 
 The stdlib-only `OpenAICompatClient` supports two streaming protocols. Set

@@ -15,6 +15,7 @@ from lavender import constants
 from lavender.db import Repository
 from lavender.events.judge import Judge
 from lavender.events.sources.github import GitHubNotificationsSource
+from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import Fetch, poll as poll_rss_feed
 from lavender.model.usage_guard import Decision, TaskUsageGuard
 from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Schedule, Task
@@ -145,6 +146,7 @@ class Scheduler:
         self._source_polls: dict[tuple[str, str], asyncio.Task] = {}
         self.rss_fetch = rss_fetch
         self.github_source: GitHubNotificationsSource | None = None
+        self.local_dir_watches: list[LocalDirectoryWatch] = []
         self.event_judge: Judge | None = None
         self.main_event_judge: Judge | None = None
         self._loop: asyncio.Task | None = None
@@ -319,6 +321,14 @@ class Scheduler:
                 self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=current,
                 should_continue=lambda: not self._closing))
         fire_due(self.repo, current, queue_rss=self._queue_rss)
+        for watch in tuple(self.local_dir_watches):
+            if len(self._source_polls) >= MAX_SOURCE_POLLS:
+                break
+            if watch.due(current) and self._queue_source_poll((watch.name, watch.alias), lambda watch=watch: watch.poll(
+                    self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=current,
+                    should_continue=lambda: not self._closing)):
+                self.local_dir_watches.remove(watch)
+                self.local_dir_watches.append(watch)  # Rotate successful admissions behind other watches.
 
     def _queue_rss(self, url: str, now: datetime) -> bool:
         return self._queue_source_poll(("rss", url), lambda: poll_rss_feed(

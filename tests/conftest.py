@@ -20,6 +20,9 @@ def _memory_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("LAVENDER_WORKER_MODEL", raising=False)
     monkeypatch.delenv("LAVENDER_GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("LAVENDER_GITHUB_PARTICIPATING", raising=False)
+    monkeypatch.delenv("LAVENDER_LOCAL_DIR_WATCH", raising=False)
+    monkeypatch.delenv("LAVENDER_LOCAL_DIR_INTERVAL_S", raising=False)
+    monkeypatch.delenv("LAVENDER_LOCAL_DIR_IGNORE", raising=False)
 
 
 @pytest.fixture
