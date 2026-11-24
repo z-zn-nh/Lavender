@@ -37,7 +37,8 @@ async def test_rpc_ack_and_separate_usage(repo, tmp_path, monkeypatch, mode, cou
     use_subscription(monkeypatch)
     task, run, workdir = make_run(repo, tmp_path)
     clock = iter([11.0, 14.5])
-    runner = WorkerRunner(repo, tmp_path, monotonic=lambda: next(clock))
+    # The watchdog can sample the same clock during settlement.
+    runner = WorkerRunner(repo, tmp_path, monotonic=lambda: next(clock, 14.5))
     scheduler = Scheduler(repo, tmp_path, worker_runner=runner)
     scheduler.tick()
     await asyncio.wait_for(scheduler.drain(), 20)
