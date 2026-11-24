@@ -69,6 +69,7 @@ class Repository:
         self.connection.row_factory = sqlite3.Row
         migrate(self.connection)
         self._listeners: set[asyncio.Event] = set()
+        self._deferred_notifications: dict[asyncio.Task, bool] = {}
         self._source_event_claims: set[int] = set()
 
     def close(self) -> None:
@@ -83,8 +84,27 @@ class Repository:
         self._listeners.discard(event)
 
     def _notify(self) -> None:
+        if self._deferred_notifications and (task := asyncio.current_task()) in self._deferred_notifications:
+            self._deferred_notifications[task] = True
+            return
         for listener in self._listeners:
             listener.set()
+
+    @contextmanager
+    def coalesce_notifications(self) -> Iterator[None]:
+        """Batch this coroutine's notifications without holding a transaction across awaits."""
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("coalesce_notifications requires an asyncio task")
+        if task in self._deferred_notifications:
+            yield
+            return
+        self._deferred_notifications[task] = False
+        try:
+            yield
+        finally:
+            if self._deferred_notifications.pop(task):
+                self._notify()
 
     def _event(self, conversation_id: str, kind: str, payload: dict,
                trust: Trust = "core") -> Event:
@@ -101,27 +121,23 @@ class Repository:
             raise RuntimeError(f"{operation} cannot commit inside an existing transaction")
 
     @contextmanager
-    def task_creation_transaction(self, *, notify: bool = True) -> Iterator[list[_MandateRejected]]:
-        """Commit a dossier as a unit; publish any rejection audit separately."""
+    def task_creation_transaction(self, *, notify: bool = True) -> Iterator[None]:
+        """Commit a dossier as a unit; audit authorization failures after rollback."""
         self._require_no_transaction("task_creation_transaction")
-        rejections: list[_MandateRejected] = []
         try:
             with self.connection:
                 self.connection.execute("BEGIN IMMEDIATE")
-                yield rejections
+                yield
         except _MandateRejected as rejection:
-            rejections.append(rejection)
-            raise
-        finally:
-            if rejections:
-                # The business transaction has already committed or rolled back.
-                with self.connection:
-                    for rejection in rejections:
-                        self._event(rejection.conversation_id, "mandate.rejected",
-                                    rejection.payload, rejection.trust)
-                self._notify()
-        if notify and not rejections:
+            with self.connection:
+                self._record_mandate_rejection(rejection)
             self._notify()
+            raise
+        if notify:
+            self._notify()
+
+    def _record_mandate_rejection(self, rejection: _MandateRejected) -> None:
+        self._event(rejection.conversation_id, "mandate.rejected", rejection.payload, rejection.trust)
 
     def append_event(self, conversation_id: str, kind: str, payload: dict,
                      trust: Trust = "core", sources: tuple[Trust, ...] = ()) -> Event:
@@ -404,9 +420,10 @@ class Repository:
         self, task: Task, brief: Brief, run: Run, *, source_message_ids: list[str],
         proposed_write_paths: list[str], require_mandate: bool,
     ) -> None:
-        with self.task_creation_transaction() as rejections:
+        with self.task_creation_transaction():
             self._add_in_transaction(task)
             self._add_in_transaction(brief)
+            unanchored_rejection = None
             try:
                 self._pin_mandate_in_transaction(
                     task.id, source_message_ids=source_message_ids, goal_summary=task.goal,
@@ -416,9 +433,11 @@ class Repository:
             except _MandateRejected as rejection:
                 if require_mandate or source_message_ids:
                     raise
-                # Keep the existing unanchored, no-mandate mode without losing its audit.
-                rejections.append(rejection)
+                # Keep the audit with the unanchored dossier, not after a business rollback.
+                unanchored_rejection = rejection
             self._add_in_transaction(run)
+            if unanchored_rejection is not None:
+                self._record_mandate_rejection(unanchored_rejection)
 
     def record_feedback(self, feedback: Feedback, *, wake_stuck_run_id: str | None = None) -> Feedback:
         conversation_id = self.get(Task, feedback.task_id).conversation_id
@@ -1274,6 +1293,16 @@ class Repository:
         return updated
 
     def update_task(self, task_id: str, **changes) -> Task:
+        self._require_no_transaction("update_task")
+        with self.connection:
+            self.connection.execute("BEGIN")
+            updated = self._update_task_in_transaction(task_id, **changes)
+        self._notify()
+        return updated
+
+    def _update_task_in_transaction(self, task_id: str, **changes) -> Task:
+        if not self.connection.in_transaction:
+            raise RuntimeError("_update_task_in_transaction requires an active transaction")
         task = self.get(Task, task_id)
         if ("status" in changes and changes["status"] != task.status
                 and "unarchived_at" not in changes):
@@ -1281,10 +1310,8 @@ class Repository:
             # exemption so archive_due evaluates the new lifecycle state normally.
             changes["unarchived_at"] = None
         updated = Task.model_validate({**task.model_dump(), **changes})
-        with self.connection:
-            self._update(updated)
-            self._event(updated.conversation_id, "task.updated", updated.model_dump(mode="json"))
-        self._notify()
+        self._update(updated)
+        self._event(updated.conversation_id, "task.updated", updated.model_dump(mode="json"))
         return updated
 
     def add_schedule(self, schedule: Schedule) -> Schedule:

@@ -142,6 +142,8 @@ class Scheduler:
         self._rss_running: dict[str, asyncio.Task] = {}
         self.rss_fetch = rss_fetch
         self._loop: asyncio.Task | None = None
+        self._started = False
+        self._stopping_tasks: dict[str, int] = {}
         self._closing = False
         self.last_error: Exception | None = None
 
@@ -176,6 +178,7 @@ class Scheduler:
         if self._loop is not None:
             raise RuntimeError("Scheduler already started")
         self._closing = False
+        self._started = True
         # Recover databases closed by older versions that cancelled Runs but left
         # their Tasks running. Explicit user cancellation also cancels the Task.
         for task in self.repo.list(Task, status="running"):
@@ -203,6 +206,7 @@ class Scheduler:
             await self._sleep(self.interval)
 
     def tick(self, now: datetime | None = None) -> None:
+        self._started = True
         # Lazy: lavender.automations imports lavender.tasks.schedule, which would
         # circle back through this package's __init__ if imported at module top.
         from lavender.automations import fire_due
@@ -300,7 +304,8 @@ class Scheduler:
                                                   "subscription_cooldown" if cooldown else "still_running"),
                 })
             else:
-                self._spawn(self._queue(task, scheduled_for=schedule.next_fire_at))
+                scheduled_run = self._queue(task, scheduled_for=schedule.next_fire_at)
+                self._spawn(scheduled_run)
             self._advance(schedule, config, current)
         fire_due(self.repo, current, queue_rss=self._queue_rss)
 
@@ -520,6 +525,7 @@ class Scheduler:
                 except Exception:
                     pass
         await self.worker_runner.drain_model_transports()
+        self._started = False
 
     def active_pi_run_id(self, task_id: str) -> str | None:
         if task_id not in self._running:
@@ -576,7 +582,11 @@ class Scheduler:
         running = self._running.get(task_id)
         if running is None:
             return False
-        pi_stop = self.worker_runner.request_stop(task_id)
+        try:
+            pi_stop = self.worker_runner.request_stop(task_id)
+        except Exception:
+            LOG.exception("Unable to request stop for task %s; cancelling its runner", task_id)
+            pi_stop = False
         done = asyncio.gather(running, return_exceptions=True)
         if pi_stop:
             try:
@@ -585,13 +595,32 @@ class Scheduler:
                 LOG.warning("Pi RPC stop for task %s timed out; cancelling the runner", task_id)
             else:
                 return True
-        if self._running.get(task_id) is running:
-            self._running.pop(task_id)
         running.cancel()
-        await done
+        try:
+            await asyncio.shield(done)
+        except asyncio.CancelledError:
+            running.cancel()
+            await asyncio.shield(done)
+            raise
+        finally:
+            if running.done() and self._running.get(task_id) is running:
+                self._running.pop(task_id)
         return pi_stop
 
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
+        self._stopping_tasks[task_id] = self._stopping_tasks.get(task_id, 0) + 1
+        try:
+            return await self._cancel_task_body(task_id, trust=trust)
+        finally:
+            remaining = self._stopping_tasks.get(task_id, 1) - 1
+            if remaining:
+                self._stopping_tasks[task_id] = remaining
+            else:
+                self._stopping_tasks.pop(task_id, None)
+                if self._started:
+                    self._spawn_pending()
+
+    async def _cancel_task_body(self, task_id: str, *, trust: Trust) -> Task:
         task = self.repo.get(Task, task_id)
         self.repo.update_task(task_id, status="cancelled")
         if self.usage_guard is not None:
@@ -633,7 +662,6 @@ class Scheduler:
                 self._wake_unread_leads(target_task_ids={task.parent_task_id})
         if self.usage_guard is not None:
             self.usage_guard.finish_cancel(task)
-        self._spawn_pending()
         return task
 
     async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
@@ -718,10 +746,13 @@ class Scheduler:
         cancelled_cache: dict[str, bool] = {}
         task_cache: dict[str, Task | None] = {}
         for task_id, async_task in self._running.items():
-            if not async_task.done() and self._counts_toward_slot_cap(
-                task_id, cancelled_cache=cancelled_cache, task_cache=task_cache
-            ):
-                active.add(task_id)
+            if not async_task.done():
+                try:
+                    task = self.repo.get(Task, task_id)
+                except KeyError:
+                    task = None
+                if task is not None and task.kind != "multi_step":
+                    active.add(task_id)
         for run in self.repo.list(Run, status="running"):
             if self._counts_toward_slot_cap(
                 run.task_id, cancelled_cache=cancelled_cache, task_cache=task_cache
@@ -730,7 +761,7 @@ class Scheduler:
         return active
 
     def _spawn_pending(self) -> None:
-        if self._closing:
+        if self._closing or self._stopping_tasks:
             return
         pending = sorted(self.repo.list(Run, status="pending"), key=lambda run: run.created_at)
         for run in pending:
@@ -745,7 +776,7 @@ class Scheduler:
             self._spawn(run)
 
     def _spawn(self, run: Run) -> None:
-        if self._closing:
+        if self._closing or self._stopping_tasks:
             return
         try:
             stored = self.repo.get(Run, run.id)

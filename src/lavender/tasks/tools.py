@@ -933,13 +933,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             worker_origin=worker_origin,
             attempted_goal=fields.get("goal") or text.strip(),
         )
-        scheduler = context.router.scheduler
-        if scheduler is not None:
-            task = await scheduler.cancel_task(task.id, trust="core")
-        else:
-            task = _cancel_task_without_scheduler(repo, task.id, trust="core")
         archived_at = utcnow()
-        task = repo.update_task(task.id, status="cancelled", archived_at=archived_at)
 
         new_goal = fields.get("goal") or verified_quote
         new_task = Task(
@@ -964,27 +958,34 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
             context=new_context,
         )
         new_run = Run(task_id=new_task.id, brief_id=new_brief.id, status="pending")
-        with repo.task_creation_transaction():
-            repo._add_in_transaction(new_task)
-            repo._add_in_transaction(new_brief)
-            new_mandate = repo._pin_mandate_in_transaction(
-                new_task.id,
-                source_message_ids=verified_ids,
-                goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
-                goal_summary=new_task.goal,
-                created_by="user_typed",
-                source_trust="user_typed",
-                origin=origin,
-                worker_origin=worker_origin,
-            )
-            repo._add_in_transaction(new_run)
-            repo._event(task.conversation_id, "dossier.overturned", {
-                "task_id": task.id,
-                "new_task_id": new_task.id,
-                "mandate_version": new_mandate.version,
-                "source_message_ids": verified_ids,
-                "archived_at": archived_at.isoformat(),
-            })
+        with repo.coalesce_notifications():
+            with repo.task_creation_transaction():
+                repo._update_task_in_transaction(task.id, status="cancelled", archived_at=archived_at)
+                repo._add_in_transaction(new_task)
+                repo._add_in_transaction(new_brief)
+                new_mandate = repo._pin_mandate_in_transaction(
+                    new_task.id,
+                    source_message_ids=verified_ids,
+                    goal=fields["goal"] if (trust == "user_typed" and "goal" in fields) else None,
+                    goal_summary=new_task.goal,
+                    created_by="user_typed",
+                    source_trust="user_typed",
+                    origin=origin,
+                    worker_origin=worker_origin,
+                )
+                repo._add_in_transaction(new_run)
+                repo._event(task.conversation_id, "dossier.overturned", {
+                    "task_id": task.id,
+                    "new_task_id": new_task.id,
+                    "mandate_version": new_mandate.version,
+                    "source_message_ids": verified_ids,
+                    "archived_at": archived_at.isoformat(),
+                })
+            # Process termination cannot roll back; do not start it before commit.
+            if scheduler is not None:
+                await scheduler.cancel_task(task.id, trust="core")
+            else:
+                _cancel_task_without_scheduler(repo, task.id, trust="core")
         return {
             "task_id": new_task.id,
             "new_task_id": new_task.id,
