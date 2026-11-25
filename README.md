@@ -449,6 +449,40 @@ pnpm install
 pnpm tauri dev
 ```
 
+`pnpm tauri dev` also starts the core if its loopback health check fails. On
+Windows, it runs the repository-root `start-lavender-guard.ps1` in the foreground
+inside the client's managed process tree. Run `uv sync` first to prepare the
+virtual environment; the launcher uses its `Scripts\python.exe` directly and
+passes through the core's exit code. The installed client does not bundle the
+checkout, Python environment, or launcher. It finds a checkout in this order:
+
+1. The `LAVENDER_REPO_ROOT` environment variable.
+2. `repo_root` in the Tauri app config directory's `lavender.json` (on Windows,
+   `%APPDATA%\com.zining.lavender\lavender.json`). For example:
+   `{"repo_root":"D:/path/to/Lavender"}`. A missing file is fine.
+3. The executable's directory and its ancestors, looking for both the launcher
+   and `src/lavender`.
+4. The original build checkout, if it still contains the launcher.
+
+Every candidate must contain `start-lavender-guard.ps1`. An invalid explicit
+configuration or a missing launcher stops automatic retries with an actionable
+message. After correcting the configuration, use the tray's **重启核心** (for a
+changed environment variable, restart the client so it inherits the change).
+
+The script uses its own directory as the repository root when run directly.
+Optional overrides are absolute Windows paths: `LAVENDER_REPO_ROOT` for the
+working directory, `LAVENDER_VENV` for the virtual environment (default
+`<repo>\.venv`), and `LAVENDER_LOG_DIR` for logs (default `<repo>\logs`). The
+launcher creates the log directory and appends stdout and stderr to
+`core-yyyyMMdd.log`, using the local date at launch. The tray's **打开日志目录**
+opens the same directory and reports resolution or open errors. If the launcher
+fails, the client can include its exit status and PowerShell stderr in the failure
+message. Extended Windows paths (`\\?\` and `\\?\UNC\`) are converted to normal
+paths; paths at or above 260 characters are rejected with a diagnostic rather
+than passed to Windows PowerShell 5.1. Model credentials and `LAVENDER_USAGE_GUARD` are
+inherited from the launch environment; the script does not supply test quotas
+or credentials. See [usage guard configuration](docs/schema.md).
+
 `pnpm build` runs `tsc` and Vite. The client reads the core address from
 `VITE_LAVENDER_URL` (default `http://127.0.0.1:8000`); the packaged CSP allows
 `connect-src` to `http://127.0.0.1:*` and `ws://127.0.0.1:*`. The window has a

@@ -220,14 +220,24 @@ export default function App() {
 		let unlistenFailure: (() => void) | undefined;
 		let unlistenInfo: (() => void) | undefined;
 		let unlistenRecovered: (() => void) | undefined;
-		void listen<string>("lavender-core-failure", event => setCoreFailure(event.payload))
-			.then(fn => { if (alive) unlistenFailure = fn; else fn(); }).catch(() => {});
+		let receivedFailureUpdate = false;
+		const listeners = [
+			listen<string>("lavender-core-failure", event => {
+				receivedFailureUpdate = true;
+				setCoreFailure(event.payload);
+			}).then(fn => { if (alive) unlistenFailure = fn; else fn(); }).catch(() => {}),
+			listen("lavender-core-recovered", () => {
+				receivedFailureUpdate = true;
+				setCoreFailure(null);
+				setCoreInfo(null);
+			}).then(fn => { if (alive) unlistenRecovered = fn; else fn(); }).catch(() => {}),
+		];
 		void listen<string>("lavender-core-info", event => setCoreInfo(event.payload))
 			.then(fn => { if (alive) unlistenInfo = fn; else fn(); }).catch(() => {});
-		void listen("lavender-core-recovered", () => { setCoreFailure(null); setCoreInfo(null); })
-			.then(fn => { if (alive) unlistenRecovered = fn; else fn(); }).catch(() => {});
-		void invoke<boolean>("core_failure_status").then(failed => {
-			if (alive && failed) setCoreFailure("核心连续重启失败，请检查日志目录。");
+		void Promise.all(listeners).then(() => {
+			if (alive) return invoke<string | null>("core_failure_status");
+		}).then(message => {
+			if (alive && !receivedFailureUpdate && message) setCoreFailure(message);
 		}).catch(() => {});
 		return () => { alive = false; unlistenFailure?.(); unlistenInfo?.(); unlistenRecovered?.(); };
 	}, []);
@@ -398,9 +408,10 @@ export default function App() {
 		</button>
 		<WindowControls />
 		{(coreFailure || coreInfo) && <div role={coreFailure ? "alert" : "status"}
-			className="fixed left-1/2 top-12 z-[100] -translate-x-1/2 rounded-xl border border-border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-xl">
-			{coreFailure ?? coreInfo}
-			<button type="button" className="ml-4 text-dim underline" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</button>
+			className="fixed left-1/2 top-12 z-[100] max-h-[50vh] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto rounded-xl border border-border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-xl">
+			{coreFailure && <div className="whitespace-pre-wrap break-all">{coreFailure}</div>}
+			{coreInfo && <div className="break-all">{coreInfo}</div>}
+			<button type="button" className="text-dim underline" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</button>
 		</div>}
 		<Sidebar view={view} collapsed={collapsed}
 			width={sidebarWidth} resizing={resizingSidebar}

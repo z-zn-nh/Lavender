@@ -13,6 +13,7 @@ core.db-shm
 /memory/
 /tasks/
 router-workspace/
+/logs/
 .tmp-*/
 security-policy.json
 browser-profile/

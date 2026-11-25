@@ -1,8 +1,8 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -11,13 +11,16 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_opener::OpenerExt;
 
-const SCRIPT: &str = r"D:\window-mcp\workspace\start-lavender-guard.ps1";
+mod guard_paths;
+use guard_paths::GuardPaths;
+
 const HEALTH: &str = "127.0.0.1:8000";
-const LOG_DIR: &str = r"D:\Lavender\.live-logs";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_RESTARTS: u8 = 3;
 const RUNNING_FAILURE_LIMIT: u8 = 3;
+const STDERR_TAIL_BYTES: usize = 4096;
 
 fn http_status_is_healthy(status: &str) -> bool {
     let mut fields = status.split_ascii_whitespace();
@@ -317,7 +320,27 @@ mod job {
 struct OwnedCore {
     child: Mutex<Child>,
     job: Arc<job::OwnedJob>,
+    stderr_tail: Option<Mutex<mpsc::Receiver<Vec<u8>>>>,
 }
+
+fn read_stderr_tail(mut stderr: impl Read) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut buffer = [0; STDERR_TAIL_BYTES];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let excess = (tail.len() + n).saturating_sub(STDERR_TAIL_BYTES);
+                tail.drain(..excess);
+                tail.extend_from_slice(&buffer[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    tail
+}
+
 impl OwnedCore {
     fn from_child(mut child: Child, suspended: bool) -> std::io::Result<Arc<Self>> {
         let job = match job::OwnedJob::assign(&child, suspended) {
@@ -328,46 +351,58 @@ impl OwnedCore {
                 return Err(error);
             }
         };
+        let stderr_tail = child.stderr.take().map(|stderr| {
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = sender.send(read_stderr_tail(stderr));
+            });
+            Mutex::new(receiver)
+        });
         Ok(Arc::new(Self {
             child: Mutex::new(child),
             job,
+            stderr_tail,
         }))
     }
-    fn probe(&self) -> (bool, bool) {
-        let parent_alive = self
-            .child
-            .lock()
-            .unwrap()
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_none();
+    fn probe(&self) -> (bool, bool, Option<ExitStatus>) {
+        let status = self.child.lock().unwrap().try_wait().ok().flatten();
+        let parent_alive = status.is_none();
         let job_alive = self
             .job
             .active_processes()
             .map(|n| n > 0)
             .unwrap_or(parent_alive);
-        (parent_alive, job_alive)
+        (parent_alive, job_alive, status)
+    }
+    fn stderr_summary(&self) -> Option<String> {
+        let tail = self
+            .stderr_tail
+            .as_ref()?
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_millis(250))
+            .ok()?;
+        let text = String::from_utf8_lossy(&tail);
+        let summary = text.trim();
+        (!summary.is_empty()).then(|| summary.to_owned())
     }
 }
+#[derive(Default)]
 struct Inner {
     supervisor: Supervisor,
     core: Option<Arc<OwnedCore>>,
+    launch_error: Option<String>,
+    failure_message: Option<String>,
     epoch: u64,
     restart_inflight: bool,
     launch_inflight: bool,
     stop_inflight: bool,
 }
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            supervisor: Supervisor::default(),
-            core: None,
-            epoch: 0,
-            restart_inflight: false,
-            launch_inflight: false,
-            stop_inflight: false,
-        }
+impl Inner {
+    fn block_launch(&mut self, message: String) {
+        self.supervisor.phase = Phase::Exhausted;
+        self.supervisor.failure_notified = true;
+        self.failure_message = Some(message);
     }
 }
 type Shared = Arc<Mutex<Inner>>;
@@ -390,7 +425,17 @@ fn no_console(command: &mut Command) {
         let _ = command;
     }
 }
-fn spawn_core() -> Option<Arc<OwnedCore>> {
+enum LaunchError {
+    Configuration(String),
+    Process(String),
+}
+
+fn spawn_core(app: &tauri::AppHandle) -> Result<Arc<OwnedCore>, LaunchError> {
+    let paths = GuardPaths::for_app(app).map_err(LaunchError::Configuration)?;
+    let venv = paths
+        .validate_launch()
+        .map_err(LaunchError::Configuration)?;
+    paths.prepare_logs().map_err(LaunchError::Configuration)?;
     let mut command = Command::new("powershell.exe");
     command
         .args([
@@ -400,25 +445,32 @@ fn spawn_core() -> Option<Arc<OwnedCore>> {
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            SCRIPT,
         ])
+        .arg(paths.script)
+        .env("LAVENDER_REPO_ROOT", paths.root)
+        .env("LAVENDER_VENV", venv)
+        .env("LAVENDER_LOG_DIR", paths.logs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     no_console(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
     }
-    let child = command.spawn().ok()?;
-    match OwnedCore::from_child(child, true) {
-        Ok(core) => Some(core),
-        Err(error) => {
-            eprintln!("Failed to assign Lavender core to Job Object: {error}");
-            None
-        }
-    }
+    let child = command
+        .spawn()
+        .map_err(|err| LaunchError::Process(format!("无法启动 PowerShell：{err}")))?;
+    OwnedCore::from_child(child, true)
+        .map_err(|err| LaunchError::Process(format!("无法将核心启动器纳入客户端进程组：{err}")))
+}
+fn open_logs(app: &tauri::AppHandle) -> Result<(), String> {
+    let paths = GuardPaths::for_app(app)?;
+    paths.prepare_logs()?;
+    app.opener()
+        .open_path(paths.logs.to_string_lossy(), None::<&str>)
+        .map_err(|err| format!("无法打开日志目录 {}：{err}", paths.logs.display()))
 }
 fn stop_core(core: Arc<OwnedCore>) {
     // No graceful-stop endpoint exists yet. Terminate only the private Job Object,
@@ -445,42 +497,48 @@ fn show_window(app: &tauri::AppHandle) {
 fn emit_recovered(app: &tauri::AppHandle) {
     let _ = app.emit("lavender-core-recovered", ());
 }
-fn notify_failure(app: &tauri::AppHandle) {
+fn notify_failure(app: &tauri::AppHandle, message: &str) {
     show_window(app);
-    let _ = app.emit(
-        "lavender-core-failure",
-        "核心连续重启失败，请检查日志目录。",
-    );
+    let _ = app.emit("lavender-core-failure", message);
 }
-fn notify_info(app: &tauri::AppHandle, message: &'static str) {
+fn notify_info(app: &tauri::AppHandle, message: &str) {
     show_window(app);
     let _ = app.emit("lavender-core-info", message);
 }
 
-fn finish_launch(state: &Shared, token: u64, core: Option<Arc<OwnedCore>>) {
-    let stale = {
-        let mut inner = state.lock().unwrap();
-        if inner.epoch == token
-            && inner.launch_inflight
-            && inner.supervisor.phase != Phase::Stopping
-        {
-            inner.core = core;
-            inner.launch_inflight = false;
-            inner.epoch += 1;
-            inner.supervisor.phase = Phase::Starting(Instant::now());
-            return;
+fn finish_launch(
+    app: &tauri::AppHandle,
+    state: &Shared,
+    token: u64,
+    result: Result<Arc<OwnedCore>, LaunchError>,
+) {
+    let mut inner = state.lock().unwrap();
+    if inner.epoch != token || !inner.launch_inflight || inner.supervisor.phase == Phase::Stopping {
+        drop(inner);
+        if let Ok(core) = result {
+            stop_core(core);
         }
-        core
-    };
-    if let Some(core) = stale {
-        stop_core(core);
+        return;
+    }
+    inner.launch_inflight = false;
+    inner.restart_inflight = false;
+    inner.epoch += 1;
+    inner.supervisor.phase = Phase::Starting(Instant::now());
+    match result {
+        Ok(core) => {
+            inner.core = Some(core);
+            inner.launch_error = None;
+        }
+        Err(LaunchError::Process(message)) => inner.launch_error = Some(message),
+        Err(LaunchError::Configuration(message)) => {
+            inner.block_launch(message.clone());
+            drop(inner);
+            notify_failure(app, &message);
+        }
     }
 }
-fn launch_reserved(state: Shared, token: u64) {
-    thread::spawn(move || {
-        let core = spawn_core();
-        finish_launch(&state, token, core);
-    });
+fn launch_reserved(app: tauri::AppHandle, state: Shared, token: u64) {
+    thread::spawn(move || finish_launch(&app, &state, token, spawn_core(&app)));
 }
 
 fn manual_restart(app: tauri::AppHandle, state: Shared) {
@@ -496,6 +554,8 @@ fn manual_restart(app: tauri::AppHandle, state: Shared) {
                 return;
             }
             let cleared_failure = inner.supervisor.failure_notified;
+            inner.failure_message = None;
+            inner.launch_error = None;
             inner.restart_inflight = true;
             inner.supervisor.manual_restart();
             inner.epoch += 1;
@@ -536,24 +596,7 @@ fn manual_restart(app: tauri::AppHandle, state: Shared) {
             inner.supervisor.phase = Phase::Starting(Instant::now());
             inner.epoch
         };
-        let core = spawn_core();
-        {
-            let mut inner = state.lock().unwrap();
-            if inner.epoch == launch_token
-                && inner.launch_inflight
-                && inner.supervisor.phase != Phase::Stopping
-            {
-                inner.core = core;
-                inner.launch_inflight = false;
-                inner.restart_inflight = false;
-                inner.supervisor.phase = Phase::Starting(Instant::now());
-                inner.epoch += 1;
-                return;
-            }
-        }
-        if let Some(core) = core {
-            stop_core(core);
-        }
+        finish_launch(&app, &state, launch_token, spawn_core(&app));
     });
 }
 fn quit(app: tauri::AppHandle, state: Shared) {
@@ -588,15 +631,16 @@ fn supervisor_loop(app: tauri::AppHandle, state: Shared) {
             };
             // Health and process probes are deliberately outside the state lock.
             let is_healthy = healthy();
-            let (parent_alive, job_alive) =
-                core.as_ref().map(|c| c.probe()).unwrap_or((false, false));
-            let (action, stop, stop_token, launch_token) = {
+            let (parent_alive, job_alive, status) = core
+                .as_ref()
+                .map(|c| c.probe())
+                .unwrap_or((false, false, None));
+            let (action, stop, launch_token, decision_epoch) = {
                 let mut inner = state.lock().unwrap();
                 if !probe_is_current(&inner, epoch) {
                     continue;
                 }
                 let previous_phase = inner.supervisor.phase;
-                let before_notified = inner.supervisor.failure_notified;
                 let has_core = inner.core.is_some();
                 let action = inner.supervisor.tick(
                     Instant::now(),
@@ -608,11 +652,10 @@ fn supervisor_loop(app: tauri::AppHandle, state: Shared) {
                 if inner.supervisor.phase != previous_phase {
                     inner.epoch += 1;
                 }
-                let recovered = action.recovered || (is_healthy && before_notified);
-                let action = Decision {
-                    recovered,
-                    ..action
-                };
+                if is_healthy {
+                    inner.failure_message = None;
+                    inner.launch_error = None;
+                }
                 let stop = if action.stop {
                     let core = inner.core.take();
                     if core.is_some() {
@@ -623,11 +666,6 @@ fn supervisor_loop(app: tauri::AppHandle, state: Shared) {
                 } else {
                     None
                 };
-                let stop_token = if stop.is_some() {
-                    Some(inner.epoch)
-                } else {
-                    None
-                };
                 let launch_token = if action.launch {
                     inner.launch_inflight = true;
                     inner.epoch += 1;
@@ -635,34 +673,58 @@ fn supervisor_loop(app: tauri::AppHandle, state: Shared) {
                 } else {
                     None
                 };
-                (action, stop, stop_token, launch_token)
+                (action, stop, launch_token, inner.epoch)
             };
             if let Some(core) = stop {
                 stop_core(core);
-                if let Some(token) = stop_token {
-                    let mut inner = state.lock().unwrap();
-                    if inner.epoch == token && inner.stop_inflight {
-                        inner.stop_inflight = false;
-                        inner.epoch += 1;
-                    }
-                }
             }
-            if action.notify {
-                notify_failure(&app);
+            let stderr = if action.notify {
+                core.as_ref().and_then(|core| core.stderr_summary())
+            } else {
+                None
+            };
+            let message = {
+                let mut inner = state.lock().unwrap();
+                if inner.epoch != decision_epoch {
+                    continue;
+                }
+                if inner.stop_inflight {
+                    inner.stop_inflight = false;
+                    inner.epoch += 1;
+                }
+                if action.notify {
+                    let mut message = "核心连续重启失败，请检查日志目录。".to_owned();
+                    if let Some(error) = &inner.launch_error {
+                        message.push_str(&format!("\n{error}"));
+                    }
+                    if let Some(status) = status {
+                        message.push_str(&format!("\n启动器退出：{status}"));
+                    }
+                    if let Some(stderr) = stderr {
+                        message.push_str(&format!("\nPowerShell：{stderr}"));
+                    }
+                    inner.failure_message = Some(message.clone());
+                    Some(message)
+                } else {
+                    None
+                }
+            };
+            if let Some(message) = message {
+                notify_failure(&app, &message);
             }
             if action.recovered {
                 emit_recovered(&app);
             }
             if let Some(token) = launch_token {
-                launch_reserved(state.clone(), token);
+                launch_reserved(app.clone(), state.clone(), token);
             }
         }
     });
 }
 
 #[tauri::command]
-fn core_failure_status(state: tauri::State<'_, Shared>) -> bool {
-    state.lock().unwrap().supervisor.failure_notified
+fn core_failure_status(state: tauri::State<'_, Shared>) -> Option<String> {
+    state.lock().unwrap().failure_message.clone()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -696,11 +758,12 @@ pub fn run() {
                     "open" => show_window(app),
                     "restart" => manual_restart(app_for_menu.clone(), state_for_menu.clone()),
                     "logs" => {
-                        let _ = std::fs::create_dir_all(LOG_DIR);
-                        let mut explorer = Command::new("explorer.exe");
-                        explorer.arg(LOG_DIR);
-                        no_console(&mut explorer);
-                        let _ = explorer.spawn();
+                        let app = app_for_menu.clone();
+                        thread::spawn(move || {
+                            if let Err(error) = open_logs(&app) {
+                                notify_info(&app, &error);
+                            }
+                        });
                     }
                     "quit" => quit(app_for_menu.clone(), state_for_menu.clone()),
                     _ => {}
@@ -735,6 +798,74 @@ mod tests {
     }
     fn at(base: Instant, seconds: u64) -> Instant {
         base + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn configuration_failure_blocks_retries_until_manual_restart() {
+        let b = base();
+        let mut inner = Inner::default();
+        assert!(inner.supervisor.tick(b, false, false, false, false).launch);
+        inner.block_launch("missing startup script".to_owned());
+        for seconds in [1, 5, 90, 120] {
+            assert_eq!(
+                inner
+                    .supervisor
+                    .tick(at(b, seconds), false, false, false, false),
+                Decision::default()
+            );
+        }
+        assert_eq!(
+            inner.failure_message.as_deref(),
+            Some("missing startup script")
+        );
+        assert_eq!(inner.supervisor.consecutive_restarts, 0);
+        assert!(inner.supervisor.manual_restart());
+        assert!(
+            inner
+                .supervisor
+                .tick(at(b, 121), false, false, false, false)
+                .launch
+        );
+    }
+
+    #[test]
+    fn stderr_capture_keeps_only_the_tail() {
+        let mut output = vec![b'x'; STDERR_TAIL_BYTES * 3];
+        output.extend_from_slice(b"meaningful stderr\n");
+        let tail = read_stderr_tail(output.as_slice());
+        assert_eq!(tail.len(), STDERR_TAIL_BYTES);
+        assert!(tail.ends_with(b"meaningful stderr\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_launcher_preserves_piped_powershell_stderr() {
+        use std::os::windows::process::CommandExt;
+
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.WriteLine('launcher diagnostic'); exit 23",
+            ])
+            .creation_flags(0x0800_0000 | 0x0000_0004) // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            .stderr(Stdio::piped());
+        let core = OwnedCore::from_child(command.spawn().unwrap(), true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = core.probe().2 {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "stub PowerShell did not exit");
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(23));
+        assert_eq!(
+            core.stderr_summary().as_deref(),
+            Some("launcher diagnostic")
+        );
     }
 
     #[test]
