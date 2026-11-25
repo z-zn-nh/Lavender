@@ -512,10 +512,14 @@ The optional Gmail connector uses the official Gmail REST API and only requests
 Cloud project or account is not needed for development or tests.
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), select your own
-   project and enable **Gmail API**. In **Google Auth Platform**, configure the
-   consent screen (Branding, Audience, and Data Access). For an External app in
-   Testing, add your Gmail account as a test user. Testing refresh tokens for
-   Gmail typically expire after seven days. Add the `gmail.readonly` scope.
+   project, enable **Gmail API**, and configure the OAuth consent screen in
+   **Google Auth Platform**. Add your Gmail account as a test user if the app is
+   in **Testing**. For an External app in Testing, [Google documents that
+   refresh tokens expire after 7 days](https://developers.google.com/identity/protocols/oauth2#expiration)
+   when the requested scopes include Gmail (the exception is limited to basic
+   identity scopes). For personal use, consider changing the app to **In
+   production / Published** instead; the first authorization will show an
+   unverified-app warning. Add the `gmail.readonly` scope.
 2. In **Clients**, create an OAuth client with application type **Desktop app**.
    Use its client ID and secret only in the environment that starts Lavender.
    A fixed redirect URI is not needed: Lavender binds a random port on `127.0.0.1`.
@@ -526,14 +530,18 @@ Cloud project or account is not needed for development or tests.
    uv run lavender
    ```
 
-3. From the same machine, send `POST /sources/mail/authorize` (for example,
-   `Invoke-RestMethod -Method Post http://127.0.0.1:8000/sources/mail/authorize`).
-   Open the returned `authorization_url` yourself and grant access within five
-   minutes. Do not share the URL. `GET /sources/mail/status` shows authorization
-   and poll status. `POST /sources/mail/revoke` cancels pending consent and
-   deletes local credentials; it does not revoke access in your Google account
-   or delete previously received events. Manage the Google-side grant separately
-   in your Google Account settings.
+3. Start Lavender on the same machine. In the desktop client, open the tray
+   menu and choose **连接 Gmail** to open the Google consent page in your
+   default browser; complete authorization within five minutes. Choose
+   **断开 Gmail** from the same menu to remove the core's local credentials.
+   Alternatively, send `POST /sources/mail/authorize` yourself (for example,
+   `Invoke-RestMethod -Method Post http://127.0.0.1:8000/sources/mail/authorize`)
+   and open the returned `authorization_url`. Do not share the URL.
+   `GET /sources/mail/status` shows authorization and poll status.
+   `POST /sources/mail/revoke` cancels pending consent and deletes local
+   credentials; it does not revoke access in your Google account or delete
+   previously received events. Manage the Google-side grant separately in your
+   Google Account settings.
 
 The core removes both configuration variables from its own environment on
 startup. The refresh token is stored in `.lavender/gmail/refresh-token.json` in

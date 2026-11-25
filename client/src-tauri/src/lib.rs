@@ -21,11 +21,151 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_RESTARTS: u8 = 3;
 const RUNNING_FAILURE_LIMIT: u8 = 3;
 const STDERR_TAIL_BYTES: usize = 4096;
+const MAX_MAIL_RESPONSE_BYTES: u64 = 64 * 1024;
 
 fn http_status_is_healthy(status: &str) -> bool {
     let mut fields = status.split_ascii_whitespace();
     matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) && fields.next() == Some("200")
 }
+
+#[derive(Debug, Default)]
+struct MailResponse {
+    authorization_url: Option<String>,
+    revoked: bool,
+    authorization: Option<String>,
+}
+
+fn validate_authorization_url(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value)
+        .map_err(|_| "核心返回了无效的 Google 授权地址，已拒绝打开。".to_string())?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("accounts.google.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err("核心返回的授权地址不符合 Google 安全要求，已拒绝打开。".to_string());
+    }
+    Ok(url.into())
+}
+
+fn mail_response_message(response: &str) -> Result<MailResponse, String> {
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "核心返回了无法识别的响应。".to_string())?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| "核心返回了无法识别的 HTTP 状态。".to_string())?;
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    if !(200..300).contains(&status) {
+        let detail = value
+            .as_ref()
+            .and_then(|value| value.get("detail"))
+            .and_then(|detail| detail.as_str())
+            .unwrap_or(body.trim());
+        let detail: String = detail.chars().take(512).collect();
+        if status == 409 {
+            return Err(format!("HTTP 409：{detail}"));
+        }
+        return Err(format!("核心请求失败（HTTP {status}）：{detail}"));
+    }
+    let value = value.ok_or_else(|| "核心返回了无效的 JSON 响应。".to_string())?;
+    Ok(MailResponse {
+        authorization_url: value
+            .get("authorization_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        revoked: value.get("revoked").and_then(|v| v.as_bool()) == Some(true),
+        authorization: value
+            .get("authorization")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    })
+}
+
+fn read_mail_response(reader: impl Read) -> Result<Vec<u8>, String> {
+    let mut response = Vec::new();
+    reader
+        .take(MAX_MAIL_RESPONSE_BYTES + 1)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("读取核心响应失败：{error}"))?;
+    if response.len() as u64 > MAX_MAIL_RESPONSE_BYTES {
+        return Err("核心响应超过 64 KiB 上限，已拒绝处理。".to_string());
+    }
+    Ok(response)
+}
+
+fn request_mail_endpoint(method: &str, path: &str) -> Result<MailResponse, String> {
+    let addr: SocketAddr = HEALTH.parse().expect("valid loopback address");
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| "Lavender 核心未运行或无法连接；请先启动核心后重试。".to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    write!(stream, "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:8000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .map_err(|error| format!("无法向核心发送请求：{error}"))?;
+    let response = read_mail_response(stream)?;
+    let response =
+        String::from_utf8(response).map_err(|_| "核心响应不是有效 UTF-8 文本。".to_string())?;
+    mail_response_message(&response)
+}
+
+fn post_mail_endpoint(path: &str) -> Result<MailResponse, String> {
+    request_mail_endpoint("POST", path)
+}
+
+fn connect_gmail(app: tauri::AppHandle) {
+    thread::spawn(
+        move || match post_mail_endpoint("/sources/mail/authorize") {
+            Ok(response) => match response.authorization_url {
+                Some(url) => match validate_authorization_url(&url) {
+                    Ok(url) => match app.opener().open_url(url, None::<&str>) {
+                        Ok(()) => notify_info(
+                            &app,
+                            "已在默认浏览器打开 Google 授权页面；完成授权后 Gmail 将自动连接。",
+                        ),
+                        Err(_) => {
+                            notify_info(&app, "无法打开系统默认浏览器，请检查浏览器设置后重试。")
+                        }
+                    },
+                    Err(error) => notify_info(&app, &error),
+                },
+                None => notify_info(&app, "核心响应缺少授权 URL，无法连接 Gmail。"),
+            },
+            Err(error) if error.starts_with("HTTP 409：") => {
+                let status = request_mail_endpoint("GET", "/sources/mail/status");
+                let message = match status {
+                    Ok(status) => match status.authorization.as_deref() {
+                        Some("authorized") => {
+                            "Gmail 已连接；如需重新授权，请先点击「断开 Gmail」。"
+                        }
+                        Some("unconfigured") => {
+                            "Gmail 尚未配置。请在 Google Cloud 建立 Desktop 类型 OAuth 客户端，并设置 LAVENDER_GMAIL_CLIENT_ID 和 LAVENDER_GMAIL_CLIENT_SECRET 后重启核心。"
+                        }
+                        Some("authorizing") => "Gmail 授权正在进行中，请先完成当前授权。",
+                        _ => "核心暂时无法开始 Gmail 授权；请检查 Gmail 配置或稍后重试。",
+                    },
+                    Err(_) => "核心暂时无法开始 Gmail 授权；请检查 Gmail 配置或稍后重试。",
+                };
+                notify_info(&app, message);
+            }
+            Err(error) => notify_info(&app, &error),
+        },
+    );
+}
+
+fn disconnect_gmail(app: tauri::AppHandle) {
+    thread::spawn(move || match post_mail_endpoint("/sources/mail/revoke") {
+        Ok(response) if response.revoked => {
+            notify_info(&app, "Gmail 已断开，核心本地凭据已删除。");
+        }
+        Ok(_) => notify_info(&app, "核心未确认 Gmail 凭据已删除，断开状态无法确认。"),
+        Err(error) => notify_info(&app, &format!("断开 Gmail 失败：{error}")),
+    });
+}
+
 fn healthy_at(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
         return false;
@@ -741,9 +881,23 @@ pub fn run() {
         .setup(move |app| {
             let open = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "重启核心", true, None::<&str>)?;
+            let gmail_connect =
+                MenuItem::with_id(app, "gmail-connect", "连接 Gmail", true, None::<&str>)?;
+            let gmail_disconnect =
+                MenuItem::with_id(app, "gmail-disconnect", "断开 Gmail", true, None::<&str>)?;
             let logs = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &restart, &logs, &exit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open,
+                    &restart,
+                    &gmail_connect,
+                    &gmail_disconnect,
+                    &logs,
+                    &exit,
+                ],
+            )?;
             let app_for_menu = app.handle().clone();
             let state_for_menu = setup_state.clone();
             let icon = app
@@ -757,6 +911,8 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => show_window(app),
                     "restart" => manual_restart(app_for_menu.clone(), state_for_menu.clone()),
+                    "gmail-connect" => connect_gmail(app_for_menu.clone()),
+                    "gmail-disconnect" => disconnect_gmail(app_for_menu.clone()),
                     "logs" => {
                         let app = app_for_menu.clone();
                         thread::spawn(move || {
@@ -798,6 +954,66 @@ mod tests {
     }
     fn at(base: Instant, seconds: u64) -> Instant {
         base + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn gmail_authorize_response_yields_url_and_errors_are_actionable() {
+        let response = mail_response_message("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"authorization_url\":\"https://accounts.google.com/o/oauth2/auth?abc\"}").unwrap();
+        assert_eq!(
+            response.authorization_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?abc")
+        );
+        assert_eq!(
+            validate_authorization_url(response.authorization_url.as_deref().unwrap()).unwrap(),
+            "https://accounts.google.com/o/oauth2/auth?abc"
+        );
+        for hostile in [
+            "https://accounts.google.com.evil.com/o/oauth2/auth",
+            "https://accounts.google.com@evil.com/o/oauth2/auth",
+            "http://accounts.google.com/o/oauth2/auth",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://accounts.google.com:8443/o/oauth2/auth",
+            "https://evil.example/o/oauth2/auth",
+        ] {
+            assert!(
+                validate_authorization_url(hostile).is_err(),
+                "accepted {hostile}"
+            );
+        }
+        for authorization in ["authorized", "unconfigured", "authorizing", "storage_error"] {
+            let body = format!("{{\"authorization\":\"{authorization}\"}}");
+            let response = mail_response_message(&format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+            ))
+            .unwrap();
+            assert_eq!(response.authorization.as_deref(), Some(authorization));
+        }
+        let rejected = mail_response_message("HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n\r\n{\"detail\":\"Mail authorization is not available.\"}").unwrap_err();
+        assert!(rejected.contains("Mail authorization is not available"));
+        let failure = mail_response_message(
+            "HTTP/1.1 500 Internal Server Error\r\n\r\n{\"detail\":\"oops\"}",
+        )
+        .unwrap_err();
+        assert!(failure.contains("HTTP 500"));
+        let revoked = mail_response_message("HTTP/1.1 200 OK\r\n\r\n{\"revoked\":true}").unwrap();
+        assert!(revoked.revoked);
+        assert!(
+            !mail_response_message("HTTP/1.1 200 OK\r\n\r\n{\"revoked\":false}")
+                .unwrap()
+                .revoked
+        );
+    }
+
+    #[test]
+    fn gmail_response_body_is_bounded_and_error_body_is_truncated() {
+        let error =
+            read_mail_response("x".repeat(MAX_MAIL_RESPONSE_BYTES as usize + 10).as_bytes())
+                .unwrap_err();
+        assert!(error.contains("64 KiB"));
+        let oversized = format!("HTTP/1.1 500 Error\r\n\r\n{}", "x".repeat(700));
+        let error = mail_response_message(&oversized).unwrap_err();
+        assert!(error.len() < 600);
     }
 
     #[test]
