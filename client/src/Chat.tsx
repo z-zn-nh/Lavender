@@ -6,7 +6,10 @@ import {
 	ArrowUp,
 	CheckIcon,
 	ChevronDownIcon,
+	Clock,
+	Copy,
 	CornerUpLeft,
+	ExternalLink,
 	Loader2Icon,
 	Quote,
 	X,
@@ -74,6 +77,13 @@ import {
 import { Avatar as UiAvatar, AvatarFallback as UiAvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { CardDescription } from "@/components/ui/card";
+import {
+	ContextMenu,
+	ContextMenuContent,
+	ContextMenuItem,
+	ContextMenuSeparator,
+	ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -164,6 +174,45 @@ const QUICK_PROMPTS = [
 
 export const USER_BUBBLE_SURFACE =
 	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user";
+
+export const ASSISTANT_BUBBLE_SURFACE =
+	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-agent";
+
+async function copyTextToClipboard(value: string): Promise<boolean> {
+	if (!value) return false;
+	if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+		try {
+			await navigator.clipboard.writeText(value);
+			return true;
+		} catch {
+			// Fall back to execCommand below for restricted webviews.
+		}
+	}
+	if (typeof document !== "undefined") {
+		try {
+			const textarea = document.createElement("textarea");
+			textarea.value = value;
+			textarea.setAttribute("readonly", "");
+			textarea.style.position = "fixed";
+			textarea.style.opacity = "0";
+			document.body.appendChild(textarea);
+			textarea.select();
+			const ok = document.execCommand("copy");
+			document.body.removeChild(textarea);
+			return ok;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+function isInteractiveBubbleTarget(target: EventTarget | null): boolean {
+	return (
+		target instanceof Element
+		&& Boolean(target.closest('a, button, input, textarea, select, summary, [role="button"], [data-no-bubble-toggle]'))
+	);
+}
 
 function formatShortTime(iso?: string): string | undefined {
 	if (!iso) return undefined;
@@ -868,28 +917,74 @@ function ChatBubbleRow({
 	entry,
 	resolvedQuote,
 	highlighted,
+	showTimestamp,
 	topSlot,
 	bottomSlot,
 	renderedBody,
 	registerRef,
 	onQuoteWhole,
+	onQuoteSelection,
+	onToggleTimestamp,
+	onDismissSelectionPopup,
 	onJumpToMessage,
 	onBubbleMouseUp,
+	onSelectTask,
 }: {
 	entry: ChatEntry;
 	resolvedQuote?: ResolvedQuote;
 	highlighted: boolean;
+	showTimestamp: boolean;
 	topSlot?: ReactNode;
 	bottomSlot?: ReactNode;
 	renderedBody?: ReactNode;
 	registerRef: (id: string, node: HTMLDivElement | null) => void;
 	onQuoteWhole: (entry: ChatEntry) => void;
+	onQuoteSelection: (reply: ReplyTo) => void;
+	onToggleTimestamp: (id: string) => void;
+	onDismissSelectionPopup: () => void;
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
+	onSelectTask?: (taskId: string) => void;
 }) {
 	const isUser = entry.role === "user";
 	const align = isUser ? "end" : "start";
 	const hasQuote = Boolean(entry.replyTo && resolvedQuote);
+	const bubbleBodyRef = useRef<HTMLDivElement | null>(null);
+	const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+	const [contextSelection, setContextSelection] = useState<ReplyTo | null>(null);
+
+	const copyableText =
+		entry.text ??
+		(entry.validatedCard
+			? getCardQuoteLabel(entry.validatedCard)
+			: entry.card !== undefined
+				? getCardLabelFromRaw(entry.card)
+				: "");
+
+	function captureContextSelection() {
+		onDismissSelectionPopup();
+		const bubbleEl = bubbleBodyRef.current;
+		if (!bubbleEl || typeof window === "undefined") {
+			setContextSelection(null);
+			return;
+		}
+		const sel = window.getSelection();
+		if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+			setContextSelection(null);
+			return;
+		}
+		const range = sel.getRangeAt(0);
+		const selectedText = sel.toString().trim();
+		if (!selectedText || !bubbleEl.contains(range.commonAncestorContainer)) {
+			setContextSelection(null);
+			return;
+		}
+		setContextSelection({
+			message_id: entry.id,
+			quote_text: selectedText,
+			range: getSelectionOffsetInElement(bubbleEl, range),
+		});
+	}
 
 	const quoteButton = (
 		<Button
@@ -910,12 +1005,13 @@ function ChatBubbleRow({
 			ref={node => registerRef(entry.id, node)}
 			data-message-id={entry.id}
 			data-card-reply-id={entry.cardReply?.card_id}
+			data-timestamp-visible={showTimestamp ? "true" : "false"}
 			className={highlighted ? "scroll-mt-24 rounded-xl ring-2 ring-ring" : "scroll-mt-24"}
 		>
 			<Message align={align}>
 				<MessageContent className={topSlot ? "gap-2.5" : "gap-1.5"}>
-					{entry.timestamp && (
-						<MessageHeader className={isUser ? "justify-end" : undefined}>
+					{entry.timestamp && showTimestamp && (
+						<MessageHeader className={isUser ? "appear justify-end text-[11px]" : "appear text-[11px]"}>
 							{entry.timestamp}
 						</MessageHeader>
 					)}
@@ -929,24 +1025,90 @@ function ChatBubbleRow({
 					>
 						{isUser && quoteButton}
 
-						<Bubble
-							variant={isUser ? "muted" : "secondary"}
-							align={align}
-							className={isUser ? USER_BUBBLE_SURFACE : "max-w-[72%]"}
-						>
-							<BubbleContent>
-								{hasQuote && resolvedQuote && (
-									<QuoteBlock
-										quote={resolvedQuote}
-										className="mb-2 w-full"
-										onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
-									/>
+						<ContextMenu>
+							<ContextMenuTrigger asChild>
+								<Bubble
+									variant={isUser ? "muted" : "secondary"}
+									align={align}
+									className={isUser ? USER_BUBBLE_SURFACE : ASSISTANT_BUBBLE_SURFACE}
+									onContextMenu={captureContextSelection}
+									onPointerDown={event => {
+										if (event.button === 0) {
+											pointerDownRef.current = { x: event.clientX, y: event.clientY };
+										} else {
+											pointerDownRef.current = null;
+										}
+									}}
+									onClick={event => {
+										const down = pointerDownRef.current;
+										pointerDownRef.current = null;
+										if (!entry.timestamp) return;
+										if (isInteractiveBubbleTarget(event.target)) return;
+										if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5) return;
+										const selText = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+										if (selText) return;
+										onToggleTimestamp(entry.id);
+									}}
+								>
+									<BubbleContent>
+										{hasQuote && resolvedQuote && (
+											<QuoteBlock
+												quote={resolvedQuote}
+												className="mb-2 w-full"
+												onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
+											/>
+										)}
+										<div ref={bubbleBodyRef} onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
+											{renderedBody ?? entry.text}
+										</div>
+									</BubbleContent>
+								</Bubble>
+							</ContextMenuTrigger>
+
+							<ContextMenuContent className="w-44">
+								{contextSelection?.quote_text && (
+									<>
+										<ContextMenuItem onSelect={() => void copyTextToClipboard(contextSelection.quote_text!)}>
+											<Copy />
+											<span>复制选中文本</span>
+										</ContextMenuItem>
+										<ContextMenuItem onSelect={() => onQuoteSelection(contextSelection)}>
+											<Quote />
+											<span>引用选中文本</span>
+										</ContextMenuItem>
+										<ContextMenuSeparator />
+									</>
 								)}
-								<div onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
-									{renderedBody ?? entry.text}
-								</div>
-							</BubbleContent>
-						</Bubble>
+								<ContextMenuItem
+									disabled={!copyableText}
+									onSelect={() => {
+										if (copyableText) void copyTextToClipboard(copyableText);
+									}}
+								>
+									<Copy />
+									<span>{contextSelection?.quote_text ? "复制整条消息" : "复制内容"}</span>
+								</ContextMenuItem>
+								<ContextMenuItem disabled={!copyableText} onSelect={() => onQuoteWhole(entry)}>
+									<CornerUpLeft />
+									<span>引用回复</span>
+								</ContextMenuItem>
+								{entry.timestamp && (
+									<ContextMenuItem onSelect={() => onToggleTimestamp(entry.id)}>
+										<Clock />
+										<span>{showTimestamp ? "隐藏时间" : "显示时间"}</span>
+									</ContextMenuItem>
+								)}
+								{entry.forwardedFrom?.taskId && onSelectTask && (
+									<>
+										<ContextMenuSeparator />
+										<ContextMenuItem onSelect={() => onSelectTask(entry.forwardedFrom!.taskId)}>
+											<ExternalLink />
+											<span>查看来源任务</span>
+										</ContextMenuItem>
+									</>
+								)}
+							</ContextMenuContent>
+						</ContextMenu>
 
 						{!isUser && quoteButton}
 					</div>
@@ -1142,10 +1304,14 @@ const MessageList = memo(function MessageList({
 	decisions,
 	submittedCards,
 	highlightedId,
+	visibleTimestamps,
 	optimistic,
 	registerRef,
 	resolveQuote,
 	onQuoteWhole,
+	onQuoteSelection,
+	onToggleTimestamp,
+	onDismissSelectionPopup,
 	onJumpToMessage,
 	onBubbleMouseUp,
 	onCardSubmit,
@@ -1160,10 +1326,14 @@ const MessageList = memo(function MessageList({
 	decisions: Record<string, string>;
 	submittedCards: Record<string, CardSubmission>;
 	highlightedId: string | null;
+	visibleTimestamps: Record<string, boolean>;
 	optimistic: { text: string; after: number; replyTo?: ReplyTo } | null;
 	registerRef: (id: string, node: HTMLDivElement | null) => void;
 	resolveQuote: (reply?: ReplyTo) => ResolvedQuote | undefined;
 	onQuoteWhole: (entry: ChatEntry) => void;
+	onQuoteSelection: (reply: ReplyTo) => void;
+	onToggleTimestamp: (id: string) => void;
+	onDismissSelectionPopup: () => void;
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
 	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => Promise<boolean>;
@@ -1279,10 +1449,15 @@ const MessageList = memo(function MessageList({
 				entry={entry}
 				resolvedQuote={resolveQuote(entry.replyTo)}
 				highlighted={highlightedId === entry.id}
+				showTimestamp={Boolean(visibleTimestamps[entry.id])}
 				registerRef={registerRef}
 				onQuoteWhole={onQuoteWhole}
+				onQuoteSelection={onQuoteSelection}
+				onToggleTimestamp={onToggleTimestamp}
+				onDismissSelectionPopup={onDismissSelectionPopup}
 				onJumpToMessage={onJumpToMessage}
 				onBubbleMouseUp={onBubbleMouseUp}
+				onSelectTask={onSelectTask}
 				topSlot={
 					entry.trace ? (
 						<ActionChecklist
@@ -1458,6 +1633,7 @@ export default function Chat({
 	const [localSubmittedCards, setLocalSubmittedCards] = useState<Record<string, CardSubmission>>({});
 	const [pendingReply, setPendingReply] = useState<ReplyTo | null>(null);
 	const [highlightedId, setHighlightedId] = useState<string | null>(null);
+	const [visibleTimestamps, setVisibleTimestamps] = useState<Record<string, boolean>>({});
 	const [selectionPopup, setSelectionPopup] = useState<{
 		x: number;
 		y: number;
@@ -1670,13 +1846,25 @@ export default function Chat({
 		});
 	}, []);
 
-	const handleConfirmSelectionQuote = useCallback(() => {
-		if (!selectionPopup) return;
-		setPendingReply(selectionPopup.reply);
+	const handleToggleTimestamp = useCallback((id: string) => {
+		setVisibleTimestamps(prev => ({ ...prev, [id]: !prev[id] }));
+	}, []);
+
+	const handleDismissSelectionPopup = useCallback(() => {
+		setSelectionPopup(null);
+	}, []);
+
+	const handleQuoteSelection = useCallback((reply: ReplyTo) => {
+		setPendingReply(reply);
 		setSelectionPopup(null);
 		window.getSelection()?.removeAllRanges();
 		inputRef.current?.focus();
-	}, [selectionPopup]);
+	}, []);
+
+	const handleConfirmSelectionQuote = useCallback(() => {
+		if (!selectionPopup) return;
+		handleQuoteSelection(selectionPopup.reply);
+	}, [handleQuoteSelection, selectionPopup]);
 
 	const handleJumpToMessage = useCallback((targetId: string) => {
 		const node = messageNodesRef.current.get(targetId);
@@ -1927,10 +2115,14 @@ export default function Chat({
 								decisions={decisions}
 								submittedCards={submittedCards}
 								highlightedId={highlightedId}
+								visibleTimestamps={visibleTimestamps}
 								optimistic={optimistic}
 								registerRef={registerMessageRef}
 								resolveQuote={resolveQuote}
 								onQuoteWhole={handleQuoteWhole}
+								onQuoteSelection={handleQuoteSelection}
+								onToggleTimestamp={handleToggleTimestamp}
+								onDismissSelectionPopup={handleDismissSelectionPopup}
 								onJumpToMessage={handleJumpToMessage}
 								onBubbleMouseUp={handleBubbleMouseUp}
 								onCardSubmit={handleCardSubmit}

@@ -65,6 +65,8 @@ test("pathological markdown (long text, unclosed fence, many newlines) never han
 		"invalid fence info string": "```js extra\n" + "code line\n".repeat(2000) + "```\n",
 		"bare fence at EOF": "```",
 		"asterisk heavy": ("*a*b" .repeat(20000)),
+		"deeply nested inline": "**".repeat(40) + "deep" + "**".repeat(40),
+		"many pipe rows": "| col1 | col2 |\n".repeat(5000),
 		"empty": "",
 	};
 	for (const [label, text] of Object.entries(cases)) {
@@ -72,6 +74,41 @@ test("pathological markdown (long text, unclosed fence, many newlines) never han
 		assert.ok(elapsed < BUDGET_MS, `${label} took ${elapsed}ms`);
 	}
 	assert.ok(parseMarkdown("```js extra\nx").length > 0, "malformed fence still produces a block");
+});
+
+test("enhanced markdown renders tables, task lists, strikethrough, hr and code block header cleanly", () => {
+	const text = [
+		"## 进度汇总",
+		"",
+		"- [x] 完成配色 ~~旧方案~~",
+		"- [ ] 验收表格渲染",
+		"",
+		"---",
+		"",
+		"| 模块 | 状态 | 耗时 |",
+		"| :--- | :---: | ---: |",
+		"| `markdown.ts` | **完成** | 12ms |",
+		"| `a \\| b` | *进行中* | 5ms |",
+		"",
+		"```typescript",
+		"const ready: boolean = true;",
+		"```",
+	].join("\n");
+
+	const { value: { html } } = assertFast("enhanced markdown", () => renderMarkdown(text));
+	assert.ok(html.includes("<h2"), "h2 heading renders");
+	assert.ok(html.includes("<del"), "strikethrough renders as <del>");
+	assert.ok(html.includes("<hr"), "horizontal rule renders as <hr>");
+	assert.ok(html.includes("<table"), "GFM table renders as <table>");
+	assert.ok(html.includes('class="px-3 py-1.5 font-medium text-ink text-center"'), "table center alignment applies");
+	assert.ok(html.includes('class="px-3 py-1.5 font-medium text-ink text-right"'), "table right alignment applies");
+	assert.ok(html.includes("a | b"), "escaped pipe inside table cell is unescaped cleanly");
+	assert.ok(html.includes('data-slot="markdown-code-block"'), "fenced code block renders wrapper");
+	assert.ok(html.includes(">typescript<"), "fenced code block displays language badge");
+	assert.ok(html.includes('aria-label="复制代码"'), "fenced code block exposes copy button");
+	assert.ok(html.includes("完成配色"), "task list item text renders");
+	assert.ok(!html.includes("var_name_em") && renderMarkdown("my_var_name").html.includes("my_var_name"));
+	assert.ok(!renderMarkdown("my_var_name").html.includes("<em>"), "snake_case identifiers do not trigger italic emphasis");
 });
 
 test("workspace model handles typical cards within budget", () => {
