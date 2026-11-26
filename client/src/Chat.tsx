@@ -1,5 +1,5 @@
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
 	ArrowDown,
@@ -10,7 +10,9 @@ import {
 	Copy,
 	CornerUpLeft,
 	ExternalLink,
+	ImageIcon,
 	Loader2Icon,
+	Paperclip,
 	Quote,
 	X,
 	XCircleIcon,
@@ -42,6 +44,16 @@ import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDu
 import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
+import {
+	buildMessagePayloadWithAttachments,
+	canSendComposerPayload,
+	extractClipboardFiles,
+	isImageMediaType,
+	MAX_ATTACHMENT_BYTES,
+	resolveAttachmentFilename,
+	type ChatAttachment,
+	type DraftAttachmentItem,
+} from "./chatAttachments";
 import { chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "./chatScroll";
 import { artifactKind, artifactName, parseDiff } from "./panel";
 import { Avatar, Icon } from "./ui";
@@ -54,6 +66,12 @@ import { getCardQuoteLabel } from "@/cards/summary";
 import type { CardSpec, CardSubmission } from "@/cards/types";
 import { formatMalformedCardText, isHttpUrl, resolveCardEntry, validateCardSpec } from "@/cards/validator";
 
+import {
+	DragDropOverlay,
+	DraftAttachmentStrip,
+	FileAttachmentCard,
+	ImagePreviewDialog,
+} from "@/components/chat/ChatAttachmentCards";
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
 import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
 import {
@@ -146,6 +164,7 @@ interface ChatEntry {
 	timestamp?: string;
 	messageIds: string[];
 	artifacts: string[];
+	attachments?: ChatAttachment[];
 	cooldown?: CooldownCard;
 	card?: unknown;
 	validatedCard?: CardSpec;
@@ -165,6 +184,8 @@ interface ResolvedQuote {
 interface LocalReplyMeta {
 	replyTo?: ReplyTo;
 	cardReply?: CardSubmission;
+	attachments?: ChatAttachment[];
+	displayText?: string;
 }
 
 const QUICK_PROMPTS = [
@@ -371,15 +392,17 @@ function buildEntries(
 			const meta = (msgId && localMeta[msgId]) || localMeta[entryId];
 			const replyTo = parseReplyTo(message.reply_to ?? event.payload.reply_to) ?? meta?.replyTo;
 			const cardReply = parseCardReply(message.card_reply ?? event.payload.card_reply) ?? meta?.cardReply;
+			const displayText = meta && "displayText" in meta ? meta.displayText : content;
 
 			out.push({
 				id: entryId,
 				eventId: event.id,
 				role: "user",
-				text: content,
+				text: displayText || undefined,
 				timestamp: ts,
 				messageIds: msgId ? [msgId] : [],
 				artifacts: [],
+				attachments: meta?.attachments,
 				replyTo,
 				cardReply,
 			});
@@ -914,6 +937,62 @@ function getSelectionOffsetInElement(
 	}
 }
 
+function SentAttachmentsBlock({
+	attachments,
+	onOpenImagePreview,
+}: {
+	attachments?: readonly ChatAttachment[];
+	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
+}) {
+	if (!attachments || attachments.length === 0) return null;
+	const images = attachments.filter(item => isImageMediaType(item.mediaType, item.filename));
+	const files = attachments.filter(item => !isImageMediaType(item.mediaType, item.filename));
+
+	return (
+		<div className="flex flex-col gap-2">
+			{images.length > 0 && (
+				<div className={images.length === 1 ? "" : "flex flex-wrap gap-2"}>
+					{images.map((img, idx) => (
+						<button
+							key={img.id}
+							type="button"
+							onClick={() => onOpenImagePreview(images, idx)}
+							aria-label={`预览图片 ${img.filename}`}
+							className={`group relative block overflow-hidden rounded-xl bg-background/40 outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+								images.length === 1 ? "max-w-[260px]" : "size-[112px]"
+							}`}
+						>
+							<img
+								src={img.url}
+								alt={img.filename}
+								className={
+									images.length === 1
+										? "max-h-[240px] w-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
+										: "size-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
+								}
+							/>
+						</button>
+					))}
+				</div>
+			)}
+
+			{files.length > 0 && (
+				<div className="flex flex-wrap gap-1.5">
+					{files.map(file => (
+						<FileAttachmentCard
+							key={file.id}
+							filename={file.filename}
+							mediaType={file.mediaType}
+							size={file.size}
+							mode="message"
+						/>
+					))}
+				</div>
+			)}
+		</div>
+	);
+}
+
 function ChatBubbleRow({
 	entry,
 	resolvedQuote,
@@ -929,6 +1008,7 @@ function ChatBubbleRow({
 	onDismissSelectionPopup,
 	onJumpToMessage,
 	onBubbleMouseUp,
+	onOpenImagePreview,
 	onSelectTask,
 }: {
 	entry: ChatEntry;
@@ -945,11 +1025,14 @@ function ChatBubbleRow({
 	onDismissSelectionPopup: () => void;
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
+	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
 	onSelectTask?: (taskId: string) => void;
 }) {
 	const isUser = entry.role === "user";
 	const align = isUser ? "end" : "start";
 	const hasQuote = Boolean(entry.replyTo && resolvedQuote);
+	const hasAttachments = Boolean(entry.attachments && entry.attachments.length > 0);
+	const hasBody = Boolean(renderedBody ?? entry.text);
 	const bubbleBodyRef = useRef<HTMLDivElement | null>(null);
 	const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
 	const [contextSelection, setContextSelection] = useState<ReplyTo | null>(null);
@@ -960,7 +1043,7 @@ function ChatBubbleRow({
 			? getCardQuoteLabel(entry.validatedCard)
 			: entry.card !== undefined
 				? getCardLabelFromRaw(entry.card)
-				: "");
+				: entry.attachments?.map(item => item.filename).join(", ") ?? "");
 
 	function captureContextSelection() {
 		onDismissSelectionPopup();
@@ -1059,9 +1142,19 @@ function ChatBubbleRow({
 												onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
 											/>
 										)}
-										<div ref={bubbleBodyRef} onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
-											{renderedBody ?? entry.text}
-										</div>
+										{hasAttachments && (
+											<div className={hasBody ? "mb-2" : undefined}>
+												<SentAttachmentsBlock
+													attachments={entry.attachments}
+													onOpenImagePreview={onOpenImagePreview}
+												/>
+											</div>
+										)}
+										{hasBody && (
+											<div ref={bubbleBodyRef} onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
+												{renderedBody ?? entry.text}
+											</div>
+										)}
 									</BubbleContent>
 								</Bubble>
 							</ContextMenuTrigger>
@@ -1315,6 +1408,7 @@ const MessageList = memo(function MessageList({
 	onDismissSelectionPopup,
 	onJumpToMessage,
 	onBubbleMouseUp,
+	onOpenImagePreview,
 	onCardSubmit,
 	onSelectTask,
 	onDecide,
@@ -1328,7 +1422,7 @@ const MessageList = memo(function MessageList({
 	submittedCards: Record<string, CardSubmission>;
 	highlightedId: string | null;
 	visibleTimestamps: Record<string, boolean>;
-	optimistic: { text: string; after: number; replyTo?: ReplyTo } | null;
+	optimistic: { text: string; after: number; replyTo?: ReplyTo; attachments?: ChatAttachment[] } | null;
 	registerRef: (id: string, node: HTMLDivElement | null) => void;
 	resolveQuote: (reply?: ReplyTo) => ResolvedQuote | undefined;
 	onQuoteWhole: (entry: ChatEntry) => void;
@@ -1337,6 +1431,7 @@ const MessageList = memo(function MessageList({
 	onDismissSelectionPopup: () => void;
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
+	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
 	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => Promise<boolean>;
 	onSelectTask?: (taskId: string) => void;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
@@ -1458,6 +1553,7 @@ const MessageList = memo(function MessageList({
 				onDismissSelectionPopup={onDismissSelectionPopup}
 				onJumpToMessage={onJumpToMessage}
 				onBubbleMouseUp={onBubbleMouseUp}
+				onOpenImagePreview={onOpenImagePreview}
 				onSelectTask={onSelectTask}
 				topSlot={
 					entry.trace ? (
@@ -1509,7 +1605,7 @@ const MessageList = memo(function MessageList({
 
 	const showOptimistic =
 		optimistic &&
-		!entries.some(entry => entry.role === "user" && entry.text === optimistic.text && entry.eventId > optimistic.after);
+		!entries.some(entry => entry.role === "user" && (entry.text ?? "") === optimistic.text && entry.eventId > optimistic.after);
 
 	return (
 		<>
@@ -1573,9 +1669,19 @@ const MessageList = memo(function MessageList({
 												onClick={() => onJumpToMessage(optimistic.replyTo!.message_id)}
 											/>
 										)}
-										<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-											{optimistic.text}
-										</span>
+										{optimistic.attachments && optimistic.attachments.length > 0 && (
+											<div className={optimistic.text ? "mb-2" : undefined}>
+												<SentAttachmentsBlock
+													attachments={optimistic.attachments}
+													onOpenImagePreview={onOpenImagePreview}
+												/>
+											</div>
+										)}
+										{optimistic.text && (
+											<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+												{optimistic.text}
+											</span>
+										)}
 									</BubbleContent>
 								</Bubble>
 							</div>
@@ -1688,14 +1794,27 @@ export default function Chat({
 	}, [entries, chatApprovalState]);
 
 	const [draft, setDraft] = useState("");
+	const [isMultiline, setIsMultiline] = useState(false);
 	const [sending, setSending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [optimistic, setOptimistic] = useState<{ text: string; after: number; replyTo?: ReplyTo } | null>(null);
+	const [sendBlockedHint, setSendBlockedHint] = useState<string | null>(null);
+	const [draftAttachments, setDraftAttachments] = useState<DraftAttachmentItem[]>([]);
+	const [isDraggingOver, setIsDraggingOver] = useState(false);
+	const [previewGallery, setPreviewGallery] = useState<{ images: ChatAttachment[]; index: number } | null>(null);
+	const [optimistic, setOptimistic] = useState<{
+		text: string;
+		after: number;
+		replyTo?: ReplyTo;
+		attachments?: ChatAttachment[];
+	} | null>(null);
 	const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 	const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
 	const logRef = useRef<HTMLDivElement>(null);
 	const contentColumnRef = useRef<HTMLDivElement>(null);
+	const composerFormRef = useRef<HTMLFormElement>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
+	const fileInputRef = useRef<HTMLInputElement>(null);
+	const imageInputRef = useRef<HTMLInputElement>(null);
 	const nearBottom = useRef(true);
 	const programmaticScrollRef = useRef(false);
 	const smoothScrollingRef = useRef(false);
@@ -1704,16 +1823,314 @@ export default function Chat({
 	const pendingSendScrollRef = useRef(false);
 	const mountedScrollRef = useRef(false);
 	const sendLock = useRef(false);
+	const isComposingRef = useRef(false);
+	const dragDepthRef = useRef(0);
 	const submittingCardsRef = useRef<Set<string>>(new Set());
 	const appliedDraftKey = useRef<number | null>(null);
 	const messageNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
 	const highlightTimerRef = useRef<number | null>(null);
+	const draftAttachmentsRef = useRef<DraftAttachmentItem[]>(draftAttachments);
+	draftAttachmentsRef.current = draftAttachments;
+	const readersRef = useRef<Map<string, FileReader>>(new Map());
+	const blockedHintTimerRef = useRef<number | null>(null);
 
 	const lastEntry = entries[entries.length - 1];
 	const tailSignature = lastEntry
 		? `${entries.length}:${lastEntry.id}:${lastEntry.text?.length ?? 0}:${lastEntry.card !== undefined ? 1 : 0}:${lastEntry.artifacts?.length ?? 0}:${lastEntry.sources?.length ?? 0}`
 		: `${entries.length}`;
 	const prevTailSignatureRef = useRef(tailSignature);
+
+	const readAttachmentFile = useCallback((id: string, file: File) => {
+		const existingReader = readersRef.current.get(id);
+		if (existingReader) {
+			try {
+				existingReader.abort();
+			} catch {
+				// Ignore abort errors.
+			}
+			readersRef.current.delete(id);
+		}
+
+		if (file.size > MAX_ATTACHMENT_BYTES) {
+			setDraftAttachments(prev =>
+				prev.map(item =>
+					item.id === id
+						? {
+								...item,
+								status: "error",
+								progress: 0,
+								errorMessage: "超过 20 MB 限制",
+							}
+						: item,
+				),
+			);
+			return;
+		}
+
+		if (typeof FileReader === "undefined") {
+			setDraftAttachments(prev =>
+				prev.map(item =>
+					item.id === id ? { ...item, status: "done", progress: 100, errorMessage: undefined } : item,
+				),
+			);
+			return;
+		}
+
+		const reader = new FileReader();
+		readersRef.current.set(id, reader);
+
+		reader.onprogress = event => {
+			if (!event.lengthComputable || event.total <= 0) return;
+			const pct = Math.max(12, Math.min(95, Math.round((event.loaded / event.total) * 100)));
+			setDraftAttachments(prev =>
+				prev.map(item => (item.id === id && item.status === "uploading" ? { ...item, progress: pct } : item)),
+			);
+		};
+
+		reader.onload = () => {
+			readersRef.current.delete(id);
+			const resultUrl = typeof reader.result === "string" && reader.result ? reader.result : undefined;
+			setDraftAttachments(prev =>
+				prev.map(item => {
+					if (item.id !== id) return item;
+					if (resultUrl && item.isBlobUrl && item.url.startsWith("blob:")) {
+						URL.revokeObjectURL(item.url);
+					}
+					return {
+						...item,
+						url: resultUrl ?? item.url,
+						isBlobUrl: resultUrl ? false : item.isBlobUrl,
+						status: "done",
+						progress: 100,
+						errorMessage: undefined,
+					};
+				}),
+			);
+		};
+
+		reader.onerror = () => {
+			readersRef.current.delete(id);
+			setDraftAttachments(prev =>
+				prev.map(item =>
+					item.id === id
+						? {
+								...item,
+								status: "error",
+								progress: 0,
+								errorMessage: "读取失败",
+							}
+						: item,
+				),
+			);
+		};
+
+		reader.readAsDataURL(file);
+	}, []);
+
+	const addAttachmentFiles = useCallback(
+		(incoming: File[] | FileList) => {
+			const list = Array.from(incoming);
+			if (list.length === 0) return;
+			setSendBlockedHint(null);
+			const created: Array<{ item: DraftAttachmentItem; file: File }> = list.map((file, idx) => {
+				const id =
+					typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+						? crypto.randomUUID()
+						: `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+				const filename = resolveAttachmentFilename(file, idx);
+				const blobUrl = URL.createObjectURL(file);
+				return {
+					file,
+					item: {
+						id,
+						filename,
+						mediaType: file.type || "application/octet-stream",
+						size: file.size,
+						url: blobUrl,
+						isBlobUrl: true,
+						status: "uploading",
+						progress: 12,
+						file,
+					},
+				};
+			});
+
+			setDraftAttachments(prev => [...prev, ...created.map(entry => entry.item)]);
+			for (const entry of created) {
+				readAttachmentFile(entry.item.id, entry.file);
+			}
+		},
+		[readAttachmentFile],
+	);
+
+	const removeDraftAttachment = useCallback((id: string) => {
+		const reader = readersRef.current.get(id);
+		if (reader) {
+			try {
+				reader.abort();
+			} catch {
+				// Ignore abort errors.
+			}
+			readersRef.current.delete(id);
+		}
+		setSendBlockedHint(null);
+		setDraftAttachments(prev => {
+			const target = prev.find(item => item.id === id);
+			if (target?.isBlobUrl && target.url.startsWith("blob:")) {
+				URL.revokeObjectURL(target.url);
+			}
+			return prev.filter(item => item.id !== id);
+		});
+	}, []);
+
+	const retryDraftAttachment = useCallback(
+		(id: string) => {
+			const target = draftAttachmentsRef.current.find(item => item.id === id);
+			if (!target?.file) return;
+			setSendBlockedHint(null);
+			setDraftAttachments(prev =>
+				prev.map(item =>
+					item.id === id
+						? { ...item, status: "uploading", progress: 12, errorMessage: undefined }
+						: item,
+				),
+			);
+			readAttachmentFile(id, target.file);
+		},
+		[readAttachmentFile],
+	);
+
+	const clearDraftAttachments = useCallback((revokeBlobs = true) => {
+		for (const reader of readersRef.current.values()) {
+			try {
+				reader.abort();
+			} catch {
+				// Ignore abort errors.
+			}
+		}
+		readersRef.current.clear();
+		setSendBlockedHint(null);
+		setDraftAttachments(prev => {
+			if (revokeBlobs) {
+				for (const item of prev) {
+					if (item.isBlobUrl && item.url.startsWith("blob:")) {
+						URL.revokeObjectURL(item.url);
+					}
+				}
+			}
+			return [];
+		});
+	}, []);
+
+	const handleOpenImagePreview = useCallback((images: ChatAttachment[], index: number) => {
+		if (images.length === 0) return;
+		setPreviewGallery({ images, index });
+	}, []);
+
+	const handlePreviewDraftImage = useCallback((target: DraftAttachmentItem) => {
+		const doneImages = draftAttachmentsRef.current
+			.filter(item => item.status === "done" && isImageMediaType(item.mediaType, item.filename))
+			.map(({ id, filename, mediaType, size, url }) => ({ id, filename, mediaType, size, url }));
+		const idx = doneImages.findIndex(item => item.id === target.id);
+		if (idx >= 0) {
+			setPreviewGallery({ images: doneImages, index: idx });
+		}
+	}, []);
+
+	useEffect(() => {
+		return () => {
+			for (const reader of readersRef.current.values()) {
+				try {
+					reader.abort();
+				} catch {
+					// Ignore abort errors.
+				}
+			}
+			readersRef.current.clear();
+			for (const item of draftAttachmentsRef.current) {
+				if (item.isBlobUrl && item.url.startsWith("blob:")) {
+					URL.revokeObjectURL(item.url);
+				}
+			}
+			if (blockedHintTimerRef.current !== null) {
+				window.clearTimeout(blockedHintTimerRef.current);
+			}
+		};
+	}, []);
+
+	useEffect(() => {
+		if (typeof document === "undefined") return;
+		const hasFiles = (event: DragEvent) => Boolean(event.dataTransfer?.types?.includes("Files"));
+
+		const onDragEnter = (event: DragEvent) => {
+			if (!hasFiles(event)) return;
+			event.preventDefault();
+			dragDepthRef.current += 1;
+			if (dragDepthRef.current === 1) {
+				setIsDraggingOver(true);
+			}
+		};
+
+		const onDragOver = (event: DragEvent) => {
+			if (!hasFiles(event)) return;
+			event.preventDefault();
+			if (event.dataTransfer) {
+				event.dataTransfer.dropEffect = "copy";
+			}
+		};
+
+		const onDragLeave = (event: DragEvent) => {
+			if (!hasFiles(event) && dragDepthRef.current === 0) return;
+			dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+			if (dragDepthRef.current === 0) {
+				setIsDraggingOver(false);
+			}
+		};
+
+		const onDrop = (event: DragEvent) => {
+			if (!hasFiles(event)) return;
+			event.preventDefault();
+			dragDepthRef.current = 0;
+			setIsDraggingOver(false);
+			if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+				addAttachmentFiles(event.dataTransfer.files);
+			}
+		};
+
+		document.addEventListener("dragenter", onDragEnter);
+		document.addEventListener("dragover", onDragOver);
+		document.addEventListener("dragleave", onDragLeave);
+		document.addEventListener("drop", onDrop);
+		return () => {
+			document.removeEventListener("dragenter", onDragEnter);
+			document.removeEventListener("dragover", onDragOver);
+			document.removeEventListener("dragleave", onDragLeave);
+			document.removeEventListener("drop", onDrop);
+			dragDepthRef.current = 0;
+		};
+	}, [addAttachmentFiles]);
+
+	useEffect(() => {
+		if (typeof document === "undefined") return;
+		const onDocumentPaste = (event: globalThis.ClipboardEvent) => {
+			const active = document.activeElement;
+			if (active && composerFormRef.current?.contains(active)) return;
+			if (
+				active instanceof HTMLInputElement
+				|| active instanceof HTMLTextAreaElement
+				|| (active instanceof HTMLElement && active.isContentEditable)
+			) {
+				return;
+			}
+			const pasted = extractClipboardFiles(event.clipboardData);
+			if (pasted.length > 0) {
+				event.preventDefault();
+				addAttachmentFiles(pasted);
+			}
+		};
+		document.addEventListener("paste", onDocumentPaste);
+		return () => document.removeEventListener("paste", onDocumentPaste);
+	}, [addAttachmentFiles]);
 
 	const clearSmoothScroll = useCallback(() => {
 		smoothScrollingRef.current = false;
@@ -1876,7 +2293,7 @@ export default function Chat({
 		};
 	}, [clearSmoothScroll]);
 
-	useEffect(() => {
+	const syncComposerTextarea = useCallback(() => {
 		const input = inputRef.current;
 		if (!input) return;
 		const minHeight = 32;
@@ -1891,7 +2308,21 @@ export default function Chat({
 		input.style.transition = "";
 		input.style.height = `${next}px`;
 		input.style.overflowY = scroll > maxHeight ? "auto" : "hidden";
+		const nextMultiline = draft.includes("\n") || scroll > 38;
+		setIsMultiline(prevMultiline => (prevMultiline === nextMultiline ? prevMultiline : nextMultiline));
 	}, [draft]);
+
+	useLayoutEffect(() => {
+		syncComposerTextarea();
+	}, [syncComposerTextarea]);
+
+	useEffect(() => {
+		const input = inputRef.current;
+		if (!input || typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(() => syncComposerTextarea());
+		ro.observe(input);
+		return () => ro.disconnect();
+	}, [syncComposerTextarea]);
 
 	useEffect(() => {
 		const onSelectionChange = () => {
@@ -2034,7 +2465,17 @@ export default function Chat({
 	const sendText = useCallback(
 		async (content: string, meta?: LocalReplyMeta, restoreDraftOnError = true) => {
 			const trimmed = content.trim();
-			if (!trimmed || sendLock.current) return false;
+			const hasAttachments = Boolean(meta?.attachments && meta.attachments.length > 0);
+			if ((!trimmed && !hasAttachments) || sendLock.current) return false;
+			const wireContent = meta?.attachments?.length
+				? buildMessagePayloadWithAttachments(trimmed, meta.attachments).wireContent
+				: trimmed;
+			const displayText =
+				meta?.displayText !== undefined
+					? meta.displayText
+					: meta?.attachments?.length
+						? trimmed
+						: trimmed;
 			sendLock.current = true;
 			setSending(true);
 			onSending(true);
@@ -2044,14 +2485,20 @@ export default function Chat({
 			setShowScrollToBottom(false);
 			setHasUnreadBelow(false);
 			setOptimistic({
-				text: trimmed,
+				text: displayText,
 				after: events[events.length - 1]?.id ?? 0,
 				replyTo: meta?.replyTo,
+				attachments: meta?.attachments,
 			});
 			try {
-				const response = await postMessage(trimmed);
+				const response = await postMessage(wireContent);
 				const returnedId = response.message.id || `evt-${response.event_id}`;
-				if (meta?.replyTo || meta?.cardReply) {
+				if (
+					meta?.replyTo
+					|| meta?.cardReply
+					|| (meta?.attachments && meta.attachments.length > 0)
+					|| meta?.displayText !== undefined
+				) {
 					setLocalReplyMeta(prev => ({ ...prev, [returnedId]: meta }));
 				}
 				onEvent({
@@ -2065,7 +2512,7 @@ export default function Chat({
 				return true;
 			} catch (exc) {
 				setError(`发送失败：${errorText(exc)}`);
-				if (restoreDraftOnError) setDraft(trimmed);
+				if (restoreDraftOnError && trimmed) setDraft(trimmed);
 				return false;
 			} finally {
 				setOptimistic(null);
@@ -2078,15 +2525,65 @@ export default function Chat({
 		[events, onEvent, onSending],
 	);
 
+	const showBlockedSendHint = useCallback((hint: string) => {
+		setSendBlockedHint(hint);
+		if (blockedHintTimerRef.current !== null) {
+			window.clearTimeout(blockedHintTimerRef.current);
+		}
+		blockedHintTimerRef.current = window.setTimeout(() => {
+			setSendBlockedHint(null);
+			blockedHintTimerRef.current = null;
+		}, 3200);
+	}, []);
+
 	async function send() {
-		const content = draft.trim();
-		if (!content || sendLock.current) return;
-		const replyMeta = pendingReply ? { replyTo: pendingReply } : undefined;
+		const check = canSendComposerPayload({
+			text: draft,
+			attachments: draftAttachments,
+			sending: sending || sendLock.current,
+		});
+		if (!check.canSend) {
+			if (check.hint && (check.reason === "uploading" || check.reason === "error")) {
+				showBlockedSendHint(check.hint);
+			}
+			return;
+		}
+		const prevDraft = draft;
+		const prevReply = pendingReply;
+		const prevAttachments = draftAttachments;
+		const doneAttachments: ChatAttachment[] = prevAttachments.map(
+			({ id, filename, mediaType, size, url }) => ({
+				id,
+				filename,
+				mediaType,
+				size,
+				url,
+			}),
+		);
+		const trimmed = prevDraft.trim();
+		const { displayText } = buildMessagePayloadWithAttachments(trimmed, doneAttachments);
+		const replyMeta: LocalReplyMeta | undefined =
+			prevReply || doneAttachments.length > 0
+				? {
+						replyTo: prevReply ?? undefined,
+						attachments: doneAttachments.length > 0 ? doneAttachments : undefined,
+						displayText: doneAttachments.length > 0 ? (displayText ?? "") : undefined,
+					}
+				: undefined;
+
 		setDraft("");
 		setPendingReply(null);
-		const ok = await sendText(content, replyMeta, true);
-		if (!ok && replyMeta?.replyTo) {
-			setPendingReply(replyMeta.replyTo);
+		clearDraftAttachments(false);
+
+		const ok = await sendText(trimmed, replyMeta, false);
+		if (!ok) {
+			setDraft(prevDraft);
+			if (prevReply) {
+				setPendingReply(prevReply);
+			}
+			if (prevAttachments.length > 0) {
+				setDraftAttachments(prevAttachments);
+			}
 		}
 	}
 
@@ -2144,10 +2641,37 @@ export default function Chat({
 	);
 
 	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
-		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+		if (isComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+			return;
+		}
+		if (event.key === "Backspace" && draft === "" && draftAttachments.length > 0) {
+			event.preventDefault();
+			const last = draftAttachments[draftAttachments.length - 1];
+			if (last) {
+				removeDraftAttachment(last.id);
+			}
+			return;
+		}
+		if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			void send();
 		}
+	}
+
+	function handleTextareaPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+		const pasted = extractClipboardFiles(event.clipboardData);
+		if (pasted.length > 0) {
+			event.preventDefault();
+			addAttachmentFiles(pasted);
+		}
+	}
+
+	function handleFileInputChange(event: ChangeEvent<HTMLInputElement>) {
+		const files = event.currentTarget.files;
+		if (files && files.length > 0) {
+			addAttachmentFiles(files);
+		}
+		event.currentTarget.value = "";
 	}
 
 	const latestUserAt = events.reduce((latest, event) =>
@@ -2193,7 +2717,17 @@ export default function Chat({
 
 	const busy = thinking || sending;
 	const hasLiveRunning = busy || currentTurnActivities.some(item => item.status === "running");
-	const canSend = !sending && draft.trim() !== "";
+	const composerSendCheck = canSendComposerPayload({
+		text: draft,
+		attachments: draftAttachments,
+		sending,
+	});
+	const canSend = composerSendCheck.canSend;
+	const attachmentStatusHint =
+		composerSendCheck.reason === "error" || composerSendCheck.reason === "uploading"
+			? composerSendCheck.hint
+			: sendBlockedHint;
+	const attachmentStatusIsError = composerSendCheck.reason === "error";
 	const pendingQuote = resolveQuote(pendingReply ?? undefined);
 
 	return (
@@ -2323,6 +2857,7 @@ export default function Chat({
 								onDismissSelectionPopup={handleDismissSelectionPopup}
 								onJumpToMessage={handleJumpToMessage}
 								onBubbleMouseUp={handleBubbleMouseUp}
+								onOpenImagePreview={handleOpenImagePreview}
 								onCardSubmit={handleCardSubmit}
 								onSelectTask={onSelectTask}
 								onDecide={onDecide}
@@ -2409,8 +2944,27 @@ export default function Chat({
 						</div>
 					)}
 
+					<DraftAttachmentStrip
+						attachments={draftAttachments}
+						onPreviewImage={handlePreviewDraftImage}
+						onRetry={retryDraftAttachment}
+						onRemove={removeDraftAttachment}
+					/>
+
+					{attachmentStatusHint && (
+						<div
+							data-slot="composer-attachment-hint"
+							role="status"
+							className={`px-2 text-xs ${attachmentStatusIsError ? "text-destructive" : "text-muted-foreground"}`}
+						>
+							{attachmentStatusHint}
+						</div>
+					)}
+
 					<form
-						className="composer flex min-h-[46px] items-end gap-1.5"
+						ref={composerFormRef}
+						data-multiline={isMultiline ? "true" : "false"}
+						className={`composer flex min-h-[48px] gap-1.5 ${isMultiline ? "items-end" : "items-center"}`}
 						onSubmit={event => {
 							event.preventDefault();
 							void send();
@@ -2418,14 +2972,24 @@ export default function Chat({
 					>
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
-								<Button type="button" variant="ghost" size="icon-sm" aria-label="更多操作">
+								<Button
+									type="button"
+									variant="ghost"
+									size="icon-sm"
+									aria-label="添加附件"
+									className="shrink-0 rounded-full"
+								>
 									<Icon name="plus" size={16} />
 								</Button>
 							</DropdownMenuTrigger>
 							<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
-								<DropdownMenuItem disabled>
-									<Icon name="clip" size={14} />
-									<span>添加附件（即将开放）</span>
+								<DropdownMenuItem onSelect={() => imageInputRef.current?.click()}>
+									<ImageIcon className="size-4" aria-hidden="true" />
+									<span>上传图片</span>
+								</DropdownMenuItem>
+								<DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
+									<Paperclip className="size-4" aria-hidden="true" />
+									<span>上传文件</span>
 								</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
@@ -2436,9 +3000,16 @@ export default function Chat({
 							aria-label="消息"
 							rows={1}
 							disabled={sending}
-							placeholder="和 Lavender 说说…"
+							placeholder="给 Lavender 发消息，支持拖放或 Ctrl+V 粘贴文件…"
 							className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
 							onChange={event => setDraft(event.currentTarget.value)}
+							onCompositionStart={() => {
+								isComposingRef.current = true;
+							}}
+							onCompositionEnd={() => {
+								isComposingRef.current = false;
+							}}
+							onPaste={handleTextareaPaste}
 							onKeyDown={handleKey}
 						/>
 
@@ -2451,9 +3022,37 @@ export default function Chat({
 						>
 							<ArrowUp />
 						</Button>
+
+						<input
+							ref={imageInputRef}
+							type="file"
+							accept="image/*"
+							multiple
+							className="hidden"
+							aria-label="上传图片"
+							onChange={handleFileInputChange}
+						/>
+						<input
+							ref={fileInputRef}
+							type="file"
+							multiple
+							className="hidden"
+							aria-label="上传文件"
+							onChange={handleFileInputChange}
+						/>
 					</form>
 				</div>
 			</div>
+
+			<DragDropOverlay active={isDraggingOver} />
+
+			<ImagePreviewDialog
+				gallery={previewGallery}
+				onClose={() => setPreviewGallery(null)}
+				onSelectIndex={nextIndex =>
+					setPreviewGallery(prev => (prev ? { ...prev, index: nextIndex } : null))
+				}
+			/>
 		</div>
 	);
 }

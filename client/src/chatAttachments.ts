@@ -1,0 +1,246 @@
+export type AttachmentUploadState = "uploading" | "done" | "error";
+
+export interface ChatAttachment {
+	id: string;
+	filename: string;
+	mediaType: string;
+	size: number;
+	url: string;
+}
+
+export interface DraftAttachmentItem extends ChatAttachment {
+	status: AttachmentUploadState;
+	progress: number;
+	errorMessage?: string;
+	isBlobUrl?: boolean;
+	file?: File;
+}
+
+export type FileCategory =
+	| "pdf"
+	| "spreadsheet"
+	| "document"
+	| "archive"
+	| "code"
+	| "audio"
+	| "video"
+	| "other";
+
+export interface FileVisualSpec {
+	category: FileCategory;
+	extBadge: string;
+	typeLabel: string;
+	iconTileClass: string;
+}
+
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+export function formatFileSize(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+	if (bytes < 1024) return `${bytes} B`;
+	const kb = bytes / 1024;
+	if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+	const mb = kb / 1024;
+	return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+}
+
+export function extractFileExtension(filename: string): string {
+	const trimmed = filename.trim();
+	const dotIdx = trimmed.lastIndexOf(".");
+	if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return "";
+	const ext = trimmed.slice(dotIdx + 1).replace(/[^a-zA-Z0-9]/g, "");
+	if (!ext || ext.length > 6) return "";
+	return ext.toUpperCase();
+}
+
+export function isImageMediaType(mediaType?: string, filename?: string): boolean {
+	const mime = (mediaType ?? "").toLowerCase();
+	if (mime.startsWith("image/")) return true;
+	const name = (filename ?? "").toLowerCase();
+	return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(name);
+}
+
+export function classifyFileVisual(mediaType?: string, filename?: string): FileVisualSpec {
+	const mime = (mediaType ?? "").toLowerCase();
+	const name = (filename ?? "").toLowerCase();
+	const ext = extractFileExtension(filename ?? "");
+
+	if (mime.includes("pdf") || name.endsWith(".pdf")) {
+		return {
+			category: "pdf",
+			extBadge: ext || "PDF",
+			typeLabel: "PDF 文档",
+			iconTileClass: "bg-red-500/14 text-red-600 dark:bg-red-500/20 dark:text-red-300",
+		};
+	}
+
+	if (
+		mime.includes("spreadsheet")
+		|| mime.includes("excel")
+		|| mime === "text/csv"
+		|| /\.(xlsx|xls|csv|numbers|ods)$/.test(name)
+	) {
+		return {
+			category: "spreadsheet",
+			extBadge: ext || "XLS",
+			typeLabel: "表格",
+			iconTileClass: "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300",
+		};
+	}
+
+	if (
+		mime.includes("zip")
+		|| mime.includes("compressed")
+		|| mime.includes("tar")
+		|| mime.includes("archive")
+		|| /\.(zip|tar|gz|tgz|rar|7z|bz2|xz)$/.test(name)
+	) {
+		return {
+			category: "archive",
+			extBadge: ext || "ZIP",
+			typeLabel: "压缩包",
+			iconTileClass: "bg-amber-500/15 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300",
+		};
+	}
+
+	if (
+		mime.includes("javascript")
+		|| mime.includes("typescript")
+		|| mime.includes("json")
+		|| mime === "application/xml"
+		|| mime === "text/xml"
+		|| /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|h|hpp|cs|rb|php|swift|kt|json|yaml|yml|toml|md|html|css|scss|sh|bash|zsh|sql|xml)$/.test(name)
+	) {
+		return {
+			category: "code",
+			extBadge: ext || "CODE",
+			typeLabel: "代码",
+			iconTileClass: "bg-violet-500/12 text-violet-700 dark:bg-violet-400/20 dark:text-violet-300",
+		};
+	}
+
+	if (
+		mime.includes("word")
+		|| mime.includes("document")
+		|| mime.includes("presentation")
+		|| mime.includes("powerpoint")
+		|| mime.startsWith("text/")
+		|| /\.(doc|docx|txt|rtf|pages|odt|ppt|pptx|key)$/.test(name)
+	) {
+		return {
+			category: "document",
+			extBadge: ext || "DOC",
+			typeLabel: "文档",
+			iconTileClass: "bg-blue-500/14 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300",
+		};
+	}
+
+	if (mime.startsWith("audio/") || /\.(mp3|wav|m4a|flac|ogg|aac)$/.test(name)) {
+		return {
+			category: "audio",
+			extBadge: ext || "AUDIO",
+			typeLabel: "音频",
+			iconTileClass: "bg-cyan-500/14 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300",
+		};
+	}
+
+	if (mime.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi)$/.test(name)) {
+		return {
+			category: "video",
+			extBadge: ext || "VIDEO",
+			typeLabel: "视频",
+			iconTileClass: "bg-pink-500/14 text-pink-600 dark:bg-pink-500/20 dark:text-pink-300",
+		};
+	}
+
+	return {
+		category: "other",
+		extBadge: ext || "FILE",
+		typeLabel: "文件",
+		iconTileClass: "bg-muted text-foreground/80 dark:bg-white/12 dark:text-foreground",
+	};
+}
+
+export function canSendComposerPayload(params: {
+	text: string;
+	attachments: readonly Pick<DraftAttachmentItem, "status">[];
+	sending: boolean;
+}): {
+	canSend: boolean;
+	reason: "sending" | "uploading" | "error" | "empty" | null;
+	hint: string | null;
+} {
+	if (params.sending) {
+		return { canSend: false, reason: "sending", hint: null };
+	}
+	const hasError = params.attachments.some(item => item.status === "error");
+	if (hasError) {
+		return {
+			canSend: false,
+			reason: "error",
+			hint: "有附件处理失败，请重试或移除后再发送",
+		};
+	}
+	const hasUploading = params.attachments.some(item => item.status === "uploading");
+	if (hasUploading) {
+		return {
+			canSend: false,
+			reason: "uploading",
+			hint: "附件正在读取准备中，请稍候再发送",
+		};
+	}
+	const hasText = params.text.trim().length > 0;
+	const hasAttachments = params.attachments.length > 0;
+	if (!hasText && !hasAttachments) {
+		return { canSend: false, reason: "empty", hint: null };
+	}
+	return { canSend: true, reason: null, hint: null };
+}
+
+export function buildMessagePayloadWithAttachments(
+	trimmedText: string,
+	attachments: readonly ChatAttachment[],
+): {
+	wireContent: string;
+	displayText: string | undefined;
+} {
+	if (attachments.length === 0) {
+		return { wireContent: trimmedText, displayText: trimmedText || undefined };
+	}
+	const names = attachments.map(item => item.filename).join(", ");
+	if (!trimmedText) {
+		return {
+			wireContent: `[附件: ${names}]`,
+			displayText: undefined,
+		};
+	}
+	return {
+		wireContent: `${trimmedText}\n\n[附件: ${names}]`,
+		displayText: trimmedText,
+	};
+}
+
+export function extractClipboardFiles(clipboardData: DataTransfer | null): File[] {
+	if (!clipboardData) return [];
+	const files: File[] = [];
+	if (clipboardData.items) {
+		for (const item of Array.from(clipboardData.items)) {
+			if (item.kind === "file") {
+				const file = item.getAsFile();
+				if (file) files.push(file);
+			}
+		}
+	} else if (clipboardData.files) {
+		files.push(...Array.from(clipboardData.files));
+	}
+	return files;
+}
+
+export function resolveAttachmentFilename(file: Pick<File, "name" | "type">, index: number): string {
+	const rawName = file.name?.trim();
+	if (rawName) return rawName;
+	const ext = file.type?.startsWith("image/")
+		? file.type.split("/")[1]?.split("+")[0] || "png"
+		: "bin";
+	return `pasted-${Date.now()}-${index + 1}.${ext}`;
+}
