@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { canScrollChat, chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "../src/chatScroll.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const chat = read("../src/Chat.tsx");
@@ -42,4 +43,48 @@ test("Chat assistant bubble and Markdown use Lotion theme tokens cleanly without
 	assert.match(markdown, /text-link/);
 	assert.match(markdown, /marker:text-marker/);
 	assert.doesNotMatch(markdown, /\btitle\s*:/, "markdown.ts buttons must use aria-label instead of title attributes");
+});
+
+test("chatScroll helpers follow bottom on send, follow when near bottom, and surface button when scrolled away", () => {
+	assert.equal(chatDistanceFromBottom({ scrollTop: 900, scrollHeight: 1600, clientHeight: 700 }), 0);
+	assert.equal(isNearChatBottom({ scrollTop: 840, scrollHeight: 1600, clientHeight: 700 }), true);
+	assert.equal(isNearChatBottom({ scrollTop: 400, scrollHeight: 1600, clientHeight: 700 }), false);
+	assert.equal(canScrollChat({ scrollTop: 0, scrollHeight: 710, clientHeight: 700 }), false);
+
+	const scrolledUp = reduceChatAutoFollow(
+		{ autoFollow: true, showScrollToBottom: false },
+		{ scrollTop: 300, scrollHeight: 1600, clientHeight: 700 },
+		"scroll",
+	);
+	assert.deepEqual(scrolledUp, { autoFollow: false, showScrollToBottom: true });
+
+	const newMsgWhileAway = reduceChatAutoFollow(
+		scrolledUp,
+		{ scrollTop: 300, scrollHeight: 1900, clientHeight: 700 },
+		"content",
+	);
+	assert.deepEqual(newMsgWhileAway, { autoFollow: false, showScrollToBottom: true });
+
+	const newMsgWhileNear = reduceChatAutoFollow(
+		{ autoFollow: true, showScrollToBottom: false },
+		{ scrollTop: 850, scrollHeight: 1900, clientHeight: 700 },
+		"content",
+	);
+	assert.deepEqual(newMsgWhileNear, { autoFollow: true, showScrollToBottom: false });
+
+	const sentWhileAway = reduceChatAutoFollow(
+		scrolledUp,
+		{ scrollTop: 300, scrollHeight: 1600, clientHeight: 700 },
+		"send",
+	);
+	assert.deepEqual(sentWhileAway, { autoFollow: true, showScrollToBottom: false });
+});
+
+test("Chat.tsx tracks content resizes, forces scroll on send, and renders 回到底部 button", () => {
+	assert.match(chat, /new ResizeObserver\(/);
+	assert.match(chat, /useLayoutEffect\(/);
+	assert.match(chat, /snapLogToBottom\("auto"\)/);
+	assert.match(chat, /aria-label="回到底部"/);
+	assert.match(chat, /有新消息 · 回到底部/);
+	assert.doesNotMatch(chat, /aria-label="回到底部"[^>]*\stitle=/);
 });

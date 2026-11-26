@@ -1,4 +1,4 @@
-import { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -42,6 +42,7 @@ import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDu
 import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
+import { chatDistanceFromBottom, reduceChatAutoFollow } from "./chatScroll";
 import { artifactKind, artifactName, parseDiff } from "./panel";
 import { Avatar, Icon } from "./ui";
 import { Markdown } from "./markdown";
@@ -1690,14 +1691,56 @@ export default function Chat({
 	const [sending, setSending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [optimistic, setOptimistic] = useState<{ text: string; after: number; replyTo?: ReplyTo } | null>(null);
+	const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+	const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
 	const logRef = useRef<HTMLDivElement>(null);
+	const contentColumnRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const nearBottom = useRef(true);
+	const programmaticScrollRef = useRef(false);
+	const smoothScrollingRef = useRef(false);
+	const programmaticRafRef = useRef<number | null>(null);
+	const forceFollowUntilRef = useRef(0);
+	const mountedScrollRef = useRef(false);
 	const sendLock = useRef(false);
 	const submittingCardsRef = useRef<Set<string>>(new Set());
 	const appliedDraftKey = useRef<number | null>(null);
 	const messageNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
 	const highlightTimerRef = useRef<number | null>(null);
+
+	const lastEntry = entries[entries.length - 1];
+	const tailSignature = lastEntry
+		? `${entries.length}:${lastEntry.id}:${lastEntry.text?.length ?? 0}:${lastEntry.card !== undefined ? 1 : 0}:${lastEntry.artifacts?.length ?? 0}:${lastEntry.sources?.length ?? 0}`
+		: `${entries.length}`;
+	const prevTailSignatureRef = useRef(tailSignature);
+
+	const snapLogToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+		const log = logRef.current;
+		if (!log) return;
+		nearBottom.current = true;
+		setShowScrollToBottom(false);
+		setHasUnreadBelow(false);
+		if (programmaticRafRef.current !== null) {
+			window.cancelAnimationFrame(programmaticRafRef.current);
+			programmaticRafRef.current = null;
+		}
+		if (behavior === "smooth") {
+			smoothScrollingRef.current = true;
+			log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+			return;
+		}
+		smoothScrollingRef.current = false;
+		programmaticScrollRef.current = true;
+		log.scrollTop = log.scrollHeight;
+		programmaticRafRef.current = window.requestAnimationFrame(() => {
+			programmaticScrollRef.current = false;
+			programmaticRafRef.current = null;
+			const currentLog = logRef.current;
+			if (currentLog && (nearBottom.current || Date.now() < forceFollowUntilRef.current)) {
+				currentLog.scrollTop = currentLog.scrollHeight;
+			}
+		});
+	}, []);
 
 	function applyDraftTemplate(template: string) {
 		setDraft(template);
@@ -1720,10 +1763,59 @@ export default function Chat({
 		onDraftConsumed?.();
 	}, [draftRequest, onDraftConsumed]);
 
+	useLayoutEffect(() => {
+		const log = logRef.current;
+		const signatureChanged = prevTailSignatureRef.current !== tailSignature;
+		prevTailSignatureRef.current = tailSignature;
+		if (!log) return;
+
+		if (!mountedScrollRef.current) {
+			mountedScrollRef.current = true;
+			snapLogToBottom("auto");
+			return;
+		}
+
+		if (nearBottom.current || Date.now() < forceFollowUntilRef.current) {
+			snapLogToBottom("auto");
+			return;
+		}
+
+		const next = reduceChatAutoFollow({ autoFollow: false, showScrollToBottom: true }, log, "content");
+		setShowScrollToBottom(next.showScrollToBottom);
+		if (signatureChanged && next.showScrollToBottom) {
+			setHasUnreadBelow(true);
+		}
+	}, [tailSignature, thinking, optimistic, leftovers.length, activities.length, snapLogToBottom]);
+
 	useEffect(() => {
 		const log = logRef.current;
-		if (log && nearBottom.current) log.scrollTop = log.scrollHeight;
-	}, [entries.length, thinking, optimistic, leftovers.length, activities]);
+		const content = contentColumnRef.current;
+		if (!log || typeof ResizeObserver === "undefined") return;
+
+		const handleResize = () => {
+			const currentLog = logRef.current;
+			if (!currentLog) return;
+			if (nearBottom.current || Date.now() < forceFollowUntilRef.current) {
+				snapLogToBottom("auto");
+				return;
+			}
+			const next = reduceChatAutoFollow({ autoFollow: false, showScrollToBottom: true }, currentLog, "resize");
+			setShowScrollToBottom(next.showScrollToBottom);
+		};
+
+		const ro = new ResizeObserver(handleResize);
+		ro.observe(log);
+		if (content) ro.observe(content);
+		return () => ro.disconnect();
+	}, [snapLogToBottom]);
+
+	useEffect(() => {
+		return () => {
+			if (programmaticRafRef.current !== null) {
+				window.cancelAnimationFrame(programmaticRafRef.current);
+			}
+		};
+	}, []);
 
 	useEffect(() => {
 		const input = inputRef.current;
@@ -1893,7 +1985,8 @@ export default function Chat({
 				after: events[events.length - 1]?.id ?? 0,
 				replyTo: meta?.replyTo,
 			});
-			nearBottom.current = true;
+			forceFollowUntilRef.current = Date.now() + 800;
+			snapLogToBottom("auto");
 			try {
 				const response = await postMessage(trimmed);
 				const returnedId = response.message.id || `evt-${response.event_id}`;
@@ -1918,10 +2011,12 @@ export default function Chat({
 				setSending(false);
 				onSending(false);
 				sendLock.current = false;
-				requestAnimationFrame(() => inputRef.current?.focus());
+				forceFollowUntilRef.current = Date.now() + 300;
+				if (nearBottom.current) snapLogToBottom("auto");
+				requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
 			}
 		},
-		[events, onEvent, onSending],
+		[events, onEvent, onSending, snapLogToBottom],
 	);
 
 	async function send() {
@@ -2071,13 +2166,43 @@ export default function Chat({
 				role="log"
 				aria-label="与 Lavender 的连续对话"
 				aria-live="polite"
+				onWheel={() => {
+					smoothScrollingRef.current = false;
+					forceFollowUntilRef.current = 0;
+				}}
+				onTouchStart={() => {
+					smoothScrollingRef.current = false;
+					forceFollowUntilRef.current = 0;
+				}}
+				onPointerDown={() => {
+					smoothScrollingRef.current = false;
+					forceFollowUntilRef.current = 0;
+				}}
 				onScroll={() => {
 					setSelectionPopup(null);
 					const log = logRef.current;
-					if (log) nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < 100;
+					if (!log) return;
+					if (programmaticScrollRef.current || Date.now() < forceFollowUntilRef.current) {
+						return;
+					}
+					if (smoothScrollingRef.current) {
+						if (chatDistanceFromBottom(log) <= 24) {
+							smoothScrollingRef.current = false;
+							nearBottom.current = true;
+							setShowScrollToBottom(false);
+							setHasUnreadBelow(false);
+						}
+						return;
+					}
+					const next = reduceChatAutoFollow({ autoFollow: nearBottom.current, showScrollToBottom: true }, log, "scroll");
+					nearBottom.current = next.autoFollow;
+					setShowScrollToBottom(next.showScrollToBottom);
+					if (next.autoFollow) {
+						setHasUnreadBelow(false);
+					}
 				}}
 			>
-				<div className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
+				<div ref={contentColumnRef} className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
 					{entries.length === 0 && !optimistic && !busy ? (
 						<div className="flex flex-1 flex-col items-center justify-center pb-12 text-center">
 							<div className="flex w-full max-w-[440px] flex-col items-center px-6 py-6">
@@ -2144,7 +2269,25 @@ export default function Chat({
 				</div>
 			</div>
 
-			<div className="min-w-0 shrink-0 pb-5 pt-2">
+			<div className="relative min-w-0 shrink-0 pb-5 pt-2">
+				{showScrollToBottom && (
+					<div className="pointer-events-none absolute inset-x-0 -top-11 z-30 flex justify-center">
+						<Button
+							type="button"
+							variant="secondary"
+							size="sm"
+							aria-label="回到底部"
+							onClick={() => {
+								forceFollowUntilRef.current = Date.now() + 600;
+								snapLogToBottom("smooth");
+							}}
+							className="pointer-events-auto h-8 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 text-xs font-medium text-foreground shadow-[var(--capsule-shadow)] backdrop-blur-md transition-all hover:bg-accent"
+						>
+							<ArrowDown className="size-3.5" aria-hidden="true" />
+							<span>{hasUnreadBelow ? "有新消息 · 回到底部" : "回到底部"}</span>
+						</Button>
+					</div>
+				)}
 				<div className="chat-column flex flex-col gap-2">
 					{visibleHandles.length > 0 && (
 						<section className="rounded-xl border border-border bg-card px-3 py-2" aria-label="轻后台操作">
