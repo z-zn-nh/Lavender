@@ -88,3 +88,25 @@ test("Chat.tsx tracks content resizes, forces scroll on send, and renders 回到
 	assert.match(chat, /有新消息 · 回到底部/);
 	assert.doesNotMatch(chat, /aria-label="回到底部"[^>]*\stitle=/);
 });
+
+test("Avatar and TaskBall render rounded hexagons with vertical bar eyes and hexagonal rings/halos", () => {
+	const ui = read("../src/ui.tsx");
+
+	assert.match(ui, /const HEXAGON_FACE_PATH =/);
+	assert.match(ui, /<path className="avatar-face" d=\{HEXAGON_FACE_PATH\} \/>/);
+	assert.doesNotMatch(ui, /<circle className="avatar-face"/);
+	assert.doesNotMatch(ui, /<ellipse\b/);
+	assert.match(ui, /<rect x="33" y="38\.5" width="9" height="22" rx="4\.5" \/>/);
+	assert.match(ui, /<rect x="58" y="38\.5" width="9" height="22" rx="4\.5" \/>/);
+	assert.match(ui, /state === "stuck"[\s\S]*?<path className="avatar-eyes"/);
+	assert.match(ui, /function AvatarRing[\s\S]*?d=\{HEXAGON_FACE_PATH\}[\s\S]*?pathLength=\{100\}/);
+	assert.match(ui, /function TaskBall[\s\S]*?task-ball-bounce[\s\S]*?<Avatar state=\{working \? "working" : "waiting"\} size=\{size\} color=\{color\} \/>/);
+
+	const avatarSection = /\/\* The Lavender mascot[\s\S]*?\.avatar-badge/.exec(css)?.[0] ?? "";
+	assert.ok(avatarSection.length > 0);
+	assert.doesNotMatch(avatarSection, /border-radius:\s*50%/);
+	assert.match(avatarSection, /\.avatar-face\s*\{\s*fill:\s*var\(--avatar-color,\s*var\(--foreground\)\);/);
+	assert.match(avatarSection, /\.avatar-glow::before\s*\{[\s\S]*?clip-path:\s*polygon\(/);
+	assert.match(avatarSection, /\.avatar-working \.avatar-ring-orbit\s*\{[\s\S]*?animation:\s*lav-orbit/);
+	assert.match(css, /@keyframes lav-orbit\s*\{[\s\S]*?stroke-dashoffset:\s*-100;/);
+});

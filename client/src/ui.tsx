@@ -98,6 +98,20 @@ export function Icon({ name, size = 16, className, strokeWidth }: {
 	return <Glyph className={className} width={size} height={size} strokeWidth={strokeWidth ?? 1.75} aria-hidden="true" />;
 }
 
+const HEXAGON_FACE_PATH =
+	"M42.64 6.25 Q50 2 57.36 6.25 L84.21 21.75 Q91.57 26 91.57 34.5 L91.57 65.5 Q91.57 74 84.21 78.25 L57.36 93.75 Q50 98 42.64 93.75 L15.79 78.25 Q8.43 74 8.43 65.5 L8.43 34.5 Q8.43 26 15.79 21.75 Z";
+
+function AvatarRing({ className, working }: { className?: string; working?: boolean }) {
+	return <span className={className ? `avatar-ring ${className}` : "avatar-ring"}>
+		<svg className="avatar-ring-svg" viewBox="0 0 100 100" aria-hidden="true">
+			<path className="avatar-ring-track" d={HEXAGON_FACE_PATH} pathLength={100} vectorEffect="non-scaling-stroke" />
+			{working && (
+				<path className="avatar-ring-orbit" d={HEXAGON_FACE_PATH} pathLength={100} vectorEffect="non-scaling-stroke" />
+			)}
+		</svg>
+	</span>;
+}
+
 export function Avatar({ state, size = 32, badge = 0, dot = false, color, className }: {
 	state: BotState;
 	size?: number;
@@ -111,11 +125,21 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 		"--ring-gap": `${Math.max(2.5, size * .07)}px`, "--badge-size": `${Math.max(16, size * .22)}px`,
 		...(color ? { "--avatar-color": color } : {}),
 	} as CSSProperties} aria-hidden="true">
-		<span className="avatar-ring" />
-		{state === "thinking" && <><span className="avatar-ring avatar-ripple-two" /><span className="avatar-ring avatar-ripple-three" /></>}
-		<svg viewBox="0 0 100 100"><circle className="avatar-face" cx="50" cy="50" r="50" />
-			<g className="avatar-gaze">{state === "stuck" ? <path className="avatar-eyes" d="M30 48h13M57 48h13" strokeWidth="5.5" strokeLinecap="round" />
-				: <g className="avatar-eyes"><ellipse cx="36.5" cy="47" rx="5.5" ry="8.5" /><ellipse cx="63.5" cy="47" rx="5.5" ry="8.5" /></g>}</g>
+		<AvatarRing working={state === "working"} />
+		{state === "thinking" && <>
+			<AvatarRing className="avatar-ripple-two" />
+			<AvatarRing className="avatar-ripple-three" />
+		</>}
+		<svg viewBox="0 0 100 100">
+			<path className="avatar-face" d={HEXAGON_FACE_PATH} />
+			<g className="avatar-gaze">
+				{state === "stuck"
+					? <path className="avatar-eyes" d="M31 49.5h13M56 49.5h13" fill="none" strokeWidth="6" strokeLinecap="round" />
+					: <g className="avatar-eyes" stroke="none">
+						<rect x="33" y="38.5" width="9" height="22" rx="4.5" />
+						<rect x="58" y="38.5" width="9" height="22" rx="4.5" />
+					</g>}
+			</g>
 		</svg>
 		{badge > 0 ? <span className="avatar-badge">{badge}</span>
 			: dot && state === "waiting" && <span className="absolute right-0 top-0 size-2 rounded-full bg-lav ring-1 ring-background" />}

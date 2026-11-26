@@ -487,7 +487,7 @@
 
 @keyframes lav-orbit {
 	to {
-		transform: rotate(360deg);
+		stroke-dashoffset: -100;
 	}
 }
 
@@ -796,8 +796,8 @@
 		}
 	}
 
-	/* The Lavender mascot: a lavender circle with two eyes. Kept as CSS so the
-	   per-state gaze, blink and ripple motion stays in one place. */
+	/* The Lavender mascot: a rounded hexagon with two vertical bar eyes. Kept as
+	   CSS so the per-state gaze, halo, orbit and ripple motion stays in one place. */
 	.avatar {
 		display: inline-block;
 		position: relative;
@@ -805,18 +805,12 @@
 		height: var(--avatar-size);
 		flex-shrink: 0;
 		isolation: isolate;
-		border-radius: 50%;
 	}
 
-	/* The large avatar (sidebar + chat top) gets exactly one decoration: a 1px
-	   lavender ring plus a soft lavender halo. The halo is a static radial
-	   gradient rather than a wide `box-shadow` blur: WebView2 re-rasterises a
-	   24px shadow blur whenever the layer is recomposited (window drag/resize),
-	   while the gradient is painted once and cached. */
-	/* TASK-27 B3: the halo is softened — both the ring and the glow run at
-	   half their previous opacity. */
+	/* The large avatar (sidebar + chat top) gets a 1px hexagonal contour ring
+	   plus a soft static radial halo clipped to the hexagon (no 24px blur shadow). */
 	.avatar-glow {
-		box-shadow: 0 0 0 1px rgb(var(--avatar-halo-rgb) / 22%);
+		box-shadow: 0 0 0 1px transparent;
 	}
 
 	.avatar-glow::before {
@@ -824,7 +818,7 @@
 		position: absolute;
 		inset: calc(-1 * (var(--ring-gap) + 10px));
 		z-index: -1;
-		border-radius: 50%;
+		clip-path: polygon(50% 0%, 93.3% 25%, 93.3% 75%, 50% 100%, 6.7% 75%, 6.7% 25%);
 		pointer-events: none;
 		background: radial-gradient(circle closest-side, rgb(var(--avatar-halo-rgb) / 0%) 68%, rgb(var(--avatar-halo-rgb) / 14%) 82%, rgb(var(--avatar-halo-rgb) / 0%) 100%);
 	}
@@ -837,7 +831,7 @@
 	}
 
 	.avatar-face {
-		fill: var(--avatar-color, var(--bot));
+		fill: var(--avatar-color, var(--foreground));
 	}
 
 	.avatar-eyes {
@@ -864,14 +858,35 @@
 	.avatar-ring {
 		position: absolute;
 		inset: calc(-1 * var(--ring-gap));
-		border-radius: 50%;
 		pointer-events: none;
+	}
+
+	.avatar-ring-svg {
+		display: block;
+		width: 100%;
+		height: 100%;
+		overflow: visible;
+	}
+
+	.avatar-ring-track,
+	.avatar-ring-orbit {
+		fill: none;
+		stroke: transparent;
+	}
+
+	.avatar-glow .avatar-ring-track {
+		stroke: rgb(var(--avatar-halo-rgb) / 22%);
+		stroke-width: 1px;
 	}
 
 	.avatar-thinking .avatar-ring {
 		inset: 0;
-		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) var(--bot);
 		animation: lav-ripple 1.6s cubic-bezier(0.25, 0.6, 0.35, 1) infinite;
+	}
+
+	.avatar-thinking .avatar-ring-track {
+		stroke: var(--avatar-color, var(--foreground));
+		stroke-width: calc(var(--ring-width) * 1.2);
 	}
 
 	.avatar-thinking .avatar-ripple-two {
@@ -882,16 +897,22 @@
 		animation-delay: 1.06s;
 	}
 
-	.avatar-working .avatar-ring {
-		border: calc(var(--ring-width) * 1.6) solid transparent;
-		border-top-color: var(--bot);
-		border-right-color: rgb(var(--avatar-halo-rgb) / 50%);
-		box-shadow: 0 0 0 var(--ring-width) rgb(var(--avatar-halo-rgb) / 15%);
+	.avatar-working .avatar-ring-track {
+		stroke: color-mix(in srgb, var(--avatar-color, var(--foreground)) 22%, transparent);
+		stroke-width: var(--ring-width);
+	}
+
+	.avatar-working .avatar-ring-orbit {
+		stroke: var(--avatar-color, var(--foreground));
+		stroke-width: calc(var(--ring-width) * 1.6);
+		stroke-dasharray: 28 72;
+		stroke-linecap: round;
 		animation: lav-orbit 1.4s linear infinite;
 	}
 
-	.avatar-stuck .avatar-ring {
-		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) var(--destructive);
+	.avatar-stuck .avatar-ring-track {
+		stroke: var(--destructive);
+		stroke-width: calc(var(--ring-width) * 1.2);
 	}
 
 	.avatar-badge {
