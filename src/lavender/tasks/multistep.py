@@ -32,7 +32,7 @@ from .snapshots import IGNORE, rmtree_writable, safe_task_path, walk_plain_files
 from .workspace_delivery import run_paths
 
 POLL_S = 0.2
-_STEP_IGNORE_ROOTS = frozenset({"drafts", "shared", ".lavender", "snapshots"})
+_STEP_IGNORE_ROOTS = frozenset({"drafts", "shared", "attachments", ".lavender", "snapshots"})
 
 
 def _hash(path: Path) -> str:

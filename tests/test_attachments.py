@@ -1,14 +1,28 @@
+import asyncio
+from datetime import timedelta
 import hashlib
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
+
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
+from starlette.requests import ClientDisconnect
 
 from lavender.db import Repository
-from lavender.model import ChatRequest, ChatResponse, FakeModelClient
+from lavender.model import ChatRequest, ChatResponse, FakeModelClient, ToolCall
 from lavender.model.openai_compat import build_messages, render_event
-from lavender.models import Brief, Message, Run, Task
-from lavender.server import MAX_ATTACHMENT_BYTES, create_app
+from lavender.models import Attachment, Brief, Message, Run, Task, Ticket
+from lavender.models.common import utcnow
+from lavender.router.workspace import _ws_write, ensure_workspace, read_file as ws_read_file, router_workspace
+from lavender.server import MAX_ATTACHMENT_BYTES, _stream_multipart_attachment, create_app
 from lavender.tasks.worker_runner import WorkerRunner
+from lavender.worker.loop import Worker
 
 
 def _local_client(app) -> TestClient:
@@ -43,6 +57,23 @@ def test_attachment_upload_download_sanitization_and_local_guard(tmp_path):
         assert dl_img.content == png_bytes
         assert dl_img.headers["content-type"].startswith("image/png")
         assert dl_img.headers["content-disposition"].startswith("inline;")
+        assert dl_img.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        assert dl_img.headers["x-content-type-options"] == "nosniff"
+
+        for ext, magic, expected_mime in (
+            ("a.jpg", b"\xff\xd8\xff\xe0rest", "image/jpeg"),
+            ("b.gif", b"GIF89a...", "image/gif"),
+            ("c.webp", b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
+            ("d.bmp", b"BM\x00\x00payload", "image/bmp"),
+            ("e.avif", b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", "image/avif"),
+        ):
+            r = client.post("/attachments", files={"file": (ext, magic, "application/octet-stream")})
+            assert r.status_code == 201
+            assert r.json()["mime"] == expected_mime
+            g = client.get(r.json()["url"])
+            assert g.status_code == 200
+            assert g.headers["content-disposition"].startswith("inline;")
+            assert g.headers["content-security-policy"] == "sandbox; default-src 'none'"
 
         pdf_bytes = b"%PDF-1.4\nhello"
         up_pdf = client.post(
@@ -51,11 +82,13 @@ def test_attachment_upload_download_sanitization_and_local_guard(tmp_path):
         )
         assert up_pdf.status_code == 201
         pdf_meta = up_pdf.json()
+        assert pdf_meta["mime"] == "application/pdf"
         dl_pdf = client.get(pdf_meta["url"])
         assert dl_pdf.status_code == 200
         assert dl_pdf.content == pdf_bytes
         assert dl_pdf.headers["content-type"].startswith("application/pdf")
         assert dl_pdf.headers["content-disposition"].startswith("attachment;")
+        assert dl_pdf.headers["content-security-policy"] == "sandbox; default-src 'none'"
 
         assert client.get("/attachments/missing-id").status_code == 404
         assert client.get("/attachments/..%2Fsecret").status_code == 404
@@ -73,8 +106,71 @@ def test_attachment_upload_download_sanitization_and_local_guard(tmp_path):
         assert foreign_origin.get(img_meta["url"]).status_code == 403
 
 
-def test_attachment_size_limit_25mb_enforced(tmp_path):
-    app = create_app(tmp_path / "core.db", workspace=tmp_path)
+def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
+    db_path = tmp_path / "core.db"
+    app = create_app(db_path, workspace=tmp_path)
+
+    with _local_client(app) as client:
+        # Spoofed SVG disguised as image/png
+        svg_payload = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        up_svg = client.post(
+            "/attachments",
+            files={"file": ("evil.png", svg_payload, "image/png")},
+        )
+        assert up_svg.status_code == 201
+        svg_meta = up_svg.json()
+        assert svg_meta["mime"] == "image/svg+xml"
+
+        dl_svg = client.get(svg_meta["url"])
+        assert dl_svg.status_code == 200
+        assert dl_svg.headers["content-disposition"].startswith("attachment;")
+        assert dl_svg.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        assert dl_svg.headers["x-content-type-options"] == "nosniff"
+
+        # HTML disguised as text/plain
+        html_payload = b"<!doctype html><html><script>alert(1)</script></html>"
+        up_html = client.post(
+            "/attachments",
+            files={"file": ("notes.txt", html_payload, "text/plain")},
+        )
+        assert up_html.status_code == 201
+        assert up_html.json()["mime"] == "text/html"
+        dl_html = client.get(up_html.json()["url"])
+        assert dl_html.status_code == 200
+        assert dl_html.headers["content-disposition"].startswith("attachment;")
+        assert dl_html.headers["content-security-policy"] == "sandbox; default-src 'none'"
+
+        # Plain bytes pretending to be image/png must NOT be classified inline
+        fake_png = client.post(
+            "/attachments",
+            files={"file": ("fake.png", b"not actually a png file", "image/png")},
+        )
+        assert fake_png.status_code == 201
+        assert fake_png.json()["mime"] == "application/octet-stream"
+        dl_fake = client.get(fake_png.json()["url"])
+        assert dl_fake.headers["content-disposition"].startswith("attachment;")
+        assert dl_fake.headers["content-security-policy"] == "sandbox; default-src 'none'"
+
+    # Even if DB record claimed image/png, GET re-sniffs disk magic bytes
+    repo = Repository(db_path)
+    repo.connection.execute("UPDATE attachments SET mime = ? WHERE id = ?", ("image/png", svg_meta["id"]))
+    repo.connection.commit()
+    repo.close()
+
+    app2 = create_app(db_path, workspace=tmp_path)
+    with _local_client(app2) as client2:
+        dl_tampered = client2.get(svg_meta["url"])
+        assert dl_tampered.status_code == 200
+        assert dl_tampered.headers["content-disposition"].startswith("attachment;")
+        assert dl_tampered.headers["content-type"].startswith("application/octet-stream")
+        assert dl_tampered.headers["content-security-policy"] == "sandbox; default-src 'none'"
+
+
+def test_attachment_streaming_limit_partial_cleanup_and_field_order(tmp_path):
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    app = create_app(db_dir / "core.db", workspace=tmp_path)
+
     with _local_client(app) as client:
         oversized = b"a" * (MAX_ATTACHMENT_BYTES + 1)
         res = client.post(
@@ -83,8 +179,91 @@ def test_attachment_size_limit_25mb_enforced(tmp_path):
         )
         assert res.status_code == 413
 
+        att_dir = db_dir / "attachments"
+        leftover_tmp = list(att_dir.glob(".tmp-*")) if att_dir.exists() else []
+        assert leftover_tmp == []
 
-def test_post_message_with_attachments_persists_history_and_model_context(tmp_path):
+        # conversation_id placed AFTER the file part still applies
+        boundary = "----LavenderTestBoundary"
+        body_after = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="ordered.txt"\r\n'
+            f"Content-Type: text/plain\r\n\r\n"
+            f"hello-after\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="conversation_id"\r\n\r\n'
+            f"conv-after\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        res_after = client.post(
+            "/attachments",
+            content=body_after,
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert res_after.status_code == 201
+        assert res_after.json()["conversation_id"] == "conv-after"
+
+        # Incomplete multipart (missing closing boundary) returns 400 and cleans temp file
+        truncated = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="broken.txt"\r\n'
+            f"Content-Type: text/plain\r\n\r\n"
+            f"partial-content"
+        ).encode("utf-8")
+        res_trunc = client.post(
+            "/attachments",
+            content=truncated,
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert res_trunc.status_code == 400
+        assert list(att_dir.glob(".tmp-*")) == []
+
+
+async def test_streaming_parser_aborts_immediately_and_cleans_on_disconnect(tmp_path):
+    boundary = "----StreamBoundary"
+    att_root = tmp_path / "attachments"
+
+    class _FakeRequest:
+        def __init__(self, headers, chunks):
+            self.headers = headers
+            self._chunks = chunks
+            self.consumed = 0
+
+        async def stream(self):
+            for ch in self._chunks:
+                self.consumed += 1
+                if isinstance(ch, BaseException):
+                    raise ch
+                yield ch
+
+    # Exceed small max_bytes on chunk 2 without consuming later chunks
+    header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="big.bin"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    chunks = [header + b"A" * 600, b"B" * 600, b"C" * 600, tail]
+    req_over = _FakeRequest({"content-type": f"multipart/form-data; boundary={boundary}"}, chunks)
+
+    with pytest.raises(Exception) as exc_info:
+        await _stream_multipart_attachment(req_over, att_root, "att-over", max_bytes=1024)
+    assert getattr(exc_info.value, "status_code", None) == 413
+    assert req_over.consumed == 2
+    assert list(att_root.glob(".tmp-*")) == []
+
+    # ClientDisconnect mid-upload cleans up partial file
+    req_disc = _FakeRequest(
+        {"content-type": f"multipart/form-data; boundary={boundary}"},
+        [header + b"partial-bytes", ClientDisconnect()],
+    )
+    with pytest.raises(Exception) as disc_info:
+        await _stream_multipart_attachment(req_disc, att_root, "att-disc", max_bytes=1024 * 1024)
+    assert getattr(disc_info.value, "status_code", None) == 400
+    assert list(att_root.glob(".tmp-*")) == []
+
+
+def test_post_message_with_attachments_no_abs_paths_and_local_guard(tmp_path):
     model = FakeModelClient([ChatResponse(text="已收到并查看附件。")])
     app = create_app(tmp_path / "core.db", model=model, workspace=tmp_path)
 
@@ -104,6 +283,17 @@ def test_post_message_with_attachments_persists_history_and_model_context(tmp_pa
         assert other_up.status_code == 201
         other_id = other_up.json()["id"]
 
+        # Remote peer or foreign origin cannot reference attachments in POST /messages
+        remote = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.55", 50410))
+        assert remote.post("/messages", json={"content": "hi", "attachments": [att_id]}).status_code == 403
+        foreign = TestClient(
+            app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50411),
+            headers={"Origin": "https://evil.example"},
+        )
+        assert foreign.post("/messages", json={"content": "hi", "attachments": [att_id]}).status_code == 403
+
         assert client.post("/messages", json={"content": ""}).status_code == 422
         assert client.post("/messages", json={"content": "", "attachments": ["nonexistent"]}).status_code == 404
         assert client.post("/messages", json={"content": "", "attachments": [other_id]}).status_code == 422
@@ -115,61 +305,309 @@ def test_post_message_with_attachments_persists_history_and_model_context(tmp_pa
             assert posted["message"]["content"] == ""
             assert len(posted["message"]["attachments"]) == 1
             meta = posted["message"]["attachments"][0]
+            assert set(meta.keys()) == {"id", "filename", "mime", "size"}
             assert meta["id"] == att_id
             assert meta["filename"] == "需求说明.txt"
-            assert meta["url"] == f"/attachments/{att_id}"
-            assert "path" in meta and "需求说明.txt" in meta["path"]
+            assert meta["mime"] == "text/plain"
+            assert meta["size"] == len(b"spec body")
 
-            while ws.receive_json()["event"]["kind"] != "turn.finished":
-                pass
+            ws_events = []
+            while True:
+                ev = ws.receive_json()["event"]
+                ws_events.append(ev)
+                if ev["kind"] == "turn.finished":
+                    break
+
+        ws_msg_ev = next(ev for ev in ws_events if ev["kind"] == "message.received")
+        assert set(ws_msg_ev["payload"]["message"]["attachments"][0].keys()) == {"id", "filename", "mime", "size"}
 
         events = client.get("/events?after=0").json()["events"]
         received = [ev for ev in events if ev["kind"] == "message.received"]
         assert len(received) == 1
-        assert received[0]["payload"]["message"]["attachments"][0]["id"] == att_id
+        assert set(received[0]["payload"]["message"]["attachments"][0].keys()) == {"id", "filename", "mime", "size"}
+        assert str(tmp_path) not in json.dumps(received[0], ensure_ascii=False)
 
-    # Model request formatting includes attachment filename, mime, size and local disk path
+    # Router act turn staged attachment read-only in router workspace and only exposed relative path
     assert model.requests, "Router should have received model request"
     act_req = [r for r in model.requests if r.phase == "act"][-1]
     built = build_messages(act_req)
     user_prompt = built[1]["content"]
+    rel_router_att = f"attachments/{att_id}/需求说明.txt"
     assert "需求说明.txt" in user_prompt
     assert "text/plain" in user_prompt
-    assert meta["path"] in user_prompt
+    assert rel_router_att in user_prompt
+    assert str(tmp_path) not in user_prompt
 
-    # Event rendering & worker prompt rendering include attachment manifest too
+    router_ws = router_workspace(tmp_path)
+    ensure_workspace(router_ws)
+    assert ws_read_file(router_ws, rel_router_att)["content"] == "spec body"
+    with pytest.raises(ValueError, match="read-only"):
+        asyncio.run(_ws_write(SimpleNamespace(router=SimpleNamespace(router_workspace=router_ws)), {
+            "path": rel_router_att,
+            "content": "tamper",
+        }))
+
+    # Event rendering omits disk paths; absolute paths never pass format_message_attachments
     ev_model = Repository(tmp_path / "core.db").events(conversation_id="default")[0]
     ev_line = render_event(ev_model)
-    assert ev_line is not None and "需求说明.txt" in ev_line and meta["path"] in ev_line
+    assert ev_line is not None and "需求说明.txt" in ev_line
+    assert str(tmp_path) not in ev_line
 
+    abs_poison = {**meta, "path": str(tmp_path / "attachments" / att_id / "需求说明.txt")}
     worker_msgs = build_messages(ChatRequest(
         conversation_id="default",
         role="worker",
         phase="act",
-        messages=[Message(conversation_id="default", content="请处理", attachments=[meta])],
+        messages=[Message(conversation_id="default", content="请处理", attachments=[abs_poison])],
     ))
     assert "需求说明.txt" in worker_msgs[1]["content"]
-    assert meta["path"] in worker_msgs[1]["content"]
+    assert str(tmp_path) not in worker_msgs[1]["content"]
 
 
-def test_worker_runner_context_includes_source_message_attachments(tmp_path):
+async def test_worker_reads_staged_attachments_readonly_with_relative_paths(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     repo = Repository(tmp_path / "core.db")
-    att_meta = {
-        "id": "att123",
-        "filename": "notes.md",
-        "mime": "text/markdown",
-        "size": 12,
-        "sha256": "abc",
-        "path": str(tmp_path / "attachments" / "att123" / "notes.md"),
-        "url": "/attachments/att123",
-    }
-    msg, _ = repo.receive_message("default", "看附件", attachments=[att_meta])
-    task = Task(conversation_id="default", goal="处理附件")
-    brief = Brief(task_id=task.id, version=1, goal="处理附件", context={"source_message_ids": [msg.id]})
-    run = Run(task_id=task.id, brief_id=brief.id)
-    repo.create_worker_dossier(task, brief, run, source_message_ids=[msg.id], proposed_write_paths=[], require_mandate=True)
 
-    runner = WorkerRunner(repo, workspace=tmp_path)
-    ctx = runner._context(task, run, brief)
-    assert ctx["attachments"] == [att_meta]
+    att_root = repo.attachments_root(workspace)
+    att_id = "att-worker-1"
+    src_dir = att_root / att_id
+    src_dir.mkdir(parents=True)
+    src_file = src_dir / "notes.md"
+    payload_text = "Confidential spec: build module X"
+    src_file.write_text(payload_text, encoding="utf-8")
+
+    repo.save_attachment(Attachment(
+        id=att_id,
+        conversation_id="default",
+        filename="notes.md",
+        mime="text/markdown",
+        size=len(payload_text.encode("utf-8")),
+        sha256=hashlib.sha256(payload_text.encode("utf-8")).hexdigest(),
+        storage_path=f"{att_id}/notes.md",
+    ))
+    msg, _ = repo.receive_message(
+        "default",
+        "看附件并整理结果",
+        attachments=[{"id": att_id, "filename": "notes.md", "mime": "text/markdown", "size": len(payload_text)}],
+    )
+
+    task = Task(conversation_id="default", goal="读取附件并生成摘要", kind="single_step", one_shot=True)
+    brief = Brief(task_id=task.id, version=1, goal=task.goal, context={"source_message_ids": [msg.id]})
+    run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+    repo.create_worker_dossier(
+        task, brief, run, source_message_ids=[msg.id], proposed_write_paths=[], require_mandate=True,
+    )
+
+    # 1. External runner script reads staged attachment via relative path and produces deliverable
+    script = tmp_path / "att_worker.py"
+    script.write_text(textwrap.dedent("""\
+        import json, pathlib, sys
+        ticket = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        atts = ticket["context"]["attachments"]
+        assert len(atts) == 1
+        assert atts[0]["read_only"] is True
+        assert atts[0]["path"] == "attachments/att-worker-1/notes.md"
+        assert "attachments/" in ticket["permissions"]["read_paths"]
+        content = pathlib.Path(atts[0]["path"]).read_text(encoding="utf-8")
+        pathlib.Path("summary.txt").write_text("read:" + content, encoding="utf-8")
+        print(json.dumps({"type": "report", "status": "delivered", "summary": "done", "artifacts": ["summary.txt"]}), flush=True)
+    """), encoding="utf-8")
+
+    runner = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable, str(script)])
+    finished = await asyncio.wait_for(runner.run(run), 15)
+    assert finished.status == "delivered"
+
+    ticket_path = workspace / ".lavender" / "runs" / run.id / "ticket.json"
+    ticket_raw = ticket_path.read_text(encoding="utf-8")
+    assert str(tmp_path) not in ticket_raw
+    assert str(att_root) not in ticket_raw
+    assert (workspace / "tasks" / task.id / "shared" / "summary.txt").read_text(encoding="utf-8") == "read:" + payload_text
+
+    # 2. Built-in Worker tool loop can read attachments/ and is blocked from modifying it
+    ticket_obj = Ticket.model_validate_json(ticket_raw)
+    workdir = workspace / "tasks" / task.id / "drafts" / run.id
+    client = FakeModelClient([
+        ChatResponse(tool_calls=[ToolCall(name="list_dir", arguments={"path": "attachments"})]),
+        ChatResponse(tool_calls=[ToolCall(name="read_file", arguments={"path": f"attachments/{att_id}/notes.md"})]),
+        ChatResponse(tool_calls=[ToolCall(name="write_file", arguments={"path": f"attachments/{att_id}/notes.md", "content": "hacked"})]),
+        ChatResponse(tool_calls=[ToolCall(name="finish", arguments={"status": "delivered", "summary": "verified"})]),
+    ])
+    worker = Worker(ticket_obj, workdir, client, lambda _: None)
+    report = await worker.run()
+    assert report.status == "delivered"
+    tool_turns = [req.tool_results for req in client.requests[1:]]
+    assert f"{att_id}/" in tool_turns[0][0].value
+    assert tool_turns[1][0].value == payload_text
+    assert "read-only" in (tool_turns[2][0].error or "")
+    assert src_file.read_text(encoding="utf-8") == payload_text
+
+    # 3. Attempting to deliver staged attachment path as an artifact is rejected
+    bad_script = tmp_path / "bad_att_worker.py"
+    bad_script.write_text(textwrap.dedent(f"""\
+        import json
+        print(json.dumps({{"type": "report", "status": "delivered", "summary": "bad", "artifacts": ["attachments/{att_id}/notes.md"]}}), flush=True)
+    """), encoding="utf-8")
+    task2 = Task(conversation_id="default", goal="非法交付附件", kind="single_step", one_shot=True)
+    brief2 = Brief(task_id=task2.id, version=1, goal=task2.goal, context={"source_message_ids": [msg.id]})
+    run2 = Run(task_id=task2.id, brief_id=brief2.id, status="pending")
+    repo.create_worker_dossier(
+        task2, brief2, run2, source_message_ids=[msg.id], proposed_write_paths=[], require_mandate=True,
+    )
+    runner2 = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable, str(bad_script)])
+    failed = await asyncio.wait_for(runner2.run(run2), 15)
+    assert failed.status == "failed"
+    evs = [e for e in repo.events(conversation_id="default") if e.kind == "run.failed" and e.payload.get("run_id") == run2.id]
+    assert evs and "invalid delivered artifact" in evs[-1].payload["reason"]
     repo.close()
+
+
+async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path):
+    repo_dir = tmp_path / "code_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    repo = Repository(tmp_path / "core.db")
+
+    att_root = repo.attachments_root(workspace)
+    att_id = "att-code-1"
+    (att_root / att_id).mkdir(parents=True)
+    (att_root / att_id / "patch.txt").write_text("add line 2", encoding="utf-8")
+    repo.save_attachment(Attachment(
+        id=att_id,
+        conversation_id="default",
+        filename="patch.txt",
+        mime="text/plain",
+        size=10,
+        sha256=hashlib.sha256(b"add line 2").hexdigest(),
+        storage_path=f"{att_id}/patch.txt",
+    ))
+    msg, _ = repo.receive_message(
+        "default",
+        "按照附件改动",
+        attachments=[{"id": att_id, "filename": "patch.txt", "mime": "text/plain", "size": 10}],
+    )
+    task = Task(conversation_id="default", goal="代码任务读附件", kind="single_step", one_shot=True)
+    brief = Brief(
+        task_id=task.id,
+        version=1,
+        goal=task.goal,
+        context={
+            "source_message_ids": [msg.id],
+            "coding": {"repo_path": str(repo_dir), "base_branch": "main"},
+        },
+    )
+    run = Run(task_id=task.id, brief_id=brief.id, status="pending")
+    repo.create_worker_dossier(
+        task, brief, run, source_message_ids=[msg.id], proposed_write_paths=[], require_mandate=True,
+    )
+
+    script = tmp_path / "coding_att_worker.py"
+    script.write_text(textwrap.dedent("""\
+        import json, pathlib, sys
+        ticket = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        mount = ticket["context"]["attachments_mount"]
+        assert mount["read_only"] is True
+        assert not pathlib.Path("attachments").exists(), "git worktree must not have untracked attachments/"
+        content = (pathlib.Path(mount["path"]) / "att-code-1" / "patch.txt").read_text(encoding="utf-8")
+        assert content == "add line 2"
+        pathlib.Path("out.txt").write_text(content, encoding="utf-8")
+        print(json.dumps({"type": "report", "status": "delivered", "summary": "coded", "artifacts": ["out.txt"]}), flush=True)
+    """), encoding="utf-8")
+
+    runner = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable, str(script)])
+    finished = await asyncio.wait_for(runner.run(run), 20)
+    assert finished.status == "delivered"
+    # Temporary attachments_input inside run_dir is cleaned after run completes
+    assert not (workspace / ".lavender" / "runs" / run.id / "attachments").exists()
+    repo.close()
+
+
+def test_orphan_attachment_gc_on_startup(tmp_path):
+    db_path = tmp_path / "core.db"
+    att_root = tmp_path / "attachments"
+    repo = Repository(db_path)
+
+    now = utcnow()
+    old_ts = (now - timedelta(hours=25)).isoformat()
+    recent_ts = (now - timedelta(hours=1)).isoformat()
+
+    # 1. Old orphan (>24h, unreferenced) -> should be removed from DB and disk
+    (att_root / "orphan-old").mkdir(parents=True)
+    (att_root / "orphan-old" / "old.txt").write_text("stale", encoding="utf-8")
+    repo.save_attachment(Attachment(
+        id="orphan-old",
+        conversation_id="default",
+        filename="old.txt",
+        mime="text/plain",
+        size=5,
+        sha256=hashlib.sha256(b"stale").hexdigest(),
+        storage_path="orphan-old/old.txt",
+    ))
+    with repo.connection:
+        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (old_ts, "orphan-old"))
+
+    # 2. Old referenced (>24h, referenced by message) -> must be kept
+    (att_root / "kept-old").mkdir(parents=True)
+    (att_root / "kept-old" / "keep.txt").write_text("keep", encoding="utf-8")
+    repo.save_attachment(Attachment(
+        id="kept-old",
+        conversation_id="default",
+        filename="keep.txt",
+        mime="text/plain",
+        size=4,
+        sha256=hashlib.sha256(b"keep").hexdigest(),
+        storage_path="kept-old/keep.txt",
+    ))
+    with repo.connection:
+        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (old_ts, "kept-old"))
+    repo.receive_message(
+        "default",
+        "keep this",
+        attachments=[{"id": "kept-old", "filename": "keep.txt", "mime": "text/plain", "size": 4}],
+    )
+
+    # 3. Recent orphan (<24h) -> must be kept
+    (att_root / "orphan-recent").mkdir(parents=True)
+    (att_root / "orphan-recent" / "new.txt").write_text("new", encoding="utf-8")
+    repo.save_attachment(Attachment(
+        id="orphan-recent",
+        conversation_id="default",
+        filename="new.txt",
+        mime="text/plain",
+        size=3,
+        sha256=hashlib.sha256(b"new").hexdigest(),
+        storage_path="orphan-recent/new.txt",
+    ))
+    with repo.connection:
+        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (recent_ts, "orphan-recent"))
+    repo.close()
+
+    # 4. Stale temp file older than 24h -> must be removed
+    stale_tmp = att_root / ".tmp-abandoned.part"
+    stale_tmp.write_bytes(b"half")
+    old_epoch = (now - timedelta(hours=25)).timestamp()
+    os.utime(stale_tmp, (old_epoch, old_epoch))
+
+    app = create_app(db_path, workspace=tmp_path)
+    with _local_client(app):
+        pass
+
+    assert not (att_root / "orphan-old").exists()
+    assert not stale_tmp.exists()
+    assert (att_root / "kept-old" / "keep.txt").is_file()
+    assert (att_root / "orphan-recent" / "new.txt").is_file()
+
+    repo_after = Repository(db_path)
+    with pytest.raises(KeyError):
+        repo_after.get_attachment("orphan-old")
+    assert repo_after.get_attachment("kept-old").id == "kept-old"
+    assert repo_after.get_attachment("orphan-recent").id == "orphan-recent"
+    repo_after.close()

@@ -13,7 +13,9 @@ from contextlib import AbstractAsyncContextManager, nullcontext
 import http.client
 import json
 import logging
+import ntpath
 import os
+from pathlib import Path
 import random
 import time
 import urllib.error
@@ -149,6 +151,17 @@ def _clip(text: str, limit: int = EVENT_TEXT_LIMIT) -> str:
         keep = available
 
 
+def _is_safe_relative_path(value: Any) -> bool:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    if value.startswith(("/", "\\")) or Path(value).is_absolute():
+        return False
+    drive, _ = ntpath.splitdrive(value)
+    if drive:
+        return False
+    return ".." not in Path(value.replace("\\", "/")).parts
+
+
 def format_message_attachments(attachments: Any) -> str:
     if not isinstance(attachments, list) or not attachments:
         return ""
@@ -156,15 +169,19 @@ def format_message_attachments(attachments: Any) -> str:
     for item in attachments:
         if not isinstance(item, dict):
             continue
-        name = item.get("filename") or item.get("id") or "attachment"
+        att_id = item.get("id")
+        name = item.get("filename") or att_id or "attachment"
         mime = item.get("mime") or "application/octet-stream"
         size = item.get("size")
-        path = item.get("path") or ""
-        parts = [f"mime={mime}"]
+        rel_path = item.get("path") or item.get("relative_path") or ""
+        parts: list[str] = []
+        if isinstance(att_id, str) and att_id:
+            parts.append(f"id={att_id}")
+        parts.append(f"mime={mime}")
         if isinstance(size, int):
             parts.append(f"size={size}")
-        if path:
-            parts.append(f"path={path}")
+        if _is_safe_relative_path(rel_path):
+            parts.append(f"path={rel_path}")
         lines.append(f"- {name} ({', '.join(parts)})")
     if not lines:
         return ""

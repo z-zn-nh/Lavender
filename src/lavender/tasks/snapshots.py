@@ -16,7 +16,7 @@ from .runtime_state import cleanup_cli_state
 PI_SESSION_DIR = ".lavender/pi-session"
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 NON_DELIVERABLE_DIRS = frozenset({
-    ".lavender", "drafts", "shared", ".failed_runs", ".lavender-cli-tmp", "snapshots",
+    ".lavender", "drafts", "shared", "attachments", ".failed_runs", ".lavender-cli-tmp", "snapshots",
 })
 
 

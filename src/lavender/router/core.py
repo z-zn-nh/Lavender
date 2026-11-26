@@ -5,8 +5,11 @@ from datetime import datetime, timedelta
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -40,7 +43,7 @@ from .tools import (
     TurnState, resource_key,
 )
 from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint, supervise_service
-from .workspace import WebTool, router_workspace as default_router_workspace
+from .workspace import WebTool, router_workspace as default_router_workspace, safe_workspace_path
 
 INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped", "automation.queued", "automation.waiting"}
 WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
@@ -190,11 +193,70 @@ class Router:
             })
         return cards
 
+    def _stage_message_attachments(self, messages: list[Message]) -> list[Message]:
+        att_root = self.repo.attachments_root(self.workspace)
+        staged_messages: list[Message] = []
+        for message in messages:
+            if not message.attachments:
+                staged_messages.append(message)
+                continue
+            updated_atts: list[dict] = []
+            for att in message.attachments:
+                if not isinstance(att, dict):
+                    continue
+                item = {
+                    k: v
+                    for k, v in att.items()
+                    if k in {"id", "filename", "mime", "size"}
+                }
+                aid = item.get("id")
+                if isinstance(aid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", aid):
+                    try:
+                        record = self.repo.get_attachment(aid)
+                        src = (att_root / record.storage_path).resolve()
+                        src_lstat = src.lstat() if src.exists() else None
+                        if (
+                            src.is_relative_to(att_root)
+                            and src_lstat is not None
+                            and stat.S_ISREG(src_lstat.st_mode)
+                            and not stat.S_ISLNK(src_lstat.st_mode)
+                        ):
+                            safe_name = Path(record.filename.replace("\\", "/")).name.strip(". ") or "attachment.bin"
+                            rel = f"attachments/{aid}/{safe_name}"
+                            dest = safe_workspace_path(self.router_workspace, rel)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            need_copy = True
+                            if dest.is_file() and not dest.is_symlink():
+                                try:
+                                    if dest.stat().st_size == record.size:
+                                        need_copy = False
+                                except OSError:
+                                    need_copy = True
+                            if need_copy:
+                                tmp_dest = dest.parent / f".stage-{uuid.uuid4().hex}.tmp"
+                                try:
+                                    with src.open("rb") as rf, tmp_dest.open("wb") as wf:
+                                        shutil.copyfileobj(rf, wf, 65536)
+                                    if dest.exists() and not dest.is_symlink():
+                                        os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
+                                    os.replace(tmp_dest, dest)
+                                finally:
+                                    tmp_dest.unlink(missing_ok=True)
+                            os.chmod(dest, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+                            item["path"] = rel
+                    except (KeyError, OSError, ValueError):
+                        pass
+                updated_atts.append(item)
+            staged_messages.append(message.model_copy(update={"attachments": updated_atts}))
+        return staged_messages
+
     def _request(self, conversation_id: str, phase: str, messages: list[Message],
                  results: list[ToolResult] = (), *, tools: Iterable[Tool] | None = None,
                  plugin_count: int = 0) -> ChatRequest:
         non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
         hot_ids = {task.id for task in hot_dossiers}
+        if phase == "act" and messages:
+            messages = self._stage_message_attachments(messages)
         context: dict = {
             "memory": self._memory_context(conversation_id),
             "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}

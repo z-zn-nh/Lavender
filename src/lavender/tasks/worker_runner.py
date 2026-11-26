@@ -85,13 +85,20 @@ _OUTLINE_SIDE_EFFECT_ERROR = "The outline Run must not change the draft or perfo
 PI_STOP_GRACE_S = pi_rpc.ABORT_TIMEOUT_S + 5.0
 LOG = logging.getLogger(__name__)
 _TASK_RESERVED_ROOTS = frozenset({
-    "drafts", "shared", ".lavender", "snapshots", ".failed_runs", ".lavender-cli-tmp",
+    "drafts", "shared", "attachments", ".lavender", "snapshots", ".failed_runs", ".lavender-cli-tmp",
 })
-_TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts"})
-_WORKTREE_SNAPSHOT_IGNORE = frozenset({".git"})
+_TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts", "attachments"})
+_WORKTREE_SNAPSHOT_IGNORE = frozenset({".git", "attachments"})
+_ATTACHMENTS_IGNORE = frozenset({"attachments"})
+_SAFE_ATTACHMENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _HARD_FAIL_EVENT_KINDS = frozenset({
     "run.failed", "background.failed", "run.cancelled", "pi.owner_unconfirmed",
 })
+
+
+def _staged_attachment_rel(attachment_id: str, filename: str) -> tuple[str, str]:
+    safe_name = Path(filename.replace("\\", "/")).name.strip(". ") or "attachment.bin"
+    return safe_name, f"attachments/{attachment_id}/{safe_name}"
 
 
 def _plain_file(info: os.stat_result) -> bool:
@@ -1234,6 +1241,62 @@ class WorkerRunner(ScriptRunner):
             set_readonly(target)
         return sorted(files)
 
+    def _stage_run_attachments(self, attachments: list[dict], destination_root: Path) -> list[dict]:
+        att_store = self.repo.attachments_root(self.workspace)
+        staged: list[dict] = []
+        root_parent = destination_root.parent
+        safe_task_path(root_parent, destination_root, allow_missing=True, expect_file=False)
+        destination_root.mkdir(parents=True, exist_ok=True)
+        for att in attachments:
+            aid = att.get("id")
+            if not isinstance(aid, str) or not _SAFE_ATTACHMENT_ID_RE.fullmatch(aid):
+                continue
+            try:
+                record = self.repo.get_attachment(aid)
+            except KeyError:
+                continue
+            src = (att_store / record.storage_path).resolve()
+            if not src.is_relative_to(att_store):
+                continue
+            try:
+                safe_task_path(att_store, src, allow_missing=False, expect_file=True)
+                src_stat = src.lstat()
+            except (OSError, ValueError):
+                continue
+            safe_name, rel_path = _staged_attachment_rel(aid, record.filename)
+            dest_dir = destination_root / aid
+            safe_task_path(destination_root, dest_dir, allow_missing=True, expect_file=False)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = dest_dir / safe_name
+            safe_task_path(destination_root, dest_file, allow_missing=True, expect_file=False)
+            existing = _lstat_if_present(dest_file)
+            need_copy = True
+            if existing is not None:
+                if _plain_file(existing) and _sha256_file(dest_file) == _sha256_file(src):
+                    set_readonly(dest_file)
+                    need_copy = False
+                else:
+                    _unlink_temp(dest_file)
+            if need_copy:
+                tmp_path = dest_dir / f".stage-{uuid4().hex}.tmp"
+                try:
+                    _stream_nofollow_to_temp(src, src_stat, tmp_path)
+                    set_readonly(tmp_path)
+                    os.replace(tmp_path, dest_file)
+                    set_readonly(dest_file)
+                finally:
+                    with suppress(OSError, ValueError):
+                        _unlink_temp(tmp_path)
+            staged.append({
+                "id": record.id,
+                "filename": safe_name,
+                "mime": record.mime,
+                "size": record.size,
+                "path": rel_path,
+                "read_only": True,
+            })
+        return staged
+
     def _verify_and_restore_shared(
         self,
         task: Task,
@@ -1365,7 +1428,7 @@ class WorkerRunner(ScriptRunner):
         elif is_task_root and not is_bg:
             snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_TASK_SNAPSHOT_IGNORE)
         else:
-            snapshot_directory(workdir, snapshot, pi_session=is_pi)
+            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_ATTACHMENTS_IGNORE)
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
@@ -1376,7 +1439,7 @@ class WorkerRunner(ScriptRunner):
         self.repo.update_task(task.id, status="running")
 
         # Non-coding external adapters get a core-initialized .git after the snapshot.
-        outline_ignore = (_WORKTREE_SNAPSHOT_IGNORE if is_coding or guarded else frozenset()) | (
+        outline_ignore = (_WORKTREE_SNAPSHOT_IGNORE if is_coding or guarded else _ATTACHMENTS_IGNORE) | (
             _TASK_SNAPSHOT_IGNORE if not is_coding and is_task_root else frozenset())
 
         def draft_changed() -> bool:
@@ -1389,6 +1452,7 @@ class WorkerRunner(ScriptRunner):
         dispatch = None
         shared_state = None
         shared_input = None
+        attachments_input = None
         shared_violation: str | None = None
         facts_cursor = None
         feedback_ids = []
@@ -1446,6 +1510,33 @@ class WorkerRunner(ScriptRunner):
                         "read_only": True,
                         "files": shared_files,
                     }
+            if raw_atts := original_context.get("attachments"):
+                att_dest = (run_dir / "attachments") if is_coding else (workdir / "attachments")
+                if is_coding:
+                    attachments_input = att_dest
+                staged_atts = self._stage_run_attachments(raw_atts, att_dest)
+                if staged_atts:
+                    original_context["attachments"] = staged_atts
+                    read_paths = list(permissions.read_paths)
+                    if "attachments/" not in read_paths:
+                        read_paths.append("attachments/")
+                    permissions = permissions.model_copy(update={"read_paths": read_paths})
+                    try:
+                        rel_att = (
+                            os.path.relpath(att_dest, workdir).replace("\\", "/")
+                            if is_coding
+                            else "attachments"
+                        )
+                    except ValueError:
+                        rel_att = None
+                    if rel_att is not None:
+                        original_context["attachments_mount"] = {
+                            "path": rel_att,
+                            "task_path": "attachments/",
+                            "read_only": True,
+                        }
+                else:
+                    original_context.pop("attachments", None)
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context,
                                       archive=run_dir / "previous-pi-session")
@@ -1585,6 +1676,9 @@ class WorkerRunner(ScriptRunner):
                 if shared_input is not None and shared_input.is_dir():
                     with suppress(OSError, shutil.Error, ValueError):
                         rmtree_writable(shared_input)
+                if attachments_input is not None and attachments_input.is_dir():
+                    with suppress(OSError, shutil.Error, ValueError):
+                        rmtree_writable(attachments_input)
             finally:
                 if adapter_usage is not None:
                     adapter_usage.release_run()
@@ -2384,7 +2478,7 @@ class WorkerRunner(ScriptRunner):
             if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
             else _TASK_SNAPSHOT_IGNORE
             if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
-            else frozenset()
+            else _ATTACHMENTS_IGNORE
         )
         clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
             workdir, self._path(stored.snapshot_ref), ignore_names=ignore_names)
@@ -2585,14 +2679,12 @@ class WorkerRunner(ScriptRunner):
             if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
             else _TASK_SNAPSHOT_IGNORE
             if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
-            else frozenset()
+            else _ATTACHMENTS_IGNORE
         )
-        if ignore_names:
-            return rollback_directory(
-                workdir, snapshot, failed, pi_session=is_pi,
-                pi_archive=archive if is_pi else None, ignore_names=ignore_names,
-            )
-        return rollback_directory(workdir, snapshot, failed, pi_session=is_pi, pi_archive=archive if is_pi else None)
+        return rollback_directory(
+            workdir, snapshot, failed, pi_session=is_pi,
+            pi_archive=archive if is_pi else None, ignore_names=ignore_names,
+        )
 
     def _write_outputs(self, run_dir: Path, outcome: _Outcome) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -2699,11 +2791,24 @@ class WorkerRunner(ScriptRunner):
                 except KeyError:
                     continue
                 for att in src_msg.attachments:
-                    if isinstance(att, dict):
-                        aid = att.get("id")
-                        if isinstance(aid, str) and aid not in seen_att_ids:
-                            seen_att_ids.add(aid)
-                            attached.append(dict(att))
+                    if not isinstance(att, dict):
+                        continue
+                    aid = att.get("id")
+                    if not isinstance(aid, str) or not _SAFE_ATTACHMENT_ID_RE.fullmatch(aid) or aid in seen_att_ids:
+                        continue
+                    seen_att_ids.add(aid)
+                    raw_name = att.get("filename") if isinstance(att.get("filename"), str) else ""
+                    safe_name, rel_path = _staged_attachment_rel(aid, raw_name)
+                    mime = att.get("mime") if isinstance(att.get("mime"), str) and att.get("mime") else "application/octet-stream"
+                    size = att.get("size") if isinstance(att.get("size"), int) and att.get("size") >= 0 else 0
+                    attached.append({
+                        "id": aid,
+                        "filename": safe_name,
+                        "mime": mime,
+                        "size": size,
+                        "path": rel_path,
+                        "read_only": True,
+                    })
             if attached:
                 context["attachments"] = attached
         return context

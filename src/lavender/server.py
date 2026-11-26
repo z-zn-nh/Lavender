@@ -10,6 +10,7 @@ from datetime import timedelta
 from ipaddress import IPv6Address, ip_address
 import os
 from pathlib import Path
+import shutil
 from typing import Annotated
 from urllib.parse import unquote
 
@@ -17,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
 from lavender.browser_plugin import Browser
 from lavender.automations import (
@@ -165,12 +167,90 @@ def _parse_content_disposition(header_value: str) -> tuple[str | None, str | Non
     return field_name, filename_ext if filename_ext is not None else filename
 
 
-async def _read_multipart_attachment(
+_INLINE_IMAGE_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+})
+_ATTACHMENT_CSP = "sandbox; default-src 'none'"
+_HTML_SNIFF_RE = re.compile(
+    rb"^\s*(?:<!doctype\s+html\b|<html\b|<script\b|<head\b|<body\b|<iframe\b|<object\b|<embed\b|<meta\b|<svg\b)",
+    re.IGNORECASE,
+)
+
+
+def _sniff_attachment_mime(head: bytes, filename: str) -> str:
+    """Determine MIME from file content magic bytes, never trusting client Content-Type."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"BM"):
+        return "image/bmp"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brands = {head[8:12], *(head[i:i + 4] for i in range(16, min(len(head), 64) - 3, 4))}
+        if brands & {b"avif", b"avis"}:
+            return "image/avif"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+
+    ext = Path(filename).suffix.lower()
+    if head.startswith(b"\x1f\x8b"):
+        return "image/svg+xml" if ext == ".svgz" else "application/gzip"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        if ext in {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}:
+            return mimetypes.guess_type(filename)[0] or "application/zip"
+        return "application/zip"
+
+    text_head = head
+    if text_head.startswith(b"\xef\xbb\xbf"):
+        text_head = text_head[3:]
+    elif text_head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text_head = text_head.decode("utf-16").encode("utf-8", errors="replace")
+        except UnicodeDecodeError:
+            text_head = b""
+    sample = text_head[:1024].lstrip(b" \t\r\n\x0b\x0c")
+    sample_lower = sample.lower()
+    if b"<svg" in sample_lower or sample_lower.startswith(b"<!doctype svg"):
+        return "image/svg+xml"
+    if _HTML_SNIFF_RE.match(sample_lower) or (
+        sample_lower.startswith(b"<?xml")
+        and any(tok in sample_lower for tok in (b"<html", b"<!doctype html", b"<xhtml", b"<script"))
+    ):
+        return "text/html"
+    if sample_lower.startswith(b"<?xml"):
+        return "application/xml"
+
+    if ext in {".svg", ".svgz"}:
+        return "image/svg+xml"
+    if ext in {".html", ".htm", ".xhtml"}:
+        return "text/html"
+
+    guessed = (mimetypes.guess_type(filename)[0] or "").lower()
+    if guessed in _INLINE_IMAGE_MIMES:
+        # Magic bytes did not match a raster image; refuse to classify as inline image.
+        return "application/octet-stream"
+    if guessed.startswith("text/") and b"\x00" in head:
+        return "application/octet-stream"
+    return guessed or "application/octet-stream"
+
+
+async def _stream_multipart_attachment(
     request: Request,
+    root: Path,
+    attachment_id: str,
     *,
     max_bytes: int = MAX_ATTACHMENT_BYTES,
-) -> tuple[str, bytes, str, str]:
-    """Read multipart/form-data upload without requiring python-multipart."""
+) -> tuple[str, Path, int, str, str, str]:
+    """Stream multipart/form-data upload to a temp file without buffering the whole payload."""
     content_type = request.headers.get("content-type") or ""
     if "multipart/form-data" not in content_type.lower():
         raise HTTPException(status_code=415, detail="Expected multipart/form-data")
@@ -181,87 +261,251 @@ async def _read_multipart_attachment(
     if not boundary_str:
         raise HTTPException(status_code=400, detail="Empty multipart boundary")
 
+    hard_stream_limit = max_bytes + _MULTIPART_OVERHEAD_BYTES
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
-            if int(content_length) > max_bytes + _MULTIPART_OVERHEAD_BYTES:
+            if int(content_length) > hard_stream_limit:
                 raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
         except ValueError:
             pass
 
-    body = bytearray()
-    hard_limit = max_bytes + _MULTIPART_OVERHEAD_BYTES
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        if len(body) + len(chunk) > hard_limit:
-            raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
-        body.extend(chunk)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_path = (root / f".tmp-{attachment_id}.part").resolve()
+    if not tmp_path.is_relative_to(root):
+        raise HTTPException(status_code=400, detail="Invalid temporary attachment path")
 
-    delimiter = b"--" + boundary_str.encode("latin-1")
-    raw_parts = bytes(body).split(delimiter)
-    if len(raw_parts) < 3:
-        raise HTTPException(status_code=422, detail="No multipart fields found")
+    boundary_bytes = boundary_str.encode("latin-1")
+    first_delim = b"--" + boundary_bytes
+    part_needle = b"\n--" + boundary_bytes
+    tail_guard = len(part_needle) + 1
+    header_limit = 64 * 1024
+    text_limit = 8 * 1024
 
+    buf = bytearray()
+    state = "PREAMBLE"
+    closed = False
     conversation_id = "default"
-    file_candidate: tuple[str, bytes, str] | None = None
+    current_kind: str | None = None
+    field_buf = bytearray()
+    tmp_fh = None
+    file_size = 0
+    total_stream_bytes = 0
+    head_buf = bytearray()
+    digest = hashlib.sha256()
+    safe_name: str | None = None
+    seen_file = False
 
-    for raw_part in raw_parts[1:]:
-        if raw_part.startswith(b"--"):
-            break
-        if raw_part.startswith(b"\r\n"):
-            raw_part = raw_part[2:]
-        elif raw_part.startswith(b"\n"):
-            raw_part = raw_part[1:]
-        else:
-            continue
+    def _reset_file() -> None:
+        nonlocal tmp_fh, file_size, digest
+        if tmp_fh is not None:
+            tmp_fh.close()
+            tmp_fh = None
+        tmp_path.unlink(missing_ok=True)
+        file_size = 0
+        head_buf.clear()
+        digest = hashlib.sha256()
 
-        if raw_part.endswith(b"\r\n"):
-            raw_part = raw_part[:-2]
-        elif raw_part.endswith(b"\n"):
-            raw_part = raw_part[:-1]
+    def _write_file_bytes(data: bytes | memoryview) -> None:
+        nonlocal file_size
+        n = len(data)
+        if not n:
+            return
+        if file_size + n > max_bytes:
+            raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
+        assert tmp_fh is not None
+        tmp_fh.write(data)
+        digest.update(data)
+        if len(head_buf) < 1024:
+            take = min(1024 - len(head_buf), n)
+            head_buf.extend(data[:take])
+        file_size += n
 
-        sep_idx = raw_part.find(b"\r\n\r\n")
-        sep_len = 4
-        if sep_idx == -1:
-            sep_idx = raw_part.find(b"\n\n")
-            sep_len = 2
-        if sep_idx == -1:
-            continue
+    def _drain_buf(eof: bool) -> bool:
+        nonlocal state, current_kind, conversation_id, tmp_fh, safe_name, seen_file
+        while True:
+            if state == "PREAMBLE":
+                search_pos = 0
+                matched_at = -1
+                while True:
+                    idx = buf.find(first_delim, search_pos)
+                    if idx == -1:
+                        break
+                    if idx == 0 or buf[idx - 1:idx] in (b"\n", b"\r"):
+                        matched_at = idx
+                        break
+                    search_pos = idx + 1
+                if matched_at == -1:
+                    keep = len(first_delim) + 1
+                    if len(buf) > keep:
+                        del buf[:-keep]
+                    return False
+                del buf[:matched_at + len(first_delim)]
+                state = "AFTER_BOUNDARY"
+                continue
 
-        header_bytes = raw_part[:sep_idx]
-        part_body = raw_part[sep_idx + sep_len:]
-        headers: dict[str, str] = {}
-        for line in header_bytes.decode("utf-8", errors="replace").splitlines():
-            if ":" in line:
-                k, _, v = line.partition(":")
-                headers[k.strip().lower()] = v.strip()
+            if state == "AFTER_BOUNDARY":
+                while buf[:1] in (b" ", b"\t"):
+                    del buf[:1]
+                if len(buf) < 2:
+                    return False
+                if buf.startswith(b"--"):
+                    return True
+                if buf.startswith(b"\r\n"):
+                    del buf[:2]
+                    state = "PART_HEADERS"
+                    continue
+                if buf.startswith(b"\n"):
+                    del buf[:1]
+                    state = "PART_HEADERS"
+                    continue
+                raise HTTPException(status_code=400, detail="Malformed multipart boundary")
 
-        disposition = headers.get("content-disposition", "")
-        field_name, raw_filename = _parse_content_disposition(disposition)
-        if field_name == "conversation_id" and raw_filename is None:
-            candidate_cid = part_body.decode("utf-8", errors="replace").strip()
-            if candidate_cid:
-                conversation_id = candidate_cid[:200]
-            continue
+            if state == "PART_HEADERS":
+                crlf = buf.find(b"\r\n\r\n")
+                lf = buf.find(b"\n\n")
+                if crlf != -1 and (lf == -1 or crlf <= lf):
+                    sep_idx, sep_len = crlf, 4
+                elif lf != -1:
+                    sep_idx, sep_len = lf, 2
+                else:
+                    if len(buf) > header_limit:
+                        raise HTTPException(status_code=400, detail="Multipart headers too large")
+                    if eof:
+                        raise HTTPException(status_code=400, detail="Incomplete multipart headers")
+                    return False
+                if sep_idx > header_limit:
+                    raise HTTPException(status_code=400, detail="Multipart headers too large")
+                header_bytes = bytes(buf[:sep_idx])
+                del buf[:sep_idx + sep_len]
 
-        if raw_filename is not None or field_name == "file":
-            part_mime = (headers.get("content-type") or "").split(";")[0].strip().lower()
-            safe_name = _sanitize_attachment_filename(raw_filename)
-            guessed_mime = mimetypes.guess_type(safe_name)[0]
-            if not part_mime or part_mime == "application/octet-stream":
-                resolved_mime = guessed_mime or part_mime or "application/octet-stream"
-            else:
-                resolved_mime = part_mime
-            if file_candidate is None or field_name == "file":
-                file_candidate = (safe_name, part_body, resolved_mime)
+                headers: dict[str, str] = {}
+                for line in header_bytes.decode("utf-8", errors="replace").splitlines():
+                    if ":" in line:
+                        k, _, v = line.partition(":")
+                        headers[k.strip().lower()] = v.strip()
 
-    if file_candidate is None:
-        raise HTTPException(status_code=422, detail="Missing uploaded file part")
-    safe_name, file_bytes, resolved_mime = file_candidate
-    if len(file_bytes) > max_bytes:
-        raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
-    return safe_name, file_bytes, resolved_mime, conversation_id
+                disposition = headers.get("content-disposition", "")
+                field_name, raw_filename = _parse_content_disposition(disposition)
+                if field_name == "conversation_id" and raw_filename is None:
+                    current_kind = "conversation_id"
+                    field_buf.clear()
+                elif raw_filename is not None or field_name == "file":
+                    if seen_file and field_name != "file":
+                        current_kind = "skip"
+                    else:
+                        if tmp_fh is not None:
+                            _reset_file()
+                        safe_name = _sanitize_attachment_filename(raw_filename)
+                        tmp_fh = tmp_path.open("wb")
+                        seen_file = True
+                        current_kind = "file"
+                else:
+                    current_kind = "skip"
+                state = "PART_BODY"
+                continue
+
+            if state == "PART_BODY":
+                search_pos = 0
+                found_idx = -1
+                need_more = False
+                while True:
+                    idx = buf.find(part_needle, search_pos)
+                    if idx == -1:
+                        break
+                    after_start = idx + len(part_needle)
+                    if len(buf) < after_start + 2:
+                        if not eof:
+                            need_more = True
+                            found_idx = idx
+                            break
+                        search_pos = idx + 1
+                        continue
+                    after = buf[after_start:after_start + 2]
+                    if after == b"--" or after == b"\r\n" or after[:1] == b"\n" or after[:1] in (b" ", b"\t"):
+                        found_idx = idx
+                        break
+                    search_pos = idx + 1
+
+                if found_idx != -1 and not need_more:
+                    body_end = found_idx - 1 if found_idx > 0 and buf[found_idx - 1:found_idx] == b"\r" else found_idx
+                    part_tail = memoryview(buf)[:body_end]
+                    try:
+                        if current_kind == "file":
+                            _write_file_bytes(part_tail)
+                            if tmp_fh is not None:
+                                tmp_fh.flush()
+                                tmp_fh.close()
+                                tmp_fh = None
+                        elif current_kind == "conversation_id":
+                            if len(field_buf) + len(part_tail) > text_limit:
+                                raise HTTPException(status_code=400, detail="conversation_id field too large")
+                            field_buf.extend(part_tail)
+                            candidate_cid = field_buf.decode("utf-8", errors="replace").strip()
+                            if candidate_cid:
+                                conversation_id = candidate_cid[:200]
+                    finally:
+                        part_tail.release()
+                    current_kind = None
+                    del buf[:found_idx + len(part_needle)]
+                    state = "AFTER_BOUNDARY"
+                    continue
+
+                if eof:
+                    raise HTTPException(status_code=400, detail="Incomplete multipart upload")
+
+                safe_len = max(0, found_idx - 1) if need_more else max(0, len(buf) - tail_guard)
+                if safe_len > 0:
+                    chunk_view = memoryview(buf)[:safe_len]
+                    try:
+                        if current_kind == "file":
+                            _write_file_bytes(chunk_view)
+                        elif current_kind == "conversation_id":
+                            if len(field_buf) + len(chunk_view) > text_limit:
+                                raise HTTPException(status_code=400, detail="conversation_id field too large")
+                            field_buf.extend(chunk_view)
+                    finally:
+                        chunk_view.release()
+                    del buf[:safe_len]
+                return False
+
+    try:
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_stream_bytes += len(chunk)
+                if total_stream_bytes > hard_stream_limit:
+                    raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
+                buf.extend(chunk)
+                if _drain_buf(eof=False):
+                    closed = True
+                    break
+        except ClientDisconnect as exc:
+            raise HTTPException(status_code=400, detail="Client disconnected during upload") from exc
+
+        if not closed:
+            if _drain_buf(eof=True):
+                closed = True
+
+        if not closed:
+            raise HTTPException(status_code=400, detail="Incomplete multipart upload")
+        if not seen_file or safe_name is None:
+            raise HTTPException(status_code=422, detail="Missing uploaded file part")
+        if tmp_fh is not None:
+            tmp_fh.flush()
+            tmp_fh.close()
+            tmp_fh = None
+
+        sniffed_mime = _sniff_attachment_mime(bytes(head_buf), safe_name)
+        return safe_name, tmp_path, file_size, digest.hexdigest(), sniffed_mime, conversation_id
+    except Exception:
+        if tmp_fh is not None:
+            with suppress(OSError):
+                tmp_fh.close()
+            tmp_fh = None
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _admission_http_error(exc: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused) -> HTTPException:
@@ -439,7 +683,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.scheduler = task_scheduler
         app.state.dreamer = Dreamer(repo, chosen, memory)
         heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
+        attachment_root = (
+            (Path(db_path).resolve().parent if str(db_path) != ":memory:" else Path(workspace).resolve())
+            / "attachments"
+        ).resolve()
+        repo.cleanup_orphan_attachments(attachment_root)
+
+        async def _reap_orphan_attachments() -> None:
+            while True:
+                await asyncio.sleep(24 * 60 * 60)
+                try:
+                    repo.cleanup_orphan_attachments(attachment_root)
+                except Exception:
+                    pass
+
         browser_reaper = asyncio.create_task(browser.reap_periodically(), name="browser-idle-reaper")
+        attachment_reaper = asyncio.create_task(_reap_orphan_attachments(), name="attachment-orphan-reaper")
         try:
             await task_scheduler.recover_usage_stops()
             task_scheduler.start()
@@ -450,6 +709,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         finally:
             heartbeat.close()
             router.stop_serving()
+            attachment_reaper.cancel()
+            with suppress(asyncio.CancelledError):
+                await attachment_reaper
             browser_reaper.cancel()
             with suppress(asyncio.CancelledError):
                 await browser_reaper
@@ -544,31 +806,40 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.post("/attachments", response_model=AttachmentResponse, status_code=201)
     async def upload_attachment(http_request: Request) -> AttachmentResponse:
         _require_local_user(http_request, detail="Attachments are local only")
-        filename, content, mime, conversation_id = await _read_multipart_attachment(http_request)
         attachment_id = new_id()
         root = _attachments_root()
+        filename, tmp_path, size, sha256, mime, conversation_id = await _stream_multipart_attachment(
+            http_request, root, attachment_id,
+        )
         target_dir = (root / attachment_id).resolve()
         if not target_dir.is_relative_to(root):
+            tmp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="Invalid attachment storage path")
         target_dir.mkdir(parents=True, exist_ok=True)
         target_file = (target_dir / filename).resolve()
         if not target_file.is_relative_to(target_dir):
+            tmp_path.unlink(missing_ok=True)
+            shutil.rmtree(target_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail="Invalid attachment filename")
-        target_file.write_bytes(content)
-        sha256 = hashlib.sha256(content).hexdigest()
+        try:
+            os.replace(tmp_path, target_file)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
         record = Attachment(
             id=attachment_id,
             conversation_id=conversation_id,
             filename=filename,
             mime=mime,
-            size=len(content),
+            size=size,
             sha256=sha256,
             storage_path=f"{attachment_id}/{filename}",
         )
         try:
             app.state.repo.save_attachment(record)
         except Exception:
-            target_file.unlink(missing_ok=True)
+            shutil.rmtree(target_dir, ignore_errors=True)
             raise
         return AttachmentResponse(
             id=record.id,
@@ -591,19 +862,40 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError:
             raise HTTPException(status_code=404, detail="Attachment not found") from None
         target = _resolve_attachment_file(record)
-        disposition = "inline" if record.mime.lower().startswith("image/") else "attachment"
+        with target.open("rb") as fh:
+            head = fh.read(1024)
+        sniffed = _sniff_attachment_mime(head, record.filename)
+        is_verified_inline = (
+            sniffed in _INLINE_IMAGE_MIMES
+            and record.mime in _INLINE_IMAGE_MIMES
+            and sniffed == record.mime
+        )
+        disposition = "inline" if is_verified_inline else "attachment"
+        media_type = (
+            sniffed
+            if is_verified_inline
+            else (
+                "application/octet-stream"
+                if record.mime in _INLINE_IMAGE_MIMES
+                else (record.mime or "application/octet-stream")
+            )
+        )
         return FileResponse(
             target,
-            media_type=record.mime,
+            media_type=media_type,
             filename=record.filename,
             content_disposition_type=disposition,
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers={
+                "Content-Security-Policy": _ATTACHMENT_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
-    async def post_message(request: PostMessageRequest) -> PostMessageResponse:
+    async def post_message(request: PostMessageRequest, http_request: Request) -> PostMessageResponse:
         attached_meta: list[dict] = []
         if request.attachments:
+            _require_local_user(http_request, detail="Attachments are local only")
             repo = app.state.repo
             for attachment_id in dict.fromkeys(request.attachments):
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
@@ -614,16 +906,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                     raise HTTPException(status_code=404, detail=f"Attachment not found: {attachment_id}") from None
                 if record.conversation_id != request.conversation_id:
                     raise HTTPException(status_code=422, detail="Attachment belongs to another conversation")
-                target = _resolve_attachment_file(record)
+                _resolve_attachment_file(record)
                 attached_meta.append({
                     "id": record.id,
                     "filename": record.filename,
                     "mime": record.mime,
                     "size": record.size,
-                    "sha256": record.sha256,
-                    "created_at": record.created_at.isoformat(),
-                    "path": str(target),
-                    "url": f"/attachments/{record.id}",
                 })
         message, event = app.state.repo.receive_message(
             request.conversation_id,

@@ -189,10 +189,18 @@ async def _ws_read(context: ToolContext, arguments: dict):
                      arguments.get("offset"), arguments.get("limit"))
 
 
+def _require_writable_workspace_path(workspace: Path, target: Path) -> None:
+    rel = relative_path(workspace, target)
+    top = rel.split("/", 1)[0].casefold() if rel else ""
+    if top == "attachments":
+        raise ValueError("attachments/ is read-only")
+
+
 async def _ws_write(context: ToolContext, arguments: dict):
     workspace = context.router.router_workspace
     ensure_workspace(workspace)
     target = safe_workspace_path(workspace, _text(arguments.get("path"), "path"))
+    _require_writable_workspace_path(workspace, target)
     content = arguments.get("content")
     if not isinstance(content, str):
         raise ValueError("content must be a string")
@@ -208,6 +216,7 @@ async def _ws_write(context: ToolContext, arguments: dict):
 async def _ws_edit(context: ToolContext, arguments: dict):
     workspace = context.router.router_workspace
     target = safe_workspace_path(workspace, _text(arguments.get("path"), "path"))
+    _require_writable_workspace_path(workspace, target)
     old = arguments.get("old")
     new = arguments.get("new")
     if not isinstance(old, str) or not old:
@@ -236,7 +245,11 @@ async def _ws_delete(context: ToolContext, arguments: dict):
     reason = arguments.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
-    rels = [relative_path(workspace, safe_workspace_path(workspace, value)) for value in raw]
+    rels = []
+    for value in raw:
+        target = safe_workspace_path(workspace, value)
+        _require_writable_workspace_path(workspace, target)
+        rels.append(relative_path(workspace, target))
     return trash_delete(workspace, rels, reason=reason,
                         conversation_id=getattr(context, "conversation_id", ""))
 

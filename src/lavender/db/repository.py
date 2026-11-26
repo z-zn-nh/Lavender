@@ -7,8 +7,9 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import hashlib
 import json
+import shutil
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
 
@@ -68,7 +69,8 @@ class Repository:
     def __init__(self, path: str | Path = "core.db") -> None:
         from .schema import migrate
 
-        self.connection = sqlite3.connect(str(path))
+        self.db_path = str(path)
+        self.connection = sqlite3.connect(self.db_path)
         self.connection.row_factory = sqlite3.Row
         migrate(self.connection)
         self._listeners: set[asyncio.Event] = set()
@@ -2420,6 +2422,81 @@ class Repository:
         if row is None:
             raise KeyError(attachment_id)
         return Attachment.model_validate(dict(row))
+
+    def attachments_root(self, workspace: str | Path | None = None) -> Path:
+        if self.db_path == ":memory:":
+            base = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+        else:
+            base = Path(self.db_path).resolve().parent
+        return (base / "attachments").resolve()
+
+    def cleanup_orphan_attachments(
+        self,
+        attachments_root: Path | None = None,
+        *,
+        workspace: str | Path | None = None,
+        max_age_hours: float = 24.0,
+        now: datetime | None = None,
+    ) -> int:
+        root = (attachments_root or self.attachments_root(workspace)).resolve()
+        cutoff = (now or utcnow()) - timedelta(hours=max_age_hours)
+
+        referenced: set[str] = set()
+        for row in self.connection.execute(
+            "SELECT attachments FROM messages WHERE attachments IS NOT NULL AND attachments != '[]'",
+        ):
+            try:
+                items = json.loads(row["attachments"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                    referenced.add(item["id"])
+
+        stale: list[tuple[str, str]] = []
+        for row in self.connection.execute("SELECT id, created_at, storage_path FROM attachments"):
+            att_id = row["id"]
+            if att_id in referenced:
+                continue
+            try:
+                created_at = datetime.fromisoformat(row["created_at"])
+            except (TypeError, ValueError):
+                continue
+            if created_at <= cutoff:
+                stale.append((att_id, row["storage_path"]))
+
+        if stale:
+            with self.connection:
+                self.connection.executemany(
+                    "DELETE FROM attachments WHERE id = ?",
+                    [(att_id,) for att_id, _ in stale],
+                )
+            for att_id, storage_path in stale:
+                target_dir = (root / att_id).resolve()
+                if target_dir != root and target_dir.is_relative_to(root):
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                target_file = (root / storage_path).resolve()
+                if target_file != root and target_file.is_relative_to(root) and target_file.is_file():
+                    target_file.unlink(missing_ok=True)
+
+        # Also sweep any leftover .tmp-* partial upload files older than max_age_hours.
+        if root.is_dir():
+            cutoff_ts = cutoff.timestamp()
+            for entry in root.iterdir():
+                if not entry.name.startswith(".tmp-"):
+                    continue
+                try:
+                    if entry.lstat().st_mtime <= cutoff_ts:
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+        return len(stale)
 
     def receive_message(self, conversation_id: str, content: str,
                         attachments: Sequence[dict[str, JsonValue]] | None = None) -> tuple[Message, Event]:
