@@ -145,6 +145,7 @@ test("Chat.tsx wires @mention Popover, live unfinished getTasks(false) fetch, ke
 	assert.match(chat, /<PopoverContent[\s\S]*?role="listbox"/);
 	assert.match(chat, /event\.key === "ArrowDown"/);
 	assert.match(chat, /event\.key === "ArrowUp"/);
+	assert.match(chat, /event\.key === "Enter" && !event\.shiftKey && filteredMentionTasks\.length > 0/);
 	assert.match(chat, /event\.key === "Escape"/);
 	assert.match(chat, /暂无任务/);
 	assert.match(chat, /没有匹配的任务/);

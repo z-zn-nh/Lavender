@@ -20,6 +20,7 @@
         "decorations": false,
         "shadow": true,
         "backgroundColor": "#000000",
+        "dragDropEnabled": false,
         "visible": false
       }
     ],

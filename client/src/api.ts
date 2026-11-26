@@ -184,11 +184,30 @@ export interface AttentionResponse {
   approvals: AttentionApproval[];
 }
 
+export interface ServerAttachment {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256?: string;
+  created_at?: string;
+  path?: string;
+  url?: string;
+}
+
+export interface UploadedAttachment extends ServerAttachment {
+  conversation_id: string;
+  sha256: string;
+  created_at: string;
+  url: string;
+}
+
 export interface Message {
   id: string;
   created_at: string;
   conversation_id: string;
   content: string;
+  attachments?: ServerAttachment[];
   state: MessageState;
   covered_by: number | null;
   waiting_handle_id: string | null;
@@ -467,11 +486,113 @@ export interface InboxActionResponse {
   result: Record<string, unknown>;
 }
 
-export function postMessage(content: string): Promise<PostMessageResponse> {
+export function attachmentUrl(id: string, url?: string): string {
+  if (url && /^https?:\/\//i.test(url)) return url;
+  const path = url && url.startsWith("/") ? url : `/attachments/${encodeURIComponent(id)}`;
+  return `${API_BASE}${path}`;
+}
+
+export function uploadAttachment(
+  file: File,
+  options?: {
+    conversationId?: string;
+    filename?: string;
+    onProgress?: (percent: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<UploadedAttachment> {
+  const form = new FormData();
+  form.append("conversation_id", options?.conversationId ?? "default");
+  form.append("file", file, options?.filename ?? (file.name || "attachment.bin"));
+
+  if (typeof XMLHttpRequest === "undefined") {
+    return request<UploadedAttachment>("/attachments", {
+      method: "POST",
+      body: form,
+      signal: options?.signal,
+    });
+  }
+
+  return new Promise<UploadedAttachment>((resolve, reject) => {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE}/attachments`, true);
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", handleAbort);
+      }
+    };
+
+    const handleAbort = () => {
+      cleanup();
+      xhr.abort();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", handleAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = event => {
+      if (!options?.onProgress || !event.lengthComputable || event.total <= 0) return;
+      const pct = Math.max(1, Math.min(99, Math.round((event.loaded / event.total) * 100)));
+      options.onProgress(pct);
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as UploadedAttachment);
+        } catch {
+          reject(new ApiError(xhr.status, "上传响应解析失败"));
+        }
+        return;
+      }
+      let detail = `${xhr.status} ${xhr.statusText}`.trim();
+      try {
+        const body = JSON.parse(xhr.responseText) as { detail?: unknown };
+        if (typeof body.detail === "string" && body.detail !== "") {
+          detail = body.detail;
+        }
+      } catch {
+        // Ignore invalid error JSON.
+      }
+      reject(new ApiError(xhr.status, detail));
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, "网络错误，上传失败"));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+
+    xhr.send(form);
+  });
+}
+
+export function postMessage(content: string, attachments?: string[]): Promise<PostMessageResponse> {
+  const payload: { conversation_id: string; content: string; attachments?: string[] } = {
+    conversation_id: "default",
+    content,
+  };
+  if (attachments && attachments.length > 0) {
+    payload.attachments = attachments;
+  }
   return request<PostMessageResponse>("/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ conversation_id: "default", content }),
+    body: JSON.stringify(payload),
   });
 }
 

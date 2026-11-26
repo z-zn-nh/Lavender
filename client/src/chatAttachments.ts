@@ -6,11 +6,14 @@ export interface ChatAttachment {
 	mediaType: string;
 	size: number;
 	url: string;
+	sha256?: string;
+	createdAt?: string;
 }
 
 export interface DraftAttachmentItem extends ChatAttachment {
 	status: AttachmentUploadState;
 	progress: number;
+	serverId?: string;
 	errorMessage?: string;
 	isBlobUrl?: boolean;
 	file?: File;
@@ -33,7 +36,7 @@ export interface FileVisualSpec {
 	iconTileClass: string;
 }
 
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 export function formatFileSize(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -186,7 +189,7 @@ export function canSendComposerPayload(params: {
 		return {
 			canSend: false,
 			reason: "uploading",
-			hint: "附件正在读取准备中，请稍候再发送",
+			hint: "附件正在上传中，请稍候再发送",
 		};
 	}
 	const hasText = params.text.trim().length > 0;

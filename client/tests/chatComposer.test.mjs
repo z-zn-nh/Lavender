@@ -8,13 +8,16 @@ import {
 	extractFileExtension,
 	formatFileSize,
 	isImageMediaType,
+	MAX_ATTACHMENT_BYTES,
 	resolveAttachmentFilename,
 } from "../src/chatAttachments.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const api = read("../src/api.ts");
 const chat = read("../src/Chat.tsx");
 const css = read("../src/index.css");
 const cards = read("../src/components/chat/ChatAttachmentCards.tsx");
+const tauriConf = JSON.parse(read("../src-tauri/tauri.conf.json"));
 
 test("classifyFileVisual assigns distinct colored icon tiles, extensions, and type labels for non-image files", () => {
 	const pdf = classifyFileVisual("application/pdf", "Q4财报.pdf");
@@ -146,4 +149,19 @@ test("Composer uses capsule pill shape at single line, smooth 24px on multiline,
 	assert.match(cards, /data-slot="prompt-input-drop-overlay"/);
 	assert.match(chat, /<DragDropOverlay active=\{isDraggingOver\} \/>/);
 	assert.match(chat, /<ImagePreviewDialog/);
+});
+
+test("Attachments enforce 25 MB limit, disable native Tauri drag interception, upload via XHR, and persist in history", () => {
+	assert.equal(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
+	assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
+
+	assert.match(api, /export function uploadAttachment\(/);
+	assert.match(api, /xhr\.upload\.onprogress/);
+	assert.match(api, /export function postMessage\([\s\S]*?attachments\?: string\[\]/);
+
+	assert.match(chat, /超过 25 MB 限制/);
+	assert.match(chat, /uploadAttachment\(/);
+	assert.match(chat, /function parseMessageAttachments\(/);
+	assert.match(chat, /if \(!content && \(!attachments \|\| attachments\.length === 0\)\) continue;/);
+	assert.match(chat, /postMessage\(\s*trimmed,\s*attachmentIds && attachmentIds\.length > 0 \? attachmentIds : undefined,?\s*\)/);
 });

@@ -29,6 +29,7 @@ import type {
 	TaskView,
 } from "./api";
 import {
+	attachmentUrl,
 	cancelProviderWait,
 	chatHandles,
 	getTasks,
@@ -37,6 +38,7 @@ import {
 	postMessage,
 	promoteHandle,
 	resolveHandlePromotionState,
+	uploadAttachment,
 	workspaceRawUrl,
 } from "./api";
 import { errorText, providerWaitLabel, record, taskName, text } from "./workspaceModel";
@@ -47,7 +49,6 @@ import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
 import {
-	buildMessagePayloadWithAttachments,
 	canSendComposerPayload,
 	extractClipboardFiles,
 	isImageMediaType,
@@ -375,6 +376,36 @@ function getCardLabelFromRaw(rawCard: unknown): string {
 	return formatMalformedCardText(rawCard);
 }
 
+function parseMessageAttachments(raw: unknown): ChatAttachment[] | undefined {
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
+	const out: ChatAttachment[] = [];
+	for (const item of raw) {
+		const rec = record(item);
+		const id = text(rec.id);
+		const filename = text(rec.filename);
+		if (!id || !filename) continue;
+		const mediaType = text(rec.mime || rec.mediaType) || "application/octet-stream";
+		const size = typeof rec.size === "number" && Number.isFinite(rec.size) ? rec.size : 0;
+		const rawUrl = text(rec.url) || undefined;
+		out.push({
+			id,
+			filename,
+			mediaType,
+			size,
+			url: attachmentUrl(id, rawUrl),
+			sha256: text(rec.sha256) || undefined,
+			createdAt: text(rec.created_at || rec.createdAt) || undefined,
+		});
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function getAttachmentQuoteLabel(attachments?: readonly ChatAttachment[]): string | undefined {
+	if (!attachments || attachments.length === 0) return undefined;
+	if (attachments.length === 1) return attachments[0]?.filename || "附件";
+	return `${attachments.length} 个附件`;
+}
+
 /** Parse real Lavender events on the default conversation into structured chat entries. */
 function buildEntries(
 	events: LavenderEvent[],
@@ -406,9 +437,11 @@ function buildEntries(
 			const message = record(event.payload.message);
 			const content = text(message.content);
 			const msgId = text(message.id);
-			if (!content) continue;
 			const entryId = msgId || `evt-${event.id}`;
 			const meta = (msgId && localMeta[msgId]) || localMeta[entryId];
+			const serverAttachments = parseMessageAttachments(message.attachments);
+			const attachments = serverAttachments ?? meta?.attachments;
+			if (!content && (!attachments || attachments.length === 0)) continue;
 			const replyTo = parseReplyTo(message.reply_to ?? event.payload.reply_to) ?? meta?.replyTo;
 			const cardReply = parseCardReply(message.card_reply ?? event.payload.card_reply) ?? meta?.cardReply;
 			const displayText = meta && "displayText" in meta ? meta.displayText : content;
@@ -421,7 +454,7 @@ function buildEntries(
 				timestamp: ts,
 				messageIds: msgId ? [msgId] : [],
 				artifacts: [],
-				attachments: meta?.attachments,
+				attachments,
 				replyTo,
 				cardReply,
 			});
@@ -945,13 +978,13 @@ function HarkQuoteClone({
 			onClick={onClick}
 			onPointerUp={event => event.stopPropagation()}
 			aria-label={`引用 ${quote.author} 的消息：${quote.rawText}`}
-			className={`w-fit max-w-[72%] cursor-pointer rounded-[24px] px-4 py-2.5 text-left text-sm leading-relaxed opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${bubbleBg} ${
+			className={`w-fit max-w-[72%] cursor-pointer rounded-[24px] px-4 py-2.5 text-left text-sm leading-[1.5] opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${bubbleBg} ${
 				align === "end" ? "self-end" : "self-start"
 			}`}
 		>
 			<span
 				ref={textRef}
-				className="block max-h-[9em] overflow-hidden break-words [overflow-wrap:anywhere]"
+				className="block max-h-[6lh] overflow-hidden break-words [overflow-wrap:anywhere]"
 				style={
 					isClamped
 						? {
@@ -2077,7 +2110,7 @@ export default function Chat({
 	const highlightTimerRef = useRef<number | null>(null);
 	const draftAttachmentsRef = useRef<DraftAttachmentItem[]>(draftAttachments);
 	draftAttachmentsRef.current = draftAttachments;
-	const readersRef = useRef<Map<string, FileReader>>(new Map());
+	const uploadsRef = useRef<Map<string, AbortController>>(new Map());
 	const blockedHintTimerRef = useRef<number | null>(null);
 
 	useEffect(() => {
@@ -2133,15 +2166,15 @@ export default function Chat({
 		: `${entries.length}`;
 	const prevTailSignatureRef = useRef(tailSignature);
 
-	const readAttachmentFile = useCallback((id: string, file: File) => {
-		const existingReader = readersRef.current.get(id);
-		if (existingReader) {
+	const uploadAttachmentFile = useCallback((id: string, file: File, filename: string) => {
+		const existingController = uploadsRef.current.get(id);
+		if (existingController) {
 			try {
-				existingReader.abort();
+				existingController.abort();
 			} catch {
 				// Ignore abort errors.
 			}
-			readersRef.current.delete(id);
+			uploadsRef.current.delete(id);
 		}
 
 		if (file.size > MAX_ATTACHMENT_BYTES) {
@@ -2152,7 +2185,7 @@ export default function Chat({
 								...item,
 								status: "error",
 								progress: 0,
-								errorMessage: "超过 20 MB 限制",
+								errorMessage: "超过 25 MB 限制",
 							}
 						: item,
 				),
@@ -2160,64 +2193,61 @@ export default function Chat({
 			return;
 		}
 
-		if (typeof FileReader === "undefined") {
-			setDraftAttachments(prev =>
-				prev.map(item =>
-					item.id === id ? { ...item, status: "done", progress: 100, errorMessage: undefined } : item,
-				),
-			);
-			return;
-		}
+		const controller = new AbortController();
+		uploadsRef.current.set(id, controller);
 
-		const reader = new FileReader();
-		readersRef.current.set(id, reader);
-
-		reader.onprogress = event => {
-			if (!event.lengthComputable || event.total <= 0) return;
-			const pct = Math.max(12, Math.min(95, Math.round((event.loaded / event.total) * 100)));
-			setDraftAttachments(prev =>
-				prev.map(item => (item.id === id && item.status === "uploading" ? { ...item, progress: pct } : item)),
-			);
-		};
-
-		reader.onload = () => {
-			readersRef.current.delete(id);
-			const resultUrl = typeof reader.result === "string" && reader.result ? reader.result : undefined;
-			setDraftAttachments(prev =>
-				prev.map(item => {
-					if (item.id !== id) return item;
-					if (resultUrl && item.isBlobUrl && item.url.startsWith("blob:")) {
-						URL.revokeObjectURL(item.url);
-					}
-					return {
-						...item,
-						url: resultUrl ?? item.url,
-						isBlobUrl: resultUrl ? false : item.isBlobUrl,
-						status: "done",
-						progress: 100,
-						errorMessage: undefined,
-					};
-				}),
-			);
-		};
-
-		reader.onerror = () => {
-			readersRef.current.delete(id);
-			setDraftAttachments(prev =>
-				prev.map(item =>
-					item.id === id
-						? {
-								...item,
-								status: "error",
-								progress: 0,
-								errorMessage: "读取失败",
-							}
-						: item,
-				),
-			);
-		};
-
-		reader.readAsDataURL(file);
+		void uploadAttachment(file, {
+			conversationId: "default",
+			filename,
+			signal: controller.signal,
+			onProgress: pct => {
+				setDraftAttachments(prev =>
+					prev.map(item => (item.id === id && item.status === "uploading" ? { ...item, progress: pct } : item)),
+				);
+			},
+		})
+			.then(uploaded => {
+				if (uploadsRef.current.get(id) === controller) {
+					uploadsRef.current.delete(id);
+				}
+				setDraftAttachments(prev =>
+					prev.map(item => {
+						if (item.id !== id) return item;
+						return {
+							...item,
+							serverId: uploaded.id,
+							filename: uploaded.filename || item.filename,
+							mediaType: uploaded.mime || item.mediaType,
+							size: uploaded.size,
+							sha256: uploaded.sha256,
+							createdAt: uploaded.created_at,
+							status: "done",
+							progress: 100,
+							errorMessage: undefined,
+						};
+					}),
+				);
+			})
+			.catch(exc => {
+				if (uploadsRef.current.get(id) === controller) {
+					uploadsRef.current.delete(id);
+				}
+				if (exc instanceof DOMException && exc.name === "AbortError") {
+					return;
+				}
+				setDraftAttachments(prev =>
+					prev.map(item =>
+						item.id === id
+							? {
+									...item,
+									status: "error",
+									progress: 0,
+									errorMessage: errorText(exc) || "上传失败",
+								}
+							: item,
+					),
+				);
+			});
 	}, []);
 
 	const addAttachmentFiles = useCallback(
@@ -2242,7 +2272,7 @@ export default function Chat({
 						url: blobUrl,
 						isBlobUrl: true,
 						status: "uploading",
-						progress: 12,
+						progress: 5,
 						file,
 					},
 				};
@@ -2250,21 +2280,21 @@ export default function Chat({
 
 			setDraftAttachments(prev => [...prev, ...created.map(entry => entry.item)]);
 			for (const entry of created) {
-				readAttachmentFile(entry.item.id, entry.file);
+				uploadAttachmentFile(entry.item.id, entry.file, entry.item.filename);
 			}
 		},
-		[readAttachmentFile],
+		[uploadAttachmentFile],
 	);
 
 	const removeDraftAttachment = useCallback((id: string) => {
-		const reader = readersRef.current.get(id);
-		if (reader) {
+		const controller = uploadsRef.current.get(id);
+		if (controller) {
 			try {
-				reader.abort();
+				controller.abort();
 			} catch {
 				// Ignore abort errors.
 			}
-			readersRef.current.delete(id);
+			uploadsRef.current.delete(id);
 		}
 		setSendBlockedHint(null);
 		setDraftAttachments(prev => {
@@ -2284,24 +2314,24 @@ export default function Chat({
 			setDraftAttachments(prev =>
 				prev.map(item =>
 					item.id === id
-						? { ...item, status: "uploading", progress: 12, errorMessage: undefined }
+						? { ...item, status: "uploading", progress: 5, errorMessage: undefined }
 						: item,
 				),
 			);
-			readAttachmentFile(id, target.file);
+			uploadAttachmentFile(id, target.file, target.filename);
 		},
-		[readAttachmentFile],
+		[uploadAttachmentFile],
 	);
 
 	const clearDraftAttachments = useCallback((revokeBlobs = true) => {
-		for (const reader of readersRef.current.values()) {
+		for (const controller of uploadsRef.current.values()) {
 			try {
-				reader.abort();
+				controller.abort();
 			} catch {
 				// Ignore abort errors.
 			}
 		}
-		readersRef.current.clear();
+		uploadsRef.current.clear();
 		setSendBlockedHint(null);
 		setDraftAttachments(prev => {
 			if (revokeBlobs) {
@@ -2332,14 +2362,14 @@ export default function Chat({
 
 	useEffect(() => {
 		return () => {
-			for (const reader of readersRef.current.values()) {
+			for (const controller of uploadsRef.current.values()) {
 				try {
-					reader.abort();
+					controller.abort();
 				} catch {
 					// Ignore abort errors.
 				}
 			}
-			readersRef.current.clear();
+			uploadsRef.current.clear();
 			for (const item of draftAttachmentsRef.current) {
 				if (item.isBlobUrl && item.url.startsWith("blob:")) {
 					URL.revokeObjectURL(item.url);
@@ -2658,7 +2688,8 @@ export default function Chat({
 				: target?.card !== undefined
 					? getCardLabelFromRaw(target.card)
 					: undefined;
-			const rawText = (reply.quote_text ?? target?.text ?? fallbackCardText)?.trim();
+			const fallbackAttachmentText = getAttachmentQuoteLabel(target?.attachments);
+			const rawText = (reply.quote_text ?? target?.text ?? fallbackCardText ?? fallbackAttachmentText)?.trim();
 			if (!rawText) return undefined;
 			const author = target?.forwardedFrom
 				? `Task · ${target.forwardedFrom.taskName}`
@@ -2680,7 +2711,7 @@ export default function Chat({
 				? getCardQuoteLabel(entry.validatedCard)
 				: entry.card !== undefined
 					? getCardLabelFromRaw(entry.card)
-					: undefined);
+					: getAttachmentQuoteLabel(entry.attachments));
 		if (!quoteText) return;
 		setPendingReply({
 			message_id: entry.id,
@@ -2758,17 +2789,15 @@ export default function Chat({
 	const sendText = useCallback(
 		async (content: string, meta?: LocalReplyMeta, restoreDraftOnError = true) => {
 			const trimmed = content.trim();
-			const hasAttachments = Boolean(meta?.attachments && meta.attachments.length > 0);
+			const attachmentIds = meta?.attachments
+				?.map(item => item.id)
+				.filter(id => id.length > 0);
+			const hasAttachments = Boolean(attachmentIds && attachmentIds.length > 0);
 			if ((!trimmed && !hasAttachments) || sendLock.current) return false;
-			const wireContent = meta?.attachments?.length
-				? buildMessagePayloadWithAttachments(trimmed, meta.attachments).wireContent
-				: trimmed;
 			const displayText =
 				meta?.displayText !== undefined
 					? meta.displayText
-					: meta?.attachments?.length
-						? trimmed
-						: trimmed;
+					: trimmed;
 			sendLock.current = true;
 			setSending(true);
 			onSending(true);
@@ -2784,7 +2813,10 @@ export default function Chat({
 				attachments: meta?.attachments,
 			});
 			try {
-				const response = await postMessage(wireContent);
+				const response = await postMessage(
+					trimmed,
+					attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
+				);
 				const returnedId = response.message.id || `evt-${response.event_id}`;
 				if (
 					meta?.replyTo
@@ -2872,22 +2904,23 @@ export default function Chat({
 		const prevReply = pendingReply;
 		const prevAttachments = draftAttachments;
 		const doneAttachments: ChatAttachment[] = prevAttachments.map(
-			({ id, filename, mediaType, size, url }) => ({
-				id,
+			({ id, serverId, filename, mediaType, size, url, sha256, createdAt }) => ({
+				id: serverId ?? id,
 				filename,
 				mediaType,
 				size,
 				url,
+				sha256,
+				createdAt,
 			}),
 		);
 		const trimmed = prevDraft.trim();
-		const { displayText } = buildMessagePayloadWithAttachments(trimmed, doneAttachments);
 		const replyMeta: LocalReplyMeta | undefined =
 			prevReply || doneAttachments.length > 0
 				? {
 						replyTo: prevReply ?? undefined,
 						attachments: doneAttachments.length > 0 ? doneAttachments : undefined,
-						displayText: doneAttachments.length > 0 ? (displayText ?? "") : undefined,
+						displayText: doneAttachments.length > 0 ? trimmed : undefined,
 					}
 				: undefined;
 
@@ -2981,13 +3014,11 @@ export default function Chat({
 				}
 				return;
 			}
-			if (event.key === "Enter" && !event.shiftKey) {
+			if (event.key === "Enter" && !event.shiftKey && filteredMentionTasks.length > 0) {
 				event.preventDefault();
-				if (filteredMentionTasks.length > 0) {
-					const chosen =
-						filteredMentionTasks[Math.min(activeMentionIndex, filteredMentionTasks.length - 1)];
-					if (chosen) handleSelectMentionTask(chosen);
-				}
+				const chosen =
+					filteredMentionTasks[Math.min(activeMentionIndex, filteredMentionTasks.length - 1)];
+				if (chosen) handleSelectMentionTask(chosen);
 				return;
 			}
 			if (event.key === "Escape") {
@@ -3451,7 +3482,7 @@ export default function Chat({
 							sideOffset={8}
 							onOpenAutoFocus={event => event.preventDefault()}
 							onCloseAutoFocus={event => event.preventDefault()}
-							className="w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover/95 p-1.5 text-popover-foreground shadow-lg backdrop-blur-xl"
+							className="w-72 max-w-[var(--radix-popover-content-available-width,100%)] rounded-xl border border-border bg-popover/95 p-1.5 text-popover-foreground shadow-lg backdrop-blur-xl"
 						>
 							<div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
 								<span className="flex items-center gap-1">
