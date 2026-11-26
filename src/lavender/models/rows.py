@@ -179,6 +179,7 @@ class Attachment(Row):
     size: int = Field(ge=0)
     sha256: str
     storage_path: str
+    last_touched: AwareDatetime | None = None
 
 
 class Message(Row):

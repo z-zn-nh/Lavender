@@ -552,7 +552,10 @@ def test_orphan_attachment_gc_on_startup(tmp_path):
         storage_path="orphan-old/old.txt",
     ))
     with repo.connection:
-        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (old_ts, "orphan-old"))
+        repo.connection.execute(
+            "UPDATE attachments SET created_at = ?, last_touched = ? WHERE id = ?",
+            (old_ts, old_ts, "orphan-old"),
+        )
 
     # 2. Old referenced (>24h, referenced by message) -> must be kept
     (att_root / "kept-old").mkdir(parents=True)
@@ -567,7 +570,10 @@ def test_orphan_attachment_gc_on_startup(tmp_path):
         storage_path="kept-old/keep.txt",
     ))
     with repo.connection:
-        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (old_ts, "kept-old"))
+        repo.connection.execute(
+            "UPDATE attachments SET created_at = ?, last_touched = ? WHERE id = ?",
+            (old_ts, old_ts, "kept-old"),
+        )
     repo.receive_message(
         "default",
         "keep this",
@@ -587,7 +593,28 @@ def test_orphan_attachment_gc_on_startup(tmp_path):
         storage_path="orphan-recent/new.txt",
     ))
     with repo.connection:
-        repo.connection.execute("UPDATE attachments SET created_at = ? WHERE id = ?", (recent_ts, "orphan-recent"))
+        repo.connection.execute(
+            "UPDATE attachments SET created_at = ?, last_touched = ? WHERE id = ?",
+            (recent_ts, recent_ts, "orphan-recent"),
+        )
+
+    # 3b. Old orphan (>24h since upload) renewed within 24h via last_touched -> must be kept
+    (att_root / "orphan-renewed").mkdir(parents=True)
+    (att_root / "orphan-renewed" / "draft.txt").write_text("draft", encoding="utf-8")
+    repo.save_attachment(Attachment(
+        id="orphan-renewed",
+        conversation_id="default",
+        filename="draft.txt",
+        mime="text/plain",
+        size=5,
+        sha256=hashlib.sha256(b"draft").hexdigest(),
+        storage_path="orphan-renewed/draft.txt",
+    ))
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE attachments SET created_at = ?, last_touched = ? WHERE id = ?",
+            (old_ts, recent_ts, "orphan-renewed"),
+        )
     repo.close()
 
     # 4. Stale temp file older than 24h -> must be removed
@@ -604,10 +631,297 @@ def test_orphan_attachment_gc_on_startup(tmp_path):
     assert not stale_tmp.exists()
     assert (att_root / "kept-old" / "keep.txt").is_file()
     assert (att_root / "orphan-recent" / "new.txt").is_file()
+    assert (att_root / "orphan-renewed" / "draft.txt").is_file()
 
     repo_after = Repository(db_path)
     with pytest.raises(KeyError):
         repo_after.get_attachment("orphan-old")
     assert repo_after.get_attachment("kept-old").id == "kept-old"
     assert repo_after.get_attachment("orphan-recent").id == "orphan-recent"
+    assert repo_after.get_attachment("orphan-renewed").id == "orphan-renewed"
     repo_after.close()
+
+
+def test_attachment_touch_endpoint_renews_lease_and_guards_origin(tmp_path):
+    db_path = tmp_path / "core.db"
+    app = create_app(db_path, workspace=tmp_path)
+
+    with _local_client(app) as client:
+        up = client.post(
+            "/attachments",
+            files={"file": ("draft.txt", b"hold-my-draft", "text/plain")},
+        )
+        assert up.status_code == 201
+        att_id = up.json()["id"]
+
+        old_ts = (utcnow() - timedelta(hours=25)).isoformat()
+        tmp_repo = Repository(db_path)
+        try:
+            with tmp_repo.connection:
+                tmp_repo.connection.execute(
+                    "UPDATE attachments SET created_at = ?, last_touched = ? WHERE id = ?",
+                    (old_ts, old_ts, att_id),
+                )
+        finally:
+            tmp_repo.close()
+
+        res_touch = client.post(f"/attachments/{att_id}/touch")
+        assert res_touch.status_code == 200
+        touched_body = res_touch.json()
+        assert touched_body["id"] == att_id
+        assert touched_body["last_touched"] > old_ts
+
+        # Running GC immediately must keep the renewed attachment even though created_at > 24h ago
+        tmp_repo2 = Repository(db_path)
+        try:
+            removed = tmp_repo2.cleanup_orphan_attachments(tmp_path / "attachments")
+            assert removed == 0
+            assert tmp_repo2.get_attachment(att_id).id == att_id
+        finally:
+            tmp_repo2.close()
+
+        assert client.post("/attachments/nonexistent/touch").status_code == 404
+        assert client.post("/attachments/..%2Fbad/touch").status_code == 404
+
+        remote = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.55", 50420))
+        assert remote.post(f"/attachments/{att_id}/touch").status_code == 403
+        foreign = TestClient(
+            app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50421),
+            headers={"Origin": "https://evil.example"},
+        )
+        assert foreign.post(f"/attachments/{att_id}/touch").status_code == 403
+
+
+def test_events_and_ws_strip_paths_from_historical_attachment_events(tmp_path):
+    db_path = tmp_path / "core.db"
+    repo = Repository(db_path)
+    secret_abs = str((tmp_path / "attachments" / "att-legacy" / "legacy.txt").resolve())
+    legacy_att = {
+        "id": "att-legacy",
+        "filename": "legacy.txt",
+        "mime": "text/plain",
+        "size": 12,
+        "path": secret_abs,
+        "storage_path": "att-legacy/legacy.txt",
+        "sha256": "deadbeef",
+        "url": "/attachments/att-legacy",
+        "read_only": True,
+    }
+    ev = repo.append_event(
+        "default",
+        "message.received",
+        {
+            "message": {
+                "id": "msg-legacy",
+                "conversation_id": "default",
+                "content": "legacy attachment",
+                "attachments": [legacy_att],
+                "state": "open",
+            },
+            "context": {"attachments": [legacy_att]},
+        },
+        "user_typed",
+    )
+    repo.close()
+
+    app = create_app(db_path, workspace=tmp_path)
+    with _local_client(app) as client:
+        http_res = client.get("/events?after=0")
+        assert http_res.status_code == 200
+        http_payload = http_res.json()
+        assert secret_abs not in json.dumps(http_payload, ensure_ascii=False)
+        http_ev = next(item for item in http_payload["events"] if item["id"] == ev.id)
+        http_att = http_ev["payload"]["message"]["attachments"][0]
+        assert http_att == {"id": "att-legacy", "filename": "legacy.txt", "mime": "text/plain", "size": 12}
+        assert http_ev["payload"]["context"]["attachments"][0] == http_att
+
+        with client.websocket_connect("/ws?after=0") as ws:
+            ws_msg = ws.receive_json()["event"]
+        assert ws_msg["id"] == ev.id
+        assert secret_abs not in json.dumps(ws_msg, ensure_ascii=False)
+        ws_att = ws_msg["payload"]["message"]["attachments"][0]
+        assert ws_att == {"id": "att-legacy", "filename": "legacy.txt", "mime": "text/plain", "size": 12}
+        assert ws_msg["payload"]["context"]["attachments"][0] == ws_att
+
+
+async def test_multipart_closing_boundary_strictness_and_upload_failure_cleanup(tmp_path, monkeypatch):
+    boundary = "----StrictBoundary"
+    att_root = tmp_path / "attachments"
+
+    class _FakeRequest:
+        def __init__(self, headers, chunks):
+            self.headers = headers
+            self._chunks = chunks
+
+        async def stream(self):
+            for ch in self._chunks:
+                yield ch
+
+    part_head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="doc.txt"\r\n'
+        f"Content-Type: text/plain\r\n\r\n"
+        f"hello-body\r\n"
+    ).encode("utf-8")
+
+    # Malformed closing endings must all fail with 400 and clean up temp files
+    for bad_closing in (
+        f"--{boundary}--\n".encode("utf-8"),
+        f"--{boundary}--extra\r\n".encode("utf-8"),
+        f"--{boundary}--\r".encode("utf-8"),
+    ):
+        req = _FakeRequest(
+            {"content-type": f"multipart/form-data; boundary={boundary}"},
+            [part_head, bad_closing],
+        )
+        with pytest.raises(Exception) as exc_info:
+            await _stream_multipart_attachment(req, att_root, "att-bad-close")
+        assert getattr(exc_info.value, "status_code", None) == 400
+        assert list(att_root.glob(".tmp-*")) == []
+
+    # Chunk-split CRLF and direct EOF right after --boundary-- must succeed
+    for idx, good_chunks in enumerate((
+        [part_head + f"--{boundary}--".encode("utf-8"), b"\r", b"\n"],
+        [part_head + f"--{boundary}--".encode("utf-8")],
+    )):
+        req = _FakeRequest(
+            {"content-type": f"multipart/form-data; boundary={boundary}"},
+            good_chunks,
+        )
+        name, tmp_file, size, _, _, _ = await _stream_multipart_attachment(req, att_root, f"att-good-{idx}")
+        assert name == "doc.txt"
+        assert size == len(b"hello-body")
+        assert tmp_file.read_bytes() == b"hello-body"
+        tmp_file.unlink()
+
+    # Post-stream failures (mkdir / os.replace) must clean up temp files and target dirs
+    db_dir = tmp_path / "server_data"
+    db_dir.mkdir()
+    server_att_root = db_dir / "attachments"
+    app = create_app(db_dir / "core.db", workspace=tmp_path)
+    with _local_client(app) as client:
+        orig_replace = os.replace
+
+        def fail_replace(src, dst):
+            raise OSError("simulated rename failure")
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="simulated rename failure"):
+            client.post("/attachments", files={"file": ("a.txt", b"payload", "text/plain")})
+        assert list(server_att_root.glob(".tmp-*")) == []
+        assert [p for p in server_att_root.iterdir()] == []
+
+        monkeypatch.setattr(os, "replace", orig_replace)
+        orig_mkdir = Path.mkdir
+
+        def fail_target_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+            if self.parent == server_att_root.resolve():
+                raise OSError("simulated mkdir failure")
+            return orig_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", fail_target_mkdir)
+        with pytest.raises(OSError, match="simulated mkdir failure"):
+            client.post("/attachments", files={"file": ("b.txt", b"payload", "text/plain")})
+        assert list(server_att_root.glob(".tmp-*")) == []
+        assert [p for p in server_att_root.iterdir()] == []
+
+
+async def test_worker_snapshot_and_rollback_preserve_repo_and_workdir_attachments(tmp_path):
+    # 1. Coding repo with its own tracked attachments/keep.txt must snapshot & roll back on failure
+    repo_dir = tmp_path / "code_repo"
+    (repo_dir / "attachments").mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "attachments" / "keep.txt").write_text("repo-v1", encoding="utf-8")
+    subprocess.run(["git", "add", "attachments/keep.txt"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add repo attachments"], cwd=repo_dir, check=True, capture_output=True)
+
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    repo1 = Repository(tmp_path / "core1.db")
+    msg1, _ = repo1.receive_message("default", "修改后失败回滚")
+    task1 = Task(conversation_id="default", goal="检查仓库 attachments 回滚", kind="single_step", one_shot=True)
+    brief1 = Brief(
+        task_id=task1.id,
+        version=1,
+        goal=task1.goal,
+        context={
+            "source_message_ids": [msg1.id],
+            "coding": {"repo_path": str(repo_dir), "base_branch": "main"},
+        },
+    )
+    run1 = Run(task_id=task1.id, brief_id=brief1.id, status="pending")
+    repo1.create_worker_dossier(
+        task1, brief1, run1, source_message_ids=[msg1.id], proposed_write_paths=[], require_mandate=True,
+    )
+
+    fail_coding_script = tmp_path / "tamper_repo_att.py"
+    fail_coding_script.write_text(textwrap.dedent("""\
+        import json, pathlib
+        pathlib.Path("attachments/keep.txt").write_text("tampered-v2", encoding="utf-8")
+        print(json.dumps({"type": "report", "status": "failed", "reason": "boom"}), flush=True)
+    """), encoding="utf-8")
+
+    runner1 = WorkerRunner(repo1, workspace=ws1, worker_argv=[sys.executable, str(fail_coding_script)])
+    failed1 = await asyncio.wait_for(runner1.run(run1), 20)
+    assert failed1.status == "failed"
+    worktree_dir = ws1 / "tasks" / task1.id / "worktree"
+    assert (worktree_dir / "attachments" / "keep.txt").read_text(encoding="utf-8") == "repo-v1"
+    repo1.close()
+
+    # 2. Non-coding custom workdir with pre-existing attachments/ ALSO receives message attachments safely
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    custom_workdir = ws2 / "custom_project"
+    (custom_workdir / "attachments").mkdir(parents=True)
+    (custom_workdir / "attachments" / "user_owned.txt").write_text("keep-me", encoding="utf-8")
+
+    repo2 = Repository(tmp_path / "core2.db")
+    att_root2 = repo2.attachments_root(ws2)
+    (att_root2 / "att-bg-1").mkdir(parents=True)
+    (att_root2 / "att-bg-1" / "msg.txt").write_text("msg-attachment-data", encoding="utf-8")
+    repo2.save_attachment(Attachment(
+        id="att-bg-1",
+        conversation_id="default",
+        filename="msg.txt",
+        mime="text/plain",
+        size=19,
+        sha256=hashlib.sha256(b"msg-attachment-data").hexdigest(),
+        storage_path="att-bg-1/msg.txt",
+    ))
+    msg2, _ = repo2.receive_message(
+        "default",
+        "处理自定义目录",
+        attachments=[{"id": "att-bg-1", "filename": "msg.txt", "mime": "text/plain", "size": 19}],
+    )
+    task2 = Task(conversation_id="default", goal="保护原有 attachments 并投喂新附件", kind="single_step", one_shot=True)
+    brief2 = Brief(
+        task_id=task2.id,
+        version=1,
+        goal=task2.goal,
+        context={"source_message_ids": [msg2.id], "workdir": "custom_project"},
+    )
+    run2 = Run(task_id=task2.id, brief_id=brief2.id, status="pending")
+    repo2.create_worker_dossier(
+        task2, brief2, run2, source_message_ids=[msg2.id], proposed_write_paths=[], require_mandate=True,
+    )
+
+    tamper_bg_script = tmp_path / "tamper_workdir_att.py"
+    tamper_bg_script.write_text(textwrap.dedent("""\
+        import json, pathlib, sys
+        ticket = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        mount = ticket["context"]["attachments_mount"]
+        assert mount["path"] != "attachments"
+        assert (pathlib.Path(mount["path"]) / "att-bg-1" / "msg.txt").read_text(encoding="utf-8") == "msg-attachment-data"
+        pathlib.Path("attachments/user_owned.txt").write_text("overwritten", encoding="utf-8")
+        print(json.dumps({"type": "report", "status": "failed", "reason": "fail after tamper"}), flush=True)
+    """), encoding="utf-8")
+
+    runner2 = WorkerRunner(repo2, workspace=ws2, worker_argv=[sys.executable, str(tamper_bg_script)])
+    failed2 = await asyncio.wait_for(runner2.run(run2), 20)
+    assert failed2.status == "failed"
+    assert (custom_workdir / "attachments" / "user_owned.txt").read_text(encoding="utf-8") == "keep-me"
+    repo2.close()

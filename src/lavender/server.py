@@ -180,6 +180,33 @@ _HTML_SNIFF_RE = re.compile(
     rb"^\s*(?:<!doctype\s+html\b|<html\b|<script\b|<head\b|<body\b|<iframe\b|<object\b|<embed\b|<meta\b|<svg\b)",
     re.IGNORECASE,
 )
+_PUBLIC_ATTACHMENT_KEYS = ("id", "filename", "mime", "size")
+
+
+def _sanitize_payload_value(value):
+    if isinstance(value, list):
+        return [_sanitize_payload_value(item) for item in value]
+    if isinstance(value, dict):
+        sanitized: dict = {}
+        for key, item in value.items():
+            if key == "attachments" and isinstance(item, list):
+                sanitized[key] = [
+                    {pub_key: entry[pub_key] for pub_key in _PUBLIC_ATTACHMENT_KEYS if pub_key in entry}
+                    if isinstance(entry, dict)
+                    else _sanitize_payload_value(entry)
+                    for entry in item
+                ]
+            else:
+                sanitized[key] = _sanitize_payload_value(item)
+        return sanitized
+    return value
+
+
+def _public_event(event: Event) -> Event:
+    sanitized = _sanitize_payload_value(event.payload)
+    if sanitized == event.payload:
+        return event
+    return event.model_copy(update={"payload": sanitized})
 
 
 def _sniff_attachment_mime(head: bytes, filename: str) -> str:
@@ -348,9 +375,13 @@ async def _stream_multipart_attachment(
                 while buf[:1] in (b" ", b"\t"):
                     del buf[:1]
                 if len(buf) < 2:
+                    if eof:
+                        raise HTTPException(status_code=400, detail="Malformed multipart boundary")
                     return False
                 if buf.startswith(b"--"):
-                    return True
+                    del buf[:2]
+                    state = "AFTER_CLOSE"
+                    continue
                 if buf.startswith(b"\r\n"):
                     del buf[:2]
                     state = "PART_HEADERS"
@@ -360,6 +391,15 @@ async def _stream_multipart_attachment(
                     state = "PART_HEADERS"
                     continue
                 raise HTTPException(status_code=400, detail="Malformed multipart boundary")
+
+            if state == "AFTER_CLOSE":
+                if len(buf) == 0:
+                    return eof
+                if buf.startswith(b"\r\n"):
+                    return True
+                if buf == b"\r" and not eof:
+                    return False
+                raise HTTPException(status_code=400, detail="Malformed closing multipart boundary")
 
             if state == "PART_HEADERS":
                 crlf = buf.find(b"\r\n\r\n")
@@ -469,6 +509,7 @@ async def _stream_multipart_attachment(
                     del buf[:safe_len]
                 return False
 
+    returned = False
     try:
         try:
             async for chunk in request.stream():
@@ -498,14 +539,16 @@ async def _stream_multipart_attachment(
             tmp_fh = None
 
         sniffed_mime = _sniff_attachment_mime(bytes(head_buf), safe_name)
+        returned = True
         return safe_name, tmp_path, file_size, digest.hexdigest(), sniffed_mime, conversation_id
-    except Exception:
-        if tmp_fh is not None:
+    finally:
+        if not returned:
+            if tmp_fh is not None:
+                with suppress(OSError):
+                    tmp_fh.close()
+                tmp_fh = None
             with suppress(OSError):
-                tmp_fh.close()
-            tmp_fh = None
-        tmp_path.unlink(missing_ok=True)
-        raise
+                tmp_path.unlink(missing_ok=True)
 
 
 def _admission_http_error(exc: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused) -> HTTPException:
@@ -808,49 +851,63 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         _require_local_user(http_request, detail="Attachments are local only")
         attachment_id = new_id()
         root = _attachments_root()
-        filename, tmp_path, size, sha256, mime, conversation_id = await _stream_multipart_attachment(
-            http_request, root, attachment_id,
-        )
-        target_dir = (root / attachment_id).resolve()
-        if not target_dir.is_relative_to(root):
-            tmp_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail="Invalid attachment storage path")
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_file = (target_dir / filename).resolve()
-        if not target_file.is_relative_to(target_dir):
-            tmp_path.unlink(missing_ok=True)
-            shutil.rmtree(target_dir, ignore_errors=True)
-            raise HTTPException(status_code=400, detail="Invalid attachment filename")
+        tmp_path: Path | None = None
+        target_dir: Path | None = None
+        committed = False
         try:
+            filename, tmp_path, size, sha256, mime, conversation_id = await _stream_multipart_attachment(
+                http_request, root, attachment_id,
+            )
+            target_dir = (root / attachment_id).resolve()
+            if not target_dir.is_relative_to(root):
+                raise HTTPException(status_code=400, detail="Invalid attachment storage path")
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target_file = (target_dir / filename).resolve()
+            if not target_file.is_relative_to(target_dir):
+                raise HTTPException(status_code=400, detail="Invalid attachment filename")
             os.replace(tmp_path, target_file)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            shutil.rmtree(target_dir, ignore_errors=True)
-            raise
-        record = Attachment(
-            id=attachment_id,
-            conversation_id=conversation_id,
-            filename=filename,
-            mime=mime,
-            size=size,
-            sha256=sha256,
-            storage_path=f"{attachment_id}/{filename}",
-        )
+            record = Attachment(
+                id=attachment_id,
+                conversation_id=conversation_id,
+                filename=filename,
+                mime=mime,
+                size=size,
+                sha256=sha256,
+                storage_path=f"{attachment_id}/{filename}",
+            )
+            record = app.state.repo.save_attachment(record)
+            committed = True
+            return AttachmentResponse(
+                id=record.id,
+                conversation_id=record.conversation_id,
+                filename=record.filename,
+                mime=record.mime,
+                size=record.size,
+                sha256=record.sha256,
+                created_at=record.created_at,
+                url=f"/attachments/{record.id}",
+            )
+        finally:
+            if not committed:
+                if tmp_path is not None:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                if target_dir is not None and target_dir.is_relative_to(root):
+                    shutil.rmtree(target_dir, ignore_errors=True)
+
+    @app.post("/attachments/{attachment_id}/touch")
+    async def touch_attachment(attachment_id: str, http_request: Request) -> dict[str, str]:
+        _require_local_user(http_request, detail="Attachments are local only")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
+            raise HTTPException(status_code=404, detail="Attachment not found")
         try:
-            app.state.repo.save_attachment(record)
-        except Exception:
-            shutil.rmtree(target_dir, ignore_errors=True)
-            raise
-        return AttachmentResponse(
-            id=record.id,
-            conversation_id=record.conversation_id,
-            filename=record.filename,
-            mime=record.mime,
-            size=record.size,
-            sha256=record.sha256,
-            created_at=record.created_at,
-            url=f"/attachments/{record.id}",
-        )
+            record = app.state.repo.get_attachment(attachment_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Attachment not found") from None
+        _resolve_attachment_file(record)
+        updated = app.state.repo.touch_attachment(attachment_id)
+        last_touched = updated.last_touched or updated.created_at
+        return {"id": updated.id, "last_touched": last_touched.isoformat()}
 
     @app.get("/attachments/{attachment_id}")
     async def get_attachment(attachment_id: str, http_request: Request) -> FileResponse:
@@ -862,6 +919,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError:
             raise HTTPException(status_code=404, detail="Attachment not found") from None
         target = _resolve_attachment_file(record)
+        app.state.repo.touch_attachment(attachment_id)
         with target.open("rb") as fh:
             head = fh.read(1024)
         sniffed = _sniff_attachment_mime(head, record.filename)
@@ -1092,7 +1150,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.get("/events", response_model=EventsResponse)
     async def get_events(after: Annotated[int, Query(ge=0)] = 0,
                          limit: Annotated[int, Query(ge=1, le=1000)] = 1000) -> EventsResponse:
-        events = app.state.repo.events(after, limit=limit)
+        events = [_public_event(event) for event in app.state.repo.events(after, limit=limit)]
         return EventsResponse(events=events, last_event_id=events[-1].id if events else after)
 
     @app.get("/activity")
@@ -1675,7 +1733,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                         last_waits = waits
                 events = repo.events(after, limit=1000)
                 for event in events:
-                    await websocket.send_json(WebSocketEvent(event=event).model_dump(mode="json"))
+                    await websocket.send_json(WebSocketEvent(event=_public_event(event)).model_dump(mode="json"))
                     after = event.id
                 frames = activity.snapshot(activity_after)
                 for frame in frames:

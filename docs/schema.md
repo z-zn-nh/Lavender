@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 28.
+then regenerate this document. Schema version: 29.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -230,6 +230,10 @@ OAuth tokens and client secrets never go in SQLite.
 Migration 28 adds `attachments` for uploaded file metadata (filename, MIME,
 size, sha256, relative storage path) and `messages.attachments` so user messages
 and `message.received` snapshots carry durable attachment metadata.
+
+Migration 29 adds `last_touched` to `attachments` (backfilled from `created_at`)
+so orphan attachment GC tracks last access and client draft lease renewals rather
+than only initial upload creation time.
 
 ## Migration 1
 
@@ -903,4 +907,12 @@ CREATE TABLE attachments (
 
 ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'
     CHECK (json_valid(attachments));
+```
+
+## Migration 29
+
+```sql
+-- Track last access or client draft lease renewal timestamp for orphan attachment GC.
+ALTER TABLE attachments ADD COLUMN last_touched TEXT;
+UPDATE attachments SET last_touched = created_at WHERE last_touched IS NULL;
 ```

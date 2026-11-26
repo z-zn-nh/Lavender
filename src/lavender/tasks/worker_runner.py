@@ -87,8 +87,8 @@ LOG = logging.getLogger(__name__)
 _TASK_RESERVED_ROOTS = frozenset({
     "drafts", "shared", "attachments", ".lavender", "snapshots", ".failed_runs", ".lavender-cli-tmp",
 })
-_TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts", "attachments"})
-_WORKTREE_SNAPSHOT_IGNORE = frozenset({".git", "attachments"})
+_TASK_SNAPSHOT_IGNORE = frozenset({"shared", "drafts"})
+_WORKTREE_SNAPSHOT_IGNORE = frozenset({".git"})
 _ATTACHMENTS_IGNORE = frozenset({"attachments"})
 _SAFE_ATTACHMENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _HARD_FAIL_EVENT_KINDS = frozenset({
@@ -1385,6 +1385,29 @@ class WorkerRunner(ScriptRunner):
                                for r in prior_runs)
         return lead, approval, planning
 
+    def _staged_workdir_attachments_marker(self, run: Run) -> Path:
+        return self.workspace / ".lavender" / "runs" / run.id / ".staged-workdir-attachments"
+
+    def _ignore_for_run(
+        self,
+        task: Task,
+        brief: Brief | None,
+        run: Run,
+        workdir: Path,
+        *,
+        guarded: bool = False,
+    ) -> frozenset[str]:
+        is_bg = self._is_background_workdir(task, brief)
+        is_coding = _is_coding_task(task, brief) and not is_bg
+        ignore: set[str] = set()
+        if is_coding or guarded:
+            ignore.update(_WORKTREE_SNAPSHOT_IGNORE)
+        if not is_coding and not is_bg and workdir == self._task_dir(task):
+            ignore.update(_TASK_SNAPSHOT_IGNORE)
+        if not is_coding and self._staged_workdir_attachments_marker(run).is_file():
+            ignore.update(_ATTACHMENTS_IGNORE)
+        return frozenset(ignore)
+
     async def _attempt(self, run: Run, task: Task, brief: Brief, *, adapter_usage: AdapterUsage | None = None,
                        run_buckets: tuple[str, ...] = (), outline_error: str | None = None) -> _Outcome:
         is_bg = self._is_background_workdir(task, brief)
@@ -1421,14 +1444,18 @@ class WorkerRunner(ScriptRunner):
         workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         run_dir = self.workspace / ".lavender" / "runs" / run.id
+        staged_att_marker = self._staged_workdir_attachments_marker(run)
+        with suppress(FileNotFoundError):
+            staged_att_marker.unlink(missing_ok=True)
+        preexisting_workdir_attachments = _lstat_if_present(workdir / "attachments") is not None
         if not is_pi and brief.context.get("cooldown_handoff"):
             archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
-        if is_coding:
-            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_WORKTREE_SNAPSHOT_IGNORE)
-        elif is_task_root and not is_bg:
-            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_TASK_SNAPSHOT_IGNORE)
-        else:
-            snapshot_directory(workdir, snapshot, pi_session=is_pi, ignore_names=_ATTACHMENTS_IGNORE)
+        snapshot_directory(
+            workdir,
+            snapshot,
+            pi_session=is_pi,
+            ignore_names=self._ignore_for_run(task, brief, run, workdir),
+        )
         self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
@@ -1438,12 +1465,13 @@ class WorkerRunner(ScriptRunner):
         started = self.repo.start_run(run.id, self._now() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
 
-        # Non-coding external adapters get a core-initialized .git after the snapshot.
-        outline_ignore = (_WORKTREE_SNAPSHOT_IGNORE if is_coding or guarded else _ATTACHMENTS_IGNORE) | (
-            _TASK_SNAPSHOT_IGNORE if not is_coding and is_task_root else frozenset())
-
         def draft_changed() -> bool:
-            return not draft_matches_snapshot(workdir, snapshot, ignore_names=outline_ignore)
+            # Non-coding external adapters get a core-initialized .git after the snapshot.
+            return not draft_matches_snapshot(
+                workdir,
+                snapshot,
+                ignore_names=self._ignore_for_run(task, brief, run, workdir, guarded=guarded),
+            )
 
         run_dir.mkdir(parents=True, exist_ok=True)
         outcome = _Outcome()
@@ -1511,11 +1539,14 @@ class WorkerRunner(ScriptRunner):
                         "files": shared_files,
                     }
             if raw_atts := original_context.get("attachments"):
-                att_dest = (run_dir / "attachments") if is_coding else (workdir / "attachments")
-                if is_coding:
+                stage_outside_workdir = is_coding or preexisting_workdir_attachments
+                att_dest = (run_dir / "attachments") if stage_outside_workdir else (workdir / "attachments")
+                if stage_outside_workdir:
                     attachments_input = att_dest
                 staged_atts = self._stage_run_attachments(raw_atts, att_dest)
                 if staged_atts:
+                    if not stage_outside_workdir:
+                        staged_att_marker.write_text("1", encoding="utf-8")
                     original_context["attachments"] = staged_atts
                     read_paths = list(permissions.read_paths)
                     if "attachments/" not in read_paths:
@@ -1524,7 +1555,7 @@ class WorkerRunner(ScriptRunner):
                     try:
                         rel_att = (
                             os.path.relpath(att_dest, workdir).replace("\\", "/")
-                            if is_coding
+                            if stage_outside_workdir
                             else "attachments"
                         )
                     except ValueError:
@@ -2473,13 +2504,7 @@ class WorkerRunner(ScriptRunner):
         stored = self.repo.get(Run, run.id)
         brief = self.repo.get(Brief, run.brief_id)
         workdir = self._workdir(task, brief, run)
-        ignore_names = (
-            _WORKTREE_SNAPSHOT_IGNORE
-            if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
-            else _TASK_SNAPSHOT_IGNORE
-            if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
-            else _ATTACHMENTS_IGNORE
-        )
+        ignore_names = self._ignore_for_run(task, brief, stored, workdir)
         clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
             workdir, self._path(stored.snapshot_ref), ignore_names=ignore_names)
         restored = clean or (stored.snapshot_ref is not None and self.rollback(run))
@@ -2674,13 +2699,7 @@ class WorkerRunner(ScriptRunner):
         failed = self._failed_dir(task, run, brief)
         is_pi = self._worker_argv_override is None and pi_brief(brief)
         archive = self.workspace / ".lavender" / "runs" / run.id / "failed-pi-session"
-        ignore_names = (
-            _WORKTREE_SNAPSHOT_IGNORE
-            if _is_coding_task(task, brief) and not self._is_background_workdir(task, brief)
-            else _TASK_SNAPSHOT_IGNORE
-            if workdir == self._task_dir(task) and not self._is_background_workdir(task, brief)
-            else _ATTACHMENTS_IGNORE
-        )
+        ignore_names = self._ignore_for_run(task, brief, stored, workdir)
         return rollback_directory(
             workdir, snapshot, failed, pi_session=is_pi,
             pi_archive=archive if is_pi else None, ignore_names=ignore_names,

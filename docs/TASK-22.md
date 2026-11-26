@@ -317,6 +317,17 @@ repo.
   are recorded, and `send` participates in taint escalation).
 - The breaker counts delete+overwrite only, and latching is released solely by
   an approval, as specified.
+- **Staged message attachment copies (`attachments/`)**: Router and Worker
+  runs stage per-task/per-turn copies marked read-only via `set_readonly` (the
+  Windows `FILE_ATTRIBUTE_READONLY` DOS bit), which blocks built-in `ws_*` and
+  `Worker` file tools from modifying them while keeping the core `attachments/`
+  store isolated and rejecting `attachments/` paths from task artifact delivery.
+  Because true OS-level Windows NTFS ACL read-only mounts are not yet applied in
+  this slice, external Worker commands and `Router run_command` shell
+  subprocesses can still write to or delete those staged per-run/turn copies
+  (without affecting the core `attachments/` store). Enforcing OS-level Windows
+  NTFS ACL read-only permissions on staged attachment mounts is deferred to a
+  follow-up slice.
 
 ## 12. Commit
 

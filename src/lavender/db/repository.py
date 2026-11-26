@@ -2405,15 +2405,28 @@ class Repository:
 
     def save_attachment(self, attachment: Attachment) -> Attachment:
         self._require_no_transaction("save_attachment")
+        touched = attachment.last_touched or attachment.created_at
         with self.connection:
             self.connection.execute(
-                "INSERT INTO attachments(id, created_at, conversation_id, filename, mime, size, sha256, storage_path)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (attachment.id, attachment.created_at.isoformat(), attachment.conversation_id,
-                 attachment.filename, attachment.mime, attachment.size, attachment.sha256,
-                 attachment.storage_path),
+                "INSERT INTO attachments(id, created_at, last_touched, conversation_id, filename, mime, size, sha256, storage_path)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (attachment.id, attachment.created_at.isoformat(), touched.isoformat(),
+                 attachment.conversation_id, attachment.filename, attachment.mime,
+                 attachment.size, attachment.sha256, attachment.storage_path),
             )
-        return attachment
+        return attachment.model_copy(update={"last_touched": touched})
+
+    def touch_attachment(self, attachment_id: str, *, now: datetime | None = None) -> Attachment:
+        self._require_no_transaction("touch_attachment")
+        touched_at = (now or utcnow()).isoformat()
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE attachments SET last_touched = ? WHERE id = ?",
+                (touched_at, attachment_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(attachment_id)
+        return self.get_attachment(attachment_id)
 
     def get_attachment(self, attachment_id: str) -> Attachment:
         row = self.connection.execute(
@@ -2456,15 +2469,16 @@ class Repository:
                     referenced.add(item["id"])
 
         stale: list[tuple[str, str]] = []
-        for row in self.connection.execute("SELECT id, created_at, storage_path FROM attachments"):
+        for row in self.connection.execute("SELECT id, created_at, last_touched, storage_path FROM attachments"):
             att_id = row["id"]
             if att_id in referenced:
                 continue
+            raw_ts = row["last_touched"] or row["created_at"]
             try:
-                created_at = datetime.fromisoformat(row["created_at"])
+                last_touched = datetime.fromisoformat(raw_ts)
             except (TypeError, ValueError):
                 continue
-            if created_at <= cutoff:
+            if last_touched <= cutoff:
                 stale.append((att_id, row["storage_path"]))
 
         if stale:

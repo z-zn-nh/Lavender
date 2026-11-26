@@ -622,6 +622,11 @@ CREATE TABLE attachments (
 ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'
     CHECK (json_valid(attachments));
 """,
+    """
+-- Track last access or client draft lease renewal timestamp for orphan attachment GC.
+ALTER TABLE attachments ADD COLUMN last_touched TEXT;
+UPDATE attachments SET last_touched = created_at WHERE last_touched IS NULL;
+""",
 ]
 
 
@@ -883,6 +888,10 @@ OAuth tokens and client secrets never go in SQLite.
 Migration 28 adds `attachments` for uploaded file metadata (filename, MIME,
 size, sha256, relative storage path) and `messages.attachments` so user messages
 and `message.received` snapshots carry durable attachment metadata.
+
+Migration 29 adds `last_touched` to `attachments` (backfilled from `created_at`)
+so orphan attachment GC tracks last access and client draft lease renewals rather
+than only initial upload creation time.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

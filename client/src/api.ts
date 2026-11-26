@@ -581,6 +581,12 @@ export function uploadAttachment(
   });
 }
 
+export function touchAttachment(id: string): Promise<{ id: string; last_touched: string }> {
+  return request<{ id: string; last_touched: string }>(`/attachments/${encodeURIComponent(id)}/touch`, {
+    method: "POST",
+  });
+}
+
 export function postMessage(content: string, attachments?: string[]): Promise<PostMessageResponse> {
   const payload: { conversation_id: string; content: string; attachments?: string[] } = {
     conversation_id: "default",

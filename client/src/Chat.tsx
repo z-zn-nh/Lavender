@@ -38,6 +38,7 @@ import {
 	postMessage,
 	promoteHandle,
 	resolveHandlePromotionState,
+	touchAttachment,
 	uploadAttachment,
 	workspaceRawUrl,
 } from "./api";
@@ -49,6 +50,7 @@ import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
 import {
+	ATTACHMENT_TOUCH_INTERVAL_MS,
 	canSendComposerPayload,
 	extractClipboardFiles,
 	isImageMediaType,
@@ -2359,6 +2361,25 @@ export default function Chat({
 			setPreviewGallery({ images: doneImages, index: idx });
 		}
 	}, []);
+
+	const hasUploadedDraftAttachments = draftAttachments.some(
+		item => item.status === "done" && Boolean(item.serverId),
+	);
+
+	useEffect(() => {
+		if (!hasUploadedDraftAttachments) return;
+		const renew = () => {
+			for (const item of draftAttachmentsRef.current) {
+				if (item.status === "done" && item.serverId) {
+					void touchAttachment(item.serverId).catch(() => {
+						// Ignore transient renewal errors; next interval or send validates.
+					});
+				}
+			}
+		};
+		const timer = window.setInterval(renew, ATTACHMENT_TOUCH_INTERVAL_MS);
+		return () => window.clearInterval(timer);
+	}, [hasUploadedDraftAttachments]);
 
 	useEffect(() => {
 		return () => {

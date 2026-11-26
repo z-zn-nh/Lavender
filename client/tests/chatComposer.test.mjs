@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+	ATTACHMENT_TOUCH_INTERVAL_MS,
 	buildMessagePayloadWithAttachments,
 	canSendComposerPayload,
 	classifyFileVisual,
@@ -151,16 +152,21 @@ test("Composer uses capsule pill shape at single line, smooth 24px on multiline,
 	assert.match(chat, /<ImagePreviewDialog/);
 });
 
-test("Attachments enforce 25 MB limit, disable native Tauri drag interception, upload via XHR, and persist in history", () => {
+test("Attachments enforce 25 MB limit, disable native Tauri drag interception, upload via XHR, persist in history, and renew draft leases hourly", () => {
 	assert.equal(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
+	assert.equal(ATTACHMENT_TOUCH_INTERVAL_MS, 60 * 60 * 1000);
 	assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
 
 	assert.match(api, /export function uploadAttachment\(/);
 	assert.match(api, /xhr\.upload\.onprogress/);
+	assert.match(api, /export function touchAttachment\(/);
+	assert.match(api, /\/attachments\/\$\{encodeURIComponent\(id\)\}\/touch/);
 	assert.match(api, /export function postMessage\([\s\S]*?attachments\?: string\[\]/);
 
 	assert.match(chat, /超过 25 MB 限制/);
 	assert.match(chat, /uploadAttachment\(/);
+	assert.match(chat, /window\.setInterval\(renew,\s*ATTACHMENT_TOUCH_INTERVAL_MS\)/);
+	assert.match(chat, /touchAttachment\(item\.serverId\)/);
 	assert.match(chat, /function parseMessageAttachments\(/);
 	assert.match(chat, /if \(!content && \(!attachments \|\| attachments\.length === 0\)\) continue;/);
 	assert.match(chat, /postMessage\(\s*trimmed,\s*attachmentIds && attachmentIds\.length > 0 \? attachmentIds : undefined,?\s*\)/);

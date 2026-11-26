@@ -37,6 +37,7 @@ export interface FileVisualSpec {
 }
 
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const ATTACHMENT_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 
 export function formatFileSize(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
