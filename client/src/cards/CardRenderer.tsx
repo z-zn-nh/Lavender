@@ -9,6 +9,7 @@ import {
   ChevronDownIcon,
   CircleIcon,
   Clock,
+  ImageOff,
   Info,
   MapPin,
   Minus,
@@ -93,6 +94,10 @@ import {
   extractInitialValues,
   needsFooterSubmit,
 } from "./summary"
+import {
+  type CardSubmitHandler,
+  runCardSubmitWithRollback,
+} from "./submissionState"
 import type {
   BlockNode,
   CardFieldValue,
@@ -101,7 +106,7 @@ import type {
   CardValues,
   HeadingBlock,
 } from "./types"
-import { validateCardSpec } from "./validator"
+import { isDirectRenderableImageUrl, validateCardSpec } from "./validator"
 
 function parseIsoSafe(s?: string): Date | undefined {
   if (!s) return undefined
@@ -142,29 +147,17 @@ function parseMermaidLabels(source: string): string[] {
   return nodes.slice(0, 6)
 }
 
-function isDirectRenderableImageUrl(url: string): boolean {
-  const trimmed = url.trim()
-  if (!trimmed) return false
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true
-  if (/^(data:image\/|blob:)/i.test(trimmed)) return true
-  try {
-    const parsed = new URL(trimmed)
-    return parsed.protocol === "http:" && parsed.hostname === "127.0.0.1"
-  } catch {
-    return false
-  }
-}
-
 interface BlockRenderCtx {
   values: CardValues
   frozen: boolean
+  submitting: boolean
   primaryAssigned: { current: boolean }
   setField: (
     field: string,
     value: CardFieldValue,
     instantSubmit?: boolean
-  ) => void
-  triggerAction: (field: string, value: string) => void
+  ) => void | Promise<void>
+  triggerAction: (field: string, value: string) => void | Promise<void>
 }
 
 function RenderBlock({
@@ -411,10 +404,20 @@ function RenderBlock({
         </>
       ) : (
         <>
-          {block.image && canShowImage && (
-            <ItemMedia variant="image">
-              <img src={block.image.url} alt={block.image.alt} />
-            </ItemMedia>
+          {block.image && (
+            canShowImage ? (
+              <ItemMedia variant="image">
+                <img src={block.image.url} alt={block.image.alt} />
+              </ItemMedia>
+            ) : (
+              <ItemMedia
+                variant="icon"
+                title={`外部图片暂不显示 · ${block.image.alt}`}
+                aria-label={`外部图片暂不显示 · ${block.image.alt}`}
+              >
+                <ImageOff />
+              </ItemMedia>
+            )
           )}
           <ItemContent>
             <ItemTitle>
@@ -423,6 +426,11 @@ function RenderBlock({
             </ItemTitle>
             {block.subtitle && (
               <ItemDescription>{block.subtitle}</ItemDescription>
+            )}
+            {block.image && !canShowImage && (
+              <ItemDescription>
+                {`外部图片暂不显示 · ${block.image.alt}`}
+              </ItemDescription>
             )}
           </ItemContent>
           {(block.price || block.meta || isSelected) && (
@@ -452,9 +460,9 @@ function RenderBlock({
             <button
               type="button"
               className="text-left"
-              disabled={ctx.frozen}
+              disabled={ctx.frozen || ctx.submitting}
               onClick={() =>
-                ctx.setField(block.field!, block.value!, block.instantSubmit)
+                void ctx.setField(block.field!, block.value!, block.instantSubmit)
               }
             >
               {inner}
@@ -495,6 +503,9 @@ function RenderBlock({
               {block.role && <ItemDescription>{block.role}</ItemDescription>}
             </ItemTitle>
             {block.note && <ItemDescription>{block.note}</ItemDescription>}
+            {block.avatar_url && !canShowAvatar && (
+              <ItemDescription>外部头像暂不显示</ItemDescription>
+            )}
           </ItemContent>
           {block.meta && (
             <ItemActions>
@@ -752,11 +763,11 @@ function RenderBlock({
         ? (ctx.values[block.field] as string[])
         : []
       const toggleItem = (id: string) => {
-        if (ctx.frozen) return
+        if (ctx.frozen || ctx.submitting) return
         const next = selected.includes(id)
           ? selected.filter((v) => v !== id)
           : [...selected, id]
-        ctx.setField(block.field, next)
+        void ctx.setField(block.field, next)
       }
       return (
         <FieldSet className="gap-3">
@@ -772,7 +783,7 @@ function RenderBlock({
                   <Checkbox
                     id={id}
                     checked={checked}
-                    disabled={ctx.frozen}
+                    disabled={ctx.frozen || ctx.submitting}
                     onCheckedChange={() => toggleItem(item.id)}
                   />
                   <FieldContent>
@@ -807,16 +818,24 @@ function RenderBlock({
             )}
             <RadioGroup
               value={current}
-              disabled={ctx.frozen}
+              disabled={ctx.frozen || ctx.submitting}
               onValueChange={(val) =>
-                ctx.setField(block.field, val, block.instantSubmit)
+                void ctx.setField(block.field, val, block.instantSubmit)
               }
             >
               {block.options.map((opt) => {
                 const id = `${block.field}-${opt.value}`
                 return (
                   <Field key={opt.value} orientation="horizontal">
-                    <RadioGroupItem id={id} value={opt.value} />
+                    <RadioGroupItem
+                      id={id}
+                      value={opt.value}
+                      onClick={() => {
+                        if (block.instantSubmit && current === opt.value) {
+                          void ctx.setField(block.field, opt.value, true)
+                        }
+                      }}
+                    />
                     <FieldContent>
                       <FieldLabel htmlFor={id}>{opt.label}</FieldLabel>
                       {opt.detail && (
@@ -842,9 +861,13 @@ function RenderBlock({
             size="sm"
             spacing={1}
             value={current}
-            disabled={ctx.frozen}
+            disabled={ctx.frozen || ctx.submitting}
             onValueChange={(val) => {
-              if (val) ctx.setField(block.field, val, block.instantSubmit)
+              if (val) {
+                void ctx.setField(block.field, val, block.instantSubmit)
+              } else if (block.instantSubmit && current) {
+                void ctx.setField(block.field, current, true)
+              }
             }}
           >
             {block.options.map((opt) => (
@@ -886,13 +909,13 @@ function RenderBlock({
                 >
                   <button
                     type="button"
-                    disabled={ctx.frozen || atCap}
+                    disabled={ctx.frozen || ctx.submitting || atCap}
                     onClick={() => {
-                      if (ctx.frozen) return
+                      if (ctx.frozen || ctx.submitting) return
                       const next = active
                         ? current.filter((v) => v !== opt.value)
                         : [...current, opt.value]
-                      ctx.setField(block.field, next)
+                      void ctx.setField(block.field, next)
                     }}
                   >
                     <ItemContent>
@@ -927,8 +950,8 @@ function RenderBlock({
           </FieldContent>
           <Switch
             checked={checked}
-            disabled={ctx.frozen}
-            onCheckedChange={(v) => ctx.setField(block.field, v)}
+            disabled={ctx.frozen || ctx.submitting}
+            onCheckedChange={(v) => void ctx.setField(block.field, v)}
           />
         </Field>
       )
@@ -960,10 +983,10 @@ function RenderBlock({
             max={block.max}
             step={block.step ?? 1}
             value={val}
-            disabled={ctx.frozen}
+            disabled={ctx.frozen || ctx.submitting}
             onValueChange={(next) => {
               if (next.length === 2) {
-                ctx.setField(block.field, [next[0], next[1]])
+                void ctx.setField(block.field, [next[0], next[1]])
               }
             }}
           />
@@ -998,9 +1021,9 @@ function RenderBlock({
               type="button"
               variant="ghost"
               size="icon-sm"
-              disabled={ctx.frozen || val <= block.min}
+              disabled={ctx.frozen || ctx.submitting || val <= block.min}
               onClick={() =>
-                ctx.setField(block.field, Math.max(block.min, val - step))
+                void ctx.setField(block.field, Math.max(block.min, val - step))
               }
               aria-label={`减少${block.label}`}
             >
@@ -1014,9 +1037,9 @@ function RenderBlock({
               type="button"
               variant="ghost"
               size="icon-sm"
-              disabled={ctx.frozen || val >= block.max}
+              disabled={ctx.frozen || ctx.submitting || val >= block.max}
               onClick={() =>
-                ctx.setField(block.field, Math.min(block.max, val + step))
+                void ctx.setField(block.field, Math.min(block.max, val + step))
               }
               aria-label={`增加${block.label}`}
             >
@@ -1050,7 +1073,7 @@ function RenderBlock({
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={ctx.frozen}
+                disabled={ctx.frozen || ctx.submitting}
               >
                 <CalendarDays />
                 <span>{formatDateDisplay(block.mode, raw)}</span>
@@ -1062,7 +1085,7 @@ function RenderBlock({
                   mode="single"
                   selected={selectedSingle}
                   onSelect={(d) => {
-                    if (d) ctx.setField(block.field, { from: toIsoDate(d) })
+                    if (d) void ctx.setField(block.field, { from: toIsoDate(d) })
                   }}
                 />
               ) : (
@@ -1071,7 +1094,7 @@ function RenderBlock({
                   selected={selectedRange}
                   onSelect={(range) => {
                     if (range?.from) {
-                      ctx.setField(block.field, {
+                      void ctx.setField(block.field, {
                         from: toIsoDate(range.from),
                         to: range.to ? toIsoDate(range.to) : undefined,
                       })
@@ -1098,10 +1121,10 @@ function RenderBlock({
           )}
           <Input
             value={val}
-            disabled={ctx.frozen}
+            disabled={ctx.frozen || ctx.submitting}
             maxLength={block.maxLength ?? 120}
             placeholder={block.placeholder ?? "输入补充说明…"}
-            onChange={(e) => ctx.setField(block.field, e.target.value)}
+            onChange={(e) => void ctx.setField(block.field, e.target.value)}
           />
         </Field>
       )
@@ -1135,10 +1158,10 @@ function RenderBlock({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  disabled={ctx.frozen}
+                  disabled={ctx.frozen || ctx.submitting}
                   aria-label={`${score} 星`}
                   onClick={() =>
-                    ctx.setField(block.field, score, block.instantSubmit)
+                    void ctx.setField(block.field, score, block.instantSubmit)
                   }
                 >
                   <Star fill={active ? "currentColor" : "none"} />
@@ -1170,8 +1193,8 @@ function RenderBlock({
                 type="button"
                 size="sm"
                 variant={wantsPrimary ? "default" : "ghost"}
-                disabled={ctx.frozen}
-                onClick={() => ctx.triggerAction(block.field, btn.value)}
+                disabled={ctx.frozen || ctx.submitting}
+                onClick={() => void ctx.triggerAction(block.field, btn.value)}
               >
                 {isChosen && <Check />}
                 <span>{btn.label}</span>
@@ -1272,7 +1295,7 @@ export interface CardRendererProps {
   spec: unknown
   submitted?: CardSubmission | null
   highlighted?: boolean
-  onSubmit?: (submission: CardSubmission) => void
+  onSubmit?: CardSubmitHandler
 }
 
 export function CardRenderer({
@@ -1287,40 +1310,95 @@ export function CardRenderer({
   const [draftValues, setDraftValues] = React.useState<CardValues>(() =>
     extractInitialValues(spec)
   )
+  const [submitting, setSubmitting] = React.useState(false)
+  const submittingRef = React.useRef(false)
+  const [failedSubmission, setFailedSubmission] =
+    React.useState<CardSubmission | null>(null)
 
   React.useEffect(() => {
     setDraftValues(extractInitialValues(spec))
+    setFailedSubmission(null)
+    setSubmitting(false)
+    submittingRef.current = false
   }, [spec])
 
   const frozen = Boolean(submitted)
+  React.useEffect(() => {
+    if (frozen) setFailedSubmission(null)
+  }, [frozen])
+
   const effectiveValues = submitted ? submitted.values : draftValues
 
-  const handleFieldChange = React.useCallback(
-    (field: string, value: CardFieldValue, instantSubmit?: boolean) => {
-      if (frozen) return
-      const next = { ...draftValues, [field]: value }
-      setDraftValues(next)
-      if (instantSubmit && onSubmit) {
-        onSubmit(buildCardSubmission(spec, next, field))
+  const submitWithRollback = React.useCallback(
+    async (
+      previousValues: CardValues,
+      nextValues: CardValues,
+      submission: CardSubmission
+    ) => {
+      if (frozen || submittingRef.current) return
+      if (!onSubmit) {
+        setDraftValues(nextValues)
+        setFailedSubmission(null)
+        return
+      }
+      submittingRef.current = true
+      setSubmitting(true)
+      try {
+        const result = await runCardSubmitWithRollback({
+          previousValues,
+          nextValues,
+          submission,
+          onSubmit,
+        })
+        setDraftValues(result.values)
+        setFailedSubmission(result.failedSubmission)
+      } finally {
+        submittingRef.current = false
+        setSubmitting(false)
       }
     },
-    [draftValues, frozen, onSubmit, spec]
+    [frozen, onSubmit]
+  )
+
+  const handleFieldChange = React.useCallback(
+    async (field: string, value: CardFieldValue, instantSubmit?: boolean) => {
+      if (frozen || submittingRef.current) return
+      const next = { ...draftValues, [field]: value }
+      if (!instantSubmit) {
+        setDraftValues(next)
+        setFailedSubmission(null)
+        return
+      }
+      const submission = buildCardSubmission(spec, next, field)
+      await submitWithRollback(draftValues, next, submission)
+    },
+    [draftValues, frozen, spec, submitWithRollback]
   )
 
   const handleTriggerAction = React.useCallback(
-    (field: string, value: string) => {
-      if (frozen) return
+    async (field: string, value: string) => {
+      if (frozen || submittingRef.current) return
       const next = { ...draftValues, [field]: value }
-      setDraftValues(next)
-      onSubmit?.(buildCardSubmission(spec, next, field))
+      const submission = buildCardSubmission(spec, next, field)
+      await submitWithRollback(draftValues, next, submission)
     },
-    [draftValues, frozen, onSubmit, spec]
+    [draftValues, frozen, spec, submitWithRollback]
   )
 
-  const handleConfirmSubmit = React.useCallback(() => {
-    if (frozen || !onSubmit) return
-    onSubmit(buildCardSubmission(spec, draftValues))
-  }, [draftValues, frozen, onSubmit, spec])
+  const handleConfirmSubmit = React.useCallback(async () => {
+    if (frozen || submittingRef.current || !onSubmit) return
+    const submission = buildCardSubmission(spec, draftValues)
+    await submitWithRollback(draftValues, draftValues, submission)
+  }, [draftValues, frozen, onSubmit, spec, submitWithRollback])
+
+  const handleRetryFailed = React.useCallback(async () => {
+    if (frozen || submittingRef.current || !failedSubmission) return
+    await submitWithRollback(
+      draftValues,
+      failedSubmission.values,
+      failedSubmission
+    )
+  }, [draftValues, failedSubmission, frozen, submitWithRollback])
 
   const showFooterSubmit = !validated.degraded && needsFooterSubmit(spec)
   const livePreview = React.useMemo(
@@ -1351,6 +1429,7 @@ export function CardRenderer({
   const ctx: BlockRenderCtx = {
     values: effectiveValues,
     frozen,
+    submitting,
     primaryAssigned: { current: showFooterSubmit && !frozen },
     setField: handleFieldChange,
     triggerAction: handleTriggerAction,
@@ -1384,7 +1463,7 @@ export function CardRenderer({
         </CardContent>
       )}
 
-      {(showFooterSubmit || frozen) && (
+      {(showFooterSubmit || frozen || Boolean(failedSubmission)) && (
         <CardFooter className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {frozen && submitted ? (
@@ -1397,6 +1476,15 @@ export function CardRenderer({
                   {submitted.summary}
                 </CardDescription>
               </>
+            ) : failedSubmission ? (
+              <>
+                <Badge variant="destructive">
+                  <span>发送失败</span>
+                </Badge>
+                <CardDescription className="truncate">
+                  未提交：{failedSubmission.summary}
+                </CardDescription>
+              </>
             ) : showFooterSubmit ? (
               <CardDescription className="truncate">
                 {livePreview}
@@ -1404,15 +1492,28 @@ export function CardRenderer({
             ) : null}
           </div>
 
-          {showFooterSubmit && !frozen && (
+          {!frozen && (failedSubmission || showFooterSubmit) && (
             <div className="flex shrink-0 items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                onClick={handleConfirmSubmit}
-              >
-                {spec.submitLabel ?? "确定"}
-              </Button>
+              {failedSubmission ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={showFooterSubmit ? "default" : "outline"}
+                  disabled={submitting}
+                  onClick={() => void handleRetryFailed()}
+                >
+                  {submitting ? "发送中…" : "重试"}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={submitting}
+                  onClick={() => void handleConfirmSubmit()}
+                >
+                  {submitting ? "发送中…" : (spec.submitLabel ?? "确定")}
+                </Button>
+              )}
             </div>
           )}
         </CardFooter>

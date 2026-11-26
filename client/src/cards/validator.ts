@@ -229,6 +229,14 @@ export function isSafeImageUrl(url: string): boolean {
   return isHttpUrl(trimmed)
 }
 
+export function isDirectRenderableImageUrl(url: string): boolean {
+  const trimmed = url.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true
+  if (/^(data:image\/|blob:)/i.test(trimmed)) return true
+  return false
+}
+
 function checkForbiddenAndUnknownKeys(
   obj: Record<string, unknown>,
   allowed: Set<string>,
@@ -333,6 +341,18 @@ function checkStyleKeysDeep(
   }
 }
 
+function safeDescribeValue(val: unknown): string {
+  if (val === null) return "null"
+  if (val === undefined) return "undefined"
+  if (typeof val === "string") return val.slice(0, 60)
+  if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") {
+    return `${val}`
+  }
+  if (typeof val === "symbol") return val.description ? `Symbol(${val.description})` : "Symbol"
+  if (Array.isArray(val)) return "[array]"
+  return `[${typeof val}]`
+}
+
 function validateBlock(
   node: Record<string, unknown>,
   path: string,
@@ -340,7 +360,7 @@ function validateBlock(
 ) {
   const rawType = node.type
   if (typeof rawType !== "string" || !BLOCK_TYPE_SET.has(rawType)) {
-    errors.push(`${path}: 未知部件类型 "${String(rawType)}"`)
+    errors.push(`${path}: 未知部件类型 "${safeDescribeValue(rawType)}"`)
     return
   }
   const type = rawType as BlockType
@@ -952,19 +972,25 @@ function extractReadableLines(raw: unknown, out: string[], depth = 0) {
   }
 }
 
+export const MALFORMED_CARD_FALLBACK_TEXT = "收到一条卡片消息（内容格式不支持，已按普通消息展示）。"
+
 export function formatMalformedCardText(raw: unknown): string {
-  const rawTitle = isRecord(raw) && typeof raw.title === "string" && raw.title.trim()
-    ? raw.title.trim().slice(0, 80)
-    : ""
-  const lines: string[] = []
-  extractReadableLines(raw, lines)
-  const uniqueLines = Array.from(new Set(lines)).filter((l) => l !== rawTitle).slice(0, 6)
-  if (rawTitle && uniqueLines.length > 0) {
-    return `${rawTitle}\n${uniqueLines.join("\n")}`
+  try {
+    const rawTitle = isRecord(raw) && typeof raw.title === "string" && raw.title.trim()
+      ? raw.title.trim().slice(0, 80)
+      : ""
+    const lines: string[] = []
+    extractReadableLines(raw, lines)
+    const uniqueLines = Array.from(new Set(lines)).filter((l) => l !== rawTitle).slice(0, 6)
+    if (rawTitle && uniqueLines.length > 0) {
+      return `${rawTitle}\n${uniqueLines.join("\n")}`
+    }
+    if (rawTitle) return rawTitle
+    if (uniqueLines.length > 0) return uniqueLines.join("\n")
+    return MALFORMED_CARD_FALLBACK_TEXT
+  } catch {
+    return MALFORMED_CARD_FALLBACK_TEXT
   }
-  if (rawTitle) return rawTitle
-  if (uniqueLines.length > 0) return uniqueLines.join("\n")
-  return "收到一条卡片消息（内容格式不支持，已按普通消息展示）。"
 }
 
 export function buildFallbackCard(raw: unknown, errors: string[]): CardSpec {
@@ -1013,43 +1039,91 @@ export function buildFallbackCard(raw: unknown, errors: string[]): CardSpec {
 export function validateCardSpec(raw: unknown): ValidationResult {
   const errors: string[] = []
 
-  if (!isRecord(raw)) {
-    errors.push("root: 卡片 JSON 必须为对象")
-    return { ok: false, spec: buildFallbackCard(raw, errors), errors, degraded: true }
-  }
+  try {
+    if (!isRecord(raw)) {
+      errors.push("root: 卡片 JSON 必须为对象")
+      return { ok: false, spec: buildFallbackCard(raw, errors), errors, degraded: true }
+    }
 
-  checkForbiddenAndUnknownKeys(raw, CARD_SPEC_ALLOWED_KEYS, "card", errors)
-  checkString(raw.id, "card.id", 80, errors)
-  checkString(raw.title, "card.title", CARD_LIMITS.MAX_TITLE_LENGTH, errors, false)
-  checkString(raw.templateId, "card.templateId", 80, errors, false)
-  checkString(raw.compositionSignature, "card.compositionSignature", 200, errors, false)
-  checkOptionalBoolean(raw.saveable, "card.saveable", errors)
-  checkString(raw.submitLabel, "card.submitLabel", 32, errors, false)
+    checkForbiddenAndUnknownKeys(raw, CARD_SPEC_ALLOWED_KEYS, "card", errors)
+    checkString(raw.id, "card.id", 80, errors)
+    checkString(raw.title, "card.title", CARD_LIMITS.MAX_TITLE_LENGTH, errors, false)
+    checkString(raw.templateId, "card.templateId", 80, errors, false)
+    checkString(raw.compositionSignature, "card.compositionSignature", 200, errors, false)
+    checkOptionalBoolean(raw.saveable, "card.saveable", errors)
+    checkString(raw.submitLabel, "card.submitLabel", 32, errors, false)
 
-  if (raw.preset !== undefined && (typeof raw.preset !== "string" || !PRESET_SET.has(raw.preset))) {
-    errors.push(`card.preset: 未知粗卡类型 "${String(raw.preset)}"`)
-  }
+    if (raw.preset !== undefined && (typeof raw.preset !== "string" || !PRESET_SET.has(raw.preset))) {
+      errors.push(`card.preset: 未知粗卡类型 "${safeDescribeValue(raw.preset)}"`)
+    }
 
-  if (!("body" in raw)) {
-    errors.push("card.body: 缺少卡片内容节点")
-  } else {
-    const counter = { blocks: 0 }
-    validateNode(raw.body, "card.body", 0, counter, errors)
-  }
+    if (!("body" in raw)) {
+      errors.push("card.body: 缺少卡片内容节点")
+    } else {
+      const counter = { blocks: 0 }
+      validateNode(raw.body, "card.body", 0, counter, errors)
+    }
 
-  if (errors.length > 0) {
+    if (errors.length > 0) {
+      return {
+        ok: false,
+        spec: buildFallbackCard(raw, errors),
+        errors,
+        degraded: true,
+      }
+    }
+
+    return {
+      ok: true,
+      spec: raw as unknown as CardSpec,
+      errors: [],
+      degraded: false,
+    }
+  } catch {
+    errors.push("card: 卡片数据解析异常")
     return {
       ok: false,
-      spec: buildFallbackCard(raw, errors),
+      spec: {
+        id: "card-fallback",
+        title: "已降级为纯文本展示",
+        body: {
+          layout: "stack",
+          children: [
+            {
+              type: "text",
+              content: MALFORMED_CARD_FALLBACK_TEXT,
+            },
+          ],
+        },
+      },
       errors,
       degraded: true,
     }
   }
+}
 
+export interface ResolvedCardEntry {
+  card?: unknown
+  validatedCard?: CardSpec
+  text?: string
+  plainTextOnly?: boolean
+}
+
+/**
+ * Shared card assembly path for reply.created, card.inserted and result.created.
+ * Guarantees no validation or extraction exception escapes into chat entry construction.
+ */
+export function resolveCardEntry(rawCard: unknown): ResolvedCardEntry {
+  try {
+    const validated = validateCardSpec(rawCard)
+    if (validated.ok) {
+      return { card: rawCard, validatedCard: validated.spec }
+    }
+  } catch {
+    // Never let malformed card validation escape into entry assembly.
+  }
   return {
-    ok: true,
-    spec: raw as unknown as CardSpec,
-    errors: [],
-    degraded: false,
+    text: formatMalformedCardText(rawCard),
+    plainTextOnly: true,
   }
 }

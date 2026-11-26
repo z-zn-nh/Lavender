@@ -1,9 +1,26 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { formatMalformedCardText, isHttpUrl, validateCardSpec } from "../src/cards/validator.ts";
+import {
+  formatMalformedCardText,
+  isDirectRenderableImageUrl,
+  isHttpUrl,
+  resolveCardEntry,
+  validateCardSpec,
+} from "../src/cards/validator.ts";
 import { buildCardSubmission, getCardQuoteLabel } from "../src/cards/summary.ts";
-import { cardFreezeKey, canSubmitCard, resolveSubmittedCards } from "../src/cards/submissionState.ts";
+import {
+  cardFreezeKey,
+  canSubmitCard,
+  resolveSubmittedCards,
+  runCardSubmitWithRollback,
+} from "../src/cards/submissionState.ts";
 import { createRecommendCard } from "../src/cards/presets.ts";
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const chat = read("../src/Chat.tsx");
+const cardRenderer = read("../src/cards/CardRenderer.tsx");
+const tauriConf = JSON.parse(read("../src-tauri/tauri.conf.json"));
 
 test("validateCardSpec accepts valid mid-granularity card JSON", () => {
   const spec = createRecommendCard({
@@ -104,13 +121,58 @@ test("validateCardSpec validates nested elements and rejects malformed items", (
   assert.equal(isHttpUrl("data:text/html,hi"), false);
 });
 
-test("validateCardSpec safely degrades malformed non-object JSON without throwing", () => {
+test("validateCardSpec and resolveCardEntry safely degrade hostile type/preset and malformed cards as plain text (P1-1)", () => {
   const result = validateCardSpec("not-a-card");
   assert.equal(result.ok, false);
   assert.equal(result.degraded, true);
   assert.ok(result.spec.body);
   assert.match(formatMalformedCardText({ title: "损坏卡片" }), /损坏卡片/);
   assert.match(formatMalformedCardText(null), /收到一条卡片消息/);
+
+  const hostilePreset = {
+    id: "card-hostile-preset",
+    title: "[点击](https://evil.example)",
+    preset: { toString: null },
+    body: { layout: "stack", children: [{ type: "text", content: "hi" }] },
+  };
+  assert.doesNotThrow(() => validateCardSpec(hostilePreset));
+  const presetValidation = validateCardSpec(hostilePreset);
+  assert.equal(presetValidation.ok, false);
+  assert.equal(presetValidation.degraded, true);
+
+  const hostileBlockType = {
+    id: "card-hostile-type",
+    title: "畸形块",
+    body: { layout: "stack", children: [{ type: { toString: null } }] },
+  };
+  assert.doesNotThrow(() => validateCardSpec(hostileBlockType));
+  const blockValidation = validateCardSpec(hostileBlockType);
+  assert.equal(blockValidation.ok, false);
+
+  const throwingGetterCard = Object.defineProperty(
+    { id: "card-throw", title: "异常属性" },
+    "body",
+    {
+      enumerable: true,
+      get() {
+        throw new Error("boom");
+      },
+    },
+  );
+  const resolvedThrowing = resolveCardEntry(throwingGetterCard);
+  assert.equal(resolvedThrowing.card, undefined);
+  assert.equal(resolvedThrowing.plainTextOnly, true);
+  assert.equal(typeof resolvedThrowing.text, "string");
+
+  const resolvedHostile = resolveCardEntry(hostilePreset);
+  assert.equal(resolvedHostile.card, undefined);
+  assert.equal(resolvedHostile.plainTextOnly, true);
+  assert.match(resolvedHostile.text ?? "", /\[点击\]\(https:\/\/evil\.example\)/);
+
+  // All three chat event types share resolveCardEntry and render plainTextOnly via text span (never Markdown).
+  const eventHandlerMatches = chat.match(/resolveCardEntry\(rawCard\)/g) ?? [];
+  assert.equal(eventHandlerMatches.length, 3);
+  assert.match(chat, /entry\.role === "assistant" && !entry\.plainTextOnly\s*\?\s*<Markdown/);
 });
 
 test("buildCardSubmission and getCardQuoteLabel produce concise Chinese summaries", () => {
@@ -128,14 +190,13 @@ test("buildCardSubmission and getCardQuoteLabel produce concise Chinese summarie
   assert.match(sub.summary, /Aster Air/);
 });
 
-test("card submission uses composite message+card freeze key and allows retry after sendLock or HTTP failure", () => {
+test("card submission uses composite message+card freeze key and allows retrying the same option after failure (P1-2)", async () => {
   const keyA = cardFreezeKey("evt-10", "card-shared");
   const keyB = cardFreezeKey("evt-20", "card-shared");
   assert.notEqual(keyA, keyB);
   assert.equal(keyA, "evt-10::card-shared");
 
   const inFlight = new Set();
-  // Busy sendLock blocks submission without freezing the card.
   assert.equal(
     canSubmitCard({
       freezeKey: keyA,
@@ -145,7 +206,6 @@ test("card submission uses composite message+card freeze key and allows retry af
     }),
     false,
   );
-  // Once sendLock clears (and HTTP previously failed so card is not in submittedCards), user can retry.
   assert.equal(
     canSubmitCard({
       freezeKey: keyA,
@@ -155,7 +215,6 @@ test("card submission uses composite message+card freeze key and allows retry af
     }),
     true,
   );
-  // Submitting keyA does NOT freeze keyB even when card_id matches.
   const submitted = {
     [keyA]: { card_id: "card-shared", values: { x: 1 }, summary: "已选 1" },
   };
@@ -168,8 +227,72 @@ test("card submission uses composite message+card freeze key and allows retry af
     true,
   );
 
-  // Plain-text fallback entries without reply_to/card_reply do not falsely freeze unrelated cards;
-  // only entries with both replyTo.message_id and cardReply map to the composite freeze key.
+  // Real async failure (false or rejection) rolls back values so user can retry the exact same option for radio and segmented.
+  for (const variant of ["radio", "segmented"]) {
+    const spec = {
+      id: `card-${variant}`,
+      title: "选一个方案",
+      body: {
+        type: "single_select",
+        field: "choice",
+        variant,
+        instantSubmit: true,
+        defaultValue: "opt_a",
+        options: [
+          { value: "opt_a", label: "方案 A" },
+          { value: "opt_b", label: "方案 B" },
+        ],
+      },
+    };
+    const prevValues = { choice: "opt_a" };
+    const nextValues = { choice: "opt_b" };
+    const submission = buildCardSubmission(spec, nextValues, "choice");
+
+    let attempt = 0;
+    const onSubmit = async () => {
+      attempt += 1;
+      if (attempt === 1) return false; // e.g. sendLock or HTTP non-OK
+      if (attempt === 2) throw new Error("HTTP 500");
+      return true;
+    };
+
+    const fail1 = await runCardSubmitWithRollback({
+      previousValues: prevValues,
+      nextValues,
+      submission,
+      onSubmit,
+    });
+    assert.equal(fail1.accepted, false);
+    assert.deepEqual(fail1.values, prevValues);
+    assert.equal(fail1.failedSubmission?.summary, submission.summary);
+
+    const fail2 = await runCardSubmitWithRollback({
+      previousValues: fail1.values,
+      nextValues: fail1.failedSubmission.values,
+      submission: fail1.failedSubmission,
+      onSubmit,
+    });
+    assert.equal(fail2.accepted, false);
+    assert.deepEqual(fail2.values, prevValues);
+
+    const ok = await runCardSubmitWithRollback({
+      previousValues: fail2.values,
+      nextValues: fail2.failedSubmission.values,
+      submission: fail2.failedSubmission,
+      onSubmit,
+    });
+    assert.equal(ok.accepted, true);
+    assert.deepEqual(ok.values, nextValues);
+    assert.equal(ok.failedSubmission, null);
+  }
+
+  // Verify CardRenderer wires radio/segmented same-option re-click and explicit retry action, and Chat returns boolean result.
+  assert.match(cardRenderer, /runCardSubmitWithRollback/);
+  assert.match(cardRenderer, /block\.instantSubmit && current === opt\.value/);
+  assert.match(cardRenderer, /else if \(block\.instantSubmit && current\)/);
+  assert.match(cardRenderer, /handleRetryFailed/);
+  assert.match(chat, /handleCardSubmit[\s\S]*?return false;[\s\S]*?return ok;/);
+
   const resolved = resolveSubmittedCards(submitted, [
     { cardReply: { card_id: "card-shared", values: { x: 2 }, summary: "无 replyTo" } },
     {
@@ -179,5 +302,22 @@ test("card submission uses composite message+card freeze key and allows retry af
   ]);
   assert.equal(resolved[keyA]?.summary, "已选 1");
   assert.equal(resolved[keyB]?.summary, "靠窗");
+});
+
+test("CSP and CardRenderer block loopback and external images while tightening connect-src to :8000 (P2-7)", () => {
+  const csp = tauriConf.app?.security?.csp ?? "";
+  const imgSrc = /img-src\s+([^;]+)/.exec(csp)?.[1] ?? "";
+  const connectSrc = /connect-src\s+([^;]+)/.exec(csp)?.[1] ?? "";
+  assert.doesNotMatch(imgSrc, /127\.0\.0\.1|https:/, "img-src must not permit loopback or arbitrary https");
+  assert.equal(connectSrc.trim(), "'self' http://127.0.0.1:8000 ws://127.0.0.1:8000");
+
+  assert.equal(isDirectRenderableImageUrl("http://127.0.0.1:8000/a.png"), false);
+  assert.equal(isDirectRenderableImageUrl("https://example.com/a.png"), false);
+  assert.equal(isDirectRenderableImageUrl("/assets/demo.png"), true);
+  assert.equal(isDirectRenderableImageUrl("data:image/png;base64,AA=="), true);
+  assert.equal(isDirectRenderableImageUrl("blob:http://localhost:1420/1"), true);
+
+  assert.match(cardRenderer, /外部图片暂不显示/);
+  assert.match(cardRenderer, /isDirectRenderableImageUrl/);
 });
 

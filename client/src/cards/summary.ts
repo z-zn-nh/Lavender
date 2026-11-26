@@ -183,9 +183,12 @@ export function buildCardSubmission(
       }
       case "multi_select": {
         if (Array.isArray(val) && val.length > 0) {
-          const labels = val
-            .map((v) => block.options.find((o) => o.value === v)?.label ?? String(v))
-          parts.push(labels.join("、"))
+          const labels = val.map((v) => {
+            const matched = block.options.find((o) => o.value === v)?.label
+            if (matched) return matched
+            return typeof v === "string" ? v : ""
+          }).filter(Boolean)
+          if (labels.length > 0) parts.push(labels.join("、"))
         }
         break
       }

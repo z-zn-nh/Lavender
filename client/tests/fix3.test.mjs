@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { activityStatusToStepStatus } from "../src/activity.ts";
 
 // Regression guards for TASK-23 fix-3:
 //   1. the top bar is one shared `--titlebar-h` row, so the left expand/search/
@@ -72,16 +73,24 @@ test("the right panel is reserved for workers, documents, mail and the browser",
 });
 
 test("the chat shows a live status card with per-step icons, error states, expandable output and file pills", () => {
+  assert.equal(activityStatusToStepStatus("running"), "active");
+  assert.equal(activityStatusToStepStatus("ok"), "complete");
+  assert.equal(activityStatusToStepStatus("failed"), "error");
+  assert.match(chat, /status:\s*activityStatusToStepStatus\(item\.status\)/, "liveTraceRows must map running/ok/failed to active/complete/error");
+
   assert.match(activityView, /export const toolIcons/);
   assert.match(activityView, /export function toolLucideIcon/);
   assert.match(activityView, /export function OutputBlock/);
   assert.match(chat, /function ActionChecklist/);
   assert.match(chat, /toolLucideIcon\(step\.tool\)/, "every step carries a tool icon");
   assert.match(chat, /正在\$\{latestActive\.label\}…/, "the running header names the current step");
-  assert.match(chat, /failedCount > 0/, "failed step count is surfaced in summary and TraceLine status");
-  assert.match(chat, /<OutputBlock item=\{outputItem\} \/>/, "step output is expandable");
+  assert.match(chat, /row\.step\.status === "error"/, "failed step count must derive from error status");
+  assert.match(chat, /<TraceLine status=\{!allStepsDone \? "running" : failedCount > 0 \? "error" : undefined\}/, "failed steps drive TraceLine error state");
+  assert.match(chat, /aria-expanded=\{expanded\}[\s\S]*?setExpanded\(prev => !prev\)/, "step header toggles expanded state");
+  assert.match(chat, /\{expanded && hasExpandableOutput && <OutputBlock item=\{outputItem\} \/>\}/, "step output renders only when expanded");
   assert.match(chat, /activityArtifact/, "finished writes surface as file pills");
-  assert.match(chat, /<AttachmentPill path=\{step\.artifact\}/, "step artifacts render as AttachmentPill");
+  assert.match(chat, /<AttachmentPill path=\{step\.artifact\} onOpen=\{onOpenArtifact\} \/>/, "step artifacts open via onOpenArtifact");
+  assert.match(chat, /else if \(!wasDone && allStepsDone && !userExpandedRef\.current\) \{\s*setOpen\(false\);/, "finished turn auto-collapses unless user expanded");
   assert.match(chat, /用时 \$\{elapsedSec\} 秒 · \$\{stepCount\} 步/, "a finished turn collapses to one summary line");
   assert.match(chat, /<ActionChecklist[\s\S]*?rows=\{liveTraceRows\}[\s\S]*?artifacts=\{liveActivityArtifacts\}/);
   assert.doesNotMatch(chat, /ActivityStrip|FinishedActivities/, "the old strip/completed rows are replaced");

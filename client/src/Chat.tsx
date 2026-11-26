@@ -35,7 +35,7 @@ import {
 import { errorText, providerWaitLabel, record, taskName, text } from "./workspaceModel";
 import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
-import { activitiesSince, activityArtifact, formatDuration } from "./activity";
+import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDuration } from "./activity";
 import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
@@ -48,7 +48,7 @@ import { CardRenderer } from "@/cards/CardRenderer";
 import { canSubmitCard, cardFreezeKey, resolveSubmittedCards } from "@/cards/submissionState";
 import { getCardQuoteLabel } from "@/cards/summary";
 import type { CardSpec, CardSubmission } from "@/cards/types";
-import { formatMalformedCardText, isHttpUrl, validateCardSpec } from "@/cards/validator";
+import { formatMalformedCardText, isHttpUrl, resolveCardEntry, validateCardSpec } from "@/cards/validator";
 
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
 import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
@@ -131,6 +131,7 @@ interface ChatEntry {
 	eventId: number;
 	role: "user" | "assistant";
 	text?: string;
+	plainTextOnly?: boolean;
 	timestamp?: string;
 	messageIds: string[];
 	artifacts: string[];
@@ -162,7 +163,7 @@ const QUICK_PROMPTS = [
 ] as const;
 
 export const USER_BUBBLE_SURFACE =
-	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user *:data-[slot=bubble-content]:text-foreground";
+	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user";
 
 function formatShortTime(iso?: string): string | undefined {
 	if (!iso) return undefined;
@@ -264,9 +265,24 @@ function parseHistoricalTrace(raw: unknown): HistoricalTrace | undefined {
 	};
 }
 
+function safeStringList(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	const out: string[] = [];
+	for (const item of raw) {
+		if (typeof item === "string" && item) out.push(item);
+		else if (typeof item === "number" || typeof item === "boolean") out.push(String(item));
+	}
+	return out;
+}
+
 function getCardLabelFromRaw(rawCard: unknown): string {
-	const validated = validateCardSpec(rawCard);
-	return validated.ok ? getCardQuoteLabel(validated.spec) : formatMalformedCardText(rawCard);
+	try {
+		const validated = validateCardSpec(rawCard);
+		if (validated.ok) return getCardQuoteLabel(validated.spec);
+	} catch {
+		// Fall through to safe malformed card label.
+	}
+	return formatMalformedCardText(rawCard);
 }
 
 /** Parse real Lavender events on the default conversation into structured chat entries. */
@@ -322,7 +338,7 @@ function buildEntries(
 
 		if (event.kind === "reply.created") {
 			const content = text(event.payload.text);
-			const ids = Array.isArray(event.payload.message_ids) ? event.payload.message_ids.map(String) : [];
+			const ids = safeStringList(event.payload.message_ids);
 			const rawCard = event.payload.card ?? event.payload.spec;
 			const hasRawCard = rawCard !== undefined && rawCard !== null;
 			const sources = parseSources(event.payload.sources);
@@ -350,33 +366,18 @@ function buildEntries(
 			}
 
 			if (hasRawCard) {
-				const validated = validateCardSpec(rawCard);
-				if (validated.ok) {
-					out.push({
-						id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
-						eventId: event.id,
-						role: "assistant",
-						timestamp: hasTextLevelMeta ? undefined : ts,
-						messageIds: hasTextLevelMeta ? [] : ids,
-						artifacts: [],
-						card: rawCard,
-						validatedCard: validated.spec,
-						forwardedFrom,
-						trace: hasTextLevelMeta ? undefined : trace,
-					});
-				} else {
-					out.push({
-						id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
-						eventId: event.id,
-						role: "assistant",
-						text: formatMalformedCardText(rawCard),
-						timestamp: hasTextLevelMeta ? undefined : ts,
-						messageIds: hasTextLevelMeta ? [] : ids,
-						artifacts: [],
-						forwardedFrom,
-						trace: hasTextLevelMeta ? undefined : trace,
-					});
-				}
+				const resolved = resolveCardEntry(rawCard);
+				out.push({
+					id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
+					eventId: event.id,
+					role: "assistant",
+					timestamp: hasTextLevelMeta ? undefined : ts,
+					messageIds: hasTextLevelMeta ? [] : ids,
+					artifacts: [],
+					...resolved,
+					forwardedFrom,
+					trace: hasTextLevelMeta ? undefined : trace,
+				});
 			}
 			continue;
 		}
@@ -394,38 +395,24 @@ function buildEntries(
 							timestamp: ts,
 						}
 					: undefined);
-			const validated = validateCardSpec(rawCard);
-			if (validated.ok) {
-				out.push({
-					id: `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					timestamp: ts,
-					messageIds: [],
-					artifacts: [],
-					card: rawCard,
-					validatedCard: validated.spec,
-					forwardedFrom,
-				});
-			} else {
-				out.push({
-					id: `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					text: formatMalformedCardText(rawCard),
-					timestamp: ts,
-					messageIds: [],
-					artifacts: [],
-					forwardedFrom,
-				});
-			}
+			const resolved = resolveCardEntry(rawCard);
+			out.push({
+				id: `evt-${event.id}`,
+				eventId: event.id,
+				role: "assistant",
+				timestamp: ts,
+				messageIds: [],
+				artifacts: [],
+				...resolved,
+				forwardedFrom,
+			});
 			continue;
 		}
 
 		if (event.kind === "result.created") {
 			const result = record(event.payload.result);
 			const summary = text(result.summary);
-			const artifacts = Array.isArray(result.artifacts) ? result.artifacts.map(String).filter(Boolean) : [];
+			const artifacts = safeStringList(result.artifacts);
 			const rawCard = result.card ?? event.payload.card;
 			const taskId = text(event.payload.task_id) || text(result.task_id);
 			const forwardedFrom: ForwardedTaskMeta | undefined = taskId
@@ -438,32 +425,18 @@ function buildEntries(
 
 			let cardRendered = false;
 			if (rawCard !== undefined && rawCard !== null) {
-				const validated = validateCardSpec(rawCard);
-				if (validated.ok) {
-					cardRendered = true;
-					out.push({
-						id: `evt-${event.id}-card`,
-						eventId: event.id,
-						role: "assistant",
-						timestamp: ts,
-						messageIds: [],
-						artifacts: summary ? [] : artifacts,
-						card: rawCard,
-						validatedCard: validated.spec,
-						forwardedFrom,
-					});
-				} else {
-					out.push({
-						id: `evt-${event.id}-card`,
-						eventId: event.id,
-						role: "assistant",
-						text: formatMalformedCardText(rawCard),
-						timestamp: ts,
-						messageIds: [],
-						artifacts: summary ? [] : artifacts,
-						forwardedFrom,
-					});
-				}
+				const resolved = resolveCardEntry(rawCard);
+				cardRendered = resolved.card !== undefined;
+				out.push({
+					id: `evt-${event.id}-card`,
+					eventId: event.id,
+					role: "assistant",
+					timestamp: ts,
+					messageIds: [],
+					artifacts: summary ? [] : artifacts,
+					...resolved,
+					forwardedFrom,
+				});
 			}
 
 			if (summary || (artifacts.length > 0 && !cardRendered && rawCard == null)) {
@@ -937,7 +910,7 @@ function ChatBubbleRow({
 			ref={node => registerRef(entry.id, node)}
 			data-message-id={entry.id}
 			data-card-reply-id={entry.cardReply?.card_id}
-			className="scroll-mt-24"
+			className={highlighted ? "scroll-mt-24 rounded-xl ring-2 ring-ring" : "scroll-mt-24"}
 		>
 			<Message align={align}>
 				<MessageContent className={topSlot ? "gap-2.5" : "gap-1.5"}>
@@ -961,9 +934,7 @@ function ChatBubbleRow({
 							align={align}
 							className={isUser ? USER_BUBBLE_SURFACE : "max-w-[72%]"}
 						>
-							<BubbleContent
-								className={highlighted ? "ring-2 ring-ring" : undefined}
-							>
+							<BubbleContent>
 								{hasQuote && resolvedQuote && (
 									<QuoteBlock
 										quote={resolvedQuote}
@@ -1195,7 +1166,7 @@ const MessageList = memo(function MessageList({
 	onQuoteWhole: (entry: ChatEntry) => void;
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
-	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => void;
+	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => Promise<boolean>;
 	onSelectTask?: (taskId: string) => void;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 	onOpenArtifact: (path: string) => void;
@@ -1323,11 +1294,11 @@ const MessageList = memo(function MessageList({
 					) : undefined
 				}
 				renderedBody={
-					entry.role === "assistant" && entry.text
-						? <Markdown text={entry.text} />
-						: entry.text
-							? <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{entry.text}</span>
-							: undefined
+					entry.text
+						? entry.role === "assistant" && !entry.plainTextOnly
+							? <Markdown text={entry.text} />
+							: <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{entry.text}</span>
+						: undefined
 				}
 				bottomSlot={
 					hasBottom ? (
@@ -1407,35 +1378,34 @@ const MessageList = memo(function MessageList({
 			})}
 
 			{leftovers.map(approval => (
-				<div key={approval.id} className="appear flex min-w-0 justify-start gap-2.5">
-					<span className="mt-0.5 shrink-0"><Avatar state="idle" size={24} /></span>
-					<div className="min-w-0 flex-1">
-						{renderApproval(approval)}
-					</div>
+				<div key={approval.id} className="appear min-w-0">
+					{renderApproval(approval)}
 				</div>
 			))}
 
 			{showOptimistic && optimistic && (
-				<Message align="end">
-					<MessageContent className="gap-1.5">
-						<div className="flex w-full items-center justify-end gap-1.5">
-							<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
-								<BubbleContent className="opacity-80">
-									{optimistic.replyTo && resolveQuote(optimistic.replyTo) && (
-										<QuoteBlock
-											quote={resolveQuote(optimistic.replyTo)!}
-											className="mb-2 w-full"
-											onClick={() => onJumpToMessage(optimistic.replyTo!.message_id)}
-										/>
-									)}
-									<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-										{optimistic.text}
-									</span>
-								</BubbleContent>
-							</Bubble>
-						</div>
-					</MessageContent>
-				</Message>
+				<div className="opacity-80" data-optimistic-message="true">
+					<Message align="end">
+						<MessageContent className="gap-1.5">
+							<div className="flex w-full items-center justify-end gap-1.5">
+								<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
+									<BubbleContent>
+										{optimistic.replyTo && resolveQuote(optimistic.replyTo) && (
+											<QuoteBlock
+												quote={resolveQuote(optimistic.replyTo)!}
+												className="mb-2 w-full"
+												onClick={() => onJumpToMessage(optimistic.replyTo!.message_id)}
+											/>
+										)}
+										<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+											{optimistic.text}
+										</span>
+									</BubbleContent>
+								</Bubble>
+							</div>
+						</MessageContent>
+					</Message>
+				</div>
 			)}
 		</>
 	);
@@ -1779,7 +1749,7 @@ export default function Chat({
 	}
 
 	const handleCardSubmit = useCallback(
-		async (cardEntry: ChatEntry, submission: CardSubmission) => {
+		async (cardEntry: ChatEntry, submission: CardSubmission): Promise<boolean> => {
 			const cardId = cardEntry.validatedCard?.id ?? submission.card_id;
 			const freezeKey = cardFreezeKey(cardEntry.id, cardId);
 			if (
@@ -1797,7 +1767,7 @@ export default function Chat({
 				) {
 					setError("上一条消息正在发送，请稍后重试。");
 				}
-				return;
+				return false;
 			}
 
 			const quoteText = cardEntry.validatedCard
@@ -1823,6 +1793,7 @@ export default function Chat({
 						[freezeKey]: submission,
 					}));
 				}
+				return ok;
 			} finally {
 				submittingCardsRef.current.delete(freezeKey);
 			}
@@ -1853,7 +1824,7 @@ export default function Chat({
 					id: item.id,
 					label: item.summary || item.tool || "执行步骤",
 					detail: item.shortResult || formatDuration(item.durationMs) || undefined,
-					status: item.status === "running" ? "active" : item.status === "ok" ? "complete" : "error",
+					status: activityStatusToStepStatus(item.status),
 					tool: item.tool,
 					output: item.output,
 					shortResult: item.shortResult,

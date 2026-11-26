@@ -177,3 +177,9 @@ export function activityArtifact(item: ActivityItem): string | null {
   const path = match?.[1]?.trim() ?? "";
   return path === "" ? null : path;
 }
+
+export function activityStatusToStepStatus(status: ActivityStatus): "active" | "complete" | "error" {
+  if (status === "running") return "active";
+  if (status === "ok") return "complete";
+  return "error";
+}

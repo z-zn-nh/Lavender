@@ -64,14 +64,21 @@ test("SettingsDialog exposes a frontend-only 演示 Task 动画 switch alongside
 	assert.doesNotMatch(settings, /fetch\(|post/);
 });
 
-test("persona and ordinary chat approvals use the Lavender avatar (W5c)", () => {
+test("persona and ordinary chat approvals use the Lavender avatar without duplicate outer avatar (W5c)", () => {
 	const personaCard = /data-approval-card="soul"[\s\S]*?<h4[^>]*>修改人设/.exec(soulEdit)?.[0];
 	assert.ok(personaCard);
 	assert.match(soulEdit, /import \{[^}]*\bAvatar\b[^}]*\} from "\.\/ui"/);
 	assert.match(personaCard, /<Avatar state="idle"/);
 	assert.doesNotMatch(personaCard, />\s*r\s*</);
-	assert.match(chat, /data-approval-card="action"[\s\S]*?<Avatar state="idle"/);
-	assert.match(chat, /leftovers\.map\(approval =>[\s\S]*?<Avatar state="idle"[^>]*\/>[\s\S]*?\{renderApproval\(approval\)\}/);
+
+	const actionCard = /data-approval-card="action"[\s\S]*?<h4[^>]*>需要你的确认/.exec(chat)?.[0];
+	assert.ok(actionCard, "ActionApprovalCard must include data-approval-card=\"action\" header");
+	assert.match(actionCard, /<Avatar state="idle"/, "ActionApprovalCard itself must render the Lavender avatar");
+
+	const leftoversBlock = /\{leftovers\.map\(approval => \([\s\S]*?\)\)\}/.exec(chat)?.[0];
+	assert.ok(leftoversBlock, "Chat renders standalone leftovers approvals");
+	assert.match(leftoversBlock, /\{renderApproval\(approval\)\}/);
+	assert.doesNotMatch(leftoversBlock, /<Avatar\b/, "leftovers wrapper must not draw a duplicate outer avatar");
 });
 
 test("Router error reply unifies to Chinese and parses 429 quota reset info (TASK-32 #5)", () => {
