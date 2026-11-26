@@ -6,6 +6,7 @@ import {
 	ArrowUp,
 	CheckIcon,
 	ChevronDownIcon,
+	CircleIcon,
 	Clock,
 	Copy,
 	CornerUpLeft,
@@ -30,6 +31,7 @@ import type {
 import {
 	cancelProviderWait,
 	chatHandles,
+	getTasks,
 	handlePromotionFeedback,
 	postInboxAction,
 	postMessage,
@@ -54,10 +56,19 @@ import {
 	type ChatAttachment,
 	type DraftAttachmentItem,
 } from "./chatAttachments";
+import {
+	applyMentionSelection,
+	detectAtMention,
+	extractKnownMentionTitles,
+	filterMentionTasks,
+	filterUnfinishedMentionTasks,
+	splitTaskMentions,
+	type MentionTaskItem,
+} from "./chatMentions";
 import { chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "./chatScroll";
 import { artifactKind, artifactName, parseDiff } from "./panel";
 import { Avatar, Icon } from "./ui";
-import { Markdown } from "./markdown";
+import { Markdown, MENTION_CHIP_CLASS } from "./markdown";
 import SoulEditCard from "./SoulEditCard";
 
 import { CardRenderer } from "@/cards/CardRenderer";
@@ -109,6 +120,7 @@ import {
 	DropdownMenuItem,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 export interface DraftRequest {
@@ -937,6 +949,29 @@ function getSelectionOffsetInElement(
 	}
 }
 
+function MentionHighlightedText({
+	text,
+	mentionTitles,
+}: {
+	text: string;
+	mentionTitles: readonly string[];
+}) {
+	const segments = splitTaskMentions(text, mentionTitles);
+	return (
+		<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+			{segments.map((seg, idx) =>
+				seg.isMention ? (
+					<span key={idx} data-slot="task-mention-chip" className={MENTION_CHIP_CLASS}>
+						{seg.text}
+					</span>
+				) : (
+					seg.text
+				),
+			)}
+		</span>
+	);
+}
+
 function SentAttachmentsBlock({
 	attachments,
 	onOpenImagePreview,
@@ -1399,6 +1434,7 @@ const MessageList = memo(function MessageList({
 	submittedCards,
 	highlightedId,
 	visibleTimestamps,
+	mentionTitles,
 	optimistic,
 	registerRef,
 	resolveQuote,
@@ -1422,6 +1458,7 @@ const MessageList = memo(function MessageList({
 	submittedCards: Record<string, CardSubmission>;
 	highlightedId: string | null;
 	visibleTimestamps: Record<string, boolean>;
+	mentionTitles: readonly string[];
 	optimistic: { text: string; after: number; replyTo?: ReplyTo; attachments?: ChatAttachment[] } | null;
 	registerRef: (id: string, node: HTMLDivElement | null) => void;
 	resolveQuote: (reply?: ReplyTo) => ResolvedQuote | undefined;
@@ -1568,8 +1605,8 @@ const MessageList = memo(function MessageList({
 				renderedBody={
 					entry.text
 						? entry.role === "assistant" && !entry.plainTextOnly
-							? <Markdown text={entry.text} />
-							: <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{entry.text}</span>
+							? <Markdown text={entry.text} mentionTitles={mentionTitles} />
+							: <MentionHighlightedText text={entry.text} mentionTitles={mentionTitles} />
 						: undefined
 				}
 				bottomSlot={
@@ -1678,9 +1715,7 @@ const MessageList = memo(function MessageList({
 											</div>
 										)}
 										{optimistic.text && (
-											<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-												{optimistic.text}
-											</span>
+											<MentionHighlightedText text={optimistic.text} mentionTitles={mentionTitles} />
 										)}
 									</BubbleContent>
 								</Bubble>
@@ -1801,6 +1836,10 @@ export default function Chat({
 	const [draftAttachments, setDraftAttachments] = useState<DraftAttachmentItem[]>([]);
 	const [isDraggingOver, setIsDraggingOver] = useState(false);
 	const [previewGallery, setPreviewGallery] = useState<{ images: ChatAttachment[]; index: number } | null>(null);
+	const [liveTasks, setLiveTasks] = useState<TaskView[] | null>(null);
+	const [caretPos, setCaretPos] = useState<number | null>(null);
+	const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
+	const [activeMentionIndex, setActiveMentionIndex] = useState(0);
 	const [optimistic, setOptimistic] = useState<{
 		text: string;
 		after: number;
@@ -1815,6 +1854,8 @@ export default function Chat({
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const imageInputRef = useRef<HTMLInputElement>(null);
+	const mentionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+	const tasksFetchSeqRef = useRef(0);
 	const nearBottom = useRef(true);
 	const programmaticScrollRef = useRef(false);
 	const smoothScrollingRef = useRef(false);
@@ -1833,6 +1874,53 @@ export default function Chat({
 	draftAttachmentsRef.current = draftAttachments;
 	const readersRef = useRef<Map<string, FileReader>>(new Map());
 	const blockedHintTimerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		setLiveTasks(null);
+	}, [tasks]);
+
+	const effectiveTasks = liveTasks ?? tasks;
+	const availableMentionTasks = useMemo(
+		() => filterUnfinishedMentionTasks(effectiveTasks),
+		[effectiveTasks],
+	);
+	const knownMentionTitles = useMemo(
+		() => extractKnownMentionTitles(effectiveTasks),
+		[effectiveTasks],
+	);
+	const activeMention = useMemo(
+		() => detectAtMention(draft, caretPos, availableMentionTasks),
+		[draft, caretPos, availableMentionTasks],
+	);
+	const mentionOpen = Boolean(activeMention && activeMention.atIndex !== dismissedMentionAt);
+	const filteredMentionTasks = useMemo(
+		() => (activeMention ? filterMentionTasks(availableMentionTasks, activeMention.query) : availableMentionTasks),
+		[activeMention, availableMentionTasks],
+	);
+
+	useEffect(() => {
+		if (!mentionOpen) return;
+		const seq = ++tasksFetchSeqRef.current;
+		void getTasks(false)
+			.then(res => {
+				if (tasksFetchSeqRef.current === seq && Array.isArray(res?.tasks)) {
+					setLiveTasks(res.tasks);
+				}
+			})
+			.catch(() => {
+				// Keep fallback tasks prop if network refresh fails.
+			});
+	}, [mentionOpen, activeMention?.atIndex]);
+
+	useEffect(() => {
+		setActiveMentionIndex(0);
+	}, [activeMention?.query, activeMention?.atIndex, availableMentionTasks.length]);
+
+	useEffect(() => {
+		if (!mentionOpen || filteredMentionTasks.length === 0) return;
+		const clamped = Math.min(activeMentionIndex, Math.max(0, filteredMentionTasks.length - 1));
+		mentionOptionRefs.current[clamped]?.scrollIntoView({ block: "nearest" });
+	}, [mentionOpen, activeMentionIndex, filteredMentionTasks.length]);
 
 	const lastEntry = entries[entries.length - 1];
 	const tailSignature = lastEntry
@@ -2536,6 +2624,33 @@ export default function Chat({
 		}, 3200);
 	}, []);
 
+	const syncCaretFromTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+		if (!el) return;
+		if (el.selectionStart === el.selectionEnd) {
+			setCaretPos(el.selectionStart);
+		} else {
+			setCaretPos(null);
+		}
+	}, []);
+
+	const handleSelectMentionTask = useCallback(
+		(task: MentionTaskItem) => {
+			if (!activeMention) return;
+			const { nextValue, nextCursor } = applyMentionSelection(draft, activeMention, task.title);
+			setDraft(nextValue);
+			setDismissedMentionAt(null);
+			setCaretPos(nextCursor);
+
+			window.requestAnimationFrame(() => {
+				const el = inputRef.current;
+				if (!el) return;
+				el.focus();
+				el.setSelectionRange(nextCursor, nextCursor);
+			});
+		},
+		[activeMention, draft],
+	);
+
 	async function send() {
 		const check = canSendComposerPayload({
 			text: draft,
@@ -2572,6 +2687,8 @@ export default function Chat({
 				: undefined;
 
 		setDraft("");
+		setCaretPos(null);
+		setDismissedMentionAt(null);
 		setPendingReply(null);
 		clearDraftAttachments(false);
 
@@ -2643,6 +2760,39 @@ export default function Chat({
 	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if (isComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
 			return;
+		}
+		if (mentionOpen) {
+			if (event.key === "ArrowDown") {
+				event.preventDefault();
+				if (filteredMentionTasks.length > 0) {
+					setActiveMentionIndex(prev => (prev + 1) % filteredMentionTasks.length);
+				}
+				return;
+			}
+			if (event.key === "ArrowUp") {
+				event.preventDefault();
+				if (filteredMentionTasks.length > 0) {
+					setActiveMentionIndex(prev => (prev - 1 + filteredMentionTasks.length) % filteredMentionTasks.length);
+				}
+				return;
+			}
+			if (event.key === "Enter" && !event.shiftKey) {
+				event.preventDefault();
+				if (filteredMentionTasks.length > 0) {
+					const chosen =
+						filteredMentionTasks[Math.min(activeMentionIndex, filteredMentionTasks.length - 1)];
+					if (chosen) handleSelectMentionTask(chosen);
+				}
+				return;
+			}
+			if (event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				if (activeMention) {
+					setDismissedMentionAt(activeMention.atIndex);
+				}
+				return;
+			}
 		}
 		if (event.key === "Backspace" && draft === "" && draftAttachments.length > 0) {
 			event.preventDefault();
@@ -2849,6 +2999,7 @@ export default function Chat({
 								highlightedId={highlightedId}
 								visibleTimestamps={visibleTimestamps}
 								optimistic={optimistic}
+								mentionTitles={knownMentionTitles}
 								registerRef={registerMessageRef}
 								resolveQuote={resolveQuote}
 								onQuoteWhole={handleQuoteWhole}
@@ -2961,86 +3112,200 @@ export default function Chat({
 						</div>
 					)}
 
-					<form
-						ref={composerFormRef}
-						data-multiline={isMultiline ? "true" : "false"}
-						className={`composer flex min-h-[48px] gap-1.5 ${isMultiline ? "items-end" : "items-center"}`}
-						onSubmit={event => {
-							event.preventDefault();
-							void send();
+					<Popover
+						open={mentionOpen}
+						onOpenChange={nextOpen => {
+							if (!nextOpen && activeMention) {
+								setDismissedMentionAt(activeMention.atIndex);
+							}
 						}}
 					>
-						<DropdownMenu>
-							<DropdownMenuTrigger asChild>
-								<Button
-									type="button"
-									variant="ghost"
-									size="icon-sm"
-									aria-label="添加附件"
-									className="shrink-0 rounded-full"
+						<PopoverAnchor asChild>
+							<div className="w-full min-w-0">
+								<form
+									ref={composerFormRef}
+									data-multiline={isMultiline ? "true" : "false"}
+									className={`composer flex min-h-[48px] gap-1.5 ${isMultiline ? "items-end" : "items-center"}`}
+									onSubmit={event => {
+										event.preventDefault();
+										void send();
+									}}
 								>
-									<Icon name="plus" size={16} />
-								</Button>
-							</DropdownMenuTrigger>
-							<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
-								<DropdownMenuItem onSelect={() => imageInputRef.current?.click()}>
-									<ImageIcon className="size-4" aria-hidden="true" />
-									<span>上传图片</span>
-								</DropdownMenuItem>
-								<DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
-									<Paperclip className="size-4" aria-hidden="true" />
-									<span>上传文件</span>
-								</DropdownMenuItem>
-							</DropdownMenuContent>
-						</DropdownMenu>
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<Button
+												type="button"
+												variant="ghost"
+												size="icon-sm"
+												aria-label="添加附件"
+												className="shrink-0 rounded-full"
+											>
+												<Icon name="plus" size={16} />
+											</Button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
+											<DropdownMenuItem onSelect={() => imageInputRef.current?.click()}>
+												<ImageIcon className="size-4" aria-hidden="true" />
+												<span>上传图片</span>
+											</DropdownMenuItem>
+											<DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
+												<Paperclip className="size-4" aria-hidden="true" />
+												<span>上传文件</span>
+											</DropdownMenuItem>
+										</DropdownMenuContent>
+									</DropdownMenu>
 
-						<textarea
-							ref={inputRef}
-							value={draft}
-							aria-label="消息"
-							rows={1}
-							disabled={sending}
-							placeholder="给 Lavender 发消息，支持拖放或 Ctrl+V 粘贴文件…"
-							className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
-							onChange={event => setDraft(event.currentTarget.value)}
-							onCompositionStart={() => {
-								isComposingRef.current = true;
-							}}
-							onCompositionEnd={() => {
-								isComposingRef.current = false;
-							}}
-							onPaste={handleTextareaPaste}
-							onKeyDown={handleKey}
-						/>
+									<textarea
+										ref={inputRef}
+										value={draft}
+										aria-label="消息"
+										rows={1}
+										disabled={sending}
+										placeholder="给 Lavender 发消息，输入 @ 提及任务，支持拖放或 Ctrl+V 粘贴…"
+										className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
+										onChange={event => {
+											const nextVal = event.currentTarget.value;
+											const nextCaret =
+												event.currentTarget.selectionStart === event.currentTarget.selectionEnd
+													? event.currentTarget.selectionStart
+													: null;
+											setDraft(nextVal);
+											setCaretPos(nextCaret);
+											const nextMatch = detectAtMention(nextVal, nextCaret, availableMentionTasks);
+											if (!nextMatch || nextMatch.atIndex !== dismissedMentionAt) {
+												setDismissedMentionAt(null);
+											}
+										}}
+										onClick={event => syncCaretFromTextarea(event.currentTarget)}
+										onSelect={event => syncCaretFromTextarea(event.currentTarget)}
+										onKeyUp={event => {
+											if (
+												event.key === "ArrowLeft" ||
+												event.key === "ArrowRight" ||
+												event.key === "Home" ||
+												event.key === "End"
+											) {
+												syncCaretFromTextarea(event.currentTarget);
+											}
+										}}
+										onCompositionStart={() => {
+											isComposingRef.current = true;
+										}}
+										onCompositionEnd={event => {
+											isComposingRef.current = false;
+											syncCaretFromTextarea(event.currentTarget);
+										}}
+										onPaste={handleTextareaPaste}
+										onKeyDown={handleKey}
+									/>
 
-						<Button
-							type="submit"
-							size="icon-sm"
-							disabled={!canSend}
-							aria-label="发送消息"
-							className="shrink-0 rounded-full"
+									<Button
+										type="submit"
+										size="icon-sm"
+										disabled={!canSend}
+										aria-label="发送消息"
+										className="shrink-0 rounded-full"
+									>
+										<ArrowUp />
+									</Button>
+
+									<input
+										ref={imageInputRef}
+										type="file"
+										accept="image/*"
+										multiple
+										className="hidden"
+										aria-label="上传图片"
+										onChange={handleFileInputChange}
+									/>
+									<input
+										ref={fileInputRef}
+										type="file"
+										multiple
+										className="hidden"
+										aria-label="上传文件"
+										onChange={handleFileInputChange}
+									/>
+								</form>
+							</div>
+						</PopoverAnchor>
+
+						<PopoverContent
+							side="top"
+							align="start"
+							sideOffset={8}
+							onOpenAutoFocus={event => event.preventDefault()}
+							onCloseAutoFocus={event => event.preventDefault()}
+							className="w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover/95 p-1.5 text-popover-foreground shadow-lg backdrop-blur-xl"
 						>
-							<ArrowUp />
-						</Button>
+							<div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
+								<span className="flex items-center gap-1">
+									<span className="font-mono">@</span>
+									<span>提及任务</span>
+								</span>
+								{activeMention?.query ? (
+									<span className="max-w-[140px] truncate text-foreground/75">
+										@{activeMention.query}
+									</span>
+								) : (
+									<span>↑↓ 选择 · Enter 插入</span>
+								)}
+							</div>
 
-						<input
-							ref={imageInputRef}
-							type="file"
-							accept="image/*"
-							multiple
-							className="hidden"
-							aria-label="上传图片"
-							onChange={handleFileInputChange}
-						/>
-						<input
-							ref={fileInputRef}
-							type="file"
-							multiple
-							className="hidden"
-							aria-label="上传文件"
-							onChange={handleFileInputChange}
-						/>
-					</form>
+							{availableMentionTasks.length === 0 ? (
+								<div className="flex flex-col items-center justify-center gap-1 px-3 py-5 text-center text-xs text-muted-foreground">
+									<CircleIcon className="size-4 opacity-45" aria-hidden="true" />
+									<span>暂无任务</span>
+								</div>
+							) : filteredMentionTasks.length === 0 ? (
+								<div className="flex flex-col items-center justify-center gap-1 px-3 py-5 text-center text-xs text-muted-foreground">
+									<CircleIcon className="size-4 opacity-45" aria-hidden="true" />
+									<span>没有匹配的任务</span>
+								</div>
+							) : (
+								<div
+									role="listbox"
+									aria-label="任务列表"
+									className="flex max-h-52 flex-col gap-0.5 overflow-y-auto"
+								>
+									{filteredMentionTasks.map((task, idx) => {
+										const isSelected =
+											idx === Math.min(activeMentionIndex, filteredMentionTasks.length - 1);
+										return (
+											<button
+												key={task.id}
+												ref={el => {
+													mentionOptionRefs.current[idx] = el;
+												}}
+												type="button"
+												role="option"
+												aria-selected={isSelected}
+												onMouseDown={event => event.preventDefault()}
+												onMouseEnter={() => setActiveMentionIndex(idx)}
+												onClick={() => handleSelectMentionTask(task)}
+												className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors outline-none ${
+													isSelected
+														? "bg-accent text-accent-foreground"
+														: "text-popover-foreground hover:bg-accent/60"
+												}`}
+											>
+												<span className="flex min-w-0 items-center gap-2">
+													<CircleIcon
+														className="size-2.5 shrink-0 fill-current text-muted-foreground/70"
+														aria-hidden="true"
+													/>
+													<span className="truncate font-medium">{task.title}</span>
+												</span>
+												<span className="shrink-0 text-[11px] text-muted-foreground">
+													{task.meta}
+												</span>
+											</button>
+										);
+									})}
+								</div>
+							)}
+						</PopoverContent>
+					</Popover>
 				</div>
 			</div>
 

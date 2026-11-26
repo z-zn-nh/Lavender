@@ -1,5 +1,9 @@
 import katex from "katex";
-import { createElement, useEffect, useRef, useState, type ReactNode } from "react";
+import { createElement, Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { splitTaskMentions } from "./chatMentions.ts";
+
+export const MENTION_CHIP_CLASS =
+	"mx-0.5 inline-flex items-center rounded-md bg-[var(--selection-bg)] px-1.5 py-0.5 text-[13px] font-medium text-foreground ring-1 ring-primary/20";
 
 /**
  * Markdown renderer for Lavender chat replies.
@@ -736,11 +740,34 @@ function renderMathHtml(expr: string, displayMode: boolean): string | null {
 	}
 }
 
-function inlineNodes(tokens: InlineToken[], keyPrefix: string): ReactNode[] {
+function renderMentionText(text: string, keyPrefix: string, mentionTitles?: readonly string[]): ReactNode {
+	if (!mentionTitles || mentionTitles.length === 0) return text;
+	const segments = splitTaskMentions(text, mentionTitles);
+	if (segments.length <= 1 && !segments[0]?.isMention) return text;
+	return createElement(
+		Fragment,
+		{ key: keyPrefix },
+		segments.map((seg, idx) =>
+			seg.isMention
+				? createElement(
+						"span",
+						{
+							key: `${keyPrefix}-m-${idx}`,
+							"data-slot": "task-mention-chip",
+							className: MENTION_CHIP_CLASS,
+						},
+						seg.text,
+					)
+				: createElement(Fragment, { key: `${keyPrefix}-t-${idx}` }, seg.text),
+		),
+	);
+}
+
+function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: readonly string[]): ReactNode[] {
 	return tokens.map((token, index): ReactNode => {
 		const key = `${keyPrefix}-${index}`;
 		switch (token.type) {
-			case "text": return token.value;
+			case "text": return renderMentionText(token.value, key, mentionTitles);
 			case "code": return createElement(
 				"code",
 				{
@@ -765,18 +792,18 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string): ReactNode[] {
 					dangerouslySetInnerHTML: { __html: html },
 				});
 			}
-			case "strong": return createElement("strong", { key, className: "font-semibold text-ink" }, inlineNodes(token.children, key));
-			case "em": return createElement("em", { key }, inlineNodes(token.children, key));
-			case "del": return createElement("del", { key, className: "text-dim line-through" }, inlineNodes(token.children, key));
+			case "strong": return createElement("strong", { key, className: "font-semibold text-ink" }, inlineNodes(token.children, key, mentionTitles));
+			case "em": return createElement("em", { key }, inlineNodes(token.children, key, mentionTitles));
+			case "del": return createElement("del", { key, className: "text-dim line-through" }, inlineNodes(token.children, key, mentionTitles));
 			case "link": return createElement("a", {
 				key, href: token.href, target: "_blank", rel: "noreferrer",
 				className: "text-link underline decoration-link/40 underline-offset-2 transition-colors hover:decoration-link",
-			}, inlineNodes(token.children, key));
+			}, inlineNodes(token.children, key, mentionTitles));
 		}
 	});
 }
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?: readonly string[] }) {
 	const blocks = parseMarkdown(text);
 	return createElement("div", { className: "markdown min-w-0 space-y-1.5 text-sm leading-[1.7] text-ink" },
 		blocks.map((block, index): ReactNode => {
@@ -801,7 +828,7 @@ export function Markdown({ text }: { text: string }) {
 					});
 				}
 				case "heading":
-					return createElement(headingTag(block.level), { key, className: headingClass(block.level) }, inlineNodes(block.content, key));
+					return createElement(headingTag(block.level), { key, className: headingClass(block.level) }, inlineNodes(block.content, key, mentionTitles));
 				case "hr":
 					return createElement("hr", { key, className: "my-3 border-0 border-t border-border" });
 				case "table":
@@ -828,7 +855,7 @@ export function Markdown({ text }: { text: string }) {
 												key: colIndex,
 												className: `px-3 py-1.5 font-medium text-ink ${alignClass(block.alignments[colIndex] ?? "left")}`,
 											},
-											inlineNodes(cell, `${key}-h-${colIndex}`),
+											inlineNodes(cell, `${key}-h-${colIndex}`, mentionTitles),
 										),
 									),
 								),
@@ -848,7 +875,7 @@ export function Markdown({ text }: { text: string }) {
 															key: colIndex,
 															className: `px-3 py-1.5 align-top text-ink/90 ${alignClass(block.alignments[colIndex] ?? "left")}`,
 														},
-														inlineNodes(cell, `${key}-r${rowIndex}-c${colIndex}`),
+														inlineNodes(cell, `${key}-r${rowIndex}-c${colIndex}`, mentionTitles),
 													),
 												),
 											),
@@ -860,7 +887,7 @@ export function Markdown({ text }: { text: string }) {
 				case "list": {
 					const hasTasks = !block.ordered && block.items.some(item => item.checked !== undefined);
 					const items = block.items.map((item, itemIndex) => {
-						const body = inlineNodes(item.content, `${key}-${itemIndex}`);
+						const body = inlineNodes(item.content, `${key}-${itemIndex}`, mentionTitles);
 						if (item.checked !== undefined) {
 							return createElement(
 								"li",
@@ -899,9 +926,9 @@ export function Markdown({ text }: { text: string }) {
 					return createElement("blockquote", { key, className: "my-2 border-l-2 border-marker/50 pl-3 text-dim" },
 						block.lines.map((entry, entryIndex) => createElement("p", {
 							key: entryIndex, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]",
-						}, inlineNodes(entry, `${key}-${entryIndex}`))));
+						}, inlineNodes(entry, `${key}-${entryIndex}`, mentionTitles))));
 				case "paragraph":
-					return createElement("p", { key, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]" }, inlineNodes(block.content, key));
+					return createElement("p", { key, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]" }, inlineNodes(block.content, key, mentionTitles));
 			}
 		}));
 }
