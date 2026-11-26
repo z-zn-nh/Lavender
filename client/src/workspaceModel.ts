@@ -1,4 +1,12 @@
 import type { Approval, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
+import {
+  DEFAULT_COLOR_THEME_ID,
+  THEME_CSS_VAR_KEYS,
+  deriveThemeCssVars,
+  isValidColorThemeId,
+  resolveThemePalette,
+} from "./lotionThemes.ts";
+import type { ColorThemeId } from "./lotionThemes.ts";
 
 export type BotState = "idle" | "thinking" | "working" | "waiting" | "stuck";
 export const stateLabels: Record<BotState, string> = {
@@ -59,6 +67,8 @@ export function errorText(error: unknown): string {
 export const SIDEBAR_WIDTH_KEY = "lavender.sidebarWidth";
 export type ThemeMode = "dark" | "light";
 export const THEME_KEY = "lavender.theme";
+export const COLOR_THEME_KEY = "lavender.colorTheme";
+export const COLOR_THEME_BG_KEY = "lavender.colorThemeBg";
 export type ChatBgPreset = "photo" | "ascii" | "clear" | "grain" | "frosted" | "vignette" | "none";
 export const CHAT_BG_KEY = "lavender.chatBg";
 export type ChatWallpaperId = "lavender" | "cosmos";
@@ -182,6 +192,68 @@ export function applyTheme(theme: ThemeMode, persist = true): ThemeMode {
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
   }
   return theme;
+}
+
+export function readColorTheme(storage?: Pick<Storage, "getItem"> | null): ColorThemeId {
+  try {
+    if (typeof window !== "undefined" && window.location?.search) {
+      const urlColor = new URLSearchParams(window.location.search).get("colorTheme");
+      if (isValidColorThemeId(urlColor)) return urlColor;
+    }
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const saved = store?.getItem(COLOR_THEME_KEY);
+    return isValidColorThemeId(saved) ? saved : DEFAULT_COLOR_THEME_ID;
+  } catch {
+    return DEFAULT_COLOR_THEME_ID;
+  }
+}
+
+export function applyColorTheme(
+  colorThemeId: ColorThemeId,
+  mode: ThemeMode,
+  persist = true,
+): { colorTheme: ColorThemeId; theme: ThemeMode } {
+  const { palette, effectiveMode } = resolveThemePalette(colorThemeId, mode);
+  const resolvedId: ColorThemeId = palette ? colorThemeId : DEFAULT_COLOR_THEME_ID;
+
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    root.dataset.colorTheme = resolvedId;
+    root.dataset.theme = effectiveMode;
+    root.classList.toggle("dark", effectiveMode === "dark");
+    root.classList.toggle("light", effectiveMode === "light");
+
+    if (palette) {
+      const vars = deriveThemeCssVars(palette);
+      for (const key of THEME_CSS_VAR_KEYS) {
+        root.style.setProperty(key, vars[key]);
+      }
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", palette.background);
+    } else {
+      for (const key of THEME_CSS_VAR_KEYS) {
+        root.style.removeProperty(key);
+      }
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", effectiveMode === "light" ? "#ffffff" : "#0b0b0c");
+    }
+  }
+
+  if (persist) {
+    try {
+      localStorage.setItem(COLOR_THEME_KEY, resolvedId);
+      localStorage.setItem(THEME_KEY, effectiveMode);
+      if (palette) {
+        localStorage.setItem(COLOR_THEME_BG_KEY, palette.background);
+      } else {
+        localStorage.removeItem(COLOR_THEME_BG_KEY);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { colorTheme: resolvedId, theme: effectiveMode };
 }
 
 export function clampSidebarWidth(value: number, min = 200, max = 300, fallback = 240): number {

@@ -30,17 +30,20 @@ import {
 	CHAT_WALLPAPERS,
 	applyChatBg,
 	applyChatWallpaper,
-	applyTheme,
+	applyColorTheme,
 	chatWallpaperSrc,
 	clampSidebarWidth,
 	errorText,
 	readChatBg,
 	readChatWallpaper,
+	readColorTheme,
 	readSidebarWidth,
 	readTheme,
 	stateLabels,
 } from "./workspaceModel";
 import type { BotState, ChatBgPreset, ChatWallpaperId, ThemeMode } from "./workspaceModel";
+import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
+import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
 import { PhotoBackground } from "@/components/photo-background";
 import { Button } from "@/components/ui/button";
@@ -70,17 +73,17 @@ function ChatBackdrop({ preset, theme, src }: { preset: ChatBgPreset; theme: The
 
 	const scrimStyle: CSSProperties = isLight
 		? preset === "vignette"
-			? { background: "radial-gradient(ellipse 75% 68% at 50% 48%, rgb(246 246 250 / 54%) 0%, rgb(246 246 250 / 88%) 88%)" }
+			? { background: "radial-gradient(ellipse 75% 68% at 50% 48%, color-mix(in srgb, var(--background) 54%, transparent) 0%, color-mix(in srgb, var(--background) 88%, transparent) 88%)" }
 			: preset === "frosted"
-				? { background: "linear-gradient(to bottom, rgb(246 246 250 / 48%) 0%, rgb(246 246 250 / 62%) 100%)" }
-				: { background: "linear-gradient(to bottom, rgb(246 246 250 / 58%) 0%, rgb(246 246 250 / 70%) 52%, rgb(246 246 250 / 82%) 100%)" }
+				? { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 48%, transparent) 0%, color-mix(in srgb, var(--background) 62%, transparent) 100%)" }
+				: { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 58%, transparent) 0%, color-mix(in srgb, var(--background) 70%, transparent) 52%, color-mix(in srgb, var(--background) 82%, transparent) 100%)" }
 		: preset === "vignette"
-			? { background: "radial-gradient(ellipse 78% 70% at 50% 52%, rgb(11 11 14 / 18%) 0%, rgb(11 11 14 / 72%) 68%, rgb(11 11 14 / 92%) 100%)" }
+			? { background: "radial-gradient(ellipse 78% 70% at 50% 52%, color-mix(in srgb, var(--background) 18%, transparent) 0%, color-mix(in srgb, var(--background) 72%, transparent) 68%, color-mix(in srgb, var(--background) 92%, transparent) 100%)" }
 			: preset === "grain"
-				? { background: "linear-gradient(135deg, rgb(8 14 16 / 46%) 0%, rgb(11 11 14 / 52%) 55%, rgb(14 11 20 / 64%) 100%)" }
+				? { background: "linear-gradient(135deg, color-mix(in srgb, var(--background) 46%, transparent) 0%, color-mix(in srgb, var(--background) 52%, transparent) 55%, color-mix(in srgb, var(--background) 64%, transparent) 100%)" }
 				: preset === "frosted"
-					? { background: "linear-gradient(to bottom, rgb(12 12 16 / 26%) 0%, rgb(12 12 16 / 44%) 65%, rgb(12 12 16 / 62%) 100%)" }
-					: { background: "linear-gradient(to bottom, rgb(11 12 16 / 34%) 0%, rgb(11 12 16 / 42%) 55%, rgb(11 12 16 / 68%) 100%)" };
+					? { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 26%, transparent) 0%, color-mix(in srgb, var(--background) 44%, transparent) 65%, color-mix(in srgb, var(--background) 62%, transparent) 100%)" }
+					: { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 34%, transparent) 0%, color-mix(in srgb, var(--background) 42%, transparent) 55%, color-mix(in srgb, var(--background) 68%, transparent) 100%)" };
 
 	return <div aria-hidden="true" className="chat-backdrop pointer-events-none absolute inset-0 -z-10 overflow-hidden select-none">
 		<img src={src} alt="" className={imgClass} decoding="async" />
@@ -127,13 +130,26 @@ export default function App() {
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [coreFailure, setCoreFailure] = useState<string | null>(null);
 	const [coreInfo, setCoreInfo] = useState<string | null>(null);
-	const [theme, setTheme] = useState<ThemeMode>(() => readTheme());
+	const [colorTheme, setColorTheme] = useState<ColorThemeId>(() => readColorTheme());
+	const [theme, setTheme] = useState<ThemeMode>(() => {
+		const initialMode = readTheme();
+		const initialColor = readColorTheme();
+		return applyColorTheme(initialColor, initialMode, false).theme;
+	});
 	const [chatBg, setChatBg] = useState<ChatBgPreset>(() => readChatBg());
 	const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaperId>(() => readChatWallpaper());
 
 	const handleThemeChange = useCallback((next: ThemeMode) => {
-		setTheme(applyTheme(next));
-	}, []);
+		const resolved = applyColorTheme(colorTheme, next, true);
+		setTheme(resolved.theme);
+		setColorTheme(resolved.colorTheme);
+	}, [colorTheme]);
+
+	const handleColorThemeChange = useCallback((nextColorTheme: ColorThemeId) => {
+		const resolved = applyColorTheme(nextColorTheme, theme, true);
+		setColorTheme(resolved.colorTheme);
+		setTheme(resolved.theme);
+	}, [theme]);
 
 	const handleChatBgChange = useCallback((next: ChatBgPreset) => {
 		setChatBg(applyChatBg(next));
@@ -461,24 +477,31 @@ export default function App() {
 					</div>}
 				</div>
 				<div className="pointer-events-auto h-full min-w-3 flex-1" data-tauri-drag-region={desktop || undefined} aria-hidden="true" />
-				{view === "chat" && (
+				{view === "chat" && (() => {
+					const nextMode: ThemeMode = theme === "dark" ? "light" : "dark";
+					const canToggleVariant = themeSupportsMode(colorTheme, nextMode);
+					const isDefaultColor = colorTheme === DEFAULT_COLOR_THEME_ID;
+					const lightLabel = isDefaultColor ? "纯白" : "亮色";
+					const darkLabel = isDefaultColor ? "纯黑" : "暗色";
+					return (
 					<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
 						<Button
 							type="button"
 							variant="ghost"
 							size="sm"
+							disabled={!canToggleVariant}
 							onClick={() => handleThemeChange(theme === "dark" ? "light" : "dark")}
-							aria-label={theme === "dark" ? "切换到纯白主题" : "切换到纯黑主题"}
+							aria-label={!canToggleVariant ? `当前配色仅支持${theme === "dark" ? "暗色" : "亮色"}` : theme === "dark" ? `切换到${lightLabel}主题` : `切换到${darkLabel}主题`}
 						>
 							{theme === "dark" ? (
 								<>
 									<Sun />
-									<span className="hidden sm:inline">纯白</span>
+									<span className="hidden sm:inline">{lightLabel}</span>
 								</>
 							) : (
 								<>
 									<Moon />
-									<span className="hidden sm:inline">纯黑</span>
+									<span className="hidden sm:inline">{darkLabel}</span>
 								</>
 							)}
 						</Button>
@@ -508,7 +531,8 @@ export default function App() {
 							</DropdownMenuContent>
 						</DropdownMenu>
 					</div>
-				)}
+					);
+				})()}
 			</div>
 
 			{/* Single persistent Router avatar (TASK-31 / TASK-32): glides smoothly
@@ -611,7 +635,7 @@ export default function App() {
 		</div>}
 		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={data.refresh}
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
-		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
+		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}

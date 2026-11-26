@@ -9,7 +9,7 @@ export function PhotoBackground({ visible }: { visible: boolean }) {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 z-0 overflow-hidden bg-[#0b0b0c]"
+      className="pointer-events-none absolute inset-0 z-0 overflow-hidden bg-background"
     >
       {/* Top hero photo band sized to a standard desktop viewport (100vh, capped at 980px so 3:2 frames cleanly) */}
       <div className="relative h-[min(100vh,980px)] w-full overflow-hidden">
@@ -20,12 +20,12 @@ export function PhotoBackground({ visible }: { visible: boolean }) {
           style={{ filter: "blur(1px) saturate(1.1)" }}
         />
 
-        {/* Vertical fade into #0b0b0c */}
+        {/* Vertical fade into theme --background */}
         <div
           className="absolute inset-0"
           style={{
             background:
-              "linear-gradient(to bottom, transparent 0%, rgba(11,11,12,0.35) 30%, rgba(11,11,12,0.85) 55%, #0b0b0c 70%)",
+              "linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--background) 35%, transparent) 30%, color-mix(in srgb, var(--background) 85%, transparent) 55%, var(--background) 70%)",
           }}
         />
 
@@ -34,7 +34,7 @@ export function PhotoBackground({ visible }: { visible: boolean }) {
           className="absolute inset-0"
           style={{
             background:
-              "radial-gradient(ellipse 92% 88% at 50% 26%, rgba(11,11,12,0) 56%, rgba(11,11,12,0.36) 100%)",
+              "radial-gradient(ellipse 92% 88% at 50% 26%, transparent 56%, color-mix(in srgb, var(--background) 36%, transparent) 100%)",
           }}
         />
       </div>

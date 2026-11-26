@@ -15,8 +15,14 @@
     root.dataset.theme = theme;
     root.classList.toggle("dark", theme === "dark");
     root.classList.toggle("light", theme === "light");
+    var colorTheme = localStorage.getItem("lavender.colorTheme") || "default";
+    root.dataset.colorTheme = colorTheme;
+    var cachedBg = colorTheme !== "default" ? localStorage.getItem("lavender.colorThemeBg") : null;
+    if (cachedBg) {
+      root.style.setProperty("--background", cachedBg);
+    }
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "light" ? "#ffffff" : "#0b0b0c");
+    if (meta) meta.setAttribute("content", cachedBg || (theme === "light" ? "#ffffff" : "#0b0b0c"));
   } catch (_) {
     document.documentElement.dataset.theme = "dark";
     document.documentElement.classList.add("dark");

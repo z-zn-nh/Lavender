@@ -46,6 +46,8 @@
 	--color-sidebar-ring: var(--sidebar-ring);
 	--color-bubble-agent: var(--bubble-agent);
 	--color-bubble-user: var(--bubble-user);
+	--color-inline-code: var(--inline-code);
+	--color-marker: var(--marker);
 
 	/* Neutral semantic aliases kept for existing views (no brand purple). */
 	--color-lav: var(--lav);
@@ -90,7 +92,9 @@
 	--sidebar-border: #e4e4e7;
 	--sidebar-ring: #18181b;
 	--bubble-agent: #f1f1f2;
-	--bubble-user: #DCE4F0;
+	--bubble-user: color-mix(in srgb, var(--foreground) 7%, var(--background));
+	--inline-code: #f4f4f5;
+	--marker: #71717a;
 
 	--lav: #18181b;
 	--bot: #18181b;
@@ -171,7 +175,9 @@
 	--sidebar-border: rgba(255, 255, 255, 0.08);
 	--sidebar-ring: #d4d4d8;
 	--bubble-agent: rgba(30, 31, 36, 0.94);
-	--bubble-user: #2B3648;
+	--bubble-user: color-mix(in srgb, var(--foreground) 10%, var(--background));
+	--inline-code: rgba(255, 255, 255, 0.08);
+	--marker: #b4b4bc;
 
 	--lav: #fafafa;
 	--bot: #e4e4e7;
@@ -925,9 +931,9 @@
 	.dark .conversation[data-chat-bg="photo"] [data-chat-veil] {
 		background: linear-gradient(
 			to bottom,
-			rgba(11, 11, 12, 0.58) 0px,
-			rgba(11, 11, 12, 0.28) var(--titlebar-h),
-			rgba(11, 11, 12, 0) var(--chat-content-top)
+			color-mix(in srgb, var(--veil-solid) 58%, transparent) 0px,
+			color-mix(in srgb, var(--veil-solid) 28%, transparent) var(--titlebar-h),
+			var(--veil-transparent) var(--chat-content-top)
 		) !important;
 	}
 
@@ -935,8 +941,8 @@
 		background: linear-gradient(
 			to bottom,
 			var(--veil-solid) 0px,
-			rgb(11 11 12 / 86%) var(--titlebar-h),
-			rgb(11 11 12 / 40%) 94px,
+			color-mix(in srgb, var(--veil-solid) 86%, transparent) var(--titlebar-h),
+			color-mix(in srgb, var(--veil-solid) 40%, transparent) 94px,
 			var(--veil-transparent) var(--chat-content-top)
 		) !important;
 	}
@@ -945,8 +951,8 @@
 		background: linear-gradient(
 			to bottom,
 			var(--veil-solid) 0px,
-			rgb(255 255 255 / 92%) var(--titlebar-h),
-			rgb(255 255 255 / 60%) 94px,
+			color-mix(in srgb, var(--veil-solid) 92%, transparent) var(--titlebar-h),
+			color-mix(in srgb, var(--veil-solid) 60%, transparent) 94px,
 			var(--veil-transparent) var(--chat-content-top)
 		) !important;
 	}
@@ -975,14 +981,14 @@
 
 	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
 	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: rgba(22, 22, 26, 0.78);
-		border-color: rgba(255, 255, 255, 0.14);
+		background: color-mix(in srgb, var(--composer-bg) 80%, transparent);
+		border-color: var(--border);
 		backdrop-filter: blur(16px);
 	}
 
 	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
 	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: rgba(255, 255, 255, 0.88);
+		background: color-mix(in srgb, var(--composer-bg) 88%, transparent);
 		border-color: var(--border);
 	}
 }

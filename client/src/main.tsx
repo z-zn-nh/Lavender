@@ -5,9 +5,10 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "@fontsource-variable/inter";
 import App from "./App";
 import "./index.css";
-import { applyTheme, readTheme } from "./workspaceModel";
+import { applyColorTheme, applyTheme, readColorTheme, readTheme } from "./workspaceModel";
 
 applyTheme(readTheme(), false);
+applyColorTheme(readColorTheme(), readTheme(), false);
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
