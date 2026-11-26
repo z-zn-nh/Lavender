@@ -1,3 +1,4 @@
+import katex from "katex";
 import { createElement, useEffect, useRef, useState, type ReactNode } from "react";
 
 /**
@@ -7,12 +8,14 @@ import { createElement, useEffect, useRef, useState, type ReactNode } from "reac
  * small), so this renders the full chat subset: headings, paragraphs,
  * ordered/unordered/task lists, fenced code blocks with language badge & copy
  * action, inline code, GFM tables, horizontal rules, blockquotes, bold/italic/
- * strikethrough emphasis, and safe links. Everything is built from data
- * structures via `createElement`, so no untrusted HTML is ever injected.
+ * strikethrough emphasis, inline & block LaTeX formulas (via KaTeX), and safe
+ * links. Everything is built from data structures via `createElement`, except
+ * local KaTeX output (rendered strictly with `trust: false`).
  *
  * This module is deliberately a plain `.ts` file (element trees via
  * `createElement`, no JSX) so the parse + render path can be unit-tested under
- * `node --experimental-strip-types` — see `tests/markdown.test.mjs`.
+ * `node --experimental-strip-types` — see `tests/markdown.test.mjs` and
+ * `tests/chatPolish.test.mjs`.
  *
  * TASK-18c: `parseInline` creates a fresh local `/g` regex per call and bounds
  * recursion depth, guaranteeing linear-time termination even on pathological
@@ -24,6 +27,7 @@ export type TableAlign = "left" | "center" | "right";
 export type InlineToken =
 	| { type: "text"; value: string }
 	| { type: "code"; value: string }
+	| { type: "math"; value: string }
 	| { type: "strong"; children: InlineToken[] }
 	| { type: "em"; children: InlineToken[] }
 	| { type: "del"; children: InlineToken[] }
@@ -36,6 +40,7 @@ export interface MarkdownListItem {
 
 export type MarkdownBlock =
 	| { type: "code"; lang?: string; value: string }
+	| { type: "math"; value: string }
 	| { type: "heading"; level: number; content: InlineToken[] }
 	| { type: "hr" }
 	| { type: "list"; ordered: boolean; start: number; items: MarkdownListItem[] }
@@ -44,8 +49,19 @@ export type MarkdownBlock =
 	| { type: "paragraph"; content: InlineToken[] };
 
 const MAX_INLINE_DEPTH = 6;
+const MAX_MATH_LENGTH = 4096;
 const INLINE_SOURCE =
-	"(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*|__[^_\\n]+__|~~[^~\\n]+~~|\\*[^*\\n]+\\*|(?<![A-Za-z0-9_])_[^_\\n]+_(?![A-Za-z0-9_])|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|\\/)[^)\\s]+\\))";
+	"(" +
+	"`[^`\\n]+`" +
+	"|(?<!\\\\)\\$\\$(?=\\S)(?:\\\\[^\\n]|[^$\\\\\\n]|\\$(?!\\$))+?(?<=\\S)\\$\\$" +
+	"|(?<![\\\\$])\\$(?=\\S)(?!\\$)(?:\\\\[^\\n]|[^$\\\\\\n])+?(?<=\\S)\\$(?!\\$|\\d)" +
+	"|\\*\\*[^*\\n]+\\*\\*" +
+	"|__[^_\\n]+__" +
+	"|~~[^~\\n]+~~" +
+	"|\\*[^*\\n]+\\*" +
+	"|(?<![A-Za-z0-9_])_[^_\\n]+_(?![A-Za-z0-9_])" +
+	"|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|\\/)[^)\\s]+\\)" +
+	")";
 const LINK = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/;
 
 /** Splits one line/paragraph into inline tokens. */
@@ -64,6 +80,10 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		const token = match[0];
 		if (token.startsWith("`")) {
 			tokens.push({ type: "code", value: token.slice(1, -1) });
+		} else if (token.startsWith("$$") && token.endsWith("$$") && token.length > 4) {
+			tokens.push({ type: "math", value: token.slice(2, -2).trim() });
+		} else if (token.startsWith("$") && token.endsWith("$") && token.length > 2) {
+			tokens.push({ type: "math", value: token.slice(1, -1) });
 		} else if (token.startsWith("**") || token.startsWith("__")) {
 			tokens.push({ type: "strong", children: parseInline(token.slice(2, -2), depth + 1) });
 		} else if (token.startsWith("~~")) {
@@ -82,6 +102,13 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 }
 
 const isFence = (line: string) => /^\s*```/.test(line);
+const isBlockMathStart = (line: string) => {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("$$")) return false;
+	const afterOpen = trimmed.slice(2);
+	if (!afterOpen.includes("$$")) return true;
+	return afterOpen.endsWith("$$") && !afterOpen.slice(0, -2).includes("$$");
+};
 const isRule = (line: string) => /^\s{0,3}(?:([-*_])(?:\s*\1){2,})\s*$/.test(line);
 const isHeading = (line: string) => /^#{1,6}\s+/.test(line);
 const isBullet = (line: string) => /^\s*[-*+]\s+/.test(line);
@@ -168,6 +195,32 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 			continue;
 		}
 
+		if (isBlockMathStart(line)) {
+			const trimmed = line.trim();
+			const afterOpen = trimmed.slice(2);
+			if (afterOpen.endsWith("$$") && afterOpen.length >= 2 && !afterOpen.slice(0, -2).includes("$$")) {
+				blocks.push({ type: "math", value: afterOpen.slice(0, -2).trim() });
+				i += 1;
+				continue;
+			}
+			const mathLines: string[] = [];
+			if (afterOpen.trim() !== "") mathLines.push(afterOpen);
+			i += 1;
+			while (i < lines.length) {
+				const currentTrimmed = lines[i].trim();
+				if (currentTrimmed.endsWith("$$")) {
+					const beforeClose = currentTrimmed.slice(0, -2).trim();
+					if (beforeClose !== "") mathLines.push(beforeClose);
+					i += 1;
+					break;
+				}
+				mathLines.push(lines[i]);
+				i += 1;
+			}
+			blocks.push({ type: "math", value: mathLines.join("\n").trim() });
+			continue;
+		}
+
 		const heading = /^(#{1,6})\s+(.*)$/.exec(line);
 		if (heading) {
 			blocks.push({ type: "heading", level: heading[1].length, content: parseInline(heading[2]) });
@@ -191,6 +244,7 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 				i < lines.length
 				&& lines[i].trim() !== ""
 				&& !isFence(lines[i])
+				&& !isBlockMathStart(lines[i])
 				&& !isHeading(lines[i])
 				&& !isQuote(lines[i])
 				&& !isRule(lines[i])
@@ -258,6 +312,7 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 			i < lines.length
 			&& lines[i].trim() !== ""
 			&& !isFence(lines[i])
+			&& !isBlockMathStart(lines[i])
 			&& !isHeading(lines[i])
 			&& !isRule(lines[i])
 			&& !isTableStart(lines, i)
@@ -402,6 +457,24 @@ function TaskCheckIcon({ checked }: { checked: boolean }) {
 	);
 }
 
+function renderMathHtml(expr: string, displayMode: boolean): string | null {
+	const trimmed = expr.trim();
+	if (!trimmed || trimmed.length > MAX_MATH_LENGTH) return null;
+	try {
+		return katex.renderToString(trimmed, {
+			displayMode,
+			throwOnError: false,
+			strict: false,
+			trust: false,
+			output: "htmlAndMathml",
+			maxSize: 500,
+			maxExpand: 200,
+		});
+	} catch {
+		return null;
+	}
+}
+
 function inlineNodes(tokens: InlineToken[], keyPrefix: string): ReactNode[] {
 	return tokens.map((token, index): ReactNode => {
 		const key = `${keyPrefix}-${index}`;
@@ -415,6 +488,22 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string): ReactNode[] {
 				},
 				token.value,
 			);
+			case "math": {
+				const html = renderMathHtml(token.value, false);
+				if (!html) {
+					return createElement("code", {
+						key,
+						"data-slot": "markdown-math-inline",
+						className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-ink",
+					}, `$${token.value}$`);
+				}
+				return createElement("span", {
+					key,
+					"data-slot": "markdown-math-inline",
+					className: "text-ink align-baseline",
+					dangerouslySetInnerHTML: { __html: html },
+				});
+			}
 			case "strong": return createElement("strong", { key, className: "font-semibold text-ink" }, inlineNodes(token.children, key));
 			case "em": return createElement("em", { key }, inlineNodes(token.children, key));
 			case "del": return createElement("del", { key, className: "text-dim line-through" }, inlineNodes(token.children, key));
@@ -434,6 +523,22 @@ export function Markdown({ text }: { text: string }) {
 			switch (block.type) {
 				case "code":
 					return createElement(CodeBlockView, { key, lang: block.lang, value: block.value });
+				case "math": {
+					const html = renderMathHtml(block.value, true);
+					if (!html) {
+						return createElement("pre", {
+							key,
+							"data-slot": "markdown-math-block",
+							className: "my-2 max-w-full overflow-x-auto rounded-lg border border-border bg-[var(--surface-code)] px-3 py-2 font-mono text-[0.82em] text-ink",
+						}, block.value);
+					}
+					return createElement("div", {
+						key,
+						"data-slot": "markdown-math-block",
+						className: "my-2 max-w-full overflow-x-auto py-1 text-center text-ink",
+						dangerouslySetInnerHTML: { __html: html },
+					});
+				}
 				case "heading":
 					return createElement(headingTag(block.level), { key, className: headingClass(block.level) }, inlineNodes(block.content, key));
 				case "hr":

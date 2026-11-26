@@ -993,4 +993,17 @@
 		background: color-mix(in srgb, var(--composer-bg) 88%, transparent);
 		border-color: var(--border);
 	}
+
+	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */
+	.markdown .katex {
+		font-size: 1.04em;
+		color: inherit;
+	}
+
+	.markdown .katex-display {
+		margin: 0;
+		overflow-x: auto;
+		overflow-y: hidden;
+		padding-block: 0.15rem;
+	}
 }

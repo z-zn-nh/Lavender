@@ -135,3 +135,60 @@ test("workspace model survives pathological event volume and long text", () => {
 	assert.ok(cards.length >= 5000);
 	assertFast("long taskName", () => taskName(longGoal + "\nmore"));
 });
+
+test("markdown renders inline and block LaTeX formulas via KaTeX while ignoring currency and code", () => {
+	const text = [
+		"欧拉公式是 $e^{i\\pi} + 1 = 0$，其中 $\\alpha_1 * \\beta_2$ 不会被斜体破坏。",
+		"",
+		"单行块公式：",
+		"",
+		"$$E = mc^2$$",
+		"",
+		"多行块公式：",
+		"",
+		"$$",
+		"\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+		"$$",
+		"",
+		"价格测试：一杯咖啡 $5，套餐范围 $5-$10，或者 $5 到 $10 之间，还有 \\$escaped\\$。",
+		"",
+		"行内代码 `$not_math$` 和 `$$also_not_math$$` 保持原样。",
+		"",
+		"```tex",
+		"$code_block_math$",
+		"$$x^2 + y^2$$",
+		"```",
+	].join("\n");
+
+	const { value: { html } } = assertFast("latex markdown", () => renderMarkdown(text));
+	assert.ok(html.includes('data-slot="markdown-math-inline"'), "inline math wrapper renders");
+	assert.ok(html.includes('data-slot="markdown-math-block"'), "block math wrapper renders");
+	assert.ok(html.includes("class=\"katex\""), "KaTeX markup is rendered");
+	assert.ok(html.includes("katex-display"), "display math markup is rendered");
+	assert.ok(html.includes("overflow-x-auto"), "wide display math scrolls horizontally");
+	assert.ok(html.includes("$5-$10"), "currency range $5-$10 stays plain text");
+	assert.ok(html.includes("$5 到 $10"), "currency range with spaces stays plain text");
+	assert.ok(html.includes("$not_math$"), "inline code dollar expressions stay raw text");
+	assert.ok(html.includes("$$also_not_math$$"), "inline code double-dollar expressions stay raw text");
+	assert.ok(html.includes("$code_block_math$"), "fenced code dollar expressions stay raw text");
+	assert.ok(!html.includes("<em>"), "underscores inside math do not render <em>");
+
+	const single = renderMarkdown("$a$").html;
+	assert.ok(single.includes('data-slot="markdown-math-inline"'), "single-letter inline math renders");
+
+	const currencyOnly = renderMarkdown("单价 $5，优惠后 $10").html;
+	assert.ok(!currencyOnly.includes('data-slot="markdown-math-inline"'), "currency amounts never trigger math");
+});
+
+test("pathological LaTeX inputs terminate well within budget", () => {
+	const cases = {
+		"many dollar signs": "$x$ ".repeat(5000),
+		"many unmatched currency signs": "$5 $10 ".repeat(10000),
+		"unclosed block math": "$$\n" + "x_i + y_i = z_i\n".repeat(5000),
+		"huge math line": "$" + "a+".repeat(5000) + "b$",
+	};
+	for (const [label, sample] of Object.entries(cases)) {
+		const { elapsed } = assertFast(label, () => renderMarkdown(sample));
+		assert.ok(elapsed < BUDGET_MS, `${label} took ${elapsed}ms`);
+	}
+});

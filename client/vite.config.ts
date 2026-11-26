@@ -13,6 +13,14 @@ export default defineConfig(() => ({
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
+  build: {
+    // CSP enforces `font-src 'self'`; keep small woff2/woff/ttf fonts (such as
+    // KaTeX glyphs) emitted as local files under assets/ rather than data URIs.
+    assetsInlineLimit: (filePath: string) => {
+      if (/\.(woff2?|ttf|otf|eot)(\?|$)/i.test(filePath)) return false;
+      return undefined;
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
