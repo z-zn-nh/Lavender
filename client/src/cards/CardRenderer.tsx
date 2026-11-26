@@ -58,6 +58,7 @@ import {
   ItemGroup,
   ItemHeader,
   ItemMedia,
+  ItemSeparator,
   ItemTitle,
 } from "@/components/ui/item"
 import {
@@ -80,6 +81,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { cn } from "@/lib/utils"
 
 import { CodeBlockCopyButton } from "@/components/ai-elements/code-block"
 import {
@@ -89,6 +91,7 @@ import {
   SourcesTrigger,
 } from "@/components/ai-elements/sources"
 
+import { CARD_TRAY_SURFACE_CLASS, CardTray } from "./CardTray"
 import {
   buildCardSubmission,
   extractInitialValues,
@@ -174,7 +177,9 @@ function RenderBlock({
       return (
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-col gap-1">
-            <CardTitle>{block.title}</CardTitle>
+            <CardTitle className="text-[15.5px] font-semibold leading-snug tracking-[-0.01em]">
+              {block.title}
+            </CardTitle>
             {block.subtitle && (
               <CardDescription>{block.subtitle}</CardDescription>
             )}
@@ -203,14 +208,17 @@ function RenderBlock({
       return (
         <ItemGroup>
           {block.items.map((item, idx) => (
-            <Item key={`${item.key}-${idx}`} size="sm" className="px-0 py-1.5">
-              <ItemContent>
-                <ItemDescription>{item.key}</ItemDescription>
-              </ItemContent>
-              <ItemActions>
-                <ItemTitle>{item.value}</ItemTitle>
-              </ItemActions>
-            </Item>
+            <React.Fragment key={`${item.key}-${idx}`}>
+              {idx > 0 && <ItemSeparator />}
+              <Item size="sm" className="px-0 py-2">
+                <ItemContent>
+                  <ItemDescription>{item.key}</ItemDescription>
+                </ItemContent>
+                <ItemActions>
+                  <ItemTitle>{item.value}</ItemTitle>
+                </ItemActions>
+              </Item>
+            </React.Fragment>
           ))}
         </ItemGroup>
       )
@@ -446,8 +454,20 @@ function RenderBlock({
       )
 
       const itemLayoutClass = inGridOrCarousel
-        ? "h-full w-full items-start px-0 py-1"
-        : "w-full px-0"
+        ? cn(
+            "h-full w-full items-start rounded-2xl border p-3",
+            isSelected
+              ? "border-primary/45 bg-muted/60"
+              : "border-border/80 bg-transparent hover:bg-accent/40"
+          )
+        : selectable
+          ? cn(
+              "w-full rounded-2xl border px-3.5 py-2.5",
+              isSelected
+                ? "border-primary/45 bg-muted/60"
+                : "border-border/80 hover:bg-accent/45"
+            )
+          : "w-full px-0"
 
       if (selectable) {
         return (
@@ -520,26 +540,29 @@ function RenderBlock({
       return (
         <ItemGroup>
           {block.items.map((item, idx) => (
-            <Item key={`${item.title}-${idx}`} size="sm" className="px-0 py-1.5">
-              <ItemMedia>
-                {item.status === "done" ? (
-                  <Check className="size-4" />
-                ) : item.status === "current" ? (
-                  <Clock className="size-4" />
-                ) : (
-                  <CircleIcon className="size-4" />
-                )}
-              </ItemMedia>
-              <ItemContent>
-                <ItemTitle>{item.title}</ItemTitle>
-                {item.detail && (
-                  <ItemDescription>{item.detail}</ItemDescription>
-                )}
-              </ItemContent>
-              <ItemActions>
-                <ItemDescription>{item.time}</ItemDescription>
-              </ItemActions>
-            </Item>
+            <React.Fragment key={`${item.title}-${idx}`}>
+              {idx > 0 && <ItemSeparator />}
+              <Item size="sm" className="px-0 py-2">
+                <ItemMedia>
+                  {item.status === "done" ? (
+                    <Check className="size-4" />
+                  ) : item.status === "current" ? (
+                    <Clock className="size-4" />
+                  ) : (
+                    <CircleIcon className="size-4" />
+                  )}
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle>{item.title}</ItemTitle>
+                  {item.detail && (
+                    <ItemDescription>{item.detail}</ItemDescription>
+                  )}
+                </ItemContent>
+                <ItemActions>
+                  <ItemDescription>{item.time}</ItemDescription>
+                </ItemActions>
+              </Item>
+            </React.Fragment>
           ))}
         </ItemGroup>
       )
@@ -548,25 +571,24 @@ function RenderBlock({
       return (
         <ItemGroup>
           {block.items.map((slot, idx) => (
-            <Item
-              key={`${slot.title}-${idx}`}
-              size="sm"
-              className="items-start px-0 py-2"
-            >
-              <ItemMedia className="w-24 justify-start">
-                <ItemDescription>
-                  {slot.end ? `${slot.start}–${slot.end}` : slot.start}
-                </ItemDescription>
-              </ItemMedia>
-              <ItemContent>
-                <ItemTitle>{slot.title}</ItemTitle>
-                {(slot.location || slot.note) && (
+            <React.Fragment key={`${slot.title}-${idx}`}>
+              {idx > 0 && <ItemSeparator />}
+              <Item size="sm" className="items-start px-0 py-2">
+                <ItemMedia className="w-24 justify-start">
                   <ItemDescription>
-                    {[slot.location, slot.note].filter(Boolean).join(" · ")}
+                    {slot.end ? `${slot.start}–${slot.end}` : slot.start}
                   </ItemDescription>
-                )}
-              </ItemContent>
-            </Item>
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle>{slot.title}</ItemTitle>
+                  {(slot.location || slot.note) && (
+                    <ItemDescription>
+                      {[slot.location, slot.note].filter(Boolean).join(" · ")}
+                    </ItemDescription>
+                  )}
+                </ItemContent>
+              </Item>
+            </React.Fragment>
           ))}
         </ItemGroup>
       )
@@ -575,23 +597,26 @@ function RenderBlock({
       return (
         <ItemGroup>
           {block.items.map((step, idx) => (
-            <Item key={`${step.title}-${idx}`} size="sm" className="px-0 py-1.5">
-              <ItemMedia>
-                {step.status === "done" ? (
-                  <Check className="size-4" />
-                ) : (
-                  <ItemDescription className="tabular-nums">
-                    {idx + 1}.
-                  </ItemDescription>
-                )}
-              </ItemMedia>
-              <ItemContent>
-                <ItemTitle>{step.title}</ItemTitle>
-                {step.detail && (
-                  <ItemDescription>{step.detail}</ItemDescription>
-                )}
-              </ItemContent>
-            </Item>
+            <React.Fragment key={`${step.title}-${idx}`}>
+              {idx > 0 && <ItemSeparator />}
+              <Item size="sm" className="px-0 py-2">
+                <ItemMedia>
+                  {step.status === "done" ? (
+                    <Check className="size-4" />
+                  ) : (
+                    <ItemDescription className="tabular-nums">
+                      {idx + 1}.
+                    </ItemDescription>
+                  )}
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle>{step.title}</ItemTitle>
+                  {step.detail && (
+                    <ItemDescription>{step.detail}</ItemDescription>
+                  )}
+                </ItemContent>
+              </Item>
+            </React.Fragment>
           ))}
         </ItemGroup>
       )
@@ -860,6 +885,7 @@ function RenderBlock({
             type="single"
             size="sm"
             spacing={1}
+            className="flex-wrap"
             value={current}
             disabled={ctx.frozen || ctx.submitting}
             onValueChange={(val) => {
@@ -871,7 +897,11 @@ function RenderBlock({
             }}
           >
             {block.options.map((opt) => (
-              <ToggleGroupItem key={opt.value} value={opt.value}>
+              <ToggleGroupItem
+                key={opt.value}
+                value={opt.value}
+                className="rounded-full border border-border/80 bg-muted/40 px-3.5 hover:bg-accent data-[state=on]:border-primary data-[state=on]:bg-primary data-[state=on]:text-primary-foreground"
+              >
                 {opt.label}
               </ToggleGroupItem>
             ))}
@@ -892,7 +922,7 @@ function RenderBlock({
           {block.description && (
             <FieldDescription>{block.description}</FieldDescription>
           )}
-          <ItemGroup>
+          <ItemGroup className="gap-2">
             {block.options.map((opt) => {
               const active = current.includes(opt.value)
               const atCap =
@@ -905,7 +935,12 @@ function RenderBlock({
                   asChild
                   size="sm"
                   variant={active ? "muted" : "default"}
-                  className="w-full"
+                  className={cn(
+                    "w-full rounded-full border px-4",
+                    active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border/80 hover:bg-accent/50"
+                  )}
                 >
                   <button
                     type="button"
@@ -1016,11 +1051,12 @@ function RenderBlock({
               <FieldDescription>{block.description}</FieldDescription>
             )}
           </FieldContent>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="icon-sm"
+              className="rounded-full"
               disabled={ctx.frozen || ctx.submitting || val <= block.min}
               onClick={() =>
                 void ctx.setField(block.field, Math.max(block.min, val - step))
@@ -1035,8 +1071,9 @@ function RenderBlock({
             </FieldTitle>
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="icon-sm"
+              className="rounded-full"
               disabled={ctx.frozen || ctx.submitting || val >= block.max}
               onClick={() =>
                 void ctx.setField(block.field, Math.min(block.max, val + step))
@@ -1071,8 +1108,9 @@ function RenderBlock({
             <PopoverTrigger asChild>
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
+                className="rounded-full px-3.5 font-normal"
                 disabled={ctx.frozen || ctx.submitting}
               >
                 <CalendarDays />
@@ -1120,6 +1158,7 @@ function RenderBlock({
             <FieldDescription>{block.description}</FieldDescription>
           )}
           <Input
+            className="rounded-full px-4"
             value={val}
             disabled={ctx.frozen || ctx.submitting}
             maxLength={block.maxLength ?? 120}
@@ -1192,7 +1231,8 @@ function RenderBlock({
                 key={btn.value}
                 type="button"
                 size="sm"
-                variant={wantsPrimary ? "default" : "ghost"}
+                variant={wantsPrimary ? "default" : "outline"}
+                className="rounded-full px-4"
                 disabled={ctx.frozen || ctx.submitting}
                 onClick={() => void ctx.triggerAction(block.field, btn.value)}
               >
@@ -1435,89 +1475,102 @@ export function CardRenderer({
     triggerAction: handleTriggerAction,
   }
 
+  const hasFooter = showFooterSubmit || frozen || Boolean(failedSubmission)
+
   return (
-    <Card
-      data-slot="lavender-card"
-      data-card-id={spec.id}
-      data-frozen={frozen ? "true" : "false"}
-      data-degraded={validated.degraded ? "true" : "false"}
-      data-highlighted={highlighted ? "true" : undefined}
-    >
-      {leadingHeading && (
-        <CardHeader>
-          <CardTitle>{leadingHeading.title}</CardTitle>
-          {leadingHeading.subtitle && (
-            <CardDescription>{leadingHeading.subtitle}</CardDescription>
-          )}
-          {leadingHeading.meta && (
-            <CardAction>
-              <CardDescription>{leadingHeading.meta}</CardDescription>
-            </CardAction>
-          )}
-        </CardHeader>
-      )}
+    <CardTray>
+      <Card
+        data-slot="lavender-card"
+        data-card-id={spec.id}
+        data-frozen={frozen ? "true" : "false"}
+        data-degraded={validated.degraded ? "true" : "false"}
+        data-highlighted={highlighted ? "true" : undefined}
+        className={CARD_TRAY_SURFACE_CLASS}
+      >
+        {leadingHeading && (
+          <CardHeader
+            className={
+              bodyNode || hasFooter ? "border-b border-border pb-4" : undefined
+            }
+          >
+            <CardTitle className="text-[15.5px] font-semibold leading-snug tracking-[-0.01em]">
+              {leadingHeading.title}
+            </CardTitle>
+            {leadingHeading.subtitle && (
+              <CardDescription>{leadingHeading.subtitle}</CardDescription>
+            )}
+            {leadingHeading.meta && (
+              <CardAction>
+                <CardDescription>{leadingHeading.meta}</CardDescription>
+              </CardAction>
+            )}
+          </CardHeader>
+        )}
 
-      {bodyNode && (
-        <CardContent>
-          <RenderNode node={bodyNode} ctx={ctx} depth={0} />
-        </CardContent>
-      )}
+        {bodyNode && (
+          <CardContent>
+            <RenderNode node={bodyNode} ctx={ctx} depth={0} />
+          </CardContent>
+        )}
 
-      {(showFooterSubmit || frozen || Boolean(failedSubmission)) && (
-        <CardFooter className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {frozen && submitted ? (
-              <>
-                <Badge variant="secondary">
-                  <Check />
-                  <span>已按纯文本发送</span>
-                </Badge>
+        {hasFooter && (
+          <CardFooter className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {frozen && submitted ? (
+                <>
+                  <Badge variant="secondary">
+                    <Check />
+                    <span>已按纯文本发送</span>
+                  </Badge>
+                  <CardDescription className="truncate">
+                    {submitted.summary}
+                  </CardDescription>
+                </>
+              ) : failedSubmission ? (
+                <>
+                  <Badge variant="destructive">
+                    <span>发送失败</span>
+                  </Badge>
+                  <CardDescription className="truncate">
+                    未提交：{failedSubmission.summary}
+                  </CardDescription>
+                </>
+              ) : showFooterSubmit ? (
                 <CardDescription className="truncate">
-                  {submitted.summary}
+                  {livePreview}
                 </CardDescription>
-              </>
-            ) : failedSubmission ? (
-              <>
-                <Badge variant="destructive">
-                  <span>发送失败</span>
-                </Badge>
-                <CardDescription className="truncate">
-                  未提交：{failedSubmission.summary}
-                </CardDescription>
-              </>
-            ) : showFooterSubmit ? (
-              <CardDescription className="truncate">
-                {livePreview}
-              </CardDescription>
-            ) : null}
-          </div>
-
-          {!frozen && (failedSubmission || showFooterSubmit) && (
-            <div className="flex shrink-0 items-center gap-2">
-              {failedSubmission ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={showFooterSubmit ? "default" : "outline"}
-                  disabled={submitting}
-                  onClick={() => void handleRetryFailed()}
-                >
-                  {submitting ? "发送中…" : "重试"}
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={submitting}
-                  onClick={() => void handleConfirmSubmit()}
-                >
-                  {submitting ? "发送中…" : (spec.submitLabel ?? "确定")}
-                </Button>
-              )}
+              ) : null}
             </div>
-          )}
-        </CardFooter>
-      )}
-    </Card>
+
+            {!frozen && (failedSubmission || showFooterSubmit) && (
+              <div className="flex shrink-0 items-center gap-2">
+                {failedSubmission ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={showFooterSubmit ? "default" : "outline"}
+                    className="rounded-full px-4"
+                    disabled={submitting}
+                    onClick={() => void handleRetryFailed()}
+                  >
+                    {submitting ? "发送中…" : "重试"}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="rounded-full px-4"
+                    disabled={submitting}
+                    onClick={() => void handleConfirmSubmit()}
+                  >
+                    {submitting ? "发送中…" : (spec.submitLabel ?? "确定")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </CardFooter>
+        )}
+      </Card>
+    </CardTray>
   )
 }
