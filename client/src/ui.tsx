@@ -27,7 +27,10 @@ import {
 	X,
 } from "lucide-react";
 import type { ComponentType, CSSProperties, SVGProps } from "react";
+import { avatarEyeMetrics, pickContrastEyeColor } from "./avatarMetrics";
 import type { BotState } from "./workspaceModel";
+
+export { pickContrastEyeColor };
 
 export type IconName =
 	| "inbox"
@@ -120,11 +123,27 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 	color?: string;
 	className?: string;
 }) {
+	const {
+		eyeWidth,
+		eyeHeight,
+		eyeY,
+		leftEyeX,
+		rightEyeX,
+		eyeRx,
+		stuckStrokeWidth,
+	} = avatarEyeMetrics(size);
+	const eyeColor = color ? pickContrastEyeColor(color) : undefined;
+
 	return <span className={`avatar avatar-${state} ${size >= 40 ? "avatar-glow" : ""}${className ? ` ${className}` : ""}`} style={{
 		"--avatar-size": `${size}px`, "--ring-width": `${Math.max(1, size * .016)}px`,
 		"--ring-gap": `${Math.max(2.5, size * .07)}px`, "--badge-size": `${Math.max(16, size * .22)}px`,
-		...(color ? { "--avatar-color": color } : {}),
+		...(color ? { "--avatar-color": color, "--avatar-eyes": eyeColor } : {}),
 	} as CSSProperties} aria-hidden="true">
+		{size >= 40 && (
+			<svg className="avatar-glow-svg" viewBox="0 0 100 100" aria-hidden="true">
+				<path className="avatar-glow-halo" d={HEXAGON_FACE_PATH} vectorEffect="non-scaling-stroke" />
+			</svg>
+		)}
 		<AvatarRing working={state === "working"} />
 		{state === "thinking" && <>
 			<AvatarRing className="avatar-ripple-two" />
@@ -134,10 +153,10 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 			<path className="avatar-face" d={HEXAGON_FACE_PATH} />
 			<g className="avatar-gaze">
 				{state === "stuck"
-					? <path className="avatar-eyes" d="M31 49.5h13M56 49.5h13" fill="none" strokeWidth="6" strokeLinecap="round" />
+					? <path className="avatar-eyes" d="M31 49.5h13M56 49.5h13" fill="none" strokeWidth={stuckStrokeWidth} strokeLinecap="round" />
 					: <g className="avatar-eyes" stroke="none">
-						<rect x="33" y="38.5" width="9" height="22" rx="4.5" />
-						<rect x="58" y="38.5" width="9" height="22" rx="4.5" />
+						<rect x={leftEyeX} y={eyeY} width={eyeWidth} height={eyeHeight} rx={eyeRx} />
+						<rect x={rightEyeX} y={eyeY} width={eyeWidth} height={eyeHeight} rx={eyeRx} />
 					</g>}
 			</g>
 		</svg>

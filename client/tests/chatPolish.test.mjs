@@ -1,13 +1,29 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { avatarEyeMetrics, pickContrastEyeColor } from "../src/avatarMetrics.ts";
 import { canScrollChat, chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "../src/chatScroll.ts";
+import { TASK_BALL_COLORS } from "../src/demoTasks.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const chat = read("../src/Chat.tsx");
 const contextMenu = read("../src/components/ui/context-menu.tsx");
 const css = read("../src/index.css");
 const markdown = read("../src/markdown.ts");
+
+function contrastRatio(hexA, hexB) {
+	const lum = (hex) => {
+		const h = hex.replace("#", "");
+		const rgb = [0, 2, 4].map((idx) => {
+			const c = Number.parseInt(h.slice(idx, idx + 2), 16) / 255;
+			return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+		});
+		return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+	};
+	const la = lum(hexA);
+	const lb = lum(hexB);
+	return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
 
 test("Chat hides bubble timestamps by default and toggles on safe bubble click", () => {
 	assert.match(chat, /const \[visibleTimestamps, setVisibleTimestamps\] = useState<Record<string, boolean>>\(\{\}\);/);
@@ -80,33 +96,65 @@ test("chatScroll helpers follow bottom on send, follow when near bottom, and sur
 	assert.deepEqual(sentWhileAway, { autoFollow: true, showScrollToBottom: false });
 });
 
-test("Chat.tsx tracks content resizes, forces scroll on send, and renders 回到底部 button", () => {
+test("Chat.tsx updates nearBottom on ResizeObserver, cancels smooth scroll on scrollend/input, and scrolls on send in useLayoutEffect", () => {
 	assert.match(chat, /new ResizeObserver\(/);
-	assert.match(chat, /useLayoutEffect\(/);
-	assert.match(chat, /snapLogToBottom\("auto"\)/);
+	assert.match(chat, /const near = isNearChatBottom\(currentLog\);[\s\S]*?nearBottom\.current = next\.autoFollow;/);
+	assert.match(chat, /addEventListener\("scrollend", onScrollEnd\)/);
+	assert.match(chat, /onKeyDown=\{event => \{[\s\S]*?clearSmoothScroll\(\)/);
+	assert.match(chat, /pendingSendScrollRef\.current = true;[\s\S]*?setOptimistic\(/);
+	assert.match(chat, /useLayoutEffect\(\(\) => \{[\s\S]*?if \(pendingSendScrollRef\.current\) \{[\s\S]*?snapLogToBottom\("auto"\)/);
+	assert.doesNotMatch(chat, /forceFollowUntilRef|Date\.now\(\)\s*\+\s*600/);
 	assert.match(chat, /aria-label="回到底部"/);
 	assert.match(chat, /有新消息 · 回到底部/);
 	assert.doesNotMatch(chat, /aria-label="回到底部"[^>]*\stitle=/);
 });
 
-test("Avatar and TaskBall render rounded hexagons with vertical bar eyes and hexagonal rings/halos", () => {
+test("Block math delegates scrolling to outer container while inner .katex-display spans max-content", () => {
+	const blockRule = /\.markdown \.katex-display\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+	assert.ok(blockRule.length > 0);
+	assert.match(blockRule, /width:\s*max-content;/);
+	assert.match(blockRule, /min-width:\s*100%;/);
+	assert.doesNotMatch(blockRule, /overflow-x:\s*auto/);
+	assert.match(markdown, /"data-slot": "markdown-math-block"[\s\S]*?overflow-x-auto/);
+});
+
+test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thickened small eyes, and hexagonal halo stroke", () => {
 	const ui = read("../src/ui.tsx");
 
 	assert.match(ui, /const HEXAGON_FACE_PATH =/);
 	assert.match(ui, /<path className="avatar-face" d=\{HEXAGON_FACE_PATH\} \/>/);
 	assert.doesNotMatch(ui, /<circle className="avatar-face"/);
 	assert.doesNotMatch(ui, /<ellipse\b/);
-	assert.match(ui, /<rect x="33" y="38\.5" width="9" height="22" rx="4\.5" \/>/);
-	assert.match(ui, /<rect x="58" y="38\.5" width="9" height="22" rx="4\.5" \/>/);
-	assert.match(ui, /state === "stuck"[\s\S]*?<path className="avatar-eyes"/);
 	assert.match(ui, /function AvatarRing[\s\S]*?d=\{HEXAGON_FACE_PATH\}[\s\S]*?pathLength=\{100\}/);
+	assert.match(ui, /className="avatar-glow-halo" d=\{HEXAGON_FACE_PATH\}/);
+	assert.match(ui, /avatarEyeMetrics\(size\)/);
+	assert.match(ui, /"--avatar-eyes": eyeColor/);
 	assert.match(ui, /function TaskBall[\s\S]*?task-ball-bounce[\s\S]*?<Avatar state=\{working \? "working" : "waiting"\} size=\{size\} color=\{color\} \/>/);
+
+	for (const bg of [...TASK_BALL_COLORS, "#18181b", "#312e81", "#7c3aed", "#ffffff"]) {
+		const eye = pickContrastEyeColor(bg);
+		assert.ok(contrastRatio(bg, eye) >= 3, `eye ${eye} on ${bg} must have >= 3:1 contrast`);
+	}
+	assert.equal(pickContrastEyeColor("#86efac"), "#09090b");
+	assert.equal(pickContrastEyeColor("#18181b"), "#ffffff");
+
+	const largeEyes = avatarEyeMetrics(48);
+	assert.equal(largeEyes.eyeWidth, 9);
+	assert.equal(largeEyes.leftEyeX, 33);
+	assert.equal(largeEyes.rightEyeX, 58);
+
+	for (const smallSize of [18, 16, 14]) {
+		const metrics = avatarEyeMetrics(smallSize);
+		const renderedPx = (metrics.eyeWidth * smallSize) / 100;
+		assert.ok(renderedPx >= 2, `size ${smallSize} eye width should be >= 2px, got ${renderedPx}px`);
+	}
 
 	const avatarSection = /\/\* The Lavender mascot[\s\S]*?\.avatar-badge/.exec(css)?.[0] ?? "";
 	assert.ok(avatarSection.length > 0);
 	assert.doesNotMatch(avatarSection, /border-radius:\s*50%/);
+	assert.doesNotMatch(avatarSection, /clip-path:\s*polygon\(/);
+	assert.match(avatarSection, /\.avatar-glow-halo\s*\{[\s\S]*?stroke:[\s\S]*?filter:\s*blur\(/);
 	assert.match(avatarSection, /\.avatar-face\s*\{\s*fill:\s*var\(--avatar-color,\s*var\(--foreground\)\);/);
-	assert.match(avatarSection, /\.avatar-glow::before\s*\{[\s\S]*?clip-path:\s*polygon\(/);
 	assert.match(avatarSection, /\.avatar-working \.avatar-ring-orbit\s*\{[\s\S]*?animation:\s*lav-orbit/);
 	assert.match(css, /@keyframes lav-orbit\s*\{[\s\S]*?stroke-dashoffset:\s*-100;/);
 });

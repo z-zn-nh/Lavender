@@ -192,3 +192,31 @@ test("pathological LaTeX inputs terminate well within budget", () => {
 		assert.ok(elapsed < BUDGET_MS, `${label} took ${elapsed}ms`);
 	}
 });
+
+test("markdown preserves code spans and currency amounts when mixed with LaTeX", () => {
+	const mixed = renderMarkdown("花了 $5 和 $10，按$x$计算").html;
+	assert.equal((mixed.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(mixed.includes("花了 $5 和 $10，按"), "currency amounts before inline math must remain plain text");
+
+	const codeAndCurrency = renderMarkdown("$5 和 `a$b`").html;
+	assert.equal((codeAndCurrency.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(codeAndCurrency.includes(">a$b</code>"), "inline code span must not be split by dollar delimiters");
+
+	const doubleBacktick = renderMarkdown("`` $x$ ``").html;
+	assert.equal((doubleBacktick.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(doubleBacktick.includes(">$x$</code>"), "double-backtick code span must shield math delimiters");
+
+	const unclosedBeforeFence = [
+		"$$",
+		"未闭合公式开头",
+		"```js",
+		'const s = "$$";',
+		"```",
+	].join("\n");
+	const fenceBlocks = parseMarkdown(unclosedBeforeFence);
+	assert.equal(fenceBlocks.filter(block => block.type === "math").length, 0, "unclosed $$ interrupted by fence must not consume code block");
+	assert.ok(fenceBlocks.some(block => block.type === "code" && block.lang === "js" && block.value === 'const s = "$$";'));
+
+	const unclosedAtEof = parseMarkdown("$$\nx_1 + x_2");
+	assert.equal(unclosedAtEof.filter(block => block.type === "math").length, 0, "unclosed $$ at EOF must fall back to plain text");
+});

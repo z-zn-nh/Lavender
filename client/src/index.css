@@ -808,7 +808,7 @@
 	}
 
 	/* The large avatar (sidebar + chat top) gets a 1px hexagonal contour ring
-	   plus a soft static radial halo clipped to the hexagon (no 24px blur shadow). */
+	   plus a soft blurred stroke halo reusing HEXAGON_FACE_PATH (no 24px blur shadow). */
 	.avatar-glow {
 		box-shadow: 0 0 0 1px transparent;
 	}
@@ -816,11 +816,10 @@
 	.avatar-glow::before {
 		content: "";
 		position: absolute;
-		inset: calc(-1 * (var(--ring-gap) + 10px));
-		z-index: -1;
-		clip-path: polygon(50% 0%, 93.3% 25%, 93.3% 75%, 50% 100%, 6.7% 75%, 6.7% 25%);
+		inset: 0;
+		z-index: -2;
 		pointer-events: none;
-		background: radial-gradient(circle closest-side, rgb(var(--avatar-halo-rgb) / 0%) 68%, rgb(var(--avatar-halo-rgb) / 14%) 82%, rgb(var(--avatar-halo-rgb) / 0%) 100%);
+		background: radial-gradient(circle closest-side, rgb(var(--avatar-halo-rgb) / 0%) 0%, rgb(var(--avatar-halo-rgb) / 0%) 100%);
 	}
 
 	.avatar > svg {
@@ -828,6 +827,22 @@
 		display: block;
 		width: 100%;
 		height: 100%;
+	}
+
+	.avatar > svg.avatar-glow-svg {
+		position: absolute;
+		inset: 0;
+		z-index: -1;
+		overflow: visible;
+		pointer-events: none;
+	}
+
+	.avatar-glow-halo {
+		fill: none;
+		stroke: rgb(var(--avatar-halo-rgb) / 16%);
+		stroke-width: 7px;
+		stroke-linejoin: round;
+		filter: blur(4px);
 	}
 
 	.avatar-face {
@@ -1038,10 +1053,11 @@
 	}
 
 	.markdown .katex-display {
+		width: max-content;
+		min-width: 100%;
 		margin: 0;
-		overflow-x: auto;
-		overflow-y: hidden;
 		padding-block: 0.15rem;
+		text-align: center;
 	}
 
 	/* Soft-tray outer container wrapping every preset card & forwarded card body. */
