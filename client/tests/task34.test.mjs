@@ -64,7 +64,7 @@ test("collapsed chat and composer clear floating bottom-left Settings without al
 	assert.match(css, /\.app\.sidebar-collapsed\s*\{\s*grid-template-columns:\s*0\s+minmax\(0,\s*1fr\);/);
 	assert.match(css, /\.app\.sidebar-collapsed \.chat-log,\s*\.app\.sidebar-collapsed \.chat-log \+ div\s*\{[^}]*padding-left:/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
-	assert.match(chat, /<div className="shrink-0 min-w-0 pb-5 pt-2">/);
+	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
 });
 
 test("RightPanel header aligns on the top-2 h-8 titlebar row and reserves clearance for desktop WindowControls (TASK-34 #4)", () => {

@@ -104,7 +104,7 @@ test("sidebar shows active Task list under TASK-37 while collapsed state moves b
 });
 
 test("Chat composer raises bottom margin to 20px above bottom window edge (TASK-33 #3)", () => {
-	assert.match(chat, /<div className="shrink-0 min-w-0 pb-5 pt-2">/);
+	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
 });
 
 test("sidebar width is draggable within 200-300px, resets to 240px on double click and persists in localStorage (TASK-33 #4 / TASK-37)", () => {

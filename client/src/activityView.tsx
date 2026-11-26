@@ -1,4 +1,16 @@
 import { memo, useEffect, useRef, useState } from "react";
+import {
+	Clock,
+	FileText,
+	Globe,
+	PenLine,
+	Plus,
+	Search,
+	Sparkles,
+	Terminal,
+	X,
+	type LucideIcon,
+} from "lucide-react";
 import type { ActivityItem } from "./activity";
 import { activityArtifact, elapsedSeconds, finishedActivities, formatDuration, runningActivities, visibleRunning } from "./activity";
 import { artifactName } from "./panel";
@@ -19,7 +31,7 @@ function StreamOutput({ item }: { item: ActivityItem }) {
 	</pre>;
 }
 
-function OutputBlock({ item }: { item: ActivityItem }) {
+export function OutputBlock({ item }: { item: ActivityItem }) {
 	if (item.tool === "run_command" || item.output !== "") return <StreamOutput item={item} />;
 	return item.shortResult
 		? <p className="mt-1 whitespace-pre-wrap break-words rounded-md border border-border bg-[var(--surface-code)] px-2 py-1 text-[11px] leading-5 text-dim">{item.shortResult}</p>
@@ -82,7 +94,7 @@ export function FinishedActivities({ items }: { items: ActivityItem[] }) {
 // One icon per tool, so every step reads as `icon + action + status` (TASK-23,
 // the "live status card" the user asked for). Unknown tools fall back to a
 // sparkle rather than an empty cell.
-const toolIcons: Record<string, IconName> = {
+export const toolIcons: Record<string, IconName> = {
 	ws_write: "pencil",
 	ws_edit: "pencil",
 	ws_read: "file",
@@ -100,8 +112,24 @@ const toolIcons: Record<string, IconName> = {
 	propose_soul_edit: "pencil",
 };
 
-function toolIcon(tool: string): IconName {
+const ICON_TO_LUCIDE: Partial<Record<IconName, LucideIcon>> = {
+	pencil: PenLine,
+	file: FileText,
+	search: Search,
+	close: X,
+	terminal: Terminal,
+	globe: Globe,
+	plus: Plus,
+	clock: Clock,
+	sparkle: Sparkles,
+};
+
+export function toolIcon(tool: string): IconName {
 	return toolIcons[tool] ?? "sparkle";
+}
+
+export function toolLucideIcon(tool?: string): LucideIcon {
+	return ICON_TO_LUCIDE[toolIcon(tool ?? "")] ?? Sparkles;
 }
 
 function StatusMark({ item }: { item: ActivityItem }) {

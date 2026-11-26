@@ -74,6 +74,8 @@ test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
 
+const buttonTsx = read("../src/components/ui/button.tsx");
+
 test("WindowControls stack above <main> veils and Light mode palette + theme toggle work cleanly (Round 4)", () => {
 	// Window controls stack cleanly above <main> z-[60] header/veil layers
 	assert.match(controls, /right-3 top-2 z-\[70\] flex h-8 items-center/);
@@ -82,10 +84,13 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.match(css, /:root\[data-theme="light"\]/);
 	assert.match(css, /--color-ink:\s*var\(--ink\)/);
 	assert.match(css, /--color-dim:\s*var\(--dim\)/);
+	assert.match(css, /--bubble-user:/);
 	assert.match(main, /applyTheme\(readTheme\(\), false\)/);
 	assert.match(settingsDialog, /role="radiogroup" aria-label="外观模式"/);
 	assert.match(settingsDialog, /"亮色"/);
-	assert.match(chat, /bg-primary[\s\S]*text-primary-foreground/);
+	assert.match(buttonTsx, /bg-primary\s+text-primary-foreground/);
+	assert.match(chat, /bg-bubble-user/);
+	assert.match(app, /handleThemeChange\(theme === "dark" \? "light" : "dark"\)/);
 
 	assert.equal(readTheme({ getItem: () => null }), "dark");
 	assert.equal(readTheme({ getItem: (k) => (k === THEME_KEY ? "light" : null) }), "light");

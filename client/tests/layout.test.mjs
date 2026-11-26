@@ -58,11 +58,15 @@ test("nothing sizes itself off the viewport width", () => {
   }
 });
 
+const bubble = read("../src/components/ai-elements/bubble.tsx");
+
 test("user bubbles wrap long tokens and keep a right margin", () => {
-  const pill = /const userPill = "([^"]+)"/.exec(chat);
-  assert.ok(pill, "Chat.tsx must define userPill");
-  assert.match(pill[1], /\bmin-w-0\b/, "the bubble must shrink");
-  assert.match(pill[1], /\[overflow-wrap:anywhere\]/, "long tokens must break inside the bubble");
+  const surface = /export const USER_BUBBLE_SURFACE =\s*"([^"]+)"/.exec(chat);
+  assert.ok(surface, "Chat.tsx must define USER_BUBBLE_SURFACE");
+  assert.match(surface[1], /\bmin-w-0\b/, "the bubble must shrink");
+  assert.match(surface[1], /\bmax-w-\[72%\]/, "the bubble must keep a right/side margin inside the column");
+  assert.match(bubble, /\bmin-w-0\b[^"]*wrap-break-word/, "BubbleContent must break long tokens");
+  assert.match(chat, /whitespace-pre-wrap break-words \[overflow-wrap:anywhere\]/, "user message spans must break long tokens");
   // TASK-27 B2: one shared .chat-column (max-width 760px, 24px side padding,
   // i.e. >= 16px margin, auto margins) centres the header, the sync pills, the
   // message list and the composer on the same axis.

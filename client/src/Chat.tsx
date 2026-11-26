@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
 	ArrowDown,
 	ArrowUp,
@@ -9,6 +10,7 @@ import {
 	Loader2Icon,
 	Quote,
 	X,
+	XCircleIcon,
 } from "lucide-react";
 
 import type {
@@ -35,16 +37,18 @@ import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetai
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
 import { activitiesSince, activityArtifact, formatDuration } from "./activity";
 import type { ActivityItem } from "./activity";
+import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
 import { artifactKind, artifactName, parseDiff } from "./panel";
-import { Icon } from "./ui";
+import { Avatar, Icon } from "./ui";
 import { Markdown } from "./markdown";
 import SoulEditCard from "./SoulEditCard";
 
 import { CardRenderer } from "@/cards/CardRenderer";
+import { canSubmitCard, cardFreezeKey, resolveSubmittedCards } from "@/cards/submissionState";
 import { getCardQuoteLabel } from "@/cards/summary";
 import type { CardSpec, CardSubmission } from "@/cards/types";
-import { validateCardSpec } from "@/cards/validator";
+import { formatMalformedCardText, isHttpUrl, validateCardSpec } from "@/cards/validator";
 
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
 import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
@@ -67,7 +71,7 @@ import {
 	TraceLine,
 	TraceTitle,
 } from "@/components/ai-elements/trace";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Avatar as UiAvatar, AvatarFallback as UiAvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { CardDescription } from "@/components/ui/card";
 import {
@@ -104,7 +108,11 @@ interface ActionStepItem {
 	id: string;
 	label: string;
 	detail?: string;
-	status: "complete" | "active";
+	status: "complete" | "active" | "error";
+	tool?: string;
+	output?: string;
+	shortResult?: string;
+	artifact?: string;
 }
 
 interface ActionStepRow {
@@ -133,7 +141,6 @@ interface ChatEntry {
 	replyTo?: ReplyTo;
 	cardReply?: CardSubmission;
 	sources?: SourceItem[];
-	proposeSaveHint?: boolean;
 	trace?: HistoricalTrace;
 }
 
@@ -154,17 +161,8 @@ const QUICK_PROMPTS = [
 	{ label: "设置每日提醒", text: "每天早上 9:00 提醒我【查看今日安排】" },
 ] as const;
 
-const HARK_BUBBLE_CONTENT =
-	"rounded-[28px] border-0 px-5 py-[13px] text-[15px] leading-[1.5] shadow-none";
-
-const HARK_AGENT_BUBBLE =
-	"max-w-[72%] *:data-[slot=bubble-content]:bg-bubble-agent! *:data-[slot=bubble-content]:text-foreground!";
-
-const HARK_USER_BUBBLE =
-	"max-w-[72%] *:data-[slot=bubble-content]:bg-bubble-user! *:data-[slot=bubble-content]:text-foreground!";
-
-export const userPill =
-	"chat-user-bubble max-w-[72%] min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[28px] bg-bubble-user px-5 py-[13px] text-[15px] leading-[1.5] text-foreground";
+export const USER_BUBBLE_SURFACE =
+	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user *:data-[slot=bubble-content]:text-foreground";
 
 function formatShortTime(iso?: string): string | undefined {
 	if (!iso) return undefined;
@@ -201,8 +199,9 @@ function parseSources(raw: unknown): SourceItem[] | undefined {
 	for (const item of raw) {
 		const rec = record(item);
 		const href = text(rec.href || rec.url);
+		if (!href || !isHttpUrl(href)) continue;
 		const label = text(rec.label || rec.title) || href;
-		if (href) out.push({ label, href });
+		out.push({ label, href });
 	}
 	return out.length > 0 ? out : undefined;
 }
@@ -236,13 +235,24 @@ function parseHistoricalTrace(raw: unknown): HistoricalTrace | undefined {
 		const stepRec = item.step ? record(item.step) : item;
 		const label = text(stepRec.label || stepRec.summary);
 		if (!label) continue;
+		const rawStatus = text(stepRec.status);
+		const status: ActionStepItem["status"] =
+			rawStatus === "active" || rawStatus === "running"
+				? "active"
+				: rawStatus === "error" || rawStatus === "failed"
+					? "error"
+					: "complete";
 		rows.push({
 			type: "single",
 			step: {
 				id: text(stepRec.id) || `step-${i}`,
 				label,
 				detail: text(stepRec.detail) || undefined,
-				status: stepRec.status === "active" ? "active" : "complete",
+				status,
+				tool: text(stepRec.tool) || undefined,
+				output: text(stepRec.output) || undefined,
+				shortResult: text(stepRec.shortResult || stepRec.short_result) || undefined,
+				artifact: text(stepRec.artifact) || undefined,
 			},
 		});
 	}
@@ -256,7 +266,7 @@ function parseHistoricalTrace(raw: unknown): HistoricalTrace | undefined {
 
 function getCardLabelFromRaw(rawCard: unknown): string {
 	const validated = validateCardSpec(rawCard);
-	return getCardQuoteLabel(validated.spec);
+	return validated.ok ? getCardQuoteLabel(validated.spec) : formatMalformedCardText(rawCard);
 }
 
 /** Parse real Lavender events on the default conversation into structured chat entries. */
@@ -314,18 +324,21 @@ function buildEntries(
 			const content = text(event.payload.text);
 			const ids = Array.isArray(event.payload.message_ids) ? event.payload.message_ids.map(String) : [];
 			const rawCard = event.payload.card ?? event.payload.spec;
+			const hasRawCard = rawCard !== undefined && rawCard !== null;
 			const sources = parseSources(event.payload.sources);
 			const replyTo = parseReplyTo(event.payload.reply_to);
 			const forwardedFrom = parseForwardedFrom(event.payload.forwarded_from, ts);
 			const trace = parseHistoricalTrace(event.payload.action_checklist ?? event.payload.trace);
-			const proposeSaveHint = event.payload.propose_save_hint === true;
 
-			if (content) {
+			const hasTextLevelMeta = Boolean(
+				content || sources || replyTo || (!hasRawCard && (forwardedFrom || trace)),
+			);
+			if (hasTextLevelMeta) {
 				out.push({
 					id: `evt-${event.id}`,
 					eventId: event.id,
 					role: "assistant",
-					text: content,
+					text: content || undefined,
 					timestamp: ts,
 					messageIds: ids,
 					artifacts: [],
@@ -336,21 +349,34 @@ function buildEntries(
 				});
 			}
 
-			if (rawCard !== undefined && rawCard !== null) {
+			if (hasRawCard) {
 				const validated = validateCardSpec(rawCard);
-				out.push({
-					id: content ? `evt-${event.id}-card` : `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					timestamp: content ? undefined : ts,
-					messageIds: content ? [] : ids,
-					artifacts: [],
-					card: rawCard,
-					validatedCard: validated.spec,
-					forwardedFrom,
-					proposeSaveHint,
-					trace: content ? undefined : trace,
-				});
+				if (validated.ok) {
+					out.push({
+						id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
+						eventId: event.id,
+						role: "assistant",
+						timestamp: hasTextLevelMeta ? undefined : ts,
+						messageIds: hasTextLevelMeta ? [] : ids,
+						artifacts: [],
+						card: rawCard,
+						validatedCard: validated.spec,
+						forwardedFrom,
+						trace: hasTextLevelMeta ? undefined : trace,
+					});
+				} else {
+					out.push({
+						id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
+						eventId: event.id,
+						role: "assistant",
+						text: formatMalformedCardText(rawCard),
+						timestamp: hasTextLevelMeta ? undefined : ts,
+						messageIds: hasTextLevelMeta ? [] : ids,
+						artifacts: [],
+						forwardedFrom,
+						trace: hasTextLevelMeta ? undefined : trace,
+					});
+				}
 			}
 			continue;
 		}
@@ -369,18 +395,30 @@ function buildEntries(
 						}
 					: undefined);
 			const validated = validateCardSpec(rawCard);
-			out.push({
-				id: `evt-${event.id}`,
-				eventId: event.id,
-				role: "assistant",
-				timestamp: ts,
-				messageIds: [],
-				artifacts: [],
-				card: rawCard,
-				validatedCard: validated.spec,
-				forwardedFrom,
-				proposeSaveHint: event.payload.propose_save_hint === true,
-			});
+			if (validated.ok) {
+				out.push({
+					id: `evt-${event.id}`,
+					eventId: event.id,
+					role: "assistant",
+					timestamp: ts,
+					messageIds: [],
+					artifacts: [],
+					card: rawCard,
+					validatedCard: validated.spec,
+					forwardedFrom,
+				});
+			} else {
+				out.push({
+					id: `evt-${event.id}`,
+					eventId: event.id,
+					role: "assistant",
+					text: formatMalformedCardText(rawCard),
+					timestamp: ts,
+					messageIds: [],
+					artifacts: [],
+					forwardedFrom,
+				});
+			}
 			continue;
 		}
 
@@ -398,22 +436,37 @@ function buildEntries(
 					}
 				: undefined;
 
+			let cardRendered = false;
 			if (rawCard !== undefined && rawCard !== null) {
 				const validated = validateCardSpec(rawCard);
-				out.push({
-					id: `evt-${event.id}-card`,
-					eventId: event.id,
-					role: "assistant",
-					timestamp: ts,
-					messageIds: [],
-					artifacts: summary ? [] : artifacts,
-					card: rawCard,
-					validatedCard: validated.spec,
-					forwardedFrom,
-				});
+				if (validated.ok) {
+					cardRendered = true;
+					out.push({
+						id: `evt-${event.id}-card`,
+						eventId: event.id,
+						role: "assistant",
+						timestamp: ts,
+						messageIds: [],
+						artifacts: summary ? [] : artifacts,
+						card: rawCard,
+						validatedCard: validated.spec,
+						forwardedFrom,
+					});
+				} else {
+					out.push({
+						id: `evt-${event.id}-card`,
+						eventId: event.id,
+						role: "assistant",
+						text: formatMalformedCardText(rawCard),
+						timestamp: ts,
+						messageIds: [],
+						artifacts: summary ? [] : artifacts,
+						forwardedFrom,
+					});
+				}
 			}
 
-			if (summary || (artifacts.length > 0 && rawCard == null)) {
+			if (summary || (artifacts.length > 0 && !cardRendered && rawCard == null)) {
 				out.push({
 					id: `evt-${event.id}`,
 					eventId: event.id,
@@ -429,6 +482,38 @@ function buildEntries(
 	}
 
 	return out;
+}
+
+class CardErrorBoundary extends Component<
+	{ fallbackText: string; children: ReactNode },
+	{ hasError: boolean }
+> {
+	state = { hasError: false };
+
+	static getDerivedStateFromError() {
+		return { hasError: true };
+	}
+
+	override componentDidUpdate(prevProps: { fallbackText: string; children: ReactNode }) {
+		if (prevProps.children !== this.props.children && this.state.hasError) {
+			this.setState({ hasError: false });
+		}
+	}
+
+	override render() {
+		if (this.state.hasError) {
+			return (
+				<Bubble variant="secondary" align="start" className="max-w-[72%]">
+					<BubbleContent>
+						<span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+							{this.props.fallbackText}
+						</span>
+					</BubbleContent>
+				</Bubble>
+			);
+		}
+		return this.props.children;
+	}
 }
 
 /** Task & conversation approvals surfaced inline in chat, plus replay decisions. */
@@ -452,16 +537,80 @@ function chatApprovals(events: LavenderEvent[]): { approvals: Approval[]; decide
 	return { approvals: [...approvals.values()], decided };
 }
 
-function ActionStepItemView({ step }: { step: ActionStepItem }) {
+function ActionStepItemView({
+	step,
+	onOpenArtifact,
+}: {
+	step: ActionStepItem;
+	onOpenArtifact?: (path: string) => void;
+}) {
+	const [expanded, setExpanded] = useState(false);
 	const isActive = step.status === "active";
+	const isError = step.status === "error";
+	const StepIcon = step.tool
+		? toolLucideIcon(step.tool)
+		: isActive
+			? Loader2Icon
+			: isError
+				? XCircleIcon
+				: CheckIcon;
+	const hasExpandableOutput = Boolean(
+		step.tool === "run_command" || step.output || step.shortResult,
+	);
+	const outputItem: ActivityItem = {
+		id: step.id,
+		tool: step.tool ?? "",
+		summary: step.label,
+		messageIds: [],
+		status: isActive ? "running" : isError ? "failed" : "ok",
+		startedAt: 0,
+		durationMs: null,
+		shortResult: step.shortResult ?? "",
+		chunks: [],
+		output: step.output ?? "",
+	};
+
+	const labelContent = (
+		<div className="flex min-w-0 items-center justify-between gap-2">
+			{hasExpandableOutput ? (
+				<button
+					type="button"
+					aria-expanded={expanded}
+					onClick={() => setExpanded(prev => !prev)}
+					className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-foreground"
+				>
+					<span className="truncate">{step.label}</span>
+				</button>
+			) : (
+				<span className="min-w-0 flex-1 truncate">{step.label}</span>
+			)}
+			<span className="shrink-0 text-xs" aria-label={isActive ? "进行中" : isError ? "失败" : "已完成"}>
+				{isActive ? (
+					<Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
+				) : isError ? (
+					<span className="text-destructive">✕</span>
+				) : (
+					<span className="text-muted-foreground">✓</span>
+				)}
+			</span>
+		</div>
+	);
+
 	return (
 		<ChainOfThoughtStep
-			icon={isActive ? Loader2Icon : CheckIcon}
+			icon={StepIcon}
 			status={step.status}
-			label={step.label}
+			label={labelContent}
 			description={step.detail}
-			className={isActive ? "[&>div:first-child>svg]:animate-spin" : undefined}
-		/>
+			className={isActive && !step.tool ? "[&>div:first-child>svg]:animate-spin" : undefined}
+		>
+			{expanded && hasExpandableOutput && <OutputBlock item={outputItem} />}
+			{step.artifact && onOpenArtifact && (
+				<div className="pt-0.5">
+					<AttachmentPill path={step.artifact} onOpen={onOpenArtifact} />
+				</div>
+			)}
+		</ChainOfThoughtStep>
 	);
 }
 
@@ -480,9 +629,21 @@ function ActionChecklist({
 	artifacts?: string[];
 	onOpenArtifact?: (path: string) => void;
 }) {
+	const hasActiveStep = useMemo(
+		() => rows.some(row => row.step.status === "active"),
+		[rows],
+	);
 	const allStepsDone = useMemo(
-		() => phase === "done" || (rows.length > 0 && rows.every(row => row.step.status === "complete")),
-		[phase, rows],
+		() => phase === "done" || (rows.length > 0 && !hasActiveStep && phase !== "running"),
+		[phase, rows, hasActiveStep],
+	);
+	const failedCount = useMemo(
+		() => rows.filter(row => row.step.status === "error").length,
+		[rows],
+	);
+	const latestActive = useMemo(
+		() => [...rows].reverse().find(row => row.step.status === "active")?.step ?? null,
+		[rows],
 	);
 	const stepCount = rows.length;
 
@@ -611,8 +772,12 @@ function ActionChecklist({
 	}
 
 	const triggerLabel = allStepsDone
-		? `用时 ${elapsedSec} 秒 · ${stepCount} 步`
-		: `工作中 · ${elapsedSec} 秒`;
+		? failedCount > 0
+			? `用时 ${elapsedSec} 秒 · ${stepCount} 步（${failedCount} 步失败）`
+			: `用时 ${elapsedSec} 秒 · ${stepCount} 步`
+		: latestActive?.label
+			? `正在${latestActive.label}… · ${elapsedSec} 秒`
+			: `工作中 · ${elapsedSec} 秒`;
 
 	const maskImage =
 		fadeState.top && fadeState.bottom
@@ -628,7 +793,7 @@ function ActionChecklist({
 			<Trace>
 				<TraceCollapsible open={open} onOpenChange={handleOpenChange}>
 					<TraceCollapsibleTrigger>
-						<TraceLine status={allStepsDone ? undefined : "running"}>
+						<TraceLine status={!allStepsDone ? "running" : failedCount > 0 ? "error" : undefined}>
 							<TraceTitle>{triggerLabel}</TraceTitle>
 						</TraceLine>
 					</TraceCollapsibleTrigger>
@@ -640,7 +805,11 @@ function ActionChecklist({
 							>
 								<div className="flex flex-col gap-2 py-1 pr-3">
 									{rows.map(row => (
-										<ActionStepItemView key={row.step.id} step={row.step} />
+										<ActionStepItemView
+											key={row.step.id}
+											step={row.step}
+											onOpenArtifact={onOpenArtifact}
+										/>
 									))}
 								</div>
 							</ScrollArea>
@@ -689,7 +858,7 @@ function QuoteBlock({
 		<button
 			type="button"
 			onClick={onClick}
-			onMouseUp={e => e.stopPropagation()}
+			onPointerUp={e => e.stopPropagation()}
 			title={quote.rawText}
 			className={`flex cursor-pointer items-stretch gap-2.5 text-left ${className ?? ""}`}
 		>
@@ -757,7 +926,7 @@ function ChatBubbleRow({
 			onClick={() => onQuoteWhole(entry)}
 			aria-label="引用此消息"
 			title="引用"
-			className="shrink-0 opacity-0 transition-opacity group-hover/msg-row:opacity-100 focus-visible:opacity-100"
+			className="shrink-0 opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100"
 		>
 			<CornerUpLeft />
 		</Button>
@@ -773,7 +942,7 @@ function ChatBubbleRow({
 			<Message align={align}>
 				<MessageContent className={topSlot ? "gap-2.5" : "gap-1.5"}>
 					{entry.timestamp && (
-						<MessageHeader className={isUser ? "justify-end px-1" : "px-1"}>
+						<MessageHeader className={isUser ? "justify-end" : undefined}>
 							{entry.timestamp}
 						</MessageHeader>
 					)}
@@ -790,12 +959,10 @@ function ChatBubbleRow({
 						<Bubble
 							variant={isUser ? "muted" : "secondary"}
 							align={align}
-							className={isUser ? HARK_USER_BUBBLE : HARK_AGENT_BUBBLE}
+							className={isUser ? USER_BUBBLE_SURFACE : "max-w-[72%]"}
 						>
 							<BubbleContent
-								className={`${HARK_BUBBLE_CONTENT} ${
-									highlighted ? "ring-2 ring-ring" : ""
-								}`}
+								className={highlighted ? "ring-2 ring-ring" : undefined}
 							>
 								{hasQuote && resolvedQuote && (
 									<QuoteBlock
@@ -804,7 +971,7 @@ function ChatBubbleRow({
 										onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
 									/>
 								)}
-								<div onMouseUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
+								<div onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
 									{renderedBody ?? entry.text}
 								</div>
 							</BubbleContent>
@@ -848,6 +1015,7 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 
 	return <div className="mt-2 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground" data-approval-card="action">
 		<div className="mb-1.5 flex items-center gap-2">
+			<Avatar state="idle" size={20} className="shrink-0" />
 			<h4 className="text-sm font-medium text-ink">需要你的确认</h4>
 			{approval.action_tiers.length > 0 && <span className="text-[11px] text-dim">{approval.action_tiers.join(" · ")}</span>}
 		</div>
@@ -1002,7 +1170,6 @@ const MessageList = memo(function MessageList({
 	decided,
 	decisions,
 	submittedCards,
-	savedTemplateCardIds,
 	highlightedId,
 	optimistic,
 	registerRef,
@@ -1011,7 +1178,6 @@ const MessageList = memo(function MessageList({
 	onJumpToMessage,
 	onBubbleMouseUp,
 	onCardSubmit,
-	onSaveTemplate,
 	onSelectTask,
 	onDecide,
 	onOpenArtifact,
@@ -1022,7 +1188,6 @@ const MessageList = memo(function MessageList({
 	decided: Record<string, string>;
 	decisions: Record<string, string>;
 	submittedCards: Record<string, CardSubmission>;
-	savedTemplateCardIds: Record<string, boolean>;
 	highlightedId: string | null;
 	optimistic: { text: string; after: number; replyTo?: ReplyTo } | null;
 	registerRef: (id: string, node: HTMLDivElement | null) => void;
@@ -1031,7 +1196,6 @@ const MessageList = memo(function MessageList({
 	onJumpToMessage: (targetId: string) => void;
 	onBubbleMouseUp: (entry: ChatEntry, bubbleEl: HTMLElement | null) => void;
 	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => void;
-	onSaveTemplate: (spec: CardSpec) => void;
 	onSelectTask?: (taskId: string) => void;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 	onOpenArtifact: (path: string) => void;
@@ -1084,9 +1248,8 @@ const MessageList = memo(function MessageList({
 	}, [entries]);
 
 	const renderCardEntry = (entry: ChatEntry) => {
-		const cardId = entry.validatedCard?.id;
-		const cardSubmission =
-			submittedCards[entry.id] ?? (cardId ? submittedCards[cardId] : undefined) ?? null;
+		const freezeKey = cardFreezeKey(entry.id, entry.validatedCard?.id);
+		const cardSubmission = submittedCards[freezeKey] ?? null;
 		const approvals = approvalByEntry.get(entry.eventId) ?? [];
 		return (
 			<div
@@ -1100,17 +1263,17 @@ const MessageList = memo(function MessageList({
 						phase={entry.trace.phase}
 						initialElapsedSec={entry.trace.elapsedSec}
 						rows={entry.trace.rows}
+						onOpenArtifact={onOpenArtifact}
 					/>
 				)}
-				<CardRenderer
-					spec={entry.card}
-					submitted={cardSubmission}
-					highlighted={highlightedId === entry.id}
-					templateSaved={Boolean(cardId && savedTemplateCardIds[cardId])}
-					proposeSaveHint={entry.proposeSaveHint}
-					onSubmit={sub => onCardSubmit(entry, sub)}
-					onSaveTemplate={onSaveTemplate}
-				/>
+				<CardErrorBoundary fallbackText={formatMalformedCardText(entry.card)}>
+					<CardRenderer
+						spec={entry.card}
+						submitted={cardSubmission}
+						highlighted={highlightedId === entry.id}
+						onSubmit={sub => onCardSubmit(entry, sub)}
+					/>
+				</CardErrorBoundary>
 				{entry.artifacts.length > 0 && (
 					<div className="flex flex-wrap gap-1.5 pl-1">
 						{entry.artifacts.map(path => (
@@ -1155,13 +1318,16 @@ const MessageList = memo(function MessageList({
 							phase={entry.trace.phase}
 							initialElapsedSec={entry.trace.elapsedSec}
 							rows={entry.trace.rows}
+							onOpenArtifact={onOpenArtifact}
 						/>
 					) : undefined
 				}
 				renderedBody={
 					entry.role === "assistant" && entry.text
 						? <Markdown text={entry.text} />
-						: <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{entry.text}</span>
+						: entry.text
+							? <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{entry.text}</span>
+							: undefined
 				}
 				bottomSlot={
 					hasBottom ? (
@@ -1217,9 +1383,9 @@ const MessageList = memo(function MessageList({
 										className="h-auto px-1 py-0.5"
 										onClick={() => onSelectTask?.(seg.meta.taskId)}
 									>
-										<Avatar size="sm">
-											<AvatarFallback>T</AvatarFallback>
-										</Avatar>
+										<UiAvatar size="sm">
+											<UiAvatarFallback>T</UiAvatarFallback>
+										</UiAvatar>
 										<span>转发自 Task · {seg.meta.taskName}</span>
 										{seg.meta.timestamp && (
 											<CardDescription>{seg.meta.timestamp}</CardDescription>
@@ -1241,8 +1407,11 @@ const MessageList = memo(function MessageList({
 			})}
 
 			{leftovers.map(approval => (
-				<div key={approval.id} className="min-w-0">
-					{renderApproval(approval)}
+				<div key={approval.id} className="appear flex min-w-0 justify-start gap-2.5">
+					<span className="mt-0.5 shrink-0"><Avatar state="idle" size={24} /></span>
+					<div className="min-w-0 flex-1">
+						{renderApproval(approval)}
+					</div>
 				</div>
 			))}
 
@@ -1250,8 +1419,8 @@ const MessageList = memo(function MessageList({
 				<Message align="end">
 					<MessageContent className="gap-1.5">
 						<div className="flex w-full items-center justify-end gap-1.5">
-							<Bubble variant="muted" align="end" className={HARK_USER_BUBBLE}>
-								<BubbleContent className={`${HARK_BUBBLE_CONTENT} opacity-80`}>
+							<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
+								<BubbleContent className="opacity-80">
 									{optimistic.replyTo && resolveQuote(optimistic.replyTo) && (
 										<QuoteBlock
 											quote={resolveQuote(optimistic.replyTo)!}
@@ -1317,7 +1486,6 @@ export default function Chat({
 
 	const [localReplyMeta, setLocalReplyMeta] = useState<Record<string, LocalReplyMeta>>({});
 	const [localSubmittedCards, setLocalSubmittedCards] = useState<Record<string, CardSubmission>>({});
-	const [savedTemplateCardIds, setSavedTemplateCardIds] = useState<Record<string, boolean>>({});
 	const [pendingReply, setPendingReply] = useState<ReplyTo | null>(null);
 	const [highlightedId, setHighlightedId] = useState<string | null>(null);
 	const [selectionPopup, setSelectionPopup] = useState<{
@@ -1331,19 +1499,10 @@ export default function Chat({
 		[events, taskNameMap, localReplyMeta],
 	);
 
-	// Merge event-persisted card replies with local click submissions so frozen state survives re-renders.
-	const submittedCards = useMemo(() => {
-		const merged: Record<string, CardSubmission> = { ...localSubmittedCards };
-		for (const entry of entries) {
-			if (entry.cardReply) {
-				merged[entry.cardReply.card_id] = entry.cardReply;
-				if (entry.replyTo?.message_id) {
-					merged[entry.replyTo.message_id] = entry.cardReply;
-				}
-			}
-		}
-		return merged;
-	}, [entries, localSubmittedCards]);
+	const submittedCards = useMemo(
+		() => resolveSubmittedCards(localSubmittedCards, entries),
+		[entries, localSubmittedCards],
+	);
 
 	const entryMap = useMemo(() => {
 		const map = new Map<string, ChatEntry>();
@@ -1389,6 +1548,7 @@ export default function Chat({
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const nearBottom = useRef(true);
 	const sendLock = useRef(false);
+	const submittingCardsRef = useRef<Set<string>>(new Set());
 	const appliedDraftKey = useRef<number | null>(null);
 	const messageNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
 	const highlightTimerRef = useRef<number | null>(null);
@@ -1619,14 +1779,26 @@ export default function Chat({
 	}
 
 	const handleCardSubmit = useCallback(
-		(cardEntry: ChatEntry, submission: CardSubmission) => {
-			if (submittedCards[cardEntry.id]) return;
+		async (cardEntry: ChatEntry, submission: CardSubmission) => {
 			const cardId = cardEntry.validatedCard?.id ?? submission.card_id;
-			setLocalSubmittedCards(prev => ({
-				...prev,
-				[cardEntry.id]: submission,
-				...(cardId ? { [cardId]: submission } : {}),
-			}));
+			const freezeKey = cardFreezeKey(cardEntry.id, cardId);
+			if (
+				!canSubmitCard({
+					freezeKey,
+					submittedCards,
+					inFlightKeys: submittingCardsRef.current,
+					sendLocked: sendLock.current,
+				})
+			) {
+				if (
+					sendLock.current &&
+					!submittedCards[freezeKey] &&
+					!submittingCardsRef.current.has(freezeKey)
+				) {
+					setError("上一条消息正在发送，请稍后重试。");
+				}
+				return;
+			}
 
 			const quoteText = cardEntry.validatedCard
 				? getCardQuoteLabel(cardEntry.validatedCard)
@@ -1634,21 +1806,29 @@ export default function Chat({
 					? getCardLabelFromRaw(cardEntry.card)
 					: submission.card_id;
 
-			void sendText(
-				submission.summary,
-				{
-					replyTo: { message_id: cardEntry.id, quote_text: quoteText },
-					cardReply: submission,
-				},
-				false,
-			);
+			submittingCardsRef.current.add(freezeKey);
+			try {
+				// 协议暂只支持纯文本 POST /messages：发送成功后再定格并按纯文本降级发送。
+				const ok = await sendText(
+					submission.summary,
+					{
+						replyTo: { message_id: cardEntry.id, quote_text: quoteText },
+						cardReply: submission,
+					},
+					false,
+				);
+				if (ok) {
+					setLocalSubmittedCards(prev => ({
+						...prev,
+						[freezeKey]: submission,
+					}));
+				}
+			} finally {
+				submittingCardsRef.current.delete(freezeKey);
+			}
 		},
 		[sendText, submittedCards],
 	);
-
-	const handleSaveTemplate = useCallback((spec: CardSpec) => {
-		setSavedTemplateCardIds(prev => ({ ...prev, [spec.id]: true }));
-	}, []);
 
 	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -1673,7 +1853,11 @@ export default function Chat({
 					id: item.id,
 					label: item.summary || item.tool || "执行步骤",
 					detail: item.shortResult || formatDuration(item.durationMs) || undefined,
-					status: item.status === "running" ? "active" : "complete",
+					status: item.status === "running" ? "active" : item.status === "ok" ? "complete" : "error",
+					tool: item.tool,
+					output: item.output,
+					shortResult: item.shortResult,
+					artifact: activityArtifact(item) ?? undefined,
 				},
 			})),
 		[currentTurnActivities],
@@ -1700,24 +1884,27 @@ export default function Chat({
 	const pendingQuote = resolveQuote(pendingReply ?? undefined);
 
 	return (
-		<div className="relative z-0 flex min-h-0 min-w-0 flex-1 flex-col">
-			{selectionPopup && (
-				<div
-					className="fixed z-50 -translate-x-1/2 -translate-y-full"
-					style={{ left: selectionPopup.x, top: selectionPopup.y }}
-				>
-					<Button
-						type="button"
-						variant="secondary"
-						size="xs"
-						onMouseDown={e => e.preventDefault()}
-						onClick={handleConfirmSelectionQuote}
+		<div className="relative z-0 min-w-0 flex min-h-0 flex-1 flex-col">
+			{selectionPopup &&
+				typeof document !== "undefined" &&
+				createPortal(
+					<div
+						className="fixed z-50 -translate-x-1/2 -translate-y-full"
+						style={{ left: selectionPopup.x, top: selectionPopup.y }}
 					>
-						<Quote />
-						<span>引用这段</span>
-					</Button>
-				</div>
-			)}
+						<Button
+							type="button"
+							variant="secondary"
+							size="xs"
+							onMouseDown={e => e.preventDefault()}
+							onClick={handleConfirmSelectionQuote}
+						>
+							<Quote />
+							<span>引用这段</span>
+						</Button>
+					</div>,
+					document.body,
+				)}
 
 			<div
 				className="chat-log min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
@@ -1768,7 +1955,6 @@ export default function Chat({
 								decided={chatApprovalState.decided}
 								decisions={decisions}
 								submittedCards={submittedCards}
-								savedTemplateCardIds={savedTemplateCardIds}
 								highlightedId={highlightedId}
 								optimistic={optimistic}
 								registerRef={registerMessageRef}
@@ -1777,7 +1963,6 @@ export default function Chat({
 								onJumpToMessage={handleJumpToMessage}
 								onBubbleMouseUp={handleBubbleMouseUp}
 								onCardSubmit={handleCardSubmit}
-								onSaveTemplate={handleSaveTemplate}
 								onSelectTask={onSelectTask}
 								onDecide={onDecide}
 								onOpenArtifact={onOpenArtifact}

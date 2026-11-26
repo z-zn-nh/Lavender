@@ -4,8 +4,6 @@ import type { DateRange } from "react-day-picker"
 import {
   AlertTriangle,
   ArrowUpRight,
-  BookmarkCheck,
-  BookmarkPlus,
   CalendarDays,
   Check,
   ChevronDownIcon,
@@ -15,7 +13,6 @@ import {
   MapPin,
   Minus,
   Plus,
-  Sparkles,
   Star,
 } from "lucide-react"
 
@@ -100,7 +97,6 @@ import type {
   BlockNode,
   CardFieldValue,
   CardNode,
-  CardSpec,
   CardSubmission,
   CardValues,
   HeadingBlock,
@@ -144,6 +140,19 @@ function parseMermaidLabels(source: string): string[] {
     if (label && !nodes.includes(label)) nodes.push(label)
   }
   return nodes.slice(0, 6)
+}
+
+function isDirectRenderableImageUrl(url: string): boolean {
+  const trimmed = url.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true
+  if (/^(data:image\/|blob:)/i.test(trimmed)) return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "http:" && parsed.hostname === "127.0.0.1"
+  } catch {
+    return false
+  }
 }
 
 interface BlockRenderCtx {
@@ -277,14 +286,21 @@ function RenderBlock({
     case "image": {
       const ratio =
         block.aspect === "1:1" ? 1 : block.aspect === "4:3" ? 4 / 3 : 16 / 9
+      const canShowImage = isDirectRenderableImageUrl(block.url)
       return (
         <figure className="flex flex-col gap-2">
           <AspectRatio ratio={ratio} className="overflow-hidden rounded-md">
-            <img
-              src={block.url}
-              alt={block.alt}
-              className="size-full object-cover"
-            />
+            {canShowImage ? (
+              <img
+                src={block.url}
+                alt={block.alt}
+                className="size-full object-cover"
+              />
+            ) : (
+              <div className="flex size-full items-center justify-center bg-muted px-3 text-center text-xs text-muted-foreground">
+                {`外部图片暂不显示 · ${block.alt}`}
+              </div>
+            )}
           </AspectRatio>
           {block.caption && (
             <CardDescription>{block.caption}</CardDescription>
@@ -304,11 +320,17 @@ function RenderBlock({
               >
                 <figure className="flex flex-col gap-1.5">
                   <AspectRatio ratio={4 / 3} className="overflow-hidden rounded-md">
-                    <img
-                      src={img.url}
-                      alt={img.alt}
-                      className="size-full object-cover"
-                    />
+                    {isDirectRenderableImageUrl(img.url) ? (
+                      <img
+                        src={img.url}
+                        alt={img.alt}
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex size-full items-center justify-center bg-muted px-2 text-center text-xs text-muted-foreground">
+                        {`外部图片暂不显示 · ${img.alt}`}
+                      </div>
+                    )}
                   </AspectRatio>
                   {img.caption && (
                     <CardDescription className="truncate">
@@ -345,17 +367,26 @@ function RenderBlock({
     case "item_row": {
       const selectable = Boolean(block.field && block.value)
       const isSelected = selectable && ctx.values[block.field!] === block.value
+      const canShowImage = Boolean(
+        block.image && isDirectRenderableImageUrl(block.image.url)
+      )
 
       const inner = inGridOrCarousel ? (
         <>
           {block.image && (
             <ItemHeader>
               <AspectRatio ratio={16 / 10} className="overflow-hidden rounded-md">
-                <img
-                  src={block.image.url}
-                  alt={block.image.alt}
-                  className="size-full object-cover"
-                />
+                {canShowImage ? (
+                  <img
+                    src={block.image.url}
+                    alt={block.image.alt}
+                    className="size-full object-cover"
+                  />
+                ) : (
+                  <div className="flex size-full items-center justify-center bg-muted px-2 text-center text-xs text-muted-foreground">
+                    {`外部图片暂不显示 · ${block.image.alt}`}
+                  </div>
+                )}
               </AspectRatio>
             </ItemHeader>
           )}
@@ -380,7 +411,7 @@ function RenderBlock({
         </>
       ) : (
         <>
-          {block.image && (
+          {block.image && canShowImage && (
             <ItemMedia variant="image">
               <img src={block.image.url} alt={block.image.alt} />
             </ItemMedia>
@@ -445,11 +476,14 @@ function RenderBlock({
 
     case "person_row": {
       const initials = block.initials ?? block.name.slice(0, 1)
+      const canShowAvatar = Boolean(
+        block.avatar_url && isDirectRenderableImageUrl(block.avatar_url)
+      )
       return (
         <Item size="sm" className="px-0">
           <ItemMedia>
             <Avatar>
-              {block.avatar_url && (
+              {canShowAvatar && block.avatar_url && (
                 <AvatarImage src={block.avatar_url} alt={block.name} />
               )}
               <AvatarFallback>{initials}</AvatarFallback>
@@ -1238,20 +1272,14 @@ export interface CardRendererProps {
   spec: unknown
   submitted?: CardSubmission | null
   highlighted?: boolean
-  templateSaved?: boolean
-  proposeSaveHint?: boolean
   onSubmit?: (submission: CardSubmission) => void
-  onSaveTemplate?: (spec: CardSpec) => void
 }
 
 export function CardRenderer({
   spec: rawSpec,
   submitted = null,
   highlighted = false,
-  templateSaved = false,
-  proposeSaveHint = false,
   onSubmit,
-  onSaveTemplate,
 }: CardRendererProps) {
   const validated = React.useMemo(() => validateCardSpec(rawSpec), [rawSpec])
   const spec = validated.spec
@@ -1295,8 +1323,6 @@ export function CardRenderer({
   }, [draftValues, frozen, onSubmit, spec])
 
   const showFooterSubmit = !validated.degraded && needsFooterSubmit(spec)
-  const showSaveAction =
-    !validated.degraded && Boolean(spec.saveable && onSaveTemplate)
   const livePreview = React.useMemo(
     () =>
       showFooterSubmit ? buildCardSubmission(spec, effectiveValues).summary : "",
@@ -1358,14 +1384,14 @@ export function CardRenderer({
         </CardContent>
       )}
 
-      {(showFooterSubmit || frozen || showSaveAction) && (
+      {(showFooterSubmit || frozen) && (
         <CardFooter className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {frozen && submitted ? (
               <>
                 <Badge variant="secondary">
                   <Check />
-                  <span>已选</span>
+                  <span>已按纯文本发送</span>
                 </Badge>
                 <CardDescription className="truncate">
                   {submitted.summary}
@@ -1375,38 +1401,11 @@ export function CardRenderer({
               <CardDescription className="truncate">
                 {livePreview}
               </CardDescription>
-            ) : proposeSaveHint && !templateSaved ? (
-              <CardDescription className="flex items-center gap-1.5">
-                <Sparkles className="size-3.5 shrink-0" />
-                <span>这类卡片你已用过 3 次，要存成模板吗？</span>
-              </CardDescription>
             ) : null}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {showSaveAction && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={templateSaved}
-                onClick={() => onSaveTemplate?.(spec)}
-              >
-                {templateSaved ? (
-                  <>
-                    <BookmarkCheck />
-                    <span>已存为模板</span>
-                  </>
-                ) : (
-                  <>
-                    <BookmarkPlus />
-                    <span>以后用这个样式</span>
-                  </>
-                )}
-              </Button>
-            )}
-
-            {showFooterSubmit && !frozen && (
+          {showFooterSubmit && !frozen && (
+            <div className="flex shrink-0 items-center gap-2">
               <Button
                 type="button"
                 size="sm"
@@ -1414,8 +1413,8 @@ export function CardRenderer({
               >
                 {spec.submitLabel ?? "确定"}
               </Button>
-            )}
-          </div>
+            </div>
+          )}
         </CardFooter>
       )}
     </Card>

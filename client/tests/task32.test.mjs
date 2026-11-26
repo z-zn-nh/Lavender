@@ -70,7 +70,7 @@ test("persona and ordinary chat approvals use the Lavender avatar (W5c)", () => 
 	assert.match(soulEdit, /import \{[^}]*\bAvatar\b[^}]*\} from "\.\/ui"/);
 	assert.match(personaCard, /<Avatar state="idle"/);
 	assert.doesNotMatch(personaCard, />\s*r\s*</);
-	assert.match(chat, /!entry\.user && <span[^>]*><Avatar state="idle"/);
+	assert.match(chat, /data-approval-card="action"[\s\S]*?<Avatar state="idle"/);
 	assert.match(chat, /leftovers\.map\(approval =>[\s\S]*?<Avatar state="idle"[^>]*\/>[\s\S]*?\{renderApproval\(approval\)\}/);
 });
 

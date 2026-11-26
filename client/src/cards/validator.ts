@@ -209,14 +209,24 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v)
 }
 
-function isSafeUrl(url: string): boolean {
+export function isHttpUrl(url: string): boolean {
   const trimmed = url.trim()
-  return (
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("data:image/")
-  )
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+export function isSafeImageUrl(url: string): boolean {
+  const trimmed = url.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true
+  if (trimmed.startsWith("data:image/")) return true
+  if (trimmed.startsWith("blob:")) return true
+  return isHttpUrl(trimmed)
 }
 
 function checkForbiddenAndUnknownKeys(
@@ -255,6 +265,49 @@ function checkString(
   }
   if (val.length > maxLen) {
     errors.push(`${path}: 超出长度上限（${val.length} > ${maxLen}）`)
+  }
+}
+
+function checkOptionalBoolean(
+  val: unknown,
+  path: string,
+  errors: string[]
+) {
+  if (val !== undefined && typeof val !== "boolean") {
+    errors.push(`${path}: 必须为布尔值`)
+  }
+}
+
+function checkFiniteNumber(
+  val: unknown,
+  path: string,
+  errors: string[],
+  required = true
+): val is number {
+  if (val === undefined) {
+    if (required) errors.push(`${path}: 缺少必填数字`)
+    return false
+  }
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    errors.push(`${path}: 必须为有限数字`)
+    return false
+  }
+  return true
+}
+
+function checkEnum(
+  val: unknown,
+  allowed: readonly string[],
+  path: string,
+  errors: string[],
+  required = false
+) {
+  if (val === undefined) {
+    if (required) errors.push(`${path}: 缺少枚举值`)
+    return
+  }
+  if (typeof val !== "string" || !allowed.includes(val)) {
+    errors.push(`${path}: 仅支持 ${allowed.join(" | ")}`)
   }
 }
 
@@ -302,9 +355,7 @@ function validateBlock(
       break
     case "text":
       checkString(node.content, `${path}.content`, CARD_LIMITS.MAX_TEXT_LENGTH, errors)
-      if (node.tone !== undefined && node.tone !== "default" && node.tone !== "muted") {
-        errors.push(`${path}.tone: 仅支持 default | muted`)
-      }
+      checkEnum(node.tone, ["default", "muted"], `${path}.tone`, errors, false)
       break
     case "badges":
       if (!Array.isArray(node.items) || node.items.length === 0) {
@@ -321,11 +372,13 @@ function validateBlock(
       } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
         errors.push(`${path}.items: 超过数量上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
       } else {
+        const kvKeys = new Set(["key", "value"])
         node.items.forEach((it, i) => {
           if (!isRecord(it)) {
             errors.push(`${path}.items[${i}]: 必须为对象`)
             return
           }
+          checkForbiddenAndUnknownKeys(it, kvKeys, `${path}.items[${i}]`, errors)
           checkString(it.key, `${path}.items[${i}].key`, 60, errors)
           checkString(it.value, `${path}.items[${i}].value`, 240, errors)
         })
@@ -336,16 +389,24 @@ function validateBlock(
         errors.push(`${path}.columns: 需要列头数组`)
       } else if (node.columns.length > CARD_LIMITS.MAX_TABLE_COLS) {
         errors.push(`${path}.columns: 列数超过上限 ${CARD_LIMITS.MAX_TABLE_COLS}`)
+      } else {
+        node.columns.forEach((col, c) =>
+          checkString(col, `${path}.columns[${c}]`, 60, errors)
+        )
       }
       if (!Array.isArray(node.rows) || node.rows.length === 0) {
         errors.push(`${path}.rows: 需要数据行数组`)
       } else if (node.rows.length > CARD_LIMITS.MAX_TABLE_ROWS) {
         errors.push(`${path}.rows: 行数超过上限 ${CARD_LIMITS.MAX_TABLE_ROWS}`)
       } else {
+        const colCount = Array.isArray(node.columns) ? node.columns.length : CARD_LIMITS.MAX_TABLE_COLS
         node.rows.forEach((row, r) => {
           if (!Array.isArray(row)) {
             errors.push(`${path}.rows[${r}]: 必须为字符串数组`)
           } else {
+            if (row.length > colCount) {
+              errors.push(`${path}.rows[${r}]: 单元格数量超过列数 ${colCount}`)
+            }
             row.forEach((cell, c) =>
               checkString(cell, `${path}.rows[${r}][${c}]`, 120, errors, false)
             )
@@ -358,11 +419,13 @@ function validateBlock(
       if (!Array.isArray(node.items) || node.items.length === 0 || node.items.length > 4) {
         errors.push(`${path}.items: 需包含 1–4 个统计项`)
       } else {
+        const statKeys = new Set(["label", "value", "note"])
         node.items.forEach((it, i) => {
           if (!isRecord(it)) {
             errors.push(`${path}.items[${i}]: 必须为对象`)
             return
           }
+          checkForbiddenAndUnknownKeys(it, statKeys, `${path}.items[${i}]`, errors)
           checkString(it.label, `${path}.items[${i}].label`, 40, errors)
           checkString(it.value, `${path}.items[${i}].value`, 40, errors)
           checkString(it.note, `${path}.items[${i}].note`, 80, errors, false)
@@ -371,50 +434,77 @@ function validateBlock(
       break
     case "progress":
       checkString(node.label, `${path}.label`, 80, errors)
-      if (typeof node.value !== "number" || Number.isNaN(node.value) || node.value < 0 || node.value > 100) {
-        errors.push(`${path}.value: 必须为 0–100 的数字`)
+      if (!checkFiniteNumber(node.value, `${path}.value`, errors) || node.value < 0 || node.value > 100) {
+        if (typeof node.value === "number" && Number.isFinite(node.value)) {
+          errors.push(`${path}.value: 必须为 0–100 的数字`)
+        }
       }
       checkString(node.detail, `${path}.detail`, 120, errors, false)
       break
     case "image":
       checkString(node.url, `${path}.url`, 24000, errors)
-      if (typeof node.url === "string" && !isSafeUrl(node.url)) {
+      if (typeof node.url === "string" && !isSafeImageUrl(node.url)) {
         errors.push(`${path}.url: 不允许的 URL 协议`)
       }
       checkString(node.alt, `${path}.alt`, 120, errors)
       checkString(node.caption, `${path}.caption`, 160, errors, false)
+      checkEnum(node.aspect, ["16:9", "4:3", "1:1"], `${path}.aspect`, errors, false)
       break
     case "gallery":
       if (!Array.isArray(node.items) || node.items.length === 0 || node.items.length > 8) {
         errors.push(`${path}.items: 需包含 1–8 张图片`)
       } else {
+        const imgKeys = new Set(["url", "alt", "caption"])
         node.items.forEach((it, i) => {
           if (!isRecord(it)) {
             errors.push(`${path}.items[${i}]: 必须为对象`)
             return
           }
+          checkForbiddenAndUnknownKeys(it, imgKeys, `${path}.items[${i}]`, errors)
           checkString(it.url, `${path}.items[${i}].url`, 24000, errors)
-          if (typeof it.url === "string" && !isSafeUrl(it.url)) {
+          if (typeof it.url === "string" && !isSafeImageUrl(it.url)) {
             errors.push(`${path}.items[${i}].url: 不允许的 URL 协议`)
           }
           checkString(it.alt, `${path}.items[${i}].alt`, 120, errors)
+          checkString(it.caption, `${path}.items[${i}].caption`, 160, errors, false)
         })
       }
       break
     case "map":
       checkString(node.name, `${path}.name`, 100, errors)
       checkString(node.address, `${path}.address`, 200, errors)
+      checkString(node.distance, `${path}.distance`, 60, errors, false)
+      checkString(node.eta, `${path}.eta`, 60, errors, false)
+      if (node.coords !== undefined) {
+        if (!isRecord(node.coords)) {
+          errors.push(`${path}.coords: 必须为 { lat, lng } 对象`)
+        } else {
+          checkForbiddenAndUnknownKeys(node.coords, new Set(["lat", "lng"]), `${path}.coords`, errors)
+          checkFiniteNumber(node.coords.lat, `${path}.coords.lat`, errors)
+          checkFiniteNumber(node.coords.lng, `${path}.coords.lng`, errors)
+        }
+      }
       break
     case "item_row":
+      checkString(node.id, `${path}.id`, 60, errors, false)
       checkString(node.title, `${path}.title`, 100, errors)
       checkString(node.subtitle, `${path}.subtitle`, 160, errors, false)
       checkString(node.price, `${path}.price`, 40, errors, false)
+      checkString(node.meta, `${path}.meta`, 60, errors, false)
+      checkString(node.tag, `${path}.tag`, 40, errors, false)
+      checkString(node.field, `${path}.field`, 60, errors, false)
+      checkString(node.value, `${path}.value`, 120, errors, false)
+      checkOptionalBoolean(node.instantSubmit, `${path}.instantSubmit`, errors)
+      if ((node.field !== undefined && node.value === undefined) || (node.field === undefined && node.value !== undefined)) {
+        errors.push(`${path}: 可选项 item_row 需要同时提供 field 与 value`)
+      }
       if (node.image !== undefined) {
         if (!isRecord(node.image)) {
           errors.push(`${path}.image: 必须为 { url, alt }`)
         } else {
+          checkForbiddenAndUnknownKeys(node.image, new Set(["url", "alt"]), `${path}.image`, errors)
           checkString(node.image.url, `${path}.image.url`, 24000, errors)
-          if (typeof node.image.url === "string" && !isSafeUrl(node.image.url)) {
+          if (typeof node.image.url === "string" && !isSafeImageUrl(node.image.url)) {
             errors.push(`${path}.image.url: 不允许的 URL 协议`)
           }
           checkString(node.image.alt, `${path}.image.alt`, 120, errors)
@@ -425,122 +515,364 @@ function validateBlock(
       checkString(node.name, `${path}.name`, 60, errors)
       checkString(node.role, `${path}.role`, 80, errors, false)
       checkString(node.note, `${path}.note`, 160, errors, false)
+      checkString(node.avatar_url, `${path}.avatar_url`, 24000, errors, false)
+      if (typeof node.avatar_url === "string" && !isSafeImageUrl(node.avatar_url)) {
+        errors.push(`${path}.avatar_url: 不允许的 URL 协议`)
+      }
+      checkString(node.initials, `${path}.initials`, 8, errors, false)
+      checkString(node.meta, `${path}.meta`, 60, errors, false)
       break
     case "timeline":
-    case "schedule":
-    case "steps":
-      if (!Array.isArray(node.items) || node.items.length === 0) {
-        errors.push(`${path}.items: 不能为空`)
-      } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
-        errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
-      }
-      break
-    case "links":
-    case "sources":
       if (!Array.isArray(node.items) || node.items.length === 0) {
         errors.push(`${path}.items: 不能为空`)
       } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
         errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
       } else {
+        const tlKeys = new Set(["time", "title", "detail", "status"])
         node.items.forEach((it, i) => {
           if (!isRecord(it)) {
             errors.push(`${path}.items[${i}]: 必须为对象`)
             return
           }
+          checkForbiddenAndUnknownKeys(it, tlKeys, `${path}.items[${i}]`, errors)
+          checkString(it.time, `${path}.items[${i}].time`, 40, errors)
+          checkString(it.title, `${path}.items[${i}].title`, 100, errors)
+          checkString(it.detail, `${path}.items[${i}].detail`, 200, errors, false)
+          checkEnum(it.status, ["done", "current", "upcoming"], `${path}.items[${i}].status`, errors, false)
+        })
+      }
+      break
+    case "schedule":
+      checkString(node.dateLabel, `${path}.dateLabel`, 60, errors, false)
+      if (!Array.isArray(node.items) || node.items.length === 0) {
+        errors.push(`${path}.items: 不能为空`)
+      } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
+        errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const schedKeys = new Set(["start", "end", "title", "location", "note"])
+        node.items.forEach((it, i) => {
+          if (!isRecord(it)) {
+            errors.push(`${path}.items[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(it, schedKeys, `${path}.items[${i}]`, errors)
+          checkString(it.start, `${path}.items[${i}].start`, 24, errors)
+          checkString(it.end, `${path}.items[${i}].end`, 24, errors, false)
+          checkString(it.title, `${path}.items[${i}].title`, 100, errors)
+          checkString(it.location, `${path}.items[${i}].location`, 100, errors, false)
+          checkString(it.note, `${path}.items[${i}].note`, 160, errors, false)
+        })
+      }
+      break
+    case "steps":
+      if (!Array.isArray(node.items) || node.items.length === 0) {
+        errors.push(`${path}.items: 不能为空`)
+      } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
+        errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const stepKeys = new Set(["title", "detail", "status"])
+        node.items.forEach((it, i) => {
+          if (!isRecord(it)) {
+            errors.push(`${path}.items[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(it, stepKeys, `${path}.items[${i}]`, errors)
+          checkString(it.title, `${path}.items[${i}].title`, 100, errors)
+          checkString(it.detail, `${path}.items[${i}].detail`, 200, errors, false)
+          checkEnum(it.status, ["done", "current", "pending"], `${path}.items[${i}].status`, errors, false)
+        })
+      }
+      break
+    case "links":
+      if (!Array.isArray(node.items) || node.items.length === 0) {
+        errors.push(`${path}.items: 不能为空`)
+      } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
+        errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const linkKeys = new Set(["label", "url", "note"])
+        node.items.forEach((it, i) => {
+          if (!isRecord(it)) {
+            errors.push(`${path}.items[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(it, linkKeys, `${path}.items[${i}]`, errors)
           checkString(it.label, `${path}.items[${i}].label`, 100, errors)
           checkString(it.url, `${path}.items[${i}].url`, 600, errors)
-          if (typeof it.url === "string" && !isSafeUrl(it.url)) {
-            errors.push(`${path}.items[${i}].url: 不允许的链接协议`)
+          checkString(it.note, `${path}.items[${i}].note`, 160, errors, false)
+          if (typeof it.url === "string" && !isHttpUrl(it.url)) {
+            errors.push(`${path}.items[${i}].url: 链接仅允许 http/https`)
+          }
+        })
+      }
+      break
+    case "sources":
+      checkString(node.title, `${path}.title`, 80, errors, false)
+      if (!Array.isArray(node.items) || node.items.length === 0) {
+        errors.push(`${path}.items: 不能为空`)
+      } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
+        errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const sourceKeys = new Set(["label", "url"])
+        node.items.forEach((it, i) => {
+          if (!isRecord(it)) {
+            errors.push(`${path}.items[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(it, sourceKeys, `${path}.items[${i}]`, errors)
+          checkString(it.label, `${path}.items[${i}].label`, 100, errors)
+          checkString(it.url, `${path}.items[${i}].url`, 600, errors)
+          if (typeof it.url === "string" && !isHttpUrl(it.url)) {
+            errors.push(`${path}.items[${i}].url: 来源仅允许 http/https`)
           }
         })
       }
       break
     case "section_title":
       checkString(node.title, `${path}.title`, 80, errors)
+      checkString(node.meta, `${path}.meta`, 60, errors, false)
       break
     case "callout":
       if (node.level !== "info" && node.level !== "warning") {
         errors.push(`${path}.level: 仅支持 info | warning`)
       }
+      checkString(node.title, `${path}.title`, 80, errors, false)
       checkString(node.text, `${path}.text`, CARD_LIMITS.MAX_TEXT_LENGTH, errors)
       break
     case "snippet":
+      checkString(node.title, `${path}.title`, 80, errors, false)
+      checkString(node.language, `${path}.language`, 32, errors, false)
       checkString(node.content, `${path}.content`, CARD_LIMITS.MAX_SNIPPET_LENGTH, errors)
+      checkOptionalBoolean(node.copyable, `${path}.copyable`, errors)
       break
     case "diagram":
       if (node.format !== "mermaid" && node.format !== "svg") {
         errors.push(`${path}.format: 仅支持 mermaid | svg`)
       }
+      checkString(node.title, `${path}.title`, 80, errors, false)
       checkString(node.source, `${path}.source`, CARD_LIMITS.MAX_SNIPPET_LENGTH, errors)
+      checkString(node.summary, `${path}.summary`, 200, errors, false)
       if (
         typeof node.source === "string" &&
-        /<script|javascript:|on[a-z]+\s*=/i.test(node.source)
+        /<(?:script|foreignObject|iframe|object|embed)\b|javascript:|on[a-z]+\s*=/i.test(node.source)
       ) {
         errors.push(`${path}.source: 示意图文本包含不安全脚本内容`)
       }
       break
     case "checklist":
       checkString(node.field, `${path}.field`, 60, errors)
+      checkString(node.label, `${path}.label`, 80, errors, false)
       if (!Array.isArray(node.items) || node.items.length === 0) {
         errors.push(`${path}.items: 清单不能为空`)
       } else if (node.items.length > CARD_LIMITS.MAX_LIST_ITEMS) {
         errors.push(`${path}.items: 超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const checklistKeys = new Set(["id", "label", "detail", "checked"])
+        const seenIds = new Set<string>()
+        node.items.forEach((it, i) => {
+          if (!isRecord(it)) {
+            errors.push(`${path}.items[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(it, checklistKeys, `${path}.items[${i}]`, errors)
+          checkString(it.id, `${path}.items[${i}].id`, 60, errors)
+          if (typeof it.id === "string" && it.id.trim()) {
+            if (seenIds.has(it.id)) {
+              errors.push(`${path}.items[${i}].id: 重复的清单项 id "${it.id}"`)
+            }
+            seenIds.add(it.id)
+          }
+          checkString(it.label, `${path}.items[${i}].label`, 100, errors)
+          checkString(it.detail, `${path}.items[${i}].detail`, 160, errors, false)
+          checkOptionalBoolean(it.checked, `${path}.items[${i}].checked`, errors)
+        })
       }
       break
     case "single_select":
-    case "multi_select":
       checkString(node.field, `${path}.field`, 60, errors)
+      checkString(node.label, `${path}.label`, 80, errors, false)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkEnum(node.variant, ["segmented", "radio"], `${path}.variant`, errors, false)
+      checkString(node.defaultValue, `${path}.defaultValue`, 120, errors, false)
+      checkOptionalBoolean(node.instantSubmit, `${path}.instantSubmit`, errors)
       if (!Array.isArray(node.options) || node.options.length === 0) {
         errors.push(`${path}.options: 选项不能为空`)
       } else if (node.options.length > CARD_LIMITS.MAX_LIST_ITEMS) {
         errors.push(`${path}.options: 选项数超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const optKeys = new Set(["value", "label", "detail"])
+        node.options.forEach((opt, i) => {
+          if (!isRecord(opt)) {
+            errors.push(`${path}.options[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(opt, optKeys, `${path}.options[${i}]`, errors)
+          checkString(opt.value, `${path}.options[${i}].value`, 120, errors)
+          checkString(opt.label, `${path}.options[${i}].label`, 100, errors)
+          checkString(opt.detail, `${path}.options[${i}].detail`, 160, errors, false)
+        })
+      }
+      break
+    case "multi_select":
+      checkString(node.field, `${path}.field`, 60, errors)
+      checkString(node.label, `${path}.label`, 80, errors, false)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      if (!Array.isArray(node.options) || node.options.length === 0) {
+        errors.push(`${path}.options: 选项不能为空`)
+      } else if (node.options.length > CARD_LIMITS.MAX_LIST_ITEMS) {
+        errors.push(`${path}.options: 选项数超过上限 ${CARD_LIMITS.MAX_LIST_ITEMS}`)
+      } else {
+        const optKeys = new Set(["value", "label"])
+        node.options.forEach((opt, i) => {
+          if (!isRecord(opt)) {
+            errors.push(`${path}.options[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(opt, optKeys, `${path}.options[${i}]`, errors)
+          checkString(opt.value, `${path}.options[${i}].value`, 120, errors)
+          checkString(opt.label, `${path}.options[${i}].label`, 100, errors)
+        })
+      }
+      if (node.defaultValues !== undefined) {
+        if (!Array.isArray(node.defaultValues)) {
+          errors.push(`${path}.defaultValues: 必须为字符串数组`)
+        } else {
+          node.defaultValues.forEach((v, i) =>
+            checkString(v, `${path}.defaultValues[${i}]`, 120, errors)
+          )
+        }
+      }
+      if (node.maxSelect !== undefined) {
+        if (checkFiniteNumber(node.maxSelect, `${path}.maxSelect`, errors) && node.maxSelect < 1) {
+          errors.push(`${path}.maxSelect: 必须 >= 1`)
+        }
       }
       break
     case "toggle":
       checkString(node.field, `${path}.field`, 60, errors)
       checkString(node.label, `${path}.label`, 80, errors)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkString(node.onLabel, `${path}.onLabel`, 40, errors, false)
+      checkString(node.offLabel, `${path}.offLabel`, 40, errors, false)
+      checkOptionalBoolean(node.defaultValue, `${path}.defaultValue`, errors)
       break
     case "range_slider":
       checkString(node.field, `${path}.field`, 60, errors)
       checkString(node.label, `${path}.label`, 80, errors)
-      if (typeof node.min !== "number" || typeof node.max !== "number" || node.min >= node.max) {
-        errors.push(`${path}: min 必须小于 max`)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkString(node.prefix, `${path}.prefix`, 16, errors, false)
+      checkString(node.suffix, `${path}.suffix`, 16, errors, false)
+      if (node.step !== undefined && checkFiniteNumber(node.step, `${path}.step`, errors) && node.step <= 0) {
+        errors.push(`${path}.step: 必须大于 0`)
+      }
+      if (
+        checkFiniteNumber(node.min, `${path}.min`, errors) &&
+        checkFiniteNumber(node.max, `${path}.max`, errors)
+      ) {
+        if (node.min >= node.max) {
+          errors.push(`${path}: min 必须小于 max`)
+        }
       }
       if (!Array.isArray(node.defaultValue) || node.defaultValue.length !== 2) {
         errors.push(`${path}.defaultValue: 必须为二元数值数组`)
+      } else {
+        const loOk = checkFiniteNumber(node.defaultValue[0], `${path}.defaultValue[0]`, errors)
+        const hiOk = checkFiniteNumber(node.defaultValue[1], `${path}.defaultValue[1]`, errors)
+        if (loOk && hiOk) {
+          const [lo, hi] = node.defaultValue as [number, number]
+          if (lo > hi) {
+            errors.push(`${path}.defaultValue: 下限不能大于上限`)
+          }
+          if (typeof node.min === "number" && typeof node.max === "number" && (lo < node.min || hi > node.max)) {
+            errors.push(`${path}.defaultValue: 必须在 [min, max] 范围内`)
+          }
+        }
       }
       break
     case "stepper":
       checkString(node.field, `${path}.field`, 60, errors)
       checkString(node.label, `${path}.label`, 80, errors)
-      if (typeof node.min !== "number" || typeof node.max !== "number" || node.min >= node.max) {
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkString(node.unit, `${path}.unit`, 16, errors, false)
+      if (node.step !== undefined && checkFiniteNumber(node.step, `${path}.step`, errors) && node.step <= 0) {
+        errors.push(`${path}.step: 必须大于 0`)
+      }
+      if (
+        checkFiniteNumber(node.min, `${path}.min`, errors) &&
+        checkFiniteNumber(node.max, `${path}.max`, errors) &&
+        node.min >= node.max
+      ) {
         errors.push(`${path}: min 必须小于 max`)
       }
-      if (typeof node.defaultValue !== "number") {
-        errors.push(`${path}.defaultValue: 必须为数字`)
+      if (checkFiniteNumber(node.defaultValue, `${path}.defaultValue`, errors)) {
+        if (
+          typeof node.min === "number" &&
+          typeof node.max === "number" &&
+          (node.defaultValue < node.min || node.defaultValue > node.max)
+        ) {
+          errors.push(`${path}.defaultValue: 必须在 [min, max] 范围内`)
+        }
       }
       break
     case "date_picker":
       checkString(node.field, `${path}.field`, 60, errors)
       checkString(node.label, `${path}.label`, 80, errors)
+      checkString(node.description, `${path}.description`, 200, errors, false)
       if (node.mode !== "single" && node.mode !== "range") {
         errors.push(`${path}.mode: 仅支持 single | range`)
+      }
+      if (node.defaultValue !== undefined) {
+        if (!isRecord(node.defaultValue)) {
+          errors.push(`${path}.defaultValue: 必须为 { from, to? } 对象`)
+        } else {
+          checkForbiddenAndUnknownKeys(node.defaultValue, new Set(["from", "to"]), `${path}.defaultValue`, errors)
+          checkString(node.defaultValue.from, `${path}.defaultValue.from`, 24, errors)
+          checkString(node.defaultValue.to, `${path}.defaultValue.to`, 24, errors, false)
+        }
       }
       break
     case "text_input":
       checkString(node.field, `${path}.field`, 60, errors)
       checkString(node.label, `${path}.label`, 80, errors)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkString(node.placeholder, `${path}.placeholder`, 120, errors, false)
+      checkString(node.defaultValue, `${path}.defaultValue`, 800, errors, false)
+      if (node.maxLength !== undefined && checkFiniteNumber(node.maxLength, `${path}.maxLength`, errors) && node.maxLength <= 0) {
+        errors.push(`${path}.maxLength: 必须大于 0`)
+      }
       break
     case "rating":
       checkString(node.field, `${path}.field`, 60, errors)
-      if (node.max !== undefined && (typeof node.max !== "number" || node.max < 3 || node.max > 5)) {
-        errors.push(`${path}.max: 仅支持 3–5`)
+      checkString(node.label, `${path}.label`, 80, errors, false)
+      checkString(node.description, `${path}.description`, 200, errors, false)
+      checkOptionalBoolean(node.instantSubmit, `${path}.instantSubmit`, errors)
+      if (node.max !== undefined) {
+        if (checkFiniteNumber(node.max, `${path}.max`, errors) && (node.max < 3 || node.max > 5)) {
+          errors.push(`${path}.max: 仅支持 3–5`)
+        }
+      }
+      if (node.defaultValue !== undefined && checkFiniteNumber(node.defaultValue, `${path}.defaultValue`, errors)) {
+        const limit = typeof node.max === "number" && Number.isFinite(node.max) ? node.max : 5
+        if (node.defaultValue < 0 || node.defaultValue > limit) {
+          errors.push(`${path}.defaultValue: 超出评分范围`)
+        }
       }
       break
     case "actions":
       checkString(node.field, `${path}.field`, 60, errors)
       if (!Array.isArray(node.buttons) || node.buttons.length === 0 || node.buttons.length > 4) {
         errors.push(`${path}.buttons: 需包含 1–4 个按钮`)
+      } else {
+        const btnKeys = new Set(["label", "value", "role"])
+        node.buttons.forEach((btn, i) => {
+          if (!isRecord(btn)) {
+            errors.push(`${path}.buttons[${i}]: 必须为对象`)
+            return
+          }
+          checkForbiddenAndUnknownKeys(btn, btnKeys, `${path}.buttons[${i}]`, errors)
+          checkString(btn.label, `${path}.buttons[${i}].label`, 40, errors)
+          checkString(btn.value, `${path}.buttons[${i}].value`, 80, errors)
+          checkEnum(btn.role, ["primary", "secondary"], `${path}.buttons[${i}].role`, errors, false)
+        })
       }
       break
   }
@@ -620,6 +952,21 @@ function extractReadableLines(raw: unknown, out: string[], depth = 0) {
   }
 }
 
+export function formatMalformedCardText(raw: unknown): string {
+  const rawTitle = isRecord(raw) && typeof raw.title === "string" && raw.title.trim()
+    ? raw.title.trim().slice(0, 80)
+    : ""
+  const lines: string[] = []
+  extractReadableLines(raw, lines)
+  const uniqueLines = Array.from(new Set(lines)).filter((l) => l !== rawTitle).slice(0, 6)
+  if (rawTitle && uniqueLines.length > 0) {
+    return `${rawTitle}\n${uniqueLines.join("\n")}`
+  }
+  if (rawTitle) return rawTitle
+  if (uniqueLines.length > 0) return uniqueLines.join("\n")
+  return "收到一条卡片消息（内容格式不支持，已按普通消息展示）。"
+}
+
 export function buildFallbackCard(raw: unknown, errors: string[]): CardSpec {
   const rawId = isRecord(raw) && typeof raw.id === "string" && raw.id.trim()
     ? raw.id.trim()
@@ -674,6 +1021,9 @@ export function validateCardSpec(raw: unknown): ValidationResult {
   checkForbiddenAndUnknownKeys(raw, CARD_SPEC_ALLOWED_KEYS, "card", errors)
   checkString(raw.id, "card.id", 80, errors)
   checkString(raw.title, "card.title", CARD_LIMITS.MAX_TITLE_LENGTH, errors, false)
+  checkString(raw.templateId, "card.templateId", 80, errors, false)
+  checkString(raw.compositionSignature, "card.compositionSignature", 200, errors, false)
+  checkOptionalBoolean(raw.saveable, "card.saveable", errors)
   checkString(raw.submitLabel, "card.submitLabel", 32, errors, false)
 
   if (raw.preset !== undefined && (typeof raw.preset !== "string" || !PRESET_SET.has(raw.preset))) {

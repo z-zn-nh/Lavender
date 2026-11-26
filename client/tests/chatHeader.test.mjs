@@ -135,7 +135,7 @@ test("header is a stacking layer above the message layer", () => {
 	// The chat column is isolated, so the header z-index stays scoped to it.
 	assert.match(app, /className="conversation[^"]*\bisolate\b/, "the chat column must isolate its stacking context");
 	// Message list is pinned to the bottom of that context ...
-	assert.match(chat, /className="relative z-0[^"]*flex min-h-0 flex-1 flex-col"/, "the message layer must be z-0");
+	assert.match(chat, /className="relative z-0[^"]*min-w-0[^"]*flex min-h-0 flex-1 flex-col"/, "the message layer must be z-0");
 	// ... the veil in the middle ...
 	const veilTag = new RegExp(`className="pointer-events-none absolute inset-x-0 top-0 z-40 h-\\[var\\(--chat-content-top\\)\\]"`);
 	assert.match(app, veilTag, "the veil must be z-40, span the chat column and cover header + fade band");
@@ -143,5 +143,7 @@ test("header is a stacking layer above the message layer", () => {
 	// ... and the header content on top.
 	assert.match(app, /<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-\[var\(--chat-header-h\)\]/,
 		"the header content must be z-50 above the veil");
-	assert.doesNotMatch(chat, /\bz-(?:1|2|3|4|5)\d\b/, "no message element may out-rank the veil");
+	assert.match(chat, /createPortal\([\s\S]*?document\.body,/, "selection quote popup portals to document.body outside .conversation");
+	const chatWithoutPortal = chat.replace(/createPortal\([\s\S]*?document\.body,\s*\)/, "");
+	assert.doesNotMatch(chatWithoutPortal, /\bz-(?:4|5)\d\b/, "no message element may out-rank the veil");
 });

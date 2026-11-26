@@ -69,16 +69,19 @@ test("the persona approval card renders reason, diff and decisions inline", () =
   assert.match(chat, /<SoulEditCard/);
 });
 
+const bubble = read("../src/components/ai-elements/bubble.tsx");
+
 test("user bubbles can never be clipped at the right edge (TASK-21b)", () => {
-  // The pill must be allowed to shrink, wrap anywhere and carry the right margin.
-  const pill = /const userPill = "([^"]+)"/.exec(chat);
-  assert.ok(pill, "Chat.tsx must define userPill");
-  assert.match(pill[1], /\bmin-w-0\b/, "the bubble must be allowed to shrink");
-  assert.match(pill[1], /\[overflow-wrap:anywhere\]/, "long tokens must wrap inside the bubble");
-  assert.match(pill[1], /break-words/);
+  // The bubble must be allowed to shrink, wrap anywhere and carry a max-width margin.
+  const surface = /export const USER_BUBBLE_SURFACE =\s*"([^"]+)"/.exec(chat);
+  assert.ok(surface, "Chat.tsx must define USER_BUBBLE_SURFACE");
+  assert.match(surface[1], /\bmin-w-0\b/, "the bubble must be allowed to shrink");
+  assert.match(surface[1], /\bmax-w-\[72%\]/, "the bubble must leave side clearance");
+  assert.match(bubble, /\bmin-w-0\b[^"]*wrap-break-word/, "BubbleContent must shrink and wrap long tokens");
+  assert.match(chat, /whitespace-pre-wrap break-words \[overflow-wrap:anywhere\]/, "long tokens must wrap inside the bubble");
   // Long unbreakable text in the log scrolls vertically, never horizontally.
   assert.match(chat, /chat-log[^"]*overflow-y-auto overflow-x-hidden/);
   // Entries and the chat column are shrinkable flex/grid children.
-  assert.match(chat, /flex min-w-0 max-w-full gap-2\.5/);
+  assert.match(chat, /group\/msg-row flex w-full items-center gap-1\.5/);
   assert.match(app, /className="conversation[^"]*\brelative isolate flex min-h-0 min-w-0 flex-col"/);
 });

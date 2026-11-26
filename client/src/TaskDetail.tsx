@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import type { Approval, Brief, InboxDetail, LavenderEvent, TaskView } from "./api";
-import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, userPill } from "./Chat";
+import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, USER_BUBBLE_SURFACE } from "./Chat";
+import { Bubble, BubbleContent } from "./components/ai-elements/bubble";
 import { taskBallColor } from "./demoTasks";
 import { Markdown } from "./markdown";
 import { buildTaskStream, persistedApprovalDecision } from "./taskDetailModel";
@@ -161,7 +162,9 @@ export default function TaskDetail({
 								{collabStream.map(item => {
 									if (item.sender === "user") {
 										return <div key={item.id} className="task-msg task-msg-user flex justify-end">
-											<div className={userPill}><p className="whitespace-pre-wrap break-words">{item.text}</p></div>
+											<Bubble align="end" className={USER_BUBBLE_SURFACE}>
+												<BubbleContent><p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{item.text}</p></BubbleContent>
+											</Bubble>
 										</div>;
 									}
 									if (item.sender === "router") {

@@ -65,19 +65,24 @@ test("the right panel is reserved for workers, documents, mail and the browser",
   assert.match(panel, /浏览器画面会显示在这里/);
   assert.match(app, /event\.kind\.startsWith\("browser\."\)/, "the browser event entry is wired");
   // r's fast tools stay out of the panel ...
-  assert.doesNotMatch(panel, /runningActivities|finishedActivities|刚刚/,
+  assert.doesNotMatch(panel, /runningActivities|finishedActivities|ActionChecklist|liveTraceRows|刚刚/,
     "the work panel must show worker status only");
   // ... and live in the chat's status card instead.
-  assert.match(chat, /LiveActivityCard/);
+  assert.match(chat, /<ActionChecklist[\s\S]*?rows=\{liveTraceRows\}/);
 });
 
-test("the chat shows a live status card with per-step icons and file pills", () => {
-  assert.match(activityView, /export function LiveActivityCard/);
-  assert.match(activityView, /data-live-activity/);
-  assert.match(activityView, /toolIcons/, "every step carries a tool icon");
-  assert.match(activityView, /正在\$\{latest\.summary\}/, "the running header names the current step");
-  assert.match(activityView, /activityArtifact/, "finished writes surface as file pills");
-  assert.match(activityView, /已完成 \{ordered\.length\} 步/, "a finished turn collapses to one summary line");
-  assert.match(chat, /<LiveActivityCard items=\{currentTurnActivities\} thinking=\{busy\}/);
+test("the chat shows a live status card with per-step icons, error states, expandable output and file pills", () => {
+  assert.match(activityView, /export const toolIcons/);
+  assert.match(activityView, /export function toolLucideIcon/);
+  assert.match(activityView, /export function OutputBlock/);
+  assert.match(chat, /function ActionChecklist/);
+  assert.match(chat, /toolLucideIcon\(step\.tool\)/, "every step carries a tool icon");
+  assert.match(chat, /正在\$\{latestActive\.label\}…/, "the running header names the current step");
+  assert.match(chat, /failedCount > 0/, "failed step count is surfaced in summary and TraceLine status");
+  assert.match(chat, /<OutputBlock item=\{outputItem\} \/>/, "step output is expandable");
+  assert.match(chat, /activityArtifact/, "finished writes surface as file pills");
+  assert.match(chat, /<AttachmentPill path=\{step\.artifact\}/, "step artifacts render as AttachmentPill");
+  assert.match(chat, /用时 \$\{elapsedSec\} 秒 · \$\{stepCount\} 步/, "a finished turn collapses to one summary line");
+  assert.match(chat, /<ActionChecklist[\s\S]*?rows=\{liveTraceRows\}[\s\S]*?artifacts=\{liveActivityArtifacts\}/);
   assert.doesNotMatch(chat, /ActivityStrip|FinishedActivities/, "the old strip/completed rows are replaced");
 });
