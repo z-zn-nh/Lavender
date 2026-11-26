@@ -1,5 +1,5 @@
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode } from "react";
+import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
 	ArrowDown,
@@ -56,6 +56,11 @@ import {
 	type ChatAttachment,
 	type DraftAttachmentItem,
 } from "./chatAttachments";
+import {
+	isBubbleTextPillCandidate,
+	measureSingleLineHeight,
+	resolveBubbleContentClass,
+} from "./chatBubbles";
 import {
 	applyMentionSelection,
 	detectAtMention,
@@ -1083,6 +1088,49 @@ function SentAttachmentsBlock({
 	);
 }
 
+function useSingleLineBubblePill({
+	enabled,
+	text,
+	contentRef,
+}: {
+	enabled: boolean;
+	text?: string;
+	contentRef: RefObject<HTMLDivElement | null>;
+}): boolean {
+	const [isSingleLine, setIsSingleLine] = useState(false);
+
+	useLayoutEffect(() => {
+		if (!enabled) {
+			setIsSingleLine(prev => (prev ? false : prev));
+			return;
+		}
+		const root = contentRef.current;
+		if (!root || typeof window === "undefined") {
+			setIsSingleLine(false);
+			return;
+		}
+
+		const measure = () => {
+			const target = (root.querySelector("p") as HTMLElement | null) ?? root;
+			const style = window.getComputedStyle(target);
+			const parsedLine = Number.parseFloat(style.lineHeight);
+			const fontSize = Number.parseFloat(style.fontSize) || 14;
+			const lineHeight = Number.isFinite(parsedLine) && parsedLine > 0 ? parsedLine : fontSize * 1.65;
+			const height = target.getBoundingClientRect().height;
+			const next = measureSingleLineHeight(height, lineHeight);
+			setIsSingleLine(prev => (prev === next ? prev : next));
+		};
+
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(measure);
+		ro.observe(root);
+		return () => ro.disconnect();
+	}, [enabled, text, contentRef]);
+
+	return enabled && isSingleLine;
+}
+
 function ChatBubbleRow({
 	entry,
 	resolvedQuote,
@@ -1137,6 +1185,22 @@ function ChatBubbleRow({
 	const bubbleBodyRef = useRef<HTMLDivElement | null>(null);
 	const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
 	const [contextSelection, setContextSelection] = useState<ReplyTo | null>(null);
+
+	const isMarkdownBody = !isUser && !entry.plainTextOnly;
+	const pillCandidate = useMemo(
+		() =>
+			isBubbleTextPillCandidate({
+				text: entry.text,
+				hasAttachments: hasBubbleAttachments,
+				isMarkdown: isMarkdownBody,
+			}),
+		[entry.text, hasBubbleAttachments, isMarkdownBody],
+	);
+	const isSingleLinePill = useSingleLineBubblePill({
+		enabled: pillCandidate && hasBody,
+		text: entry.text,
+		contentRef: bubbleBodyRef,
+	});
 
 	const copyableText =
 		entry.text ??
@@ -1262,7 +1326,10 @@ function ChatBubbleRow({
 												onToggleTimestamp(entry.id);
 											}}
 										>
-											<BubbleContent>
+											<BubbleContent
+												data-single-line={isSingleLinePill ? "true" : "false"}
+												className={resolveBubbleContentClass(isSingleLinePill)}
+											>
 												{hasBubbleAttachments && (
 													<div className={hasBody ? "mb-2" : undefined}>
 														<SentAttachmentsBlock
@@ -1742,8 +1809,19 @@ const MessageList = memo(function MessageList({
 		: [];
 	const optimisticHasScattered = optimisticImages.length >= 2;
 	const optimisticSingleImages = optimisticImages.length === 1 ? optimisticImages : [];
-	const optimisticHasBubbleContent =
-		optimisticSingleImages.length > 0 || optimisticOtherFiles.length > 0 || Boolean(optimistic?.text);
+	const optimisticHasBubbleAttachments = optimisticSingleImages.length > 0 || optimisticOtherFiles.length > 0;
+	const optimisticHasBubbleContent = optimisticHasBubbleAttachments || Boolean(optimistic?.text);
+	const optimisticBodyRef = useRef<HTMLDivElement | null>(null);
+	const optimisticPillCandidate = isBubbleTextPillCandidate({
+		text: showOptimistic ? optimistic?.text : undefined,
+		hasAttachments: optimisticHasBubbleAttachments,
+		isMarkdown: false,
+	});
+	const optimisticSingleLinePill = useSingleLineBubblePill({
+		enabled: Boolean(showOptimistic && optimistic?.text && optimisticPillCandidate),
+		text: optimistic?.text,
+		contentRef: optimisticBodyRef,
+	});
 
 	return (
 		<>
@@ -1823,8 +1901,11 @@ const MessageList = memo(function MessageList({
 								{optimisticHasBubbleContent && (
 									<div className="flex w-full items-center justify-end gap-1.5">
 										<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
-											<BubbleContent>
-												{(optimisticSingleImages.length > 0 || optimisticOtherFiles.length > 0) && (
+											<BubbleContent
+												data-single-line={optimisticSingleLinePill ? "true" : "false"}
+												className={resolveBubbleContentClass(optimisticSingleLinePill)}
+											>
+												{optimisticHasBubbleAttachments && (
 													<div className={optimistic.text ? "mb-2" : undefined}>
 														<SentAttachmentsBlock
 															images={optimisticSingleImages}
@@ -1835,7 +1916,9 @@ const MessageList = memo(function MessageList({
 													</div>
 												)}
 												{optimistic.text && (
-													<MentionHighlightedText text={optimistic.text} mentionTitles={mentionTitles} />
+													<div ref={optimisticBodyRef}>
+														<MentionHighlightedText text={optimistic.text} mentionTitles={mentionTitles} />
+													</div>
 												)}
 											</BubbleContent>
 										</Bubble>
