@@ -220,3 +220,62 @@ test("markdown preserves code spans and currency amounts when mixed with LaTeX",
 	const unclosedAtEof = parseMarkdown("$$\nx_1 + x_2");
 	assert.equal(unclosedAtEof.filter(block => block.type === "math").length, 0, "unclosed $$ at EOF must fall back to plain text");
 });
+
+test("10,000 lines with unclosed $$ blocks parse in linear time (< 50ms)", () => {
+	const tenThousandUnclosed = "$$ unclosed_expr\n".repeat(10000);
+	const t0 = performance.now();
+	const blocks = parseMarkdown(tenThousandUnclosed);
+	const elapsed = performance.now() - t0;
+	assert.equal(blocks.filter(block => block.type === "math").length, 0);
+	assert.ok(elapsed < 50, `10,000-line unclosed $$ took ${elapsed.toFixed(2)}ms (budget 50ms)`);
+
+	const interleavedWithFences = "$$\nunclosed\n```js\n$$\n```\n".repeat(2000);
+	const t1 = performance.now();
+	const fencedBlocks = parseMarkdown(interleavedWithFences);
+	const elapsedFenced = performance.now() - t1;
+	assert.equal(fencedBlocks.filter(block => block.type === "math").length, 0);
+	assert.ok(elapsedFenced < 50, `10,000-line unclosed $$ + fences took ${elapsedFenced.toFixed(2)}ms (budget 50ms)`);
+});
+
+test("unmatched $$ stays literal text and digit-led math formulas render cleanly alongside currency", () => {
+	const unmatched = renderMarkdown("$$x$").html;
+	assert.equal((unmatched.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0, "$$x$ must not render as inline math");
+	assert.ok(unmatched.includes("$$x$"), "$$x$ must stay verbatim plain text");
+
+	const unmatchedInProse = renderMarkdown("前面 $$x$ 后面，接着 $$\nE = mc^2\n$$").html;
+	assert.equal((unmatchedInProse.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(unmatchedInProse.includes("前面 $$x$ 后面"));
+
+	for (const formula of ["$2$", "$2 x$", "$2^{10}$"]) {
+		const rendered = renderMarkdown(formula).html;
+		assert.equal(
+			(rendered.match(/data-slot="markdown-math-inline"/g) ?? []).length,
+			1,
+			`${formula} must render as inline math`,
+		);
+	}
+
+	const bareCurrency = renderMarkdown("$5").html;
+	assert.equal((bareCurrency.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(bareCurrency.includes("$5"));
+
+	const twoCurrencies = renderMarkdown("花了 $5 和 $10").html;
+	assert.equal((twoCurrencies.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(twoCurrencies.includes("花了 $5 和 $10"));
+
+	const mixedCurrencyAndVar = renderMarkdown("花了 $5 和 $10，按$x$计算").html;
+	assert.equal((mixedCurrencyAndVar.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(mixedCurrencyAndVar.includes("花了 $5 和 $10，按"));
+
+	const directCjkCurrency = renderMarkdown("$10，按$").html;
+	assert.equal((directCjkCurrency.match(/data-slot="markdown-math-inline"/g) ?? []).length, 0);
+	assert.ok(directCjkCurrency.includes("$10，按$"));
+
+	const unitCjkCurrency = renderMarkdown("$10元，按$x$").html;
+	assert.equal((unitCjkCurrency.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(unitCjkCurrency.includes("$10元，按"));
+
+	const englishCurrencyBeforeMath = renderMarkdown("cost $5 and$x$").html;
+	assert.equal((englishCurrencyBeforeMath.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(englishCurrencyBeforeMath.includes("cost $5 and"));
+});

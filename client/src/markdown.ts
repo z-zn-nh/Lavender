@@ -101,16 +101,19 @@ function findCodeSpans(source: string): CodeSpan[] {
 	return spans;
 }
 
-function isCurrencyAmountOpening(inner: string): boolean {
-	// Standalone currency amounts like `$5`, `$10`, `$10,按`, `$3.50` start with
-	// digits followed by whitespace/punctuation rather than math operators.
-	if (!/^\d+(?:[.,]\d+)*(?:$|\s|[，。、；：！？,.;:!?)）\]~—-])/.test(inner)) {
+function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
+	if (!/^\d/.test(inner)) {
 		return false;
 	}
-	if (/[\u4e00-\u9fff]/.test(inner)) {
+	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `$5 and$x$`)
+	// while keeping genuine digit-led formulas like `$2$`, `$2 x$`, `$2^{10}$`.
+	if (/[\u4e00-\u9fff，。、；：！？（）【】《》]/.test(inner)) {
 		return true;
 	}
-	return !/^\d+(?:[.,]\d+)*\s*(?:[+\-*/=<>^_×÷⋅·\\]|\\(?:times|div|cdot|pm|le|ge|neq|approx))/.test(inner);
+	if (!/^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—-])/.test(inner)) {
+		return false;
+	}
+	return /[,;:]$/.test(inner) || /[A-Za-z]/.test(afterClose);
 }
 
 function matchInlineMath(
@@ -125,7 +128,7 @@ function matchInlineMath(
 		const openEnd = pos + 2;
 		if (openEnd >= limit) return null;
 		const firstChar = source[openEnd];
-		if (!firstChar || /\s/.test(firstChar)) return null;
+		if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return null;
 		for (let k = openEnd; k + 1 < limit; k += 1) {
 			const ch = source[k];
 			if (ch === "\n") return null;
@@ -161,7 +164,7 @@ function matchInlineMath(
 			const afterClose = source[k + 1] ?? "";
 			if (afterClose === "$" || /\d/.test(afterClose)) return null;
 			const inner = source.slice(openEnd, k);
-			if (isCurrencyAmountOpening(inner)) return null;
+			if (isCurrencyAmountOpening(inner, afterClose)) return null;
 			return { value: inner, end: k + 1 };
 		}
 	}
@@ -248,8 +251,12 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				pos = math.end;
 				continue;
 			}
-			pushTextToken(tokens, "$");
-			pos += 1;
+			let dollarRun = 1;
+			while (pos + dollarRun < mathLimit && source[pos + dollarRun] === "$") {
+				dollarRun += 1;
+			}
+			pushTextToken(tokens, source.slice(pos, pos + dollarRun));
+			pos += dollarRun;
 			continue;
 		}
 
@@ -330,20 +337,42 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 
 const isFence = (line: string) => /^\s*```/.test(line);
 
-function findBlockMathEnd(lines: string[], start: number): number {
-	const trimmed = lines[start].trim();
-	if (!trimmed.startsWith("$$")) return -1;
-	const afterOpen = trimmed.slice(2);
-	if (afterOpen.includes("$$")) {
-		return afterOpen.endsWith("$$") && afterOpen.length >= 2 && !afterOpen.slice(0, -2).includes("$$")
-			? start
-			: -1;
+function computeBlockMathEnds(lines: string[]): Int32Array {
+	const ends = new Int32Array(lines.length).fill(-1);
+	let openIdx = -1;
+	let inFence = false;
+
+	for (let k = 0; k < lines.length; k += 1) {
+		const line = lines[k];
+		if (isFence(line)) {
+			openIdx = -1;
+			inFence = !inFence;
+			continue;
+		}
+		if (inFence) continue;
+
+		const trimmed = line.trim();
+		if (openIdx !== -1) {
+			if (trimmed.endsWith("$$")) {
+				ends[openIdx] = k;
+				openIdx = -1;
+			}
+			continue;
+		}
+
+		if (!trimmed.startsWith("$$")) continue;
+		const afterOpen = trimmed.slice(2);
+		if (afterOpen.includes("$$")) {
+			if (afterOpen.endsWith("$$") && afterOpen.length >= 2 && !afterOpen.slice(0, -2).includes("$$")) {
+				ends[k] = k;
+			}
+			continue;
+		}
+		if (afterOpen.endsWith("$") && !afterOpen.endsWith("\\$")) continue;
+		openIdx = k;
 	}
-	for (let k = start + 1; k < lines.length; k += 1) {
-		if (isFence(lines[k])) return -1;
-		if (lines[k].trim().endsWith("$$")) return k;
-	}
-	return -1;
+
+	return ends;
 }
 
 const isRule = (line: string) => /^\s{0,3}(?:([-*_])(?:\s*\1){2,})\s*$/.test(line);
@@ -411,6 +440,7 @@ function isTableStart(lines: string[], i: number): boolean {
 /** Parses a whole reply into block tokens. Always advances; never loops. */
 export function parseMarkdown(text: string): MarkdownBlock[] {
 	const lines = text.replace(/\r\n?/g, "\n").split("\n");
+	const blockMathEnds = computeBlockMathEnds(lines);
 	const blocks: MarkdownBlock[] = [];
 	let i = 0;
 
@@ -432,7 +462,7 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 			continue;
 		}
 
-		const blockMathEnd = findBlockMathEnd(lines, i);
+		const blockMathEnd = blockMathEnds[i];
 		if (blockMathEnd !== -1) {
 			if (blockMathEnd === i) {
 				blocks.push({ type: "math", value: line.trim().slice(2, -2).trim() });
@@ -475,7 +505,7 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 				i < lines.length
 				&& lines[i].trim() !== ""
 				&& !isFence(lines[i])
-				&& findBlockMathEnd(lines, i) === -1
+				&& blockMathEnds[i] === -1
 				&& !isHeading(lines[i])
 				&& !isQuote(lines[i])
 				&& !isRule(lines[i])
@@ -543,7 +573,7 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 			i < lines.length
 			&& lines[i].trim() !== ""
 			&& !isFence(lines[i])
-			&& findBlockMathEnd(lines, i) === -1
+			&& blockMathEnds[i] === -1
 			&& !isHeading(lines[i])
 			&& !isRule(lines[i])
 			&& !isTableStart(lines, i)
