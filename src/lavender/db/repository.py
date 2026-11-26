@@ -12,9 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
+from pydantic import JsonValue
+
 from lavender.constants import OUTLINE_TOOL, WORKSPACE_DELIVERY_TOOL
 from lavender.models import (
-    Approval, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Attachment, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
 )
 from lavender.events.models import (
     EXTERNAL_SOURCE_FACT, EXTERNAL_SOURCE_FIELDS, EventOwner, GitHubBinding, GitHubBindingRequest,
@@ -34,7 +36,7 @@ TABLES = {
 }
 JSON_FIELDS = {
     "verify", "permissions", "budget", "context", "usage", "arguments", "action_tiers",
-    "message_ids", "resource_keys", "result", "details", "artifacts",
+    "message_ids", "resource_keys", "result", "details", "artifacts", "attachments",
 }
 TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled",
                    "background.completed", "background.failed"}
@@ -2399,8 +2401,30 @@ class Repository:
         self._notify()
         return event
 
-    def receive_message(self, conversation_id: str, content: str) -> tuple[Message, Event]:
-        message = Message(conversation_id=conversation_id, content=content)
+    def save_attachment(self, attachment: Attachment) -> Attachment:
+        self._require_no_transaction("save_attachment")
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO attachments(id, created_at, conversation_id, filename, mime, size, sha256, storage_path)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (attachment.id, attachment.created_at.isoformat(), attachment.conversation_id,
+                 attachment.filename, attachment.mime, attachment.size, attachment.sha256,
+                 attachment.storage_path),
+            )
+        return attachment
+
+    def get_attachment(self, attachment_id: str) -> Attachment:
+        row = self.connection.execute(
+            "SELECT * FROM attachments WHERE id = ?", (attachment_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(attachment_id)
+        return Attachment.model_validate(dict(row))
+
+    def receive_message(self, conversation_id: str, content: str,
+                        attachments: Sequence[dict[str, JsonValue]] | None = None) -> tuple[Message, Event]:
+        attachment_items = [dict(item) for item in (attachments or ())]
+        message = Message(conversation_id=conversation_id, content=content, attachments=attachment_items)
         with self.connection:
             self._insert(message)
             event = self._event(conversation_id, "message.received",

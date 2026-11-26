@@ -172,15 +172,31 @@ class Result(Row):
     artifacts: list[str] = Field(default_factory=list)
 
 
+class Attachment(Row):
+    conversation_id: str = "default"
+    filename: str
+    mime: str
+    size: int = Field(ge=0)
+    sha256: str
+    storage_path: str
+
+
 class Message(Row):
     conversation_id: str
     content: str
+    attachments: list[dict[str, JsonValue]] = Field(default_factory=list)
     state: MessageState = "open"
     covered_by: int | None = None
     waiting_handle_id: str | None = None
     classification: MessageKind | None = None
     target_handle_id: str | None = None
     revoke_scope: str | None = None
+
+    def model_dump(self, **kwargs):
+        data = super().model_dump(**kwargs)
+        if not data.get("attachments"):
+            data.pop("attachments", None)
+        return data
 
     @model_validator(mode="after")
     def check_state(self) -> Self:

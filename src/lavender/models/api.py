@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field, JsonValue
+from pydantic import AwareDatetime, Field, JsonValue, model_validator
 
 from .common import Budget, Model
 from .rows import (
@@ -9,9 +9,27 @@ from .rows import (
 from .script import ScheduleSpec
 
 
+class AttachmentResponse(Model):
+    id: str
+    conversation_id: str
+    filename: str
+    mime: str
+    size: int = Field(ge=0)
+    sha256: str
+    created_at: AwareDatetime
+    url: str
+
+
 class PostMessageRequest(Model):
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
-    content: str = Field(min_length=1, max_length=100_000)
+    content: str = Field(default="", max_length=100_000)
+    attachments: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def require_content_or_attachments(self) -> Self:
+        if not self.content and not self.attachments:
+            raise ValueError("content or attachments must not both be empty")
+        return self
 
 
 class CreateTaskRequest(Model):

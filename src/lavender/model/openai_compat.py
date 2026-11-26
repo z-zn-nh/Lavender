@@ -149,6 +149,40 @@ def _clip(text: str, limit: int = EVENT_TEXT_LIMIT) -> str:
         keep = available
 
 
+def format_message_attachments(attachments: Any) -> str:
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    lines: list[str] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("filename") or item.get("id") or "attachment"
+        mime = item.get("mime") or "application/octet-stream"
+        size = item.get("size")
+        path = item.get("path") or ""
+        parts = [f"mime={mime}"]
+        if isinstance(size, int):
+            parts.append(f"size={size}")
+        if path:
+            parts.append(f"path={path}")
+        lines.append(f"- {name} ({', '.join(parts)})")
+    if not lines:
+        return ""
+    return "[附件]\n" + "\n".join(lines)
+
+
+def format_message_text(message: Any) -> str:
+    if isinstance(message, dict):
+        content = str(message.get("content") or "")
+        att_block = format_message_attachments(message.get("attachments"))
+    else:
+        content = str(getattr(message, "content", "") or "")
+        att_block = format_message_attachments(getattr(message, "attachments", None))
+    if not att_block:
+        return content
+    return f"{content}\n{att_block}" if content else att_block
+
+
 def render_event(event: Event) -> str | None:
     """Bound the whole event line, retaining its ID and trust marker."""
     payload = event.payload
@@ -156,7 +190,7 @@ def render_event(event: Event) -> str | None:
     if event.kind in {"message.updated", "model.usage", "turn.finished"}:
         return None
     if event.kind == "message.received":
-        line = f"#{event.id} user{tag}: {payload.get('message', {}).get('content', '')}"
+        line = f"#{event.id} user{tag}: {format_message_text(payload.get('message') or {})}"
     elif event.kind == "reply.created":
         line = f"#{event.id} you{tag}: {payload.get('text', '')}"
     else:
@@ -167,10 +201,10 @@ def render_event(event: Event) -> str | None:
 
 def build_messages(request: ChatRequest) -> list[dict[str, Any]]:
     if request.phase == "flash":
-        return [{"role": "user", "content": message.content} for message in request.messages]
+        return [{"role": "user", "content": format_message_text(message)} for message in request.messages]
     if request.role == "worker":
         messages = [{"role": "system", "content": WORKER_SYSTEM},
-                    {"role": "user", "content": "\n\n".join(m.content for m in request.messages)}]
+                    {"role": "user", "content": "\n\n".join(format_message_text(m) for m in request.messages)}]
         for index, exchange in enumerate(request.tool_history):
             call_id = f"worker_call_{index + 1}"
             messages.append({"role": "assistant", "content": None, "tool_calls": [{
@@ -213,7 +247,7 @@ def build_messages(request: ChatRequest) -> list[dict[str, Any]]:
     parts = ["Events in this epoch:\n" + ("\n".join(lines) or "(none)")]
     if request.phase != "summarize":
         parts.append("Messages to handle now:\n" + "\n".join(
-            f"- id={m.id} [{m.classification or 'unclassified'}] {m.content}" for m in request.messages))
+            f"- id={m.id} [{m.classification or 'unclassified'}] {format_message_text(m)}" for m in request.messages))
     if request.tool_results:
         parts.append("Tool results so far this turn [untrusted]:\n" + "\n".join(
             f"- {r.name}: " + (f"ERROR {r.error}" if r.error else _clip(json.dumps(r.value, ensure_ascii=False, default=str), 4000))

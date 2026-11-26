@@ -411,7 +411,7 @@ def test_migration_27_preserves_p4_rows(tmp_path, monkeypatch):
             repo.connection.execute("INSERT INTO browser_connectors VALUES ('test.example', '2026-01-02', 'test', 'logged_in')")
             repo.connection.commit()
     with closing(Repository(db)) as repo:
-        assert repo.connection.execute("SELECT max(version) FROM schema_version").fetchone()[0] == 27
+        assert repo.connection.execute("SELECT max(version) FROM schema_version").fetchone()[0] == len(schema.MIGRATIONS)
         assert repo.connection.execute("SELECT site FROM browser_connectors").fetchone()[0] == "test.example"
         assert repo.mail_poll_state().history_id is None
 

@@ -606,6 +606,22 @@ CREATE TABLE mail_poll_state (
     state TEXT NOT NULL CHECK (json_type(state) = 'object')
 ) WITHOUT ROWID;
 """,
+    """
+-- Real user message attachments metadata; file payloads live on disk under attachments/<id>/<filename>.
+CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    sha256 TEXT NOT NULL,
+    storage_path TEXT NOT NULL
+);
+
+ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(attachments));
+""",
 ]
 
 
@@ -863,6 +879,10 @@ persisting credentials or cookies.
 Migration 27 adds `mail_poll_state` for the Gmail history cursor and retry
 schedule. The cursor is bound to a random local authorization identifier;
 OAuth tokens and client secrets never go in SQLite.
+
+Migration 28 adds `attachments` for uploaded file metadata (filename, MIME,
+size, sha256, relative storage path) and `messages.attachments` so user messages
+and `message.received` snapshots carry durable attachment metadata.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"

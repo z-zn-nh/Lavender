@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 27.
+then regenerate this document. Schema version: 28.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -226,6 +226,10 @@ persisting credentials or cookies.
 Migration 27 adds `mail_poll_state` for the Gmail history cursor and retry
 schedule. The cursor is bound to a random local authorization identifier;
 OAuth tokens and client secrets never go in SQLite.
+
+Migration 28 adds `attachments` for uploaded file metadata (filename, MIME,
+size, sha256, relative storage path) and `messages.attachments` so user messages
+and `message.received` snapshots carry durable attachment metadata.
 
 ## Migration 1
 
@@ -880,4 +884,23 @@ CREATE TABLE mail_poll_state (
     slot INTEGER PRIMARY KEY CHECK (slot = 1),
     state TEXT NOT NULL CHECK (json_type(state) = 'object')
 ) WITHOUT ROWID;
+```
+
+## Migration 28
+
+```sql
+-- Real user message attachments metadata; file payloads live on disk under attachments/<id>/<filename>.
+CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    sha256 TEXT NOT NULL,
+    storage_path TEXT NOT NULL
+);
+
+ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(attachments));
 ```

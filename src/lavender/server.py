@@ -1,6 +1,9 @@
 """Single-process HTTP/WebSocket entry point. Run with one uvicorn worker."""
 
 import asyncio
+import hashlib
+import mimetypes
+import re
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
@@ -8,6 +11,7 @@ from ipaddress import IPv6Address, ip_address
 import os
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,15 +43,15 @@ from lavender.model.openai_compat import OpenAICompatClient
 from lavender.model.rate_limit import ProviderRateLimiter, ProviderWaitCancelled, TaskUsagePaused
 from lavender.model.usage_guard import PAUSED, TaskUsageGuard, UsageGuardLimits
 from lavender.models import (
-    Approval, Automation, Brief, Event, EventsResponse, Feedback, InboxActionRequest, InboxActionResponse,
-    InboxDetail, InboxItem, InboxResponse, PostMessageRequest, PostMessageResponse, Result,
-    Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
+    Approval, Attachment, AttachmentResponse, Automation, Brief, Event, EventsResponse, Feedback,
+    InboxActionRequest, InboxActionResponse, InboxDetail, InboxItem, InboxResponse, PostMessageRequest,
+    PostMessageResponse, Result, Run, Schedule, SideEffect, Task, TasksResponse, TaskView, WebSocketEvent,
 )
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
     ExternalInboxItem, ProfileRevertRequest, RssWatchRequest, VersionRestoreRequest,
 )
-from lavender.models.common import utcnow
+from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
 from lavender.router import Router, Tool
 from lavender.router.approvals import approval_tools
@@ -111,6 +115,153 @@ def _require_local_user(request: Request, *, detail: str) -> None:
             or (host != "localhost" and not _is_loopback(host))
             or (origin is not None and origin not in _cors_origins())):
         raise HTTPException(status_code=403, detail=detail)
+
+
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+_BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+_DISP_PARAM_RE = re.compile(r';\s*([a-zA-Z0-9_*-]+)\s*=\s*(?:"((?:\\.|[^"])*)"|([^;\s]*))')
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_attachment_filename(raw_name: str | None) -> str:
+    leaf = (raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    leaf = _UNSAFE_FILENAME_RE.sub("_", leaf).strip(". ")
+    if not leaf or leaf in {".", ".."}:
+        return "attachment.bin"
+    if len(leaf) > 180:
+        stem, dot, ext = leaf.rpartition(".")
+        if dot and ext and len(ext) <= 16:
+            return f"{stem[:180 - len(ext) - 1]}.{ext}"
+        return leaf[:180]
+    return leaf
+
+
+def _decode_rfc5987(value: str) -> str:
+    if "''" in value:
+        charset, _, encoded = value.partition("''")
+        try:
+            return unquote(encoded, encoding=charset or "utf-8", errors="replace")
+        except LookupError:
+            return unquote(encoded, encoding="utf-8", errors="replace")
+    return unquote(value, encoding="utf-8", errors="replace")
+
+
+def _parse_content_disposition(header_value: str) -> tuple[str | None, str | None]:
+    field_name: str | None = None
+    filename: str | None = None
+    filename_ext: str | None = None
+    for match in _DISP_PARAM_RE.finditer(header_value):
+        key = match.group(1).lower()
+        raw_val = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        if match.group(2) is not None:
+            raw_val = raw_val.replace('\\"', '"').replace("\\\\", "\\")
+        if key == "name":
+            field_name = raw_val
+        elif key == "filename":
+            filename = raw_val
+        elif key == "filename*":
+            filename_ext = _decode_rfc5987(raw_val)
+    return field_name, filename_ext if filename_ext is not None else filename
+
+
+async def _read_multipart_attachment(
+    request: Request,
+    *,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+) -> tuple[str, bytes, str, str]:
+    """Read multipart/form-data upload without requiring python-multipart."""
+    content_type = request.headers.get("content-type") or ""
+    if "multipart/form-data" not in content_type.lower():
+        raise HTTPException(status_code=415, detail="Expected multipart/form-data")
+    boundary_match = _BOUNDARY_RE.search(content_type)
+    if not boundary_match:
+        raise HTTPException(status_code=400, detail="Missing multipart boundary")
+    boundary_str = boundary_match.group(1) or boundary_match.group(2)
+    if not boundary_str:
+        raise HTTPException(status_code=400, detail="Empty multipart boundary")
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes + _MULTIPART_OVERHEAD_BYTES:
+                raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
+        except ValueError:
+            pass
+
+    body = bytearray()
+    hard_limit = max_bytes + _MULTIPART_OVERHEAD_BYTES
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(body) + len(chunk) > hard_limit:
+            raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
+        body.extend(chunk)
+
+    delimiter = b"--" + boundary_str.encode("latin-1")
+    raw_parts = bytes(body).split(delimiter)
+    if len(raw_parts) < 3:
+        raise HTTPException(status_code=422, detail="No multipart fields found")
+
+    conversation_id = "default"
+    file_candidate: tuple[str, bytes, str] | None = None
+
+    for raw_part in raw_parts[1:]:
+        if raw_part.startswith(b"--"):
+            break
+        if raw_part.startswith(b"\r\n"):
+            raw_part = raw_part[2:]
+        elif raw_part.startswith(b"\n"):
+            raw_part = raw_part[1:]
+        else:
+            continue
+
+        if raw_part.endswith(b"\r\n"):
+            raw_part = raw_part[:-2]
+        elif raw_part.endswith(b"\n"):
+            raw_part = raw_part[:-1]
+
+        sep_idx = raw_part.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep_idx == -1:
+            sep_idx = raw_part.find(b"\n\n")
+            sep_len = 2
+        if sep_idx == -1:
+            continue
+
+        header_bytes = raw_part[:sep_idx]
+        part_body = raw_part[sep_idx + sep_len:]
+        headers: dict[str, str] = {}
+        for line in header_bytes.decode("utf-8", errors="replace").splitlines():
+            if ":" in line:
+                k, _, v = line.partition(":")
+                headers[k.strip().lower()] = v.strip()
+
+        disposition = headers.get("content-disposition", "")
+        field_name, raw_filename = _parse_content_disposition(disposition)
+        if field_name == "conversation_id" and raw_filename is None:
+            candidate_cid = part_body.decode("utf-8", errors="replace").strip()
+            if candidate_cid:
+                conversation_id = candidate_cid[:200]
+            continue
+
+        if raw_filename is not None or field_name == "file":
+            part_mime = (headers.get("content-type") or "").split(";")[0].strip().lower()
+            safe_name = _sanitize_attachment_filename(raw_filename)
+            guessed_mime = mimetypes.guess_type(safe_name)[0]
+            if not part_mime or part_mime == "application/octet-stream":
+                resolved_mime = guessed_mime or part_mime or "application/octet-stream"
+            else:
+                resolved_mime = part_mime
+            if file_candidate is None or field_name == "file":
+                file_candidate = (safe_name, part_body, resolved_mime)
+
+    if file_candidate is None:
+        raise HTTPException(status_code=422, detail="Missing uploaded file part")
+    safe_name, file_bytes, resolved_mime = file_candidate
+    if len(file_bytes) > max_bytes:
+        raise HTTPException(status_code=413, detail="Attachment exceeds 25 MB limit")
+    return safe_name, file_bytes, resolved_mime, conversation_id
 
 
 def _admission_http_error(exc: BudgetBlocked | ProviderWaitCancelled | TaskUsagePaused) -> HTTPException:
@@ -379,9 +530,106 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             result = {**result, "task": task.model_dump(mode="json")}
         return result
 
+    def _attachments_root() -> Path:
+        data_root = Path(db_path).resolve().parent if str(db_path) != ":memory:" else Path(workspace).resolve()
+        return (data_root / "attachments").resolve()
+
+    def _resolve_attachment_file(attachment: Attachment) -> Path:
+        root = _attachments_root()
+        target = (root / attachment.storage_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Attachment file not found")
+        return target
+
+    @app.post("/attachments", response_model=AttachmentResponse, status_code=201)
+    async def upload_attachment(http_request: Request) -> AttachmentResponse:
+        _require_local_user(http_request, detail="Attachments are local only")
+        filename, content, mime, conversation_id = await _read_multipart_attachment(http_request)
+        attachment_id = new_id()
+        root = _attachments_root()
+        target_dir = (root / attachment_id).resolve()
+        if not target_dir.is_relative_to(root):
+            raise HTTPException(status_code=400, detail="Invalid attachment storage path")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_file = (target_dir / filename).resolve()
+        if not target_file.is_relative_to(target_dir):
+            raise HTTPException(status_code=400, detail="Invalid attachment filename")
+        target_file.write_bytes(content)
+        sha256 = hashlib.sha256(content).hexdigest()
+        record = Attachment(
+            id=attachment_id,
+            conversation_id=conversation_id,
+            filename=filename,
+            mime=mime,
+            size=len(content),
+            sha256=sha256,
+            storage_path=f"{attachment_id}/{filename}",
+        )
+        try:
+            app.state.repo.save_attachment(record)
+        except Exception:
+            target_file.unlink(missing_ok=True)
+            raise
+        return AttachmentResponse(
+            id=record.id,
+            conversation_id=record.conversation_id,
+            filename=record.filename,
+            mime=record.mime,
+            size=record.size,
+            sha256=record.sha256,
+            created_at=record.created_at,
+            url=f"/attachments/{record.id}",
+        )
+
+    @app.get("/attachments/{attachment_id}")
+    async def get_attachment(attachment_id: str, http_request: Request) -> FileResponse:
+        _require_local_user(http_request, detail="Attachments are local only")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
+            raise HTTPException(status_code=404, detail="Attachment not found")
+        try:
+            record = app.state.repo.get_attachment(attachment_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Attachment not found") from None
+        target = _resolve_attachment_file(record)
+        disposition = "inline" if record.mime.lower().startswith("image/") else "attachment"
+        return FileResponse(
+            target,
+            media_type=record.mime,
+            filename=record.filename,
+            content_disposition_type=disposition,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest) -> PostMessageResponse:
-        message, event = app.state.repo.receive_message(request.conversation_id, request.content)
+        attached_meta: list[dict] = []
+        if request.attachments:
+            repo = app.state.repo
+            for attachment_id in dict.fromkeys(request.attachments):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
+                    raise HTTPException(status_code=422, detail=f"Invalid attachment id: {attachment_id}")
+                try:
+                    record = repo.get_attachment(attachment_id)
+                except KeyError:
+                    raise HTTPException(status_code=404, detail=f"Attachment not found: {attachment_id}") from None
+                if record.conversation_id != request.conversation_id:
+                    raise HTTPException(status_code=422, detail="Attachment belongs to another conversation")
+                target = _resolve_attachment_file(record)
+                attached_meta.append({
+                    "id": record.id,
+                    "filename": record.filename,
+                    "mime": record.mime,
+                    "size": record.size,
+                    "sha256": record.sha256,
+                    "created_at": record.created_at.isoformat(),
+                    "path": str(target),
+                    "url": f"/attachments/{record.id}",
+                })
+        message, event = app.state.repo.receive_message(
+            request.conversation_id,
+            request.content,
+            attachments=attached_meta or None,
+        )
         return PostMessageResponse(message=message, event_id=event.id)
 
     @app.post("/conversations/{conversation_id}/approvals/{approval_id}/actions")

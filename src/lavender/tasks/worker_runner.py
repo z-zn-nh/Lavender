@@ -2687,6 +2687,25 @@ class WorkerRunner(ScriptRunner):
             context["epitaph"] = {"dead_ends": dead_ends, "side_effects": side_effects}
             context["dead_ends"] = dead_ends
             context["side_effects"] = side_effects
+        source_message_ids = brief.context.get("source_message_ids")
+        if isinstance(source_message_ids, list) and source_message_ids:
+            attached: list[dict] = []
+            seen_att_ids: set[str] = set()
+            for mid in source_message_ids:
+                if not isinstance(mid, str) or not mid:
+                    continue
+                try:
+                    src_msg = self.repo.get(Message, mid)
+                except KeyError:
+                    continue
+                for att in src_msg.attachments:
+                    if isinstance(att, dict):
+                        aid = att.get("id")
+                        if isinstance(aid, str) and aid not in seen_att_ids:
+                            seen_att_ids.add(aid)
+                            attached.append(dict(att))
+            if attached:
+                context["attachments"] = attached
         return context
 
     def _worker_env(self, brief: Brief, *, credentials: bool = True) -> dict[str, str]:
