@@ -82,6 +82,7 @@ import {
 	DraftAttachmentStrip,
 	FileAttachmentCard,
 	ImagePreviewDialog,
+	ScatteredPhotoStack,
 } from "@/components/chat/ChatAttachmentCards";
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
 import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
@@ -191,6 +192,7 @@ interface ResolvedQuote {
 	author: string;
 	displayText: string;
 	rawText: string;
+	targetRole?: "user" | "assistant";
 }
 
 interface LocalReplyMeta {
@@ -901,35 +903,85 @@ function ActionChecklist({
 	);
 }
 
-function QuoteBlock({
+function HarkQuoteClone({
 	quote,
-	authorPrefix,
-	className,
+	align,
 	onClick,
 }: {
 	quote: ResolvedQuote;
-	authorPrefix?: string;
-	className?: string;
+	align: "start" | "end";
 	onClick?: () => void;
 }) {
+	const textRef = useRef<HTMLSpanElement | null>(null);
+	const [isClamped, setIsClamped] = useState(false);
+
+	useLayoutEffect(() => {
+		const el = textRef.current;
+		if (!el) return;
+		const check = () => {
+			setIsClamped(el.scrollHeight > el.clientHeight + 2);
+		};
+		check();
+		if (typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(check);
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, [quote.displayText]);
+
+	const bubbleBg =
+		quote.targetRole === "user"
+			? "bg-bubble-user text-foreground"
+			: "bg-bubble-agent text-foreground";
+
 	return (
 		<button
 			type="button"
+			data-slot="hark-quote-clone"
 			onClick={onClick}
-			onPointerUp={e => e.stopPropagation()}
-			title={quote.rawText}
-			className={`flex cursor-pointer items-stretch gap-2.5 text-left ${className ?? ""}`}
+			onPointerUp={event => event.stopPropagation()}
+			aria-label={`引用 ${quote.author} 的消息：${quote.rawText}`}
+			className={`w-fit max-w-[72%] cursor-pointer rounded-[24px] px-4 py-2.5 text-left text-sm leading-relaxed opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${bubbleBg} ${
+				align === "end" ? "self-end" : "self-start"
+			}`}
 		>
-			<span aria-hidden="true" className="w-[2px] shrink-0 bg-foreground/30" />
-			<span className="min-w-0 flex-1 space-y-0.5">
-				<span className="block text-xs font-medium text-foreground/80">
-					{authorPrefix ? `${authorPrefix}${quote.author}` : quote.author}
-				</span>
-				<span className="line-clamp-2 block text-xs leading-snug text-muted-foreground">
-					{quote.displayText}
-				</span>
+			<span
+				ref={textRef}
+				className="block max-h-[9em] overflow-hidden break-words [overflow-wrap:anywhere]"
+				style={
+					isClamped
+						? {
+								maskImage: "linear-gradient(to bottom, black 0%, black 66%, transparent 100%)",
+								WebkitMaskImage: "linear-gradient(to bottom, black 0%, black 66%, transparent 100%)",
+							}
+						: undefined
+				}
+			>
+				{quote.displayText}
 			</span>
 		</button>
+	);
+}
+
+function HarkQuoteHook({ align }: { align: "start" | "end" }) {
+	return (
+		<svg
+			data-slot="hark-quote-hook"
+			width="22"
+			height="15"
+			viewBox="0 0 22 15"
+			fill="none"
+			aria-hidden="true"
+			className={`my-0.5 shrink-0 text-foreground/45 ${
+				align === "end" ? "mr-6 self-end" : "ml-6 self-start"
+			}`}
+		>
+			<path
+				d={align === "end" ? "M2 2C12 2 17.5 5.5 17.5 13.5" : "M20 2C10 2 4.5 5.5 4.5 13.5"}
+				stroke="currentColor"
+				strokeWidth={2}
+				strokeLinecap="round"
+			/>
+		</svg>
 	);
 }
 
@@ -973,15 +1025,18 @@ function MentionHighlightedText({
 }
 
 function SentAttachmentsBlock({
-	attachments,
+	images,
+	files,
 	onOpenImagePreview,
+	previewImages,
 }: {
-	attachments?: readonly ChatAttachment[];
+	images: readonly ChatAttachment[];
+	files: readonly ChatAttachment[];
 	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
+	previewImages?: readonly ChatAttachment[];
 }) {
-	if (!attachments || attachments.length === 0) return null;
-	const images = attachments.filter(item => isImageMediaType(item.mediaType, item.filename));
-	const files = attachments.filter(item => !isImageMediaType(item.mediaType, item.filename));
+	if (images.length === 0 && files.length === 0) return null;
+	const gallery = [...(previewImages ?? images)];
 
 	return (
 		<div className="flex flex-col gap-2">
@@ -991,7 +1046,7 @@ function SentAttachmentsBlock({
 						<button
 							key={img.id}
 							type="button"
-							onClick={() => onOpenImagePreview(images, idx)}
+							onClick={() => onOpenImagePreview(gallery, idx)}
 							aria-label={`预览图片 ${img.filename}`}
 							className={`group relative block overflow-hidden rounded-xl bg-background/40 outline-none focus-visible:ring-2 focus-visible:ring-ring ${
 								images.length === 1 ? "max-w-[260px]" : "size-[112px]"
@@ -1066,8 +1121,19 @@ function ChatBubbleRow({
 	const isUser = entry.role === "user";
 	const align = isUser ? "end" : "start";
 	const hasQuote = Boolean(entry.replyTo && resolvedQuote);
-	const hasAttachments = Boolean(entry.attachments && entry.attachments.length > 0);
+	const imageAttachments = useMemo(
+		() => (entry.attachments ?? []).filter(item => isImageMediaType(item.mediaType, item.filename)),
+		[entry.attachments],
+	);
+	const otherAttachments = useMemo(
+		() => (entry.attachments ?? []).filter(item => !isImageMediaType(item.mediaType, item.filename)),
+		[entry.attachments],
+	);
+	const hasScatteredPhotos = imageAttachments.length >= 2;
+	const singleImages = imageAttachments.length === 1 ? imageAttachments : [];
+	const hasBubbleAttachments = singleImages.length > 0 || otherAttachments.length > 0;
 	const hasBody = Boolean(renderedBody ?? entry.text);
+	const hasBubbleContent = hasBubbleAttachments || hasBody;
 	const bubbleBodyRef = useRef<HTMLDivElement | null>(null);
 	const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
 	const [contextSelection, setContextSelection] = useState<ReplyTo | null>(null);
@@ -1112,7 +1178,6 @@ function ChatBubbleRow({
 			size="icon-sm"
 			onClick={() => onQuoteWhole(entry)}
 			aria-label="引用此消息"
-			title="引用"
 			className="shrink-0 opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100"
 		>
 			<CornerUpLeft />
@@ -1137,109 +1202,134 @@ function ChatBubbleRow({
 
 					{topSlot}
 
-					<div
-						className={`group/msg-row flex w-full items-center gap-1.5 ${
-							isUser ? "justify-end" : "justify-start"
-						}`}
-					>
-						{isUser && quoteButton}
-
-						<ContextMenu>
-							<ContextMenuTrigger asChild>
-								<Bubble
-									variant={isUser ? "muted" : "secondary"}
+					<div className="flex w-full flex-col">
+						{hasQuote && resolvedQuote && (
+							<div data-slot="hark-quote-group" className="flex w-full flex-col">
+								<HarkQuoteClone
+									quote={resolvedQuote}
 									align={align}
-									className={isUser ? USER_BUBBLE_SURFACE : ASSISTANT_BUBBLE_SURFACE}
-									onContextMenu={captureContextSelection}
-									onPointerDown={event => {
-										if (event.button === 0) {
-											pointerDownRef.current = { x: event.clientX, y: event.clientY };
-										} else {
-											pointerDownRef.current = null;
-										}
-									}}
-									onClick={event => {
-										const down = pointerDownRef.current;
-										pointerDownRef.current = null;
-										if (!entry.timestamp) return;
-										if (isInteractiveBubbleTarget(event.target)) return;
-										if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5) return;
-										const selText = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
-										if (selText) return;
-										onToggleTimestamp(entry.id);
-									}}
-								>
-									<BubbleContent>
-										{hasQuote && resolvedQuote && (
-											<QuoteBlock
-												quote={resolvedQuote}
-												className="mb-2 w-full"
-												onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
-											/>
-										)}
-										{hasAttachments && (
-											<div className={hasBody ? "mb-2" : undefined}>
-												<SentAttachmentsBlock
-													attachments={entry.attachments}
-													onOpenImagePreview={onOpenImagePreview}
-												/>
-											</div>
-										)}
-										{hasBody && (
-											<div ref={bubbleBodyRef} onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
-												{renderedBody ?? entry.text}
-											</div>
-										)}
-									</BubbleContent>
-								</Bubble>
-							</ContextMenuTrigger>
+									onClick={() => onJumpToMessage(entry.replyTo!.message_id)}
+								/>
+								<HarkQuoteHook align={align} />
+							</div>
+						)}
 
-							<ContextMenuContent className="w-44">
-								{contextSelection?.quote_text && (
-									<>
-										<ContextMenuItem onSelect={() => void copyTextToClipboard(contextSelection.quote_text!)}>
+						{hasScatteredPhotos && (
+							<div
+								className={`group/msg-row flex w-full items-center gap-1.5 ${
+									isUser ? "justify-end" : "justify-start"
+								} ${hasBubbleContent ? "mb-1.5" : ""}`}
+							>
+								{!hasBubbleContent && isUser && quoteButton}
+								<ScatteredPhotoStack
+									images={imageAttachments}
+									onOpenImagePreview={onOpenImagePreview}
+								/>
+								{!hasBubbleContent && !isUser && quoteButton}
+							</div>
+						)}
+
+						{hasBubbleContent && (
+							<div
+								className={`group/msg-row flex w-full items-center gap-1.5 ${
+									isUser ? "justify-end" : "justify-start"
+								}`}
+							>
+								{isUser && quoteButton}
+
+								<ContextMenu>
+									<ContextMenuTrigger asChild>
+										<Bubble
+											variant={isUser ? "muted" : "secondary"}
+											align={align}
+											className={isUser ? USER_BUBBLE_SURFACE : ASSISTANT_BUBBLE_SURFACE}
+											onContextMenu={captureContextSelection}
+											onPointerDown={event => {
+												if (event.button === 0) {
+													pointerDownRef.current = { x: event.clientX, y: event.clientY };
+												} else {
+													pointerDownRef.current = null;
+												}
+											}}
+											onClick={event => {
+												const down = pointerDownRef.current;
+												pointerDownRef.current = null;
+												if (!entry.timestamp) return;
+												if (isInteractiveBubbleTarget(event.target)) return;
+												if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5) return;
+												const selText = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+												if (selText) return;
+												onToggleTimestamp(entry.id);
+											}}
+										>
+											<BubbleContent>
+												{hasBubbleAttachments && (
+													<div className={hasBody ? "mb-2" : undefined}>
+														<SentAttachmentsBlock
+															images={singleImages}
+															files={otherAttachments}
+															previewImages={imageAttachments}
+															onOpenImagePreview={onOpenImagePreview}
+														/>
+													</div>
+												)}
+												{hasBody && (
+													<div ref={bubbleBodyRef} onPointerUp={e => onBubbleMouseUp(entry, e.currentTarget)}>
+														{renderedBody ?? entry.text}
+													</div>
+												)}
+											</BubbleContent>
+										</Bubble>
+									</ContextMenuTrigger>
+
+									<ContextMenuContent className="w-44">
+										{contextSelection?.quote_text && (
+											<>
+												<ContextMenuItem onSelect={() => void copyTextToClipboard(contextSelection.quote_text!)}>
+													<Copy />
+													<span>复制选中文本</span>
+												</ContextMenuItem>
+												<ContextMenuItem onSelect={() => onQuoteSelection(contextSelection)}>
+													<Quote />
+													<span>引用选中文本</span>
+												</ContextMenuItem>
+												<ContextMenuSeparator />
+											</>
+										)}
+										<ContextMenuItem
+											disabled={!copyableText}
+											onSelect={() => {
+												if (copyableText) void copyTextToClipboard(copyableText);
+											}}
+										>
 											<Copy />
-											<span>复制选中文本</span>
+											<span>{contextSelection?.quote_text ? "复制整条消息" : "复制内容"}</span>
 										</ContextMenuItem>
-										<ContextMenuItem onSelect={() => onQuoteSelection(contextSelection)}>
-											<Quote />
-											<span>引用选中文本</span>
+										<ContextMenuItem disabled={!copyableText} onSelect={() => onQuoteWhole(entry)}>
+											<CornerUpLeft />
+											<span>引用回复</span>
 										</ContextMenuItem>
-										<ContextMenuSeparator />
-									</>
-								)}
-								<ContextMenuItem
-									disabled={!copyableText}
-									onSelect={() => {
-										if (copyableText) void copyTextToClipboard(copyableText);
-									}}
-								>
-									<Copy />
-									<span>{contextSelection?.quote_text ? "复制整条消息" : "复制内容"}</span>
-								</ContextMenuItem>
-								<ContextMenuItem disabled={!copyableText} onSelect={() => onQuoteWhole(entry)}>
-									<CornerUpLeft />
-									<span>引用回复</span>
-								</ContextMenuItem>
-								{entry.timestamp && (
-									<ContextMenuItem onSelect={() => onToggleTimestamp(entry.id)}>
-										<Clock />
-										<span>{showTimestamp ? "隐藏时间" : "显示时间"}</span>
-									</ContextMenuItem>
-								)}
-								{entry.forwardedFrom?.taskId && onSelectTask && (
-									<>
-										<ContextMenuSeparator />
-										<ContextMenuItem onSelect={() => onSelectTask(entry.forwardedFrom!.taskId)}>
-											<ExternalLink />
-											<span>查看来源任务</span>
-										</ContextMenuItem>
-									</>
-								)}
-							</ContextMenuContent>
-						</ContextMenu>
+										{entry.timestamp && (
+											<ContextMenuItem onSelect={() => onToggleTimestamp(entry.id)}>
+												<Clock />
+												<span>{showTimestamp ? "隐藏时间" : "显示时间"}</span>
+											</ContextMenuItem>
+										)}
+										{entry.forwardedFrom?.taskId && onSelectTask && (
+											<>
+												<ContextMenuSeparator />
+												<ContextMenuItem onSelect={() => onSelectTask(entry.forwardedFrom!.taskId)}>
+													<ExternalLink />
+													<span>查看来源任务</span>
+												</ContextMenuItem>
+											</>
+										)}
+									</ContextMenuContent>
+								</ContextMenu>
 
-						{!isUser && quoteButton}
+								{!isUser && quoteButton}
+							</div>
+						)}
 					</div>
 
 					{bottomSlot}
@@ -1643,6 +1733,17 @@ const MessageList = memo(function MessageList({
 	const showOptimistic =
 		optimistic &&
 		!entries.some(entry => entry.role === "user" && (entry.text ?? "") === optimistic.text && entry.eventId > optimistic.after);
+	const optimisticQuote = showOptimistic && optimistic?.replyTo ? resolveQuote(optimistic.replyTo) : undefined;
+	const optimisticImages = showOptimistic && optimistic?.attachments
+		? optimistic.attachments.filter(item => isImageMediaType(item.mediaType, item.filename))
+		: [];
+	const optimisticOtherFiles = showOptimistic && optimistic?.attachments
+		? optimistic.attachments.filter(item => !isImageMediaType(item.mediaType, item.filename))
+		: [];
+	const optimisticHasScattered = optimisticImages.length >= 2;
+	const optimisticSingleImages = optimisticImages.length === 1 ? optimisticImages : [];
+	const optimisticHasBubbleContent =
+		optimisticSingleImages.length > 0 || optimisticOtherFiles.length > 0 || Boolean(optimistic?.text);
 
 	return (
 		<>
@@ -1696,29 +1797,50 @@ const MessageList = memo(function MessageList({
 				<div className="opacity-80" data-optimistic-message="true">
 					<Message align="end">
 						<MessageContent className="gap-1.5">
-							<div className="flex w-full items-center justify-end gap-1.5">
-								<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
-									<BubbleContent>
-										{optimistic.replyTo && resolveQuote(optimistic.replyTo) && (
-											<QuoteBlock
-												quote={resolveQuote(optimistic.replyTo)!}
-												className="mb-2 w-full"
-												onClick={() => onJumpToMessage(optimistic.replyTo!.message_id)}
-											/>
-										)}
-										{optimistic.attachments && optimistic.attachments.length > 0 && (
-											<div className={optimistic.text ? "mb-2" : undefined}>
-												<SentAttachmentsBlock
-													attachments={optimistic.attachments}
-													onOpenImagePreview={onOpenImagePreview}
-												/>
-											</div>
-										)}
-										{optimistic.text && (
-											<MentionHighlightedText text={optimistic.text} mentionTitles={mentionTitles} />
-										)}
-									</BubbleContent>
-								</Bubble>
+							<div className="flex w-full flex-col">
+								{optimistic.replyTo && optimisticQuote && (
+									<div data-slot="hark-quote-group" className="flex w-full flex-col">
+										<HarkQuoteClone
+											quote={optimisticQuote}
+											align="end"
+											onClick={() => onJumpToMessage(optimistic.replyTo!.message_id)}
+										/>
+										<HarkQuoteHook align="end" />
+									</div>
+								)}
+								{optimisticHasScattered && (
+									<div
+										className={`flex w-full items-center justify-end gap-1.5 ${
+											optimisticHasBubbleContent ? "mb-1.5" : ""
+										}`}
+									>
+										<ScatteredPhotoStack
+											images={optimisticImages}
+											onOpenImagePreview={onOpenImagePreview}
+										/>
+									</div>
+								)}
+								{optimisticHasBubbleContent && (
+									<div className="flex w-full items-center justify-end gap-1.5">
+										<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
+											<BubbleContent>
+												{(optimisticSingleImages.length > 0 || optimisticOtherFiles.length > 0) && (
+													<div className={optimistic.text ? "mb-2" : undefined}>
+														<SentAttachmentsBlock
+															images={optimisticSingleImages}
+															files={optimisticOtherFiles}
+															previewImages={optimisticImages}
+															onOpenImagePreview={onOpenImagePreview}
+														/>
+													</div>
+												)}
+												{optimistic.text && (
+													<MentionHighlightedText text={optimistic.text} mentionTitles={mentionTitles} />
+												)}
+											</BubbleContent>
+										</Bubble>
+									</div>
+								)}
 							</div>
 						</MessageContent>
 					</Message>
@@ -2462,7 +2584,7 @@ export default function Chat({
 					: "Lavender";
 			const displayText =
 				reply.range && !rawText.startsWith("“") ? `“${rawText}` : rawText;
-			return { author, displayText, rawText };
+			return { author, displayText, rawText, targetRole: target?.role };
 		},
 		[entryMap],
 	);
@@ -3076,13 +3198,23 @@ export default function Chat({
 					)}
 
 					{pendingReply && pendingQuote && (
-						<div data-slot="quote-preview-bar" className="flex items-center gap-2 px-1 py-1">
-							<QuoteBlock
-								quote={pendingQuote}
-								authorPrefix="回复 "
-								className="min-w-0 flex-1"
+						<div
+							data-slot="quote-preview-bar"
+							className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-border/60 bg-secondary/75 px-3.5 py-2 opacity-80 backdrop-blur-xl transition-opacity hover:opacity-95"
+						>
+							<button
+								type="button"
 								onClick={() => handleJumpToMessage(pendingReply.message_id)}
-							/>
+								aria-label={`定位原消息：${pendingQuote.rawText}`}
+								className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none"
+							>
+								<span className="text-[11px] font-medium text-muted-foreground">
+									回复 {pendingQuote.author}
+								</span>
+								<span className="line-clamp-2 text-xs leading-snug text-foreground/85">
+									{pendingQuote.displayText}
+								</span>
+							</button>
 							<Button
 								type="button"
 								variant="ghost"

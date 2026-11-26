@@ -355,6 +355,84 @@ export function DraftAttachmentStrip({
 	);
 }
 
+const PHOTO_STACK_PRESETS: Record<
+	number,
+	Array<{ rotate: number; translateY: number; zIndex: number }>
+> = {
+	2: [
+		{ rotate: -6, translateY: 4, zIndex: 1 },
+		{ rotate: 5, translateY: -6, zIndex: 2 },
+	],
+	3: [
+		{ rotate: -7, translateY: 6, zIndex: 1 },
+		{ rotate: 3, translateY: -7, zIndex: 2 },
+		{ rotate: 8, translateY: 5, zIndex: 3 },
+	],
+	4: [
+		{ rotate: -7, translateY: 8, zIndex: 1 },
+		{ rotate: 3, translateY: -8, zIndex: 2 },
+		{ rotate: -3, translateY: 6, zIndex: 3 },
+		{ rotate: 8, translateY: -4, zIndex: 4 },
+	],
+};
+
+export function ScatteredPhotoStack({
+	images,
+	onOpenImagePreview,
+}: {
+	images: ChatAttachment[];
+	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
+}) {
+	if (images.length === 0) return null;
+	const visibleImages = images.slice(0, 4);
+	const extraCount = images.length > 4 ? images.length - 4 : 0;
+	const layout = PHOTO_STACK_PRESETS[visibleImages.length] ?? PHOTO_STACK_PRESETS[4];
+	const overlapClass =
+		visibleImages.length === 2
+			? "-ml-9 sm:-ml-10"
+			: visibleImages.length === 3
+				? "-ml-10 sm:-ml-12"
+				: "-ml-12 sm:-ml-14";
+
+	return (
+		<div
+			data-slot="scattered-photo-stack"
+			className="flex max-w-full items-center px-2 py-3.5 select-none"
+		>
+			{visibleImages.map((img, idx) => {
+				const pose = layout[idx] ?? { rotate: 0, translateY: 0, zIndex: idx + 1 };
+				const isTopmost = idx === visibleImages.length - 1;
+				return (
+					<button
+						key={img.id}
+						type="button"
+						onClick={() => onOpenImagePreview(images, idx)}
+						aria-label={`预览图片 ${img.filename}（第 ${idx + 1} / ${images.length} 张）`}
+						style={{
+							transform: `translateY(${pose.translateY}px) rotate(${pose.rotate}deg)`,
+							zIndex: pose.zIndex,
+						}}
+						className={`group relative h-[148px] w-[104px] shrink-0 cursor-pointer overflow-hidden rounded-[20px] bg-card shadow-[0_10px_28px_-6px_rgba(0,0,0,0.28),0_4px_12px_-4px_rgba(0,0,0,0.14)] ring-1 ring-black/10 transition-[transform,box-shadow] duration-200 outline-none hover:z-20! hover:-translate-y-1.5 hover:scale-[1.03] hover:shadow-[0_16px_36px_-6px_rgba(0,0,0,0.34)] focus-visible:z-20! focus-visible:ring-2 focus-visible:ring-ring dark:shadow-[0_14px_32px_-6px_rgba(0,0,0,0.65)] dark:ring-white/15 sm:h-[170px] sm:w-[120px] ${
+							idx > 0 ? overlapClass : ""
+						}`}
+					>
+						<img
+							src={img.url}
+							alt={img.filename}
+							className="size-full object-cover"
+						/>
+						{isTopmost && extraCount > 0 && (
+							<span className="absolute right-2.5 bottom-2.5 rounded-full bg-black/65 px-2.5 py-0.5 text-xs font-semibold text-white shadow-sm ring-1 ring-white/25 backdrop-blur-md">
+								+{extraCount}
+							</span>
+						)}
+					</button>
+				);
+			})}
+		</div>
+	);
+}
+
 export function ImagePreviewDialog({
 	gallery,
 	onClose,
@@ -398,35 +476,61 @@ export function ImagePreviewDialog({
 				</DialogHeader>
 
 				{current && (
-					<div className="relative flex items-center justify-center overflow-hidden rounded-xl bg-muted/40 p-2">
-						<img
-							src={current.url}
-							alt={current.filename}
-							className="max-h-[72vh] w-auto max-w-full rounded-lg object-contain"
-						/>
+					<div className="flex flex-col gap-3">
+						<div className="relative flex items-center justify-center overflow-hidden rounded-xl bg-muted/40 p-2">
+							<img
+								src={current.url}
+								alt={current.filename}
+								className="max-h-[70vh] w-auto max-w-full rounded-lg object-contain"
+							/>
+							{images.length > 1 && (
+								<>
+									<Button
+										type="button"
+										variant="secondary"
+										size="icon-sm"
+										aria-label="上一张"
+										onClick={() => onSelectIndex((currentIndex - 1 + images.length) % images.length)}
+										className="absolute top-1/2 left-3 -translate-y-1/2"
+									>
+										<ChevronLeft />
+									</Button>
+									<Button
+										type="button"
+										variant="secondary"
+										size="icon-sm"
+										aria-label="下一张"
+										onClick={() => onSelectIndex((currentIndex + 1) % images.length)}
+										className="absolute top-1/2 right-3 -translate-y-1/2"
+									>
+										<ChevronRight />
+									</Button>
+								</>
+							)}
+						</div>
+
 						{images.length > 1 && (
-							<>
-								<Button
-									type="button"
-									variant="secondary"
-									size="icon-sm"
-									aria-label="上一张"
-									onClick={() => onSelectIndex((currentIndex - 1 + images.length) % images.length)}
-									className="absolute top-1/2 left-3 -translate-y-1/2"
-								>
-									<ChevronLeft />
-								</Button>
-								<Button
-									type="button"
-									variant="secondary"
-									size="icon-sm"
-									aria-label="下一张"
-									onClick={() => onSelectIndex((currentIndex + 1) % images.length)}
-									className="absolute top-1/2 right-3 -translate-y-1/2"
-								>
-									<ChevronRight />
-								</Button>
-							</>
+							<div
+								data-slot="image-preview-thumbnails"
+								className="scrollbar-none flex items-center gap-2 overflow-x-auto pb-0.5"
+							>
+								{images.map((img, idx) => (
+									<button
+										key={img.id}
+										type="button"
+										onClick={() => onSelectIndex(idx)}
+										aria-label={`切换到第 ${idx + 1} 张图片 ${img.filename}`}
+										aria-current={idx === currentIndex ? "true" : undefined}
+										className={`size-12 shrink-0 cursor-pointer overflow-hidden rounded-lg border transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+											idx === currentIndex
+												? "border-primary ring-2 ring-primary/40"
+												: "border-border opacity-60 hover:opacity-100"
+										}`}
+									>
+										<img src={img.url} alt={img.filename} className="size-full object-cover" />
+									</button>
+								))}
+							</div>
 						)}
 					</div>
 				)}
