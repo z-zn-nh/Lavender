@@ -304,11 +304,11 @@ test("card submission uses composite message+card freeze key and allows retrying
   assert.equal(resolved[keyB]?.summary, "靠窗");
 });
 
-test("CSP and CardRenderer block loopback and external images while tightening connect-src to :8000 (P2-7)", () => {
+test("CSP and CardRenderer block external images while pinning Core origin to :8000 (P2-7)", () => {
   const csp = tauriConf.app?.security?.csp ?? "";
   const imgSrc = /img-src\s+([^;]+)/.exec(csp)?.[1] ?? "";
   const connectSrc = /connect-src\s+([^;]+)/.exec(csp)?.[1] ?? "";
-  assert.doesNotMatch(imgSrc, /127\.0\.0\.1|https:/, "img-src must not permit loopback or arbitrary https");
+  assert.doesNotMatch(imgSrc, /https:|\*/, "img-src must not permit arbitrary https or wildcard ports");
   assert.equal(connectSrc.trim(), "'self' http://127.0.0.1:8000 ws://127.0.0.1:8000");
 
   assert.equal(isDirectRenderableImageUrl("http://127.0.0.1:8000/a.png"), false);
@@ -319,5 +319,15 @@ test("CSP and CardRenderer block loopback and external images while tightening c
 
   assert.match(cardRenderer, /外部图片暂不显示/);
   assert.match(cardRenderer, /isDirectRenderableImageUrl/);
+});
+
+test("CSP img-src contains only 'self' data: blob: http://127.0.0.1:8000 and card validator still rejects http://127.0.0.1:8000/... (P2-7)", () => {
+  const csp = tauriConf.app?.security?.csp ?? "";
+  const imgSrc = /img-src\s+([^;]+)/.exec(csp)?.[1]?.trim() ?? "";
+  assert.equal(imgSrc, "'self' data: blob: http://127.0.0.1:8000");
+  assert.deepEqual(imgSrc.split(/\s+/), ["'self'", "data:", "blob:", "http://127.0.0.1:8000"]);
+
+  assert.equal(isDirectRenderableImageUrl("http://127.0.0.1:8000/a.png"), false);
+  assert.equal(isDirectRenderableImageUrl("http://127.0.0.1:8000/workspace/raw?path=demo.png"), false);
 });
 

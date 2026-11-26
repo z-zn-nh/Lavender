@@ -486,8 +486,9 @@ or credentials. See [usage guard configuration](docs/schema.md).
 `pnpm build` runs `tsc` and Vite. The client reads the core address from
 `VITE_LAVENDER_URL` (default `http://127.0.0.1:8000`); the packaged CSP in
 `client/src-tauri/tauri.conf.json` fixes `connect-src` to `http://127.0.0.1:8000`
-and `ws://127.0.0.1:8000` (update `tauri.conf.json` if packaging against a
-different `VITE_LAVENDER_URL` port) and restricts `img-src` to `'self' data: blob:`.
+and `ws://127.0.0.1:8000` and restricts `img-src` to `'self' data: blob: http://127.0.0.1:8000`
+(update `tauri.conf.json` if packaging against a different `VITE_LAVENDER_URL` port;
+card images still block loopback and external URLs).
 The window has a Chat pane for the `default` conversation and an Inbox backed by `GET /inbox`,
 `GET /inbox/{id}`, and `POST /inbox/{id}/actions`. Events stream over
 `WS /ws?after=<last_event_id>` after a `GET /events` catch-up; the cursor is kept
