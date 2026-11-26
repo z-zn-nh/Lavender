@@ -8,7 +8,7 @@ import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } 
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import InboxDialog from "./InboxDialog";
-import { Inbox } from "lucide-react";
+import { Inbox, Moon, Sun } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -42,6 +42,8 @@ import {
 } from "./workspaceModel";
 import type { BotState, ChatBgPreset, ChatWallpaperId, ThemeMode } from "./workspaceModel";
 import { useWorkspace } from "./useWorkspace";
+import { PhotoBackground } from "@/components/photo-background";
+import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -54,6 +56,7 @@ import {
 
 function ChatBackdrop({ preset, theme, src }: { preset: ChatBgPreset; theme: ThemeMode; src: string }) {
 	if (preset === "none") return null;
+	if (preset === "photo") return <PhotoBackground visible={theme === "dark"} />;
 	if (preset === "ascii") return <AsciiBackdrop src={src} theme={theme} />;
 	const isLight = theme === "light";
 
@@ -533,29 +536,49 @@ export default function App() {
 						</div>
 					</header>
 					<div style={{ right: !splitRightPanel && desktop ? "calc(12px + 8rem)" : "12px" }}
-						className="pointer-events-auto absolute top-2 z-[62] flex h-8 items-center">
+						className="pointer-events-auto absolute top-2 z-[62] flex h-8 items-center gap-1.5">
+						<Button
+							type="button"
+							variant="ghost"
+							size="sm"
+							onClick={() => handleThemeChange(theme === "dark" ? "light" : "dark")}
+							aria-label={theme === "dark" ? "切换到纯白主题" : "切换到纯黑主题"}
+						>
+							{theme === "dark" ? (
+								<>
+									<Sun />
+									<span className="hidden sm:inline">纯白</span>
+								</>
+							) : (
+								<>
+									<Moon />
+									<span className="hidden sm:inline">纯黑</span>
+								</>
+							)}
+						</Button>
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
-								<button type="button" aria-label="切换聊天背景"
-									className="flex h-7 items-center gap-1.5 rounded-full border border-foreground/[0.12] bg-popover/75 px-2.5 text-[11.5px] font-medium text-dim backdrop-blur-md transition-colors duration-150 hover:border-foreground/[0.2] hover:text-ink">
-									<Icon name="image" size={13} />
+								<Button type="button" variant="ghost" size="sm" aria-label="切换聊天背景">
+									<Icon name="image" size={14} />
 									<span className="hidden sm:inline">{activeBgLabel}</span>
-								</button>
+								</Button>
 							</DropdownMenuTrigger>
 							<DropdownMenuContent align="end" sideOffset={6} className="w-48 border-border">
-								<DropdownMenuLabel className="text-[11px] font-medium text-dim">背景图片</DropdownMenuLabel>
-								<DropdownMenuRadioGroup value={chatWallpaper} onValueChange={value => handleChatWallpaperChange(value as ChatWallpaperId)}>
-									{CHAT_WALLPAPERS.map(wallpaper => <DropdownMenuRadioItem key={wallpaper.id} value={wallpaper.id} className="text-xs">
-										{wallpaper.label}
-									</DropdownMenuRadioItem>)}
-								</DropdownMenuRadioGroup>
-								<DropdownMenuSeparator />
 								<DropdownMenuLabel className="text-[11px] font-medium text-dim">视觉风格</DropdownMenuLabel>
 								<DropdownMenuRadioGroup value={chatBg} onValueChange={value => handleChatBgChange(value as ChatBgPreset)}>
 									{CHAT_BG_OPTIONS.map(opt => <DropdownMenuRadioItem key={opt.id} value={opt.id} className="text-xs">
 										{opt.label}
 									</DropdownMenuRadioItem>)}
 								</DropdownMenuRadioGroup>
+								{chatBg !== "photo" && chatBg !== "none" && <>
+									<DropdownMenuSeparator />
+									<DropdownMenuLabel className="text-[11px] font-medium text-dim">背景图片</DropdownMenuLabel>
+									<DropdownMenuRadioGroup value={chatWallpaper} onValueChange={value => handleChatWallpaperChange(value as ChatWallpaperId)}>
+										{CHAT_WALLPAPERS.map(wallpaper => <DropdownMenuRadioItem key={wallpaper.id} value={wallpaper.id} className="text-xs">
+											{wallpaper.label}
+										</DropdownMenuRadioItem>)}
+									</DropdownMenuRadioGroup>
+								</>}
 							</DropdownMenuContent>
 						</DropdownMenu>
 					</div>
@@ -568,9 +591,10 @@ export default function App() {
 							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
 						</div>
 					</div>}
-					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits} thinking={thinking} draftRequest={draftRequest}
-						decisions={data.decisions} chatBg={chatBg} wallpaperSrc={wallpaperSrc}
+					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits} tasks={data.tasks} thinking={thinking} draftRequest={draftRequest}
+						decisions={data.decisions}
 						onDecide={data.decide} onDraftConsumed={() => setDraftRequest(null)}
+						onSelectTask={openTask}
 						onOpenArtifact={openArtifact} onSending={setSending} onEvent={data.ingest} />
 				</section>}
 				{panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}

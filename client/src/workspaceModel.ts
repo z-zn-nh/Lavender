@@ -59,7 +59,7 @@ export function errorText(error: unknown): string {
 export const SIDEBAR_WIDTH_KEY = "lavender.sidebarWidth";
 export type ThemeMode = "dark" | "light";
 export const THEME_KEY = "lavender.theme";
-export type ChatBgPreset = "ascii" | "clear" | "grain" | "frosted" | "vignette" | "none";
+export type ChatBgPreset = "photo" | "ascii" | "clear" | "grain" | "frosted" | "vignette" | "none";
 export const CHAT_BG_KEY = "lavender.chatBg";
 export type ChatWallpaperId = "lavender" | "cosmos";
 export const CHAT_WALLPAPER_KEY = "lavender.chatWallpaper";
@@ -111,6 +111,7 @@ export function applyChatWallpaper(wallpaper: ChatWallpaperId, persist = true): 
 }
 
 export const CHAT_BG_OPTIONS: readonly ChatBgOption[] = [
+	{ id: "photo", label: "照片氛围", shortLabel: "照片", description: "顶部照片渐隐至纯黑背景" },
 	{ id: "clear", label: "原图清透", shortLabel: "原图", description: "锐利原图 + 柔顺天际渐变" },
 	{ id: "frosted", label: "柔焦磨砂", shortLabel: "磨砂", description: "虚化晕影底图 + 玻璃拟态卡片" },
 	{ id: "vignette", label: "深邃聚光", shortLabel: "聚光", description: "深色四周暗角 + 极简高对比" },
@@ -123,11 +124,15 @@ const CHAT_BG_IDS = new Set<string>(CHAT_BG_OPTIONS.map(o => o.id));
 
 export function readChatBg(storage?: Pick<Storage, "getItem"> | null): ChatBgPreset {
 	try {
+		if (typeof window !== "undefined" && window.location?.search) {
+			const urlBg = new URLSearchParams(window.location.search).get("bg");
+			if (urlBg && CHAT_BG_IDS.has(urlBg)) return urlBg as ChatBgPreset;
+		}
 		const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
 		const raw = store?.getItem(CHAT_BG_KEY);
-		return raw && CHAT_BG_IDS.has(raw) ? (raw as ChatBgPreset) : "clear";
+		return raw && CHAT_BG_IDS.has(raw) ? (raw as ChatBgPreset) : "photo";
 	} catch {
-		return "clear";
+		return "photo";
 	}
 }
 
@@ -151,8 +156,14 @@ export function applyChatBg(preset: ChatBgPreset, persist = true): ChatBgPreset 
 
 export function readTheme(storage?: Pick<Storage, "getItem"> | null): ThemeMode {
   try {
+    if (typeof window !== "undefined" && window.location?.search) {
+      const urlTheme = new URLSearchParams(window.location.search).get("theme");
+      if (urlTheme === "white" || urlTheme === "light") return "light";
+      if (urlTheme === "black" || urlTheme === "dark") return "dark";
+    }
     const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
-    return store?.getItem(THEME_KEY) === "light" ? "light" : "dark";
+    const saved = store?.getItem(THEME_KEY);
+    return saved === "light" || saved === "white" ? "light" : "dark";
   } catch {
     return "dark";
   }
@@ -165,7 +176,7 @@ export function applyTheme(theme: ThemeMode, persist = true): ThemeMode {
     root.classList.toggle("dark", theme === "dark");
     root.classList.toggle("light", theme === "light");
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "light" ? "#f6f6fa" : "#0b0b0e");
+    if (meta) meta.setAttribute("content", theme === "light" ? "#ffffff" : "#0b0b0c");
   }
   if (persist) {
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }

@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import "@fontsource-variable/inter";
 import App from "./App";
 import "./index.css";
 import { applyTheme, readTheme } from "./workspaceModel";

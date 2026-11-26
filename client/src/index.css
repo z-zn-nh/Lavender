@@ -44,57 +44,142 @@
 	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
 	--color-sidebar-border: var(--sidebar-border);
 	--color-sidebar-ring: var(--sidebar-ring);
+	--color-bubble-agent: var(--bubble-agent);
+	--color-bubble-user: var(--bubble-user);
 
-	/* Lavender brand tokens. */
+	/* Neutral semantic aliases kept for existing views (no brand purple). */
 	--color-lav: var(--lav);
 	--color-bot: var(--bot);
 	--color-ink: var(--ink);
 	--color-dim: var(--dim);
 }
 
-:root {
-	color-scheme: dark;
-	--radius: 10px;
+/* Monochrome White (light) default palette */
+:root,
+:root[data-theme="light"],
+:root[data-theme="white"] {
+	color-scheme: light;
+	--radius: 0.625rem;
 
-	--background: #0b0b0e;
-	--foreground: #f2f2f2;
-	--card: #121216;
-	--card-foreground: #f2f2f2;
-	--popover: #141417;
-	--popover-foreground: #f2f2f2;
-	--primary: #4f3c8f;
-	--primary-foreground: #f7f6fb;
-	--secondary: rgb(255 255 255 / 4%);
-	--secondary-foreground: #f2f2f2;
-	--muted: rgb(255 255 255 / 4%);
-	--muted-foreground: #8f8f92;
-	--accent: rgb(255 255 255 / 7%);
-	--accent-foreground: #f2f2f2;
+	--background: #ffffff;
+	--foreground: #09090b;
+	--card: #ffffff;
+	--card-foreground: #09090b;
+	--popover: #ffffff;
+	--popover-foreground: #09090b;
+	--primary: #18181b;
+	--primary-foreground: #fafafa;
+	--secondary: #f4f4f5;
+	--secondary-foreground: #18181b;
+	--muted: #f4f4f5;
+	--muted-foreground: #71717a;
+	--accent: #f4f4f5;
+	--accent-foreground: #18181b;
+	--destructive: oklch(0.577 0.245 27.325);
+	--warning: #b45309;
+	--warning-foreground: #ffffff;
+	--success: #047857;
+	--border: #e4e4e7;
+	--input: #d4d4d8;
+	--ring: #18181b;
+	--link: #18181b;
+	--sidebar: #fafafa;
+	--sidebar-foreground: #09090b;
+	--sidebar-accent: #f4f4f5;
+	--sidebar-accent-foreground: #18181b;
+	--sidebar-border: #e4e4e7;
+	--sidebar-ring: #18181b;
+	--bubble-agent: #f1f1f2;
+	--bubble-user: #DCE4F0;
+
+	--lav: #18181b;
+	--bot: #18181b;
+	--ink: #09090b;
+	--dim: #71717a;
+
+	--surface-subtle: rgb(9 9 11 / 3%);
+	--surface-card: #ffffff;
+	--surface-code: #f4f4f5;
+	--surface-code-deep: #ececef;
+	--surface-media: #f4f4f5;
+	--diff-add-bg: rgb(5 150 105 / 11%);
+	--diff-add-fg: #065f46;
+	--diff-del-bg: rgb(220 38 38 / 10%);
+	--diff-del-fg: #991b1b;
+	--composer-bg: #ffffff;
+	--composer-border: #e4e4e7;
+	--composer-focus-border: #a1a1aa;
+	--composer-focus-ring: rgb(24 24 27 / 8%);
+	--veil-solid: #ffffff;
+	--veil-transparent: rgb(255 255 255 / 0%);
+	--capsule-bg: #ffffff;
+	--capsule-border: #e4e4e7;
+	--capsule-shadow: 0 4px 16px rgb(9 9 11 / 6%);
+	--popover-shadow: 0 10px 28px rgb(9 9 11 / 10%);
+	--scrim: rgb(9 9 11 / 22%);
+	--selection-bg: rgb(24 24 27 / 14%);
+	--avatar-eyes: #ffffff;
+	--avatar-halo-rgb: 24 24 27;
+
+	/* Shared layout geometry tokens */
+	--left-w: 240px;
+	--titlebar-h: 40px;
+	--titlebar-x: 12px;
+	--inbox-card-w: 260px;
+	--chat-header-h: 102px;
+	--chat-fade-h: 28px;
+	--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h));
+	--avatar-size: 32px;
+	--ring-width: 1px;
+	--ring-gap: 3px;
+	--badge-size: 16px;
+}
+
+/* Monochrome Black (dark) palette */
+.dark,
+:root[data-theme="dark"],
+:root[data-theme="black"] {
+	color-scheme: dark;
+	--radius: 0.625rem;
+
+	--background: #0b0b0c;
+	--foreground: #fafafa;
+	--card: #16161a;
+	--card-foreground: #fafafa;
+	--popover: #18181c;
+	--popover-foreground: #fafafa;
+	--primary: #fafafa;
+	--primary-foreground: #09090b;
+	--secondary: rgba(255, 255, 255, 0.08);
+	--secondary-foreground: #fafafa;
+	--muted: rgba(255, 255, 255, 0.08);
+	--muted-foreground: #b4b4bc;
+	--accent: rgba(255, 255, 255, 0.1);
+	--accent-foreground: #fafafa;
 	--destructive: oklch(0.704 0.191 22.216);
 	--warning: oklch(0.828 0.189 84.429);
 	--warning-foreground: oklch(0.205 0 0);
 	--success: oklch(0.696 0.17 162.48);
-	--border: rgb(255 255 255 / 8%);
-	--input: rgb(255 255 255 / 8%);
-	--ring: #4f3c8f;
-	--link: #bfa0fa;
-	/* TASK-27 A1: the sidebar sits one shade brighter than the main area
-	   (#0b0b0e) so the two regions read as distinct surfaces. */
-	--sidebar: #121215;
-	--sidebar-foreground: #f2f2f2;
-	--sidebar-accent: rgb(255 255 255 / 4%);
-	--sidebar-accent-foreground: #f2f2f2;
-	--sidebar-border: rgb(255 255 255 / 6%);
-	--sidebar-ring: #4f3c8f;
+	--border: rgba(255, 255, 255, 0.1);
+	--input: rgba(255, 255, 255, 0.16);
+	--ring: #d4d4d8;
+	--link: #fafafa;
+	--sidebar: #111113;
+	--sidebar-foreground: #fafafa;
+	--sidebar-accent: rgba(255, 255, 255, 0.06);
+	--sidebar-accent-foreground: #fafafa;
+	--sidebar-border: rgba(255, 255, 255, 0.08);
+	--sidebar-ring: #d4d4d8;
+	--bubble-agent: rgba(30, 31, 36, 0.94);
+	--bubble-user: #2B3648;
 
-	--lav: #4f3c8f;
-	--bot: #bfa0fa;
-	--ink: #f2f2f2;
-	--dim: #8f8f92;
+	--lav: #fafafa;
+	--bot: #e4e4e7;
+	--ink: #fafafa;
+	--dim: #b4b4bc;
 
-	/* Theme-aware surface & state tokens (shared by Dark and Light palettes). */
-	--surface-subtle: rgb(255 255 255 / 3%);
-	--surface-card: rgb(255 255 255 / 4%);
+	--surface-subtle: rgb(255 255 255 / 4%);
+	--surface-card: #16161a;
 	--surface-code: rgb(0 0 0 / 50%);
 	--surface-code-deep: rgb(0 0 0 / 60%);
 	--surface-media: rgb(0 0 0 / 40%);
@@ -102,116 +187,20 @@
 	--diff-add-fg: rgb(167 243 208 / 90%);
 	--diff-del-bg: rgb(239 68 68 / 10%);
 	--diff-del-fg: rgb(254 202 202 / 90%);
-	--composer-bg: rgb(255 255 255 / 4%);
-	--composer-border: rgb(255 255 255 / 8%);
-	--composer-focus-border: rgb(255 255 255 / 18%);
-	--composer-focus-ring: rgb(255 255 255 / 6%);
-	--veil-solid: #0b0b0e;
-	--veil-transparent: rgb(11 11 14 / 0%);
-	--capsule-bg: #15151b;
-	--capsule-border: rgb(255 255 255 / 9%);
+	--composer-bg: rgba(24, 24, 28, 0.84);
+	--composer-border: rgba(255, 255, 255, 0.12);
+	--composer-focus-border: rgba(255, 255, 255, 0.24);
+	--composer-focus-ring: rgba(255, 255, 255, 0.08);
+	--veil-solid: #0b0b0c;
+	--veil-transparent: rgb(11 11 12 / 0%);
+	--capsule-bg: rgba(22, 22, 26, 0.82);
+	--capsule-border: rgba(255, 255, 255, 0.12);
 	--capsule-shadow: 0 6px 20px rgb(0 0 0 / 35%);
 	--popover-shadow: 0 8px 24px rgb(0 0 0 / 45%);
 	--scrim: rgb(0 0 0 / 50%);
-	--selection-bg: rgb(79 60 143 / 55%);
-	--avatar-eyes: #000000;
-	--avatar-halo-rgb: 191 160 250;
-
-	/* Single source of truth for the left column (TASK-23 fix-1). The app grid
-	   subtracts exactly this width from the chat column, so the two can never
-	   drift apart. */
-	--left-w: 240px;
-
-	/* Shared top bar (TASK-23 fix-3). The window controls, the collapsed
-	   Inbox/search/compose icons and the sidebar's top row all render inside one
-	   row of exactly this height with `items-center`, so every icon sits on the
-	   same vertical centre. `--titlebar-x` is the symmetric left/right inset. */
-	--titlebar-h: 40px;
-	--titlebar-x: 12px;
-
-	/* The floating Inbox card column (TASK-23 fix-3). */
-	--inbox-card-w: 260px;
-
-	/* Height of the fixed chat-top header (14px top + 44px avatar + gap +
-	   status capsule). Shared by App (the veil/header) and Chat (list padding). */
-	--chat-header-h: 102px;
-
-	/* Extra band below the header where the veil fades smoothly to transparent,
-	   keeping messages clear of the floating status capsule. */
-	--chat-fade-h: 28px;
-
-	/* Where the veil has finished fading out: the top of the message list. The
-	   first message starts exactly here when the log is scrolled to the top. */
-	--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h));
-
-	/* Written by the mascot component. */
-	--avatar-size: 32px;
-	--ring-width: 1px;
-	--ring-gap: 3px;
-	--badge-size: 16px;
-}
-
-/* Soft porcelain Light mode paired with high-contrast slate ink & refined lavender. */
-:root[data-theme="light"] {
-	color-scheme: light;
-
-	--background: #f6f6fa;
-	--foreground: #181820;
-	--card: #ffffff;
-	--card-foreground: #181820;
-	--popover: #ffffff;
-	--popover-foreground: #181820;
-	--primary: #5b43ad;
-	--primary-foreground: #ffffff;
-	--secondary: rgb(24 24 32 / 4.5%);
-	--secondary-foreground: #181820;
-	--muted: rgb(24 24 32 / 4.5%);
-	--muted-foreground: #5c5c6b;
-	--accent: rgb(91 67 173 / 8%);
-	--accent-foreground: #181820;
-	--destructive: #d9383a;
-	--warning: #b45309;
-	--warning-foreground: #ffffff;
-	--success: #047857;
-	--border: rgb(24 24 32 / 9%);
-	--input: rgb(24 24 32 / 12%);
-	--ring: #5b43ad;
-	--link: #5b43ad;
-	--sidebar: #ededf4;
-	--sidebar-foreground: #181820;
-	--sidebar-accent: rgb(24 24 32 / 5%);
-	--sidebar-accent-foreground: #181820;
-	--sidebar-border: rgb(24 24 32 / 8%);
-	--sidebar-ring: #5b43ad;
-
-	--lav: #5b43ad;
-	--bot: #6d4ec4;
-	--ink: #181820;
-	--dim: #5c5c6b;
-
-	--surface-subtle: rgb(24 24 32 / 3.5%);
-	--surface-card: #ffffff;
-	--surface-code: #efeff6;
-	--surface-code-deep: #eaeaf2;
-	--surface-media: #e7e6ef;
-	--diff-add-bg: rgb(5 150 105 / 11%);
-	--diff-add-fg: #065f46;
-	--diff-del-bg: rgb(220 38 38 / 10%);
-	--diff-del-fg: #991b1b;
-	--composer-bg: #ffffff;
-	--composer-border: rgb(24 24 32 / 11%);
-	--composer-focus-border: rgb(91 67 173 / 44%);
-	--composer-focus-ring: rgb(91 67 173 / 12%);
-	--veil-solid: #f6f6fa;
-	--veil-transparent: rgb(246 246 250 / 0%);
-	--capsule-bg: #ffffff;
-	--capsule-border: rgb(24 24 32 / 9%);
-	--capsule-shadow: 0 6px 20px rgb(24 24 32 / 8%);
-	--popover-shadow: 0 10px 28px rgb(24 24 32 / 12%);
-	--scrim: rgb(24 24 32 / 22%);
-	--selection-bg: rgb(91 67 173 / 18%);
-	--avatar-eyes: #181820;
-	--avatar-halo-rgb: 109 78 196;
+	--selection-bg: rgb(255 255 255 / 22%);
+	--avatar-eyes: #09090b;
+	--avatar-halo-rgb: 212 212 216;
 }
 
 @layer base {
@@ -226,11 +215,12 @@
 	}
 
 	body {
-		@apply bg-background text-foreground;
+		@apply bg-background text-foreground antialiased;
 		margin: 0;
 		font-family:
-			"Inter", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui,
-			sans-serif;
+			"Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+			"PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+		font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 		font-size: 14px;
 		line-height: 1.6;
 		overflow: hidden;
@@ -251,6 +241,11 @@
 
 	[hidden] {
 		display: none !important;
+	}
+
+	[data-slot="lavender-card"][data-highlighted="true"] {
+		outline: 2px solid var(--ring);
+		outline-offset: 2px;
 	}
 
 	/* Scrollbars stay hidden while native wheel, touchpad and keyboard scrolling
@@ -278,13 +273,124 @@
 	}
 }
 
-/* Enter/exit animation used by the vendored Radix surfaces (Dialog, DropdownMenu). */
+/* Unified animation keyframes & utilities for Radix / shadcn / AI Elements surfaces
+   (no tw-animate-css installed, so zero duplicate utility conflict). */
+@keyframes accordion-down {
+	from {
+		height: 0;
+	}
+	to {
+		height: var(--radix-collapsible-content-height, var(--radix-accordion-content-height));
+	}
+}
+
+@keyframes accordion-up {
+	from {
+		height: var(--radix-collapsible-content-height, var(--radix-accordion-content-height));
+	}
+	to {
+		height: 0;
+	}
+}
+
+@keyframes enter {
+	from {
+		opacity: var(--tw-enter-opacity, 1);
+		transform: translate3d(
+				var(--tw-enter-translate-x, 0),
+				var(--tw-enter-translate-y, 0),
+				0
+			)
+			scale3d(var(--tw-enter-scale, 1), var(--tw-enter-scale, 1), 1);
+	}
+}
+
+@keyframes exit {
+	to {
+		opacity: var(--tw-exit-opacity, 1);
+		transform: translate3d(
+				var(--tw-exit-translate-x, 0),
+				var(--tw-exit-translate-y, 0),
+				0
+			)
+			scale3d(var(--tw-exit-scale, 1), var(--tw-exit-scale, 1), 1);
+	}
+}
+
+@utility animate-accordion-down {
+	animation: accordion-down 180ms ease-out;
+}
+
+@utility animate-accordion-up {
+	animation: accordion-up 150ms ease-out;
+}
+
 @utility animate-in {
-	animation: lav-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+	animation-name: enter;
+	animation-duration: 150ms;
+	animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+	--tw-enter-opacity: initial;
+	--tw-enter-scale: initial;
+	--tw-enter-translate-x: initial;
+	--tw-enter-translate-y: initial;
 }
 
 @utility animate-out {
-	animation: lav-exit 150ms ease-out both;
+	animation-name: exit;
+	animation-duration: 150ms;
+	animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+	--tw-exit-opacity: initial;
+	--tw-exit-scale: initial;
+	--tw-exit-translate-x: initial;
+	--tw-exit-translate-y: initial;
+}
+
+@utility fade-in-0 {
+	--tw-enter-opacity: 0;
+}
+
+@utility fade-out-0 {
+	--tw-exit-opacity: 0;
+}
+
+@utility zoom-in-95 {
+	--tw-enter-scale: 0.95;
+}
+
+@utility zoom-out-95 {
+	--tw-exit-scale: 0.95;
+}
+
+@utility slide-in-from-top-2 {
+	--tw-enter-translate-y: -0.5rem;
+}
+
+@utility slide-in-from-bottom-2 {
+	--tw-enter-translate-y: 0.5rem;
+}
+
+@utility slide-in-from-left-2 {
+	--tw-enter-translate-x: -0.5rem;
+}
+
+@utility slide-in-from-right-2 {
+	--tw-enter-translate-x: 0.5rem;
+}
+
+@utility slide-out-to-top-2 {
+	--tw-exit-translate-y: -0.5rem;
+}
+
+@utility slide-out-to-bottom-2 {
+	--tw-exit-translate-y: 0.5rem;
+}
+
+@utility slide-out-to-left-2 {
+	--tw-exit-translate-x: -0.5rem;
+}
+
+@utility slide-out-to-right-2 {
+	--tw-exit-translate-x: 0.5rem;
 }
 
 @keyframes lav-enter {
@@ -294,16 +400,6 @@
 
 	to {
 		opacity: 1;
-	}
-}
-
-@keyframes lav-exit {
-	from {
-		opacity: 1;
-	}
-
-	to {
-		opacity: 0;
 	}
 }
 
@@ -717,7 +813,7 @@
 	}
 
 	.avatar-face {
-		fill: var(--avatar-color, #bfa0fa);
+		fill: var(--avatar-color, var(--bot));
 	}
 
 	.avatar-eyes {
@@ -741,11 +837,6 @@
 		transform: translateX(6px);
 	}
 
-	/* The resting states (idle / waiting) carry no infinite animation: a
-	   persistent per-frame animation keeps WebView2's compositor awake while the
-	   window is dragged, and there is nothing to signal when Lavender is idle. The
-	   `--avatar-gaze` transform below still marks the waiting state. */
-
 	.avatar-ring {
 		position: absolute;
 		inset: calc(-1 * var(--ring-gap));
@@ -755,7 +846,7 @@
 
 	.avatar-thinking .avatar-ring {
 		inset: 0;
-		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #bfa0fa;
+		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) var(--bot);
 		animation: lav-ripple 1.6s cubic-bezier(0.25, 0.6, 0.35, 1) infinite;
 	}
 
@@ -769,18 +860,14 @@
 
 	.avatar-working .avatar-ring {
 		border: calc(var(--ring-width) * 1.6) solid transparent;
-		border-top-color: #bfa0fa;
-		border-right-color: rgb(191 160 250 / 50%);
-		box-shadow: 0 0 0 var(--ring-width) rgb(191 160 250 / 15%);
+		border-top-color: var(--bot);
+		border-right-color: rgb(var(--avatar-halo-rgb) / 50%);
+		box-shadow: 0 0 0 var(--ring-width) rgb(var(--avatar-halo-rgb) / 15%);
 		animation: lav-orbit 1.4s linear infinite;
 	}
 
-	/* The waiting state has no ring of its own: the lavender wrapper ring above
-	   is the only decoration, so the avatar never shows a second, brighter
-	   (white) outline. The gaze/blink animation still marks the state. */
-
 	.avatar-stuck .avatar-ring {
-		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) #ff655d;
+		box-shadow: 0 0 0 calc(var(--ring-width) * 1.2) var(--destructive);
 	}
 
 	.avatar-badge {
@@ -794,8 +881,8 @@
 		height: var(--badge-size);
 		padding: 0 5px;
 		border-radius: 999px;
-		background: var(--lav);
-		color: #ffffff;
+		background: var(--primary);
+		color: var(--primary-foreground);
 		font-size: calc(var(--badge-size) * 0.58);
 		font-weight: 650;
 		line-height: 1;
@@ -830,19 +917,26 @@
 		animation-delay: 0.36s;
 	}
 
-	/* Atmospheric chat backgrounds: reserve a smooth gradient header band at
-	   the top edge so titlebar controls, avatar and capsule stay cleanly
-	   framed while dissolving naturally into the wallpaper horizon. */
+	/* Chat header veil and atmospheric background integration (monochrome black/white). */
 	[data-chat-veil] {
 		transition: opacity 220ms ease-out;
 	}
 
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) [data-chat-veil] {
+	.dark .conversation[data-chat-bg="photo"] [data-chat-veil] {
+		background: linear-gradient(
+			to bottom,
+			rgba(11, 11, 12, 0.58) 0px,
+			rgba(11, 11, 12, 0.28) var(--titlebar-h),
+			rgba(11, 11, 12, 0) var(--chat-content-top)
+		) !important;
+	}
+
+	.conversation[data-chat-bg]:not([data-chat-bg="none"]):not([data-chat-bg="photo"]) [data-chat-veil] {
 		background: linear-gradient(
 			to bottom,
 			var(--veil-solid) 0px,
-			rgb(11 11 14 / 86%) var(--titlebar-h),
-			rgb(11 11 14 / 40%) 94px,
+			rgb(11 11 12 / 86%) var(--titlebar-h),
+			rgb(11 11 12 / 40%) 94px,
 			var(--veil-transparent) var(--chat-content-top)
 		) !important;
 	}
@@ -851,8 +945,8 @@
 		background: linear-gradient(
 			to bottom,
 			var(--veil-solid) 0px,
-			rgb(246 246 250 / 88%) var(--titlebar-h),
-			rgb(246 246 250 / 46%) 94px,
+			rgb(255 255 255 / 92%) var(--titlebar-h),
+			rgb(255 255 255 / 60%) 94px,
 			var(--veil-transparent) var(--chat-content-top)
 		) !important;
 	}
@@ -872,188 +966,23 @@
 		);
 	}
 
-	/* Keep reply text comfortably readable even in solid ("none") mode. */
-	.chat-reply-card {
-		max-width: 640px;
-	}
-
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: rgb(16 18 24 / 72%);
-		border-color: rgb(255 255 255 / 16%);
-		backdrop-filter: blur(16px) saturate(135%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: rgb(255 255 255 / 78%);
-		border-color: rgb(24 24 32 / 14%);
-	}
-
-	/* Shared chat-bubble geometry whenever a scenic background is active:
-	   assistant replies size cleanly around their content (up to 85%)
-	   with a top-left anchor aligned to the avatar. */
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-reply-card {
-		flex: 0 1 auto;
-		width: fit-content;
-		max-width: min(85%, 640px);
-		padding: 10px 15px;
-		border-radius: 6px 18px 18px 18px;
-		border: 1px solid rgb(255 255 255 / 14%);
-		background: rgb(14 16 24 / 68%);
-		box-shadow: 0 4px 18px rgb(0 0 0 / 20%);
-		backdrop-filter: blur(14px);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-reply-card {
-		border-color: rgb(24 24 32 / 10%);
-		background: rgb(255 255 255 / 82%);
-		box-shadow: 0 4px 16px rgb(24 24 32 / 6%);
-	}
-
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-user-bubble {
-		border-radius: 18px 18px 6px 18px;
-		backdrop-filter: blur(12px);
-	}
-
-	/* Style: 原图清透 (clear) — 星海靛紫玻璃气泡 */
-	.conversation[data-chat-bg="clear"] .chat-user-bubble {
-		background: linear-gradient(135deg, rgb(92 70 176 / 84%), rgb(66 50 132 / 88%));
-		border: 1px solid rgb(210 190 255 / 26%);
-		box-shadow: 0 4px 16px rgb(34 24 80 / 28%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="clear"] .chat-user-bubble {
-		background: linear-gradient(135deg, rgb(98 72 184 / 92%), rgb(79 56 156 / 95%));
-		border: 1px solid rgb(255 255 255 / 30%);
-	}
-
-	/* Style: 胶片噪点 (grain) — 细腻颗粒噪点纹理 + 暮紫墨色玻璃气泡 */
 	.chat-grain-overlay {
 		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.65'/%3E%3C/svg%3E");
 		background-size: 160px 160px;
 		mix-blend-mode: overlay;
-		opacity: 0.28;
+		opacity: 0.24;
 	}
 
-	.conversation[data-chat-bg="grain"] .chat-reply-card {
-		border-radius: 6px 16px 16px 16px;
-		border-color: rgb(255 255 255 / 12%);
-		background: rgb(14 14 20 / 74%);
-		box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 6px 20px rgb(0 0 0 / 24%);
+	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
+	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
+		background: rgba(22, 22, 26, 0.78);
+		border-color: rgba(255, 255, 255, 0.14);
+		backdrop-filter: blur(16px);
 	}
 
-	.conversation[data-chat-bg="grain"] .chat-user-bubble {
-		border-radius: 16px 16px 5px 16px;
-		background: linear-gradient(135deg, rgb(88 70 156 / 86%), rgb(56 48 104 / 92%));
-		border: 1px solid rgb(191 160 250 / 26%);
-		color: #f5f3ff;
-		box-shadow: 0 4px 16px rgb(22 16 48 / 30%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="grain"] .chat-reply-card {
-		border-color: rgb(24 24 32 / 10%);
-		background: rgb(252 252 255 / 86%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="grain"] .chat-user-bubble {
-		background: linear-gradient(135deg, rgb(92 70 176 / 92%), rgb(68 50 140 / 95%));
-		border: 1px solid rgb(255 255 255 / 26%);
-		color: #ffffff;
-	}
-
-	/* Style: 柔焦磨砂 (frosted) — 强柔焦晕影 + 通透薰衣草高光玻璃气泡 */
-	.conversation[data-chat-bg="frosted"] .composer,
-	.conversation[data-chat-bg="frosted"] .chat-status-capsule {
-		background: rgb(255 255 255 / 12%);
-		border-color: rgb(255 255 255 / 22%);
-		backdrop-filter: blur(22px) saturate(145%);
-	}
-
-	.conversation[data-chat-bg="frosted"] .chat-reply-card {
-		border-radius: 6px 20px 20px 20px;
-		border-color: rgb(255 255 255 / 22%);
-		background: rgb(255 255 255 / 11%);
-		box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%), 0 8px 24px rgb(0 0 0 / 18%);
-		backdrop-filter: blur(22px) saturate(145%);
-	}
-
-	.conversation[data-chat-bg="frosted"] .chat-user-bubble {
-		border-radius: 20px 20px 6px 20px;
-		background: linear-gradient(135deg, rgb(124 92 214 / 80%), rgb(92 68 176 / 84%));
-		border: 1px solid rgb(255 255 255 / 30%);
-		box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 8px 22px rgb(0 0 0 / 20%);
-		backdrop-filter: blur(18px);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .composer,
-	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-status-capsule,
-	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-reply-card {
-		background: rgb(255 255 255 / 78%);
-		border-color: rgb(255 255 255 / 88%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="frosted"] .chat-user-bubble {
-		background: linear-gradient(135deg, rgb(104 78 192 / 90%), rgb(82 58 164 / 94%));
-		border: 1px solid rgb(255 255 255 / 35%);
-		color: #ffffff;
-	}
-
-	/* Style: 深邃聚光 (vignette) — 极简碳黑微边气泡 */
-	.conversation[data-chat-bg="vignette"] .chat-reply-card {
-		border-radius: 6px 16px 16px 16px;
-		border-color: rgb(255 255 255 / 10%);
-		background: rgb(17 17 22 / 80%);
-	}
-
-	.conversation[data-chat-bg="vignette"] .chat-user-bubble {
-		border-radius: 16px 16px 5px 16px;
-		background: rgb(68 54 122 / 88%);
-		border: 1px solid rgb(191 160 250 / 24%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="vignette"] .chat-reply-card {
-		border-color: rgb(24 24 32 / 9%);
-		background: rgb(255 255 255 / 88%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="vignette"] .chat-user-bubble {
-		background: rgb(91 67 173 / 92%);
-		border: 1px solid rgb(91 67 173 / 30%);
-	}
-
-	/* Style: ASCII 字符画 (ascii) — 极客终端风格玻璃气泡与高对比像素边框 */
-	.conversation[data-chat-bg="ascii"] .composer,
-	.conversation[data-chat-bg="ascii"] .chat-status-capsule {
-		background: rgb(10 11 16 / 82%);
-		border-color: rgb(191 160 250 / 24%);
-		backdrop-filter: blur(12px);
-	}
-
-	.conversation[data-chat-bg="ascii"] .chat-reply-card {
-		border-radius: 6px 14px 14px 14px;
-		border: 1px solid rgb(255 255 255 / 16%);
-		background: rgb(10 12 18 / 80%);
-		box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 6px 20px rgb(0 0 0 / 28%);
-		backdrop-filter: blur(10px);
-	}
-
-	.conversation[data-chat-bg="ascii"] .chat-user-bubble {
-		border-radius: 14px 14px 4px 14px;
-		background: linear-gradient(135deg, rgb(92 70 182 / 90%), rgb(58 106 146 / 88%));
-		border: 1px solid rgb(165 180 252 / 34%);
-		box-shadow: 0 4px 16px rgb(0 0 0 / 28%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .composer,
-	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-status-capsule,
-	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-reply-card {
-		background: rgb(255 255 255 / 88%);
-		border-color: rgb(24 24 32 / 14%);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg="ascii"] .chat-user-bubble {
-		background: linear-gradient(135deg, rgb(86 64 176 / 94%), rgb(52 94 134 / 92%));
-		border: 1px solid rgb(255 255 255 / 32%);
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
+	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
+		background: rgba(255, 255, 255, 0.88);
+		border-color: var(--border);
 	}
 }

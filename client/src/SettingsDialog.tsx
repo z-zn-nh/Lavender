@@ -17,11 +17,12 @@ import {
 import { Input } from "./components/ui/input";
 
 const BG_SWATCH: Record<ChatBgPreset, string> = {
-	clear: "bg-gradient-to-br from-indigo-500 via-violet-500 to-fuchsia-400",
-	frosted: "bg-gradient-to-br from-violet-300/85 via-indigo-400/80 to-slate-700/85",
-	vignette: "bg-gradient-to-br from-zinc-900 via-violet-950 to-slate-900",
-	grain: "bg-gradient-to-br from-slate-800 via-violet-900 to-zinc-900",
-	ascii: "bg-gradient-to-br from-indigo-500 via-sky-500 to-violet-500",
+	photo: "bg-gradient-to-b from-zinc-400 via-zinc-700 to-zinc-950",
+	clear: "bg-gradient-to-br from-zinc-400 via-zinc-600 to-zinc-800",
+	frosted: "bg-gradient-to-br from-zinc-300/85 via-zinc-500/80 to-zinc-700/85",
+	vignette: "bg-gradient-to-br from-zinc-900 via-zinc-800 to-zinc-950",
+	grain: "bg-gradient-to-br from-zinc-700 via-zinc-800 to-zinc-950",
+	ascii: "bg-gradient-to-br from-zinc-500 via-zinc-700 to-zinc-900",
 	none: "bg-foreground/20",
 };
 
@@ -32,7 +33,7 @@ export default function SettingsDialog({
 	onToggleDemo,
 	theme = "dark",
 	onChangeTheme,
-	chatBg = "clear",
+	chatBg = "photo",
 	onChangeChatBg,
 	chatWallpaper = "lavender",
 	onChangeChatWallpaper,
