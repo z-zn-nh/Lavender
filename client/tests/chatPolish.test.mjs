@@ -53,6 +53,28 @@ test("Chat wraps message bubbles with Radix ContextMenu for copy, quote, timesta
 	assert.doesNotMatch(chat, /\bquoteButton\b|aria-label="引用此消息"|group\/msg-row/);
 });
 
+test("Chat wraps multi-image ScatteredPhotoStack branch with shared ContextMenu including 引用回复", () => {
+	const sharedMenu = /function MessageContextMenuContent\([\s\S]*?\r?\n\}\r?\n/.exec(chat)?.[0] ?? "";
+	assert.ok(sharedMenu.length > 0, "Chat.tsx must extract shared MessageContextMenuContent");
+	assert.match(sharedMenu, /引用回复/, "shared context menu must include 引用回复");
+	assert.match(sharedMenu, /复制内容/, "shared context menu must include 复制内容");
+	assert.match(sharedMenu, /showTimestamp \? "隐藏时间" : "显示时间"/, "shared context menu must include timestamp toggle");
+
+	const scatteredBranch = /\{hasScatteredPhotos && \([\s\S]*?\{hasBubbleContent && \(/.exec(chat)?.[0] ?? "";
+	assert.ok(scatteredBranch.length > 0, "ChatBubbleRow must render hasScatteredPhotos branch");
+	assert.match(
+		scatteredBranch,
+		/<ContextMenu>[\s\S]*?<ContextMenuTrigger asChild>[\s\S]*?<ScatteredPhotoStack[\s\S]*?onOpenImagePreview=\{onOpenImagePreview\}[\s\S]*?<\/ContextMenuTrigger>[\s\S]*?<MessageContextMenuContent[\s\S]*?onQuoteWhole=\{onQuoteWhole\}[\s\S]*?<\/ContextMenu>/,
+		"multi-image ScatteredPhotoStack branch must wrap with ContextMenu + shared MessageContextMenuContent while preserving left-click preview",
+	);
+
+	// Single-image and file-only messages share the hasBubbleContent branch which also uses MessageContextMenuContent.
+	assert.match(chat, /const hasBubbleAttachments = singleImages\.length > 0 \|\| otherAttachments\.length > 0;/);
+	assert.match(chat, /const hasBubbleContent = hasBubbleAttachments \|\| hasBody;/);
+	const bubbleBranch = /\{hasBubbleContent && \([\s\S]*?\{bottomSlot\}/.exec(chat)?.[0] ?? "";
+	assert.match(bubbleBranch, /<ContextMenu>[\s\S]*?<Bubble[\s\S]*?<MessageContextMenuContent[\s\S]*?<\/ContextMenu>/);
+});
+
 test("Chat assistant bubble and Markdown use Lotion theme tokens cleanly without title hints", () => {
 	assert.match(chat, /export const ASSISTANT_BUBBLE_SURFACE =\s*"max-w-\[72%\] min-w-0 \*:data-\[slot=bubble-content\]:bg-bubble-agent"/);
 	assert.match(markdown, /var\(--inline-code\)/);

@@ -1170,6 +1170,74 @@ function useSingleLineBubblePill({
 	return enabled && isSingleLine;
 }
 
+function MessageContextMenuContent({
+	entry,
+	copyableText,
+	canQuote,
+	contextSelection,
+	showTimestamp,
+	onQuoteWhole,
+	onQuoteSelection,
+	onToggleTimestamp,
+	onSelectTask,
+}: {
+	entry: ChatEntry;
+	copyableText: string;
+	canQuote: boolean;
+	contextSelection: ReplyTo | null;
+	showTimestamp: boolean;
+	onQuoteWhole: (entry: ChatEntry) => void;
+	onQuoteSelection: (reply: ReplyTo) => void;
+	onToggleTimestamp: (id: string) => void;
+	onSelectTask?: (taskId: string) => void;
+}) {
+	return (
+		<ContextMenuContent className="w-44">
+			{contextSelection?.quote_text && (
+				<>
+					<ContextMenuItem onSelect={() => void copyTextToClipboard(contextSelection.quote_text!)}>
+						<Copy />
+						<span>复制选中文本</span>
+					</ContextMenuItem>
+					<ContextMenuItem onSelect={() => onQuoteSelection(contextSelection)}>
+						<Quote />
+						<span>引用选中文本</span>
+					</ContextMenuItem>
+					<ContextMenuSeparator />
+				</>
+			)}
+			<ContextMenuItem
+				disabled={!copyableText}
+				onSelect={() => {
+					if (copyableText) void copyTextToClipboard(copyableText);
+				}}
+			>
+				<Copy />
+				<span>{contextSelection?.quote_text ? "复制整条消息" : "复制内容"}</span>
+			</ContextMenuItem>
+			<ContextMenuItem disabled={!canQuote} onSelect={() => onQuoteWhole(entry)}>
+				<CornerUpLeft />
+				<span>引用回复</span>
+			</ContextMenuItem>
+			{entry.timestamp && (
+				<ContextMenuItem onSelect={() => onToggleTimestamp(entry.id)}>
+					<Clock />
+					<span>{showTimestamp ? "隐藏时间" : "显示时间"}</span>
+				</ContextMenuItem>
+			)}
+			{entry.forwardedFrom?.taskId && onSelectTask && (
+				<>
+					<ContextMenuSeparator />
+					<ContextMenuItem onSelect={() => onSelectTask(entry.forwardedFrom!.taskId)}>
+						<ExternalLink />
+						<span>查看来源任务</span>
+					</ContextMenuItem>
+				</>
+			)}
+		</ContextMenuContent>
+	);
+}
+
 function ChatBubbleRow({
 	entry,
 	resolvedQuote,
@@ -1248,6 +1316,7 @@ function ChatBubbleRow({
 			: entry.card !== undefined
 				? getCardLabelFromRaw(entry.card)
 				: entry.attachments?.map(item => item.filename).join(", ") ?? "");
+	const canQuote = Boolean(copyableText || getAttachmentQuoteLabel(entry.attachments));
 
 	function captureContextSelection() {
 		onDismissSelectionPopup();
@@ -1310,10 +1379,34 @@ function ChatBubbleRow({
 									isUser ? "justify-end" : "justify-start"
 								} ${hasBubbleContent ? "mb-1.5" : ""}`}
 							>
-								<ScatteredPhotoStack
-									images={imageAttachments}
-									onOpenImagePreview={onOpenImagePreview}
-								/>
+								<ContextMenu>
+									<ContextMenuTrigger asChild>
+										<div
+											className="max-w-full"
+											onContextMenu={() => {
+												onDismissSelectionPopup();
+												setContextSelection(null);
+											}}
+										>
+											<ScatteredPhotoStack
+												images={imageAttachments}
+												onOpenImagePreview={onOpenImagePreview}
+											/>
+										</div>
+									</ContextMenuTrigger>
+
+									<MessageContextMenuContent
+										entry={entry}
+										copyableText={copyableText}
+										canQuote={canQuote}
+										contextSelection={null}
+										showTimestamp={showTimestamp}
+										onQuoteWhole={onQuoteWhole}
+										onQuoteSelection={onQuoteSelection}
+										onToggleTimestamp={onToggleTimestamp}
+										onSelectTask={onSelectTask}
+									/>
+								</ContextMenu>
 							</div>
 						)}
 
@@ -1371,49 +1464,17 @@ function ChatBubbleRow({
 										</Bubble>
 									</ContextMenuTrigger>
 
-									<ContextMenuContent className="w-44">
-										{contextSelection?.quote_text && (
-											<>
-												<ContextMenuItem onSelect={() => void copyTextToClipboard(contextSelection.quote_text!)}>
-													<Copy />
-													<span>复制选中文本</span>
-												</ContextMenuItem>
-												<ContextMenuItem onSelect={() => onQuoteSelection(contextSelection)}>
-													<Quote />
-													<span>引用选中文本</span>
-												</ContextMenuItem>
-												<ContextMenuSeparator />
-											</>
-										)}
-										<ContextMenuItem
-											disabled={!copyableText}
-											onSelect={() => {
-												if (copyableText) void copyTextToClipboard(copyableText);
-											}}
-										>
-											<Copy />
-											<span>{contextSelection?.quote_text ? "复制整条消息" : "复制内容"}</span>
-										</ContextMenuItem>
-										<ContextMenuItem disabled={!copyableText} onSelect={() => onQuoteWhole(entry)}>
-											<CornerUpLeft />
-											<span>引用回复</span>
-										</ContextMenuItem>
-										{entry.timestamp && (
-											<ContextMenuItem onSelect={() => onToggleTimestamp(entry.id)}>
-												<Clock />
-												<span>{showTimestamp ? "隐藏时间" : "显示时间"}</span>
-											</ContextMenuItem>
-										)}
-										{entry.forwardedFrom?.taskId && onSelectTask && (
-											<>
-												<ContextMenuSeparator />
-												<ContextMenuItem onSelect={() => onSelectTask(entry.forwardedFrom!.taskId)}>
-													<ExternalLink />
-													<span>查看来源任务</span>
-												</ContextMenuItem>
-											</>
-										)}
-									</ContextMenuContent>
+									<MessageContextMenuContent
+										entry={entry}
+										copyableText={copyableText}
+										canQuote={canQuote}
+										contextSelection={contextSelection}
+										showTimestamp={showTimestamp}
+										onQuoteWhole={onQuoteWhole}
+										onQuoteSelection={onQuoteSelection}
+										onToggleTimestamp={onToggleTimestamp}
+										onSelectTask={onSelectTask}
+									/>
 								</ContextMenu>
 							</div>
 						)}
