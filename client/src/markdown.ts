@@ -121,58 +121,6 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 const WINDOWS_PATH_RE =
 	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
 const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
-const CURRENCY_UNIT_CHARS = "kKmMw万亿";
-const CURRENCY_TRAILING_CHARS = "，。、；：！？）)」』”’,;:!?";
-
-function isAsciiDigitCode(code: number): boolean {
-	return code >= 48 && code <= 57;
-}
-
-/**
- * Whitelist check for unescaping `\$` to `$`:
- * 1. After `$` is a complete amount `\d+(?:[.,]\d+)*`, optionally followed by one
- *    of `k`, `K`, `m`, `M`, `w`, `万`, `亿`.
- * 2. Immediately after the amount is end-of-line, whitespace, or one of
- *    `，。、；：！？）)」』”’,;:!?` (rejects filename suffixes like `.csv` and path separators).
- */
-function isCurrencyAmountAfterDollar(source: string, start: number, lineEnd: number): boolean {
-	if (start >= lineEnd || !isAsciiDigitCode(source.charCodeAt(start))) {
-		return false;
-	}
-	let i = start + 1;
-	while (i < lineEnd && isAsciiDigitCode(source.charCodeAt(i))) {
-		i += 1;
-	}
-	while (
-		i + 1 < lineEnd &&
-		(source[i] === "." || source[i] === ",") &&
-		isAsciiDigitCode(source.charCodeAt(i + 1))
-	) {
-		i += 2;
-		while (i < lineEnd && isAsciiDigitCode(source.charCodeAt(i))) {
-			i += 1;
-		}
-	}
-	if (i < lineEnd && CURRENCY_UNIT_CHARS.includes(source[i])) {
-		i += 1;
-	}
-	if (i >= lineEnd) {
-		return true;
-	}
-	const next = source[i];
-	return /\s/.test(next) || CURRENCY_TRAILING_CHARS.includes(next);
-}
-
-function tokensContainBackslash(tokens: InlineToken[]): boolean {
-	for (const token of tokens) {
-		if (token.type === "text") {
-			if (token.value.includes("\\")) return true;
-		} else if ("children" in token && tokensContainBackslash(token.children)) {
-			return true;
-		}
-	}
-	return false;
-}
 
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
@@ -410,7 +358,7 @@ function findClosingDelimiter(
 }
 
 /** Splits one line/paragraph into inline tokens. */
-export function parseInline(source: string, depth = 0, initialLineHasBackslash = false): InlineToken[] {
+export function parseInline(source: string, depth = 0): InlineToken[] {
 	if (!source) return [];
 	if (depth >= MAX_INLINE_DEPTH) {
 		return [{ type: "text", value: source }];
@@ -422,7 +370,6 @@ export function parseInline(source: string, depth = 0, initialLineHasBackslash =
 	let codeIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
-	let lineHasLiteralBackslash = initialLineHasBackslash;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -430,46 +377,19 @@ export function parseInline(source: string, depth = 0, initialLineHasBackslash =
 		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= pos) {
 			codeIdx += 1;
 		}
-		if (pos > lineEnd) {
-			lineHasLiteralBackslash = false;
-			const nextNl = source.indexOf("\n", pos);
-			lineEnd = nextNl === -1 ? source.length : nextNl;
-		}
 		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
 		if (nextCode && pos === nextCode.start) {
-			if (nextCode.value.includes("\n") || nextCode.value.includes("\r")) {
-				lineHasLiteralBackslash = false;
-			}
 			tokens.push({ type: "code", value: nextCode.value });
 			pos = nextCode.end;
 			continue;
 		}
 
+		if (pos > lineEnd) {
+			const nextNl = source.indexOf("\n", pos);
+			lineEnd = nextNl === -1 ? source.length : nextNl;
+		}
 		const mathLimit = nextCode ? Math.min(nextCode.start, lineEnd) : lineEnd;
 		const ch = source[pos];
-
-		if (ch === "\\") {
-			let bsEnd = pos;
-			while (bsEnd < mathLimit && source[bsEnd] === "\\") {
-				bsEnd += 1;
-			}
-			const bsCount = bsEnd - pos;
-			if (
-				bsCount === 1 &&
-				!lineHasLiteralBackslash &&
-				bsEnd < mathLimit &&
-				source[bsEnd] === "$" &&
-				isCurrencyAmountAfterDollar(source, bsEnd + 1, lineEnd)
-			) {
-				pushTextToken(tokens, "$");
-				pos = bsEnd + 1;
-				continue;
-			}
-			pushTextToken(tokens, source.slice(pos, bsEnd));
-			lineHasLiteralBackslash = true;
-			pos = bsEnd;
-			continue;
-		}
 
 		if (ch === "$") {
 			while (dollarIdx < dollarRuns.length && dollarRuns[dollarIdx].start + dollarRuns[dollarIdx].len <= pos) {
@@ -524,10 +444,7 @@ export function parseInline(source: string, depth = 0, initialLineHasBackslash =
 				);
 				if (closeIdx !== -1) {
 					const inner = source.slice(pos + marker.length, closeIdx);
-					const children = parseInline(inner, depth + 1, lineHasLiteralBackslash);
-					if (!lineHasLiteralBackslash && inner.includes("\\") && tokensContainBackslash(children)) {
-						lineHasLiteralBackslash = true;
-					}
+					const children = parseInline(inner, depth + 1);
 					if (marker === "**" || marker === "__") {
 						tokens.push({ type: "strong", children });
 					} else if (marker === "~~") {
@@ -556,14 +473,10 @@ export function parseInline(source: string, depth = 0, initialLineHasBackslash =
 					}
 				}
 				if (!crossesCode) {
-					const linkChildren = parseInline(linkMatch[1], depth + 1, lineHasLiteralBackslash);
-					if (!lineHasLiteralBackslash && linkMatch[1].includes("\\") && tokensContainBackslash(linkChildren)) {
-						lineHasLiteralBackslash = true;
-					}
 					tokens.push({
 						type: "link",
 						href: linkMatch[2],
-						children: linkChildren,
+						children: parseInline(linkMatch[1], depth + 1),
 					});
 					pos = linkEnd;
 					continue;
@@ -575,7 +488,7 @@ export function parseInline(source: string, depth = 0, initialLineHasBackslash =
 		let nextStop = nextCode ? nextCode.start : source.length;
 		for (let scan = pos + 1; scan < nextStop; scan += 1) {
 			const sc = source[scan];
-			if (sc === "`" || sc === "\\" || sc === "$" || sc === "*" || sc === "_" || sc === "~" || sc === "[") {
+			if (sc === "`" || sc === "$" || sc === "*" || sc === "_" || sc === "~" || sc === "[") {
 				nextStop = scan;
 				break;
 			}

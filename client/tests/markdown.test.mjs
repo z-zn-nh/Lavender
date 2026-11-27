@@ -431,95 +431,18 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
 		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
 		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
+		// \$ 反转义已撤回（2026-11-27 用户确认），长期方案改为从 R/Worker 输出源头约束
 		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 \\$OFF，按", "计算"] },
-		{ input: "价格 \\$$x$", expectedMath: ["x"], mustContainText: ["价格 \\$"] },
-		{ input: "前缀 \\\\$x$", expectedMath: ["x"], mustContainText: ["前缀 \\\\"] },
-		{ input: "$\\$5$", expectedMath: ["\\$5"], mustContainText: [] },
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
 		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
-		{ input: "$5 C:\\$Recycle.Bin $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\$Recycle.Bin "] },
-		{ input: "C:\\$Recycle.Bin$x$", expectedMath: ["x"], mustContainText: ["C:\\$Recycle.Bin"] },
-		{ input: "C:\\temp$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["C:\\temp"] },
-		{ input: "保存到 C:\\temp$\\alpha$目录", expectedMath: ["\\alpha"], mustContainText: ["保存到 C:\\temp", "目录"] },
-		{ input: "保存到 C:\\temp$\\frac{1}{2}$目录", expectedMath: ["\\frac{1}{2}"], mustContainText: ["保存到 C:\\temp", "目录"] },
-		{ input: "保存到 C:\\temp$\\text{面积}$目录", expectedMath: ["\\text{面积}"], mustContainText: ["保存到 C:\\temp", "面积", "目录"] },
-		{ input: "保存到 C:\\temp$\\{甲,乙\\}$目录", expectedMath: ["\\{甲,乙\\}"], mustContainText: ["保存到 C:\\temp", "甲", "乙", "目录"] },
-		{ input: "保存到 C:\\temp$\\alpha + \\beta$目录", expectedMath: ["\\alpha + \\beta"], mustContainText: ["保存到 C:\\temp", "目录"] },
-		{ input: "保存到 C:\\temp${x}$目录", expectedMath: ["{x}"], mustContainText: ["保存到 C:\\temp", "目录"] },
-		{ input: "保存到 C:\\$Recycle.Bin$\\alpha$目录", expectedMath: ["\\alpha"], mustContainText: ["保存到 C:\\$Recycle.Bin", "目录"] },
-		{ input: "$5 C:\\temp$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["$5 C:\\temp"] },
-		{ input: "比值 $a:\\pi$。", expectedMath: ["a:\\pi"], mustContainText: ["比值 ", "。"] },
-		{ input: "$a:\\pi$", expectedMath: ["a:\\pi"], mustContainText: [] },
-		{ input: "$\\alpha$\\$5", expectedMath: ["\\alpha"], mustContainText: ["$5"] },
 		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
 
 		// Must remain verbatim plain text / code (no math parsed)
-		{ input: "C:\\$Recycle.Bin", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin"] },
-		{ input: "清理C:\\$Recycle.Bin", expectedMath: [], mustContainText: ["清理C:\\$Recycle.Bin"] },
-		{ input: "C:\\项目\\$cache\\data.txt", expectedMath: [], mustContainText: ["C:\\项目\\$cache\\data.txt"] },
-		{ input: "保存到C:\\项目\\$cache\\data.txt", expectedMath: [], mustContainText: ["保存到C:\\项目\\$cache\\data.txt"] },
-		{ input: '"C:\\Program Files\\$cache\\data.txt"', expectedMath: [], mustContainText: ["C:\\Program Files\\$cache\\data.txt"] },
-		{ input: "'C:\\Program Files\\$cache\\data.txt'", expectedMath: [], mustContainText: ["C:\\Program Files\\$cache\\data.txt"] },
-		{ input: "“C:\\Program Files\\$cache\\data.txt”", expectedMath: [], mustContainText: ["“C:\\Program Files\\$cache\\data.txt”"] },
-		{ input: "「C:\\Program Files\\$cache\\data.txt」", expectedMath: [], mustContainText: ["「C:\\Program Files\\$cache\\data.txt」"] },
-		{ input: "`C:\\Program Files\\$cache\\data.txt`", expectedMath: [], mustContainText: [">C:\\Program Files\\$cache\\data.txt</code>"] },
-		{ input: '"\\\\server\\Program Files\\$cache\\data.txt"', expectedMath: [], mustContainText: ["\\\\server\\Program Files\\$cache\\data.txt"] },
-		// Conservative per-line rule: once a literal backslash appears on a line, subsequent \$ on the same line keep their backslash.
-		{ input: '".\\My Folder\\$cache\\data.txt" 和 \\$OFF', expectedMath: [], mustContainText: [".\\My Folder\\$cache\\data.txt", " 和 \\$OFF"] },
-		{ input: '“US\\$5” 与 "Price:\\$5"', expectedMath: [], mustContainText: ["“US$5”", "Price:\\$5"] },
-		{ input: "清理 C:\\$Recycle.Bin 和 D:\\dir\\$RECYCLE.BIN\\temp", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin", "D:\\dir\\$RECYCLE.BIN\\temp"] },
-		{ input: "**C:\\$Recycle.Bin**", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin</strong>"] },
-		{ input: "\\\\server\\c$\\share", expectedMath: [], mustContainText: ["\\\\server\\c$\\share"] },
-		{ input: "\\\\server\\$share\\a.txt", expectedMath: [], mustContainText: ["\\\\server\\$share\\a.txt"] },
-		{ input: "访问 \\\\server\\IPC$ 目录", expectedMath: [], mustContainText: ["\\\\server\\IPC$"] },
-		{ input: "相对路径 .\\$cache\\a.txt 与 ..\\$cache\\b.txt", expectedMath: [], mustContainText: [".\\$cache\\a.txt", "..\\$cache\\b.txt"] },
-		{ input: "Price:\\$5 与 US\\$5", expectedMath: [], mustContainText: ["Price:$5 与 US$5"] },
-		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo\\$bar"] },
-		// Strict currency whitelist: only clear amounts with allowed trailing boundaries and no earlier literal backslash unescape.
-		{ input: "\\$5。", expectedMath: [], mustContainText: ["$5。"] },
-		{ input: "价格 \\$5，", expectedMath: [], mustContainText: ["价格 $5，"] },
-		{ input: "\\$1,299.99", expectedMath: [], mustContainText: ["$1,299.99"] },
-		{ input: "\\$3k 与 \\$2.5M 与 \\$5万 与 \\$1.2亿", expectedMath: [], mustContainText: ["$3k 与 $2.5M 与 $5万 与 $1.2亿"] },
-		{ input: "\\$3kg", expectedMath: [], mustContainText: ["\\$3kg"] },
-		{ input: "\\$2026.csv", expectedMath: [], mustContainText: ["\\$2026.csv"] },
-		{ input: "\\Program Files\\$2026.csv", expectedMath: [], mustContainText: ["\\Program Files\\$2026.csv"] },
-		{ input: "\\Program Files\\$2026", expectedMath: [], mustContainText: ["\\Program Files\\$2026"] },
-		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["\\$10-\\$20"] },
-		{ input: "\\$10 - \\$20", expectedMath: [], mustContainText: ["$10 - $20"] },
-		{ input: "\\$5/月", expectedMath: [], mustContainText: ["\\$5/月"] },
-		{ input: "\\$2026\\report.txt", expectedMath: [], mustContainText: ["\\$2026\\report.txt"] },
-		{ input: "\\$2026/report.txt", expectedMath: [], mustContainText: ["\\$2026/report.txt"] },
-		{ input: "\\$2026\\$archive", expectedMath: [], mustContainText: ["\\$2026\\$archive"] },
-		{ input: "\\$2026\\$2027", expectedMath: [], mustContainText: ["\\$2026\\$2027"] },
-		{ input: "\\$Recycle.Bin\\$5", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\$5"] },
-		{ input: "D:\\客户 资料\\$archive\\订单.csv", expectedMath: [], mustContainText: ["D:\\客户 资料\\$archive\\订单.csv"] },
-		{ input: '"D:\\2026 项目\\$cache\\data.txt"', expectedMath: [], mustContainText: ["D:\\2026 项目\\$cache\\data.txt"] },
-		{ input: "「D:\\我的 文档\\$x」", expectedMath: [], mustContainText: ["「D:\\我的 文档\\$x」"] },
-		{ input: "“C:\\a b\\$c”", expectedMath: [], mustContainText: ["“C:\\a b\\$c”"] },
-		{ input: "在 C:\\Program Files\\$cache\\data.txt 里找配置", expectedMath: [], mustContainText: ["在 C:\\Program Files\\$cache\\data.txt 里找配置"] },
-		{ input: "C:\\Program Files (x86)\\$cache\\data.txt", expectedMath: [], mustContainText: ["C:\\Program Files (x86)\\$cache\\data.txt"] },
-		// Conservative strategy: C:\temp already left a literal backslash earlier on this line, so trailing \$5 retains backslash.
-		{ input: "C:\\temp，价格\\$5", expectedMath: [], mustContainText: ["C:\\temp，价格\\$5"] },
-		{ input: "C:\\temp 价格\\$5", expectedMath: [], mustContainText: ["C:\\temp 价格\\$5"] },
-		{ input: "C:\\Users\\a b\\$x 和 US\\$5", expectedMath: [], mustContainText: ["C:\\Users\\a b\\$x 和 US\\$5"] },
-		{ input: "C:\\temp\n\\$5", expectedMath: [], mustContainText: ["C:\\temp", "$5"] },
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
-		{ input: "\\$Recycle.Bin", expectedMath: [], mustContainText: ["\\$Recycle.Bin"] },
-		{ input: "\\$Work Files\\2026\\notes.txt", expectedMath: [], mustContainText: ["\\$Work Files\\2026\\notes.txt"] },
-		{ input: "\\$Recycle.Bin\\desktop.ini", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\desktop.ini"] },
-		{ input: "打开 \\$Recycle.Bin\\desktop.ini 看看", expectedMath: [], mustContainText: ["打开 \\$Recycle.Bin\\desktop.ini 看看"] },
-		{ input: "\\$Recycle.Bin\\S-1-5-21\\$R1234.txt", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\S-1-5-21\\$R1234.txt"] },
-		{ input: "\\$cache/data.txt", expectedMath: [], mustContainText: ["\\$cache/data.txt"] },
-		{ input: "\\$OFF", expectedMath: [], mustContainText: ["\\$OFF"] },
-		{ input: "价格 \\$5，折扣 \\$OFF", expectedMath: [], mustContainText: ["价格 $5，折扣 \\$OFF"] },
-		{ input: "\\$5", expectedMath: [], mustContainText: ["$5"] },
-		{ input: "价格\\$5 与 价格：\\$5 与 (\\$5)", expectedMath: [], mustContainText: ["价格$5 与 价格：$5 与 ($5)"] },
-		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 \\$OFF 与 \\$100"] },
-		{ input: "**\\$50** 优惠", expectedMath: [], mustContainText: ["$50</strong> 优惠"] },
-		{ input: "行内代码 `\\$OFF` 与 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">\\$OFF</code>", ">$2+3$</code>", ">$\\alpha$</code>"] },
-		{ input: "```\n\\$OFF\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["\\$OFF", "$2+3$", "$\\alpha$"] },
+		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"] },
+		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"] },
 	];
 
 	for (const { input, expectedMath, mustContainText } of cases) {
@@ -532,87 +455,6 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 			assert.ok(html.includes(snippet), `expected HTML for ${JSON.stringify(input)} to contain ${JSON.stringify(snippet)}`);
 		}
 	}
-
-	// Whitelist currency \$ unescaping: clear currency amounts unescape to $; filenames, paths, and ambiguous tokens stay verbatim.
-	const recycleBin = renderMarkdown("C:\\$Recycle.Bin").html;
-	assert.ok(recycleBin.includes("C:\\$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must stay verbatim");
-	assert.ok(!recycleBin.includes("C:$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must not strip backslash");
-	const bareRootRecycle = renderMarkdown("\\$Recycle.Bin").html;
-	assert.ok(bareRootRecycle.includes("\\$Recycle.Bin"), "bare drive-root path \\$Recycle.Bin must stay verbatim");
-	const spacedRootPath = renderMarkdown("\\$Work Files\\2026\\notes.txt").html;
-	assert.ok(spacedRootPath.includes("\\$Work Files\\2026\\notes.txt"), "spaced drive-root path \\$Work Files\\2026\\notes.txt must stay verbatim");
-	const rootCsvFile = renderMarkdown("\\$2026.csv").html;
-	assert.ok(rootCsvFile.includes("\\$2026.csv"), "filename \\$2026.csv must stay verbatim");
-	const programFilesCsv = renderMarkdown("\\Program Files\\$2026.csv").html;
-	assert.ok(programFilesCsv.includes("\\Program Files\\$2026.csv"), "root-relative path \\Program Files\\$2026.csv must stay verbatim");
-	const programFilesNoExt = renderMarkdown("\\Program Files\\$2026").html;
-	assert.ok(programFilesNoExt.includes("\\Program Files\\$2026"), "earlier backslash in \\Program Files\\$2026 must prevent unescaping");
-	const currencyCommaDecimal = renderMarkdown("\\$1,299.99").html;
-	assert.ok(currencyCommaDecimal.includes("$1,299.99") && !currencyCommaDecimal.includes("\\$"), "formatted currency \\$1,299.99 must render as $1,299.99");
-	const currencyUnitK = renderMarkdown("\\$3k").html;
-	assert.ok(currencyUnitK.includes("$3k") && !currencyUnitK.includes("\\$"), "currency with suffix \\$3k must render as $3k");
-	const currencyPeriodCjk = renderMarkdown("\\$5。").html;
-	assert.ok(currencyPeriodCjk.includes("$5。") && !currencyPeriodCjk.includes("\\$"), "currency followed by CJK period \\$5。 must render as $5。");
-	const currencyCommaCjk = renderMarkdown("价格 \\$5，").html;
-	assert.ok(currencyCommaCjk.includes("价格 $5，") && !currencyCommaCjk.includes("\\$"), "currency followed by CJK comma 价格 \\$5， must render as 价格 $5，");
-	const currencyPerMonth = renderMarkdown("\\$5/月").html;
-	assert.ok(currencyPerMonth.includes("\\$5/月"), "whitelist rule preserves backslash in \\$5/月");
-	const spacedRange = renderMarkdown("\\$10 - \\$20").html;
-	assert.ok(spacedRange.includes("$10 - $20") && !spacedRange.includes("\\$"), "spaced currency range \\$10 - \\$20 must render as $10 - $20");
-	const unspacedRange = renderMarkdown("\\$10-\\$20").html;
-	assert.ok(unspacedRange.includes("\\$10-\\$20"), "whitelist rule preserves both backslashes in \\$10-\\$20");
-	const digitRootPath = renderMarkdown("\\$2026\\report.txt").html;
-	assert.ok(digitRootPath.includes("\\$2026\\report.txt"), "digit-led drive-root path \\$2026\\report.txt must stay verbatim");
-	const digitSlashPath = renderMarkdown("\\$2026/report.txt").html;
-	assert.ok(digitSlashPath.includes("\\$2026/report.txt"), "digit-led slash path \\$2026/report.txt must stay verbatim");
-	const digitNestedArchive = renderMarkdown("\\$2026\\$archive").html;
-	assert.ok(digitNestedArchive.includes("\\$2026\\$archive"), "digit-led nested path \\$2026\\$archive must stay verbatim");
-	const digitNestedDigit = renderMarkdown("\\$2026\\$2027").html;
-	assert.ok(digitNestedDigit.includes("\\$2026\\$2027"), "digit-led nested path \\$2026\\$2027 must stay verbatim");
-	const rootRelRecycle = renderMarkdown("\\$Recycle.Bin\\desktop.ini").html;
-	assert.ok(rootRelRecycle.includes("\\$Recycle.Bin\\desktop.ini"), "drive-root relative path \\$Recycle.Bin\\desktop.ini must stay verbatim");
-	const rootRelNested = renderMarkdown("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt").html;
-	assert.ok(rootRelNested.includes("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt"), "nested drive-root path with second \\$ must stay verbatim");
-	const proseRootRelRecycle = renderMarkdown("打开 \\$Recycle.Bin\\desktop.ini 看看").html;
-	assert.ok(proseRootRelRecycle.includes("打开 \\$Recycle.Bin\\desktop.ini 看看"), "drive-root relative path in prose must stay verbatim");
-	const priceAndDiscount = renderMarkdown("价格 \\$5，折扣 \\$OFF").html;
-	assert.ok(priceAndDiscount.includes("价格 $5，折扣 \\$OFF") && !priceAndDiscount.includes("\\$5"), "currency \\$5 unescapes while non-currency \\$OFF preserves backslash");
-	const cjkWinPath = renderMarkdown("C:\\项目\\$cache\\data.txt").html;
-	assert.ok(cjkWinPath.includes("C:\\项目\\$cache\\data.txt"), "Windows path with CJK segment must preserve \\$");
-	assert.ok(!cjkWinPath.includes("C:\\项目$cache"), "Windows path with CJK segment must not strip backslash");
-	const unquotedCjkSpacesPath = renderMarkdown("D:\\客户 资料\\$archive\\订单.csv").html;
-	assert.ok(unquotedCjkSpacesPath.includes("D:\\客户 资料\\$archive\\订单.csv"), "unquoted Windows path with CJK+space must preserve \\$");
-	assert.ok(!unquotedCjkSpacesPath.includes("资料$archive"), "unquoted Windows path with CJK+space must not strip backslash");
-	const quotedSpacesPath = renderMarkdown('"C:\\Program Files\\$cache\\data.txt"').html;
-	assert.ok(quotedSpacesPath.includes("C:\\Program Files\\$cache\\data.txt"), "quoted Windows path with spaces must preserve \\$");
-	assert.ok(!quotedSpacesPath.includes("Program Files$cache"), "quoted Windows path with spaces must not strip backslash");
-	const quotedCjkSpacesPath = renderMarkdown('"D:\\2026 项目\\$cache\\data.txt"').html;
-	assert.ok(quotedCjkSpacesPath.includes("D:\\2026 项目\\$cache\\data.txt"), "quoted Windows path with space+CJK must preserve \\$");
-	assert.ok(!quotedCjkSpacesPath.includes("2026 项目$cache"), "quoted Windows path with space+CJK must not strip backslash");
-	const cornerQuotedCjkSpaces = renderMarkdown("「D:\\我的 文档\\$x」").html;
-	assert.ok(cornerQuotedCjkSpaces.includes("「D:\\我的 文档\\$x」") && !cornerQuotedCjkSpaces.includes("文档$x"), "corner-quoted Windows path with space+CJK must preserve \\$");
-	const smartQuotedPath = renderMarkdown("“C:\\a b\\$c”").html;
-	assert.ok(smartQuotedPath.includes("“C:\\a b\\$c”") && !smartQuotedPath.includes("b$c"), "smart-quoted Windows path must preserve \\$");
-	const unquotedSpacesPath = renderMarkdown("在 C:\\Program Files\\$cache\\data.txt 里找配置").html;
-	assert.ok(unquotedSpacesPath.includes("在 C:\\Program Files\\$cache\\data.txt 里找配置"), "unquoted Windows path with spaces must preserve \\$");
-	assert.ok(!unquotedSpacesPath.includes("Program Files$cache"), "unquoted Windows path with spaces must not strip backslash");
-	// Conservative per-line strategy: once a literal backslash appears on a line, subsequent \$ on the same line stay verbatim.
-	const pathCommaCjkPrice = renderMarkdown("C:\\temp，价格\\$5").html;
-	assert.ok(pathCommaCjkPrice.includes("C:\\temp，价格\\$5"), "conservative per-line rule preserves \\$5 after C:\\temp on the same line");
-	const pathSpaceCjkPrice = renderMarkdown("C:\\temp 价格\\$5").html;
-	assert.ok(pathSpaceCjkPrice.includes("C:\\temp 价格\\$5"), "conservative per-line rule preserves \\$5 after C:\\temp on the same line");
-	const pathNewlineDollar = renderMarkdown("C:\\temp\n\\$5").html;
-	assert.ok(pathNewlineDollar.includes("$5") && !pathNewlineDollar.includes("\\$5"), "newline resets per-line backslash state before \\$5");
-	const priceAndUs = renderMarkdown("Price:\\$5 US\\$5 foo\\$bar").html;
-	assert.ok(priceAndUs.includes("Price:$5 US$5 foo\\$bar"), "Price:\\$5 and US\\$5 unescape while non-currency foo\\$bar stays verbatim");
-	const escapedDollarFive = renderMarkdown("\\$5").html;
-	assert.ok(escapedDollarFive.includes("$5") && !escapedDollarFive.includes("\\$5"), "line-start \\$5 must render as $5");
-	const proseEscaped = renderMarkdown("费用 $5，折扣码 \\$OFF，按$x$计算").html;
-	assert.ok(proseEscaped.includes("\\$OFF"), "non-currency \\$OFF preserves backslash to match 79b86b56");
-	const inlineCodeEscaped = renderMarkdown("`\\$OFF`").html;
-	assert.ok(inlineCodeEscaped.includes("\\$OFF"), "inline code must preserve \\$ verbatim");
-	const fencedCodeEscaped = renderMarkdown("```txt\n\\$OFF\n```").html;
-	assert.ok(fencedCodeEscaped.includes("\\$OFF"), "fenced code block must preserve \\$ verbatim");
 
 	// Unclosed braces must never throw or degrade to super-linear time.
 	for (const malformed of ["$2\\text{未闭合$", "$2\\text{a{b$", "$2\\text{unclosed"]) {
@@ -641,6 +483,5 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		`unclosed brace scaling: small=${tSmall.toFixed(2)}ms, large=${tLarge.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x`,
 	);
 });
-
 
 
