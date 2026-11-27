@@ -121,36 +121,53 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 const WINDOWS_PATH_RE =
 	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
 const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
-const EXTRA_CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\uac00-\ud7af]/;
-const UNICODE_PUNCT_RE = /\p{P}/u;
+const TOKEN_SEP_RE = /[\s`*"'<>[\]{}，。、；：！？（）【】《》「」『』“”‘’\u3000-\u303f\uff00-\uffef]/;
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+function isAsciiLetter(ch: string): boolean {
+	const code = ch.charCodeAt(0);
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isLeadingPathBoundary(ch: string): boolean {
+	return ch === "(" || CJK_CHAR_RE.test(ch) || TOKEN_SEP_RE.test(ch);
+}
 
 /**
- * Local guard for unescaping `\$` to literal `$` in prose.
- * Only unescapes when the backslash is preceded by start-of-line/string,
- * whitespace, a CJK character, or punctuation other than `:`, `\`, `/`
- * (and excluding identifier `_` or relative Windows path `./..` prefixes).
- * Keeps `C:\$Recycle.Bin`, `D:\dir\$RECYCLE.BIN`, `.\$cache`, and `foo\$bar` verbatim.
+ * Checks whether a single `\$` at `backslashPos` belongs to a Windows path token:
+ * starts with a drive letter `X:\`, UNC `\\`, relative `.\` / `..\`, or already
+ * has a prior path backslash earlier in the same token (e.g. `C:\项目\$cache\data.txt`).
+ * All other `\$` occurrences in prose (e.g. `\$OFF`, `Price:\$5`, `US\$5`, `价格\$5`,
+ * `foo\$bar`) unescape to literal `$`.
  */
-function canUnescapeDollarAt(source: string, backslashPos: number): boolean {
-	if (backslashPos === 0) return true;
-	const prev = source[backslashPos - 1];
-	if (prev === ":" || prev === "\\" || prev === "/" || prev === "_") return false;
-	if (prev === ".") {
-		const beforeDot = backslashPos >= 2 ? source[backslashPos - 2] : "";
-		if (backslashPos === 1 || /\s/.test(beforeDot) || CJK_OR_FULLWIDTH_RE.test(beforeDot)) {
-			return false;
-		}
-		if (beforeDot === ".") {
-			const beforeTwoDots = backslashPos >= 3 ? source[backslashPos - 3] : "";
-			if (backslashPos === 2 || /\s/.test(beforeTwoDots) || CJK_OR_FULLWIDTH_RE.test(beforeTwoDots)) {
-				return false;
-			}
-		}
-	}
-	if (/\s/.test(prev) || CJK_OR_FULLWIDTH_RE.test(prev) || EXTRA_CJK_RE.test(prev)) {
+function isWindowsPathDollarPrefix(
+	source: string,
+	tokenStart: number,
+	backslashPos: number,
+	tokenHasPathBs: boolean,
+): boolean {
+	if (tokenHasPathBs) return true;
+	if (
+		backslashPos >= tokenStart + 2 &&
+		source[backslashPos - 1] === ":" &&
+		isAsciiLetter(source[backslashPos - 2]) &&
+		(backslashPos - 2 === tokenStart || isLeadingPathBoundary(source[backslashPos - 3]))
+	) {
 		return true;
 	}
-	return UNICODE_PUNCT_RE.test(prev);
+	if (backslashPos >= tokenStart + 1 && source[backslashPos - 1] === ".") {
+		if (backslashPos - 1 === tokenStart || isLeadingPathBoundary(source[backslashPos - 2])) {
+			return true;
+		}
+		if (
+			backslashPos >= tokenStart + 2 &&
+			source[backslashPos - 2] === "." &&
+			(backslashPos - 2 === tokenStart || isLeadingPathBoundary(source[backslashPos - 3]))
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -401,6 +418,9 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 	let codeIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
+	let tokenStart = 0;
+	let tokenScanPos = 0;
+	let tokenHasPathBs = false;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -412,6 +432,9 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		if (nextCode && pos === nextCode.start) {
 			tokens.push({ type: "code", value: nextCode.value });
 			pos = nextCode.end;
+			tokenStart = pos;
+			tokenScanPos = pos;
+			tokenHasPathBs = false;
 			continue;
 		}
 
@@ -428,10 +451,25 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				bsEnd += 1;
 			}
 			const bsCount = bsEnd - pos;
-			if (bsCount === 1 && bsEnd < mathLimit && source[bsEnd] === "$" && canUnescapeDollarAt(source, pos)) {
-				pushTextToken(tokens, "$");
-				pos = bsEnd + 1;
-				continue;
+			if (bsCount === 1 && bsEnd < mathLimit && source[bsEnd] === "$") {
+				while (tokenScanPos < pos) {
+					const tc = source[tokenScanPos];
+					if (TOKEN_SEP_RE.test(tc)) {
+						tokenStart = tokenScanPos + 1;
+						tokenHasPathBs = false;
+					} else if (tc === "\\" && source[tokenScanPos + 1] !== "$") {
+						tokenHasPathBs = true;
+					}
+					tokenScanPos += 1;
+				}
+				if (!isWindowsPathDollarPrefix(source, tokenStart, pos, tokenHasPathBs)) {
+					pushTextToken(tokens, "$");
+					pos = bsEnd + 1;
+					tokenScanPos = pos;
+					continue;
+				}
+				tokenHasPathBs = true;
+				tokenScanPos = bsEnd;
 			}
 			pushTextToken(tokens, source.slice(pos, bsEnd));
 			pos = bsEnd;
@@ -448,6 +486,9 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				if (math) {
 					tokens.push({ type: "math", value: math.value });
 					pos = math.end;
+					tokenStart = pos;
+					tokenScanPos = pos;
+					tokenHasPathBs = false;
 					continue;
 				}
 				const runEnd = Math.min(run.start + run.len, mathLimit);
@@ -500,6 +541,9 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						tokens.push({ type: "em", children });
 					}
 					pos = closeIdx + marker.length;
+					tokenStart = pos;
+					tokenScanPos = pos;
+					tokenHasPathBs = false;
 					continue;
 				}
 				deadMarkerUntil[marker] = lineEnd;
@@ -526,6 +570,9 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						children: parseInline(linkMatch[1], depth + 1),
 					});
 					pos = linkEnd;
+					tokenStart = pos;
+					tokenScanPos = pos;
+					tokenHasPathBs = false;
 					continue;
 				}
 			}
