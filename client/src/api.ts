@@ -30,6 +30,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(response.status, detail);
   }
+  if (response.status === 204) {
+    return undefined as T;
+  }
   return (await response.json()) as T;
 }
 
@@ -640,8 +643,8 @@ export function touchAttachment(
   });
 }
 
-export function deleteAttachment(id: string): Promise<{ id: string; deleted: boolean }> {
-  return request<{ id: string; deleted: boolean }>(`/attachments/${encodeURIComponent(id)}`, {
+export function deleteAttachment(id: string): Promise<void> {
+  return request<void>(`/attachments/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }

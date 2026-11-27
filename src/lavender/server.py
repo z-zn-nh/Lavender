@@ -3,6 +3,7 @@
 import asyncio
 import codecs
 import hashlib
+import logging
 import mimetypes
 import re
 import sqlite3
@@ -15,7 +16,7 @@ import shutil
 from typing import Annotated
 from urllib.parse import unquote
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
@@ -318,8 +319,11 @@ _ATTACHMENT_TEXT_EXT_MIMES: dict[str, str] = {
     ".diff": "text/plain",
     ".patch": "text/plain",
 }
-_ALLOWED_TEXT_CONTROLS = frozenset("\t\n\x0b\x0c\r\x1b")
-_TEXT_HEAD_LIMIT = 1024
+_LOGGER = logging.getLogger(__name__)
+_ALLOWED_C0_BYTES = frozenset((0x09, 0x0A, 0x0C, 0x0D, 0x1B))
+_TEXT_HEAD_LIMIT = 64 * 1024
+_TEXT_TAIL_LIMIT = 8 * 1024
+_MAX_BINARY_CONTROL_RATIO = 0.01
 
 
 def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
@@ -338,39 +342,69 @@ def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
     return False
 
 
-def _has_binary_controls(text: str) -> bool:
-    return any((ord(ch) < 32 and ch not in _ALLOWED_TEXT_CONTROLS) or ord(ch) == 127 for ch in text)
+def _is_binary_control_byte(byte: int) -> bool:
+    return (byte < 0x20 and byte not in _ALLOWED_C0_BYTES) or byte == 0x7F
 
 
-def _decode_text_sample(head: bytes) -> str | None:
-    """Decode the sampled prefix as UTF-16 (with BOM), UTF-8, or GB18030, tolerating split multibyte tails."""
-    final = len(head) < _TEXT_HEAD_LIMIT
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return codecs.getincrementaldecoder("utf-16")("strict").decode(head, final=final)
-        except UnicodeDecodeError:
-            return None
-    if b"\x00" in head:
-        return None
-    for encoding in ("utf-8", "gb18030"):
-        try:
-            return codecs.getincrementaldecoder(encoding)("strict").decode(head, final=final)
-        except UnicodeDecodeError:
+def _validate_utf16_text_attachment(head: bytes, tail: bytes, ext: str) -> None:
+    is_le = head.startswith(b"\xff\xfe")
+    encoding = "utf-16-le" if is_le else "utf-16-be"
+    byteorder = "little" if is_le else "big"
+    try:
+        head_text = codecs.getincrementaldecoder("utf-16")("strict").decode(head, final=not tail)
+        tail_text = ""
+        if tail:
+            aligned_tail = tail
+            if len(aligned_tail) >= 2:
+                first_unit = int.from_bytes(aligned_tail[:2], byteorder)
+                if 0xDC00 <= first_unit <= 0xDFFF:
+                    aligned_tail = aligned_tail[2:]
+            tail_text = aligned_tail.decode(encoding)
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=415,
+            detail=f"文件内容无法按 UTF-16 文本解码，与扩展名 {ext} 不符",
+        ) from None
+
+    for chunk in (head_text, tail_text):
+        if not chunk:
             continue
-    return None
+        if "\x00" in chunk:
+            raise HTTPException(
+                status_code=415,
+                detail=f"文件内容包含二进制数据（NUL），与扩展名 {ext} 不符",
+            )
+        bad_controls = sum(1 for ch in chunk if _is_binary_control_byte(ord(ch)))
+        if bad_controls / len(chunk) >= _MAX_BINARY_CONTROL_RATIO:
+            raise HTTPException(
+                status_code=415,
+                detail=f"文件内容包含过多二进制控制字符，与扩展名 {ext} 不符",
+            )
 
 
-def _validate_text_attachment(head: bytes, ext: str) -> None:
-    if not head:
+def _validate_text_attachment(head: bytes, ext: str, *, tail: bytes = b"") -> None:
+    if not head and not tail:
         return
-    decoded = _decode_text_sample(head)
-    if decoded is None:
-        raise HTTPException(status_code=415, detail=f"文件内容包含二进制数据或无法按文本解码，与扩展名 {ext} 不符")
-    if _has_binary_controls(decoded):
-        raise HTTPException(status_code=415, detail=f"文件内容包含二进制控制字符，与扩展名 {ext} 不符")
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        _validate_utf16_text_attachment(head, tail, ext)
+        return
+    for chunk in (head, tail):
+        if not chunk:
+            continue
+        if b"\x00" in chunk:
+            raise HTTPException(
+                status_code=415,
+                detail=f"文件内容包含二进制数据（NUL），与扩展名 {ext} 不符",
+            )
+        bad_controls = sum(1 for b in chunk if _is_binary_control_byte(b))
+        if bad_controls / len(chunk) >= _MAX_BINARY_CONTROL_RATIO:
+            raise HTTPException(
+                status_code=415,
+                detail=f"文件内容包含过多二进制控制字符，与扩展名 {ext} 不符",
+            )
 
 
-def _validate_attachment_type(head: bytes, filename: str) -> str:
+def _validate_attachment_type(head: bytes, filename: str, *, tail: bytes = b"") -> str:
     """Validate uploaded attachment against extension + magic-byte allowlist."""
     ext = Path(filename).suffix.lower()
     if not ext:
@@ -378,7 +412,7 @@ def _validate_attachment_type(head: bytes, filename: str) -> str:
 
     if ext in _ATTACHMENT_IMAGE_EXT_MIMES:
         expected_mime = _ATTACHMENT_IMAGE_EXT_MIMES[ext]
-        sniffed = _sniff_attachment_mime(head, filename)
+        sniffed = _sniff_attachment_mime(head[:1024], filename)
         if sniffed != expected_mime:
             raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
         return expected_mime
@@ -419,7 +453,7 @@ def _validate_attachment_type(head: bytes, filename: str) -> str:
         return _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES[ext]
 
     if ext in _ATTACHMENT_TEXT_EXT_MIMES:
-        _validate_text_attachment(head, ext)
+        _validate_text_attachment(head, ext, tail=tail)
         return _ATTACHMENT_TEXT_EXT_MIMES[ext]
 
     raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
@@ -498,8 +532,8 @@ async def _stream_multipart_attachment(
         assert tmp_fh is not None
         tmp_fh.write(data)
         digest.update(data)
-        if len(head_buf) < 1024:
-            take = min(1024 - len(head_buf), n)
+        if len(head_buf) < _TEXT_HEAD_LIMIT:
+            take = min(_TEXT_HEAD_LIMIT - len(head_buf), n)
             head_buf.extend(data[:take])
         file_size += n
 
@@ -698,7 +732,17 @@ async def _stream_multipart_attachment(
             tmp_fh.close()
             tmp_fh = None
 
-        validated_mime = _validate_attachment_type(bytes(head_buf), safe_name)
+        head_bytes = bytes(head_buf)
+        tail_bytes = b""
+        if file_size > len(head_bytes):
+            tail_start = max(0, file_size - _TEXT_TAIL_LIMIT)
+            if head_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) and tail_start % 2 == 1:
+                tail_start += 1
+            with tmp_path.open("rb") as rf:
+                rf.seek(tail_start)
+                tail_bytes = rf.read(_TEXT_TAIL_LIMIT)
+
+        validated_mime = _validate_attachment_type(head_bytes, safe_name, tail=tail_bytes)
         returned = True
         return safe_name, tmp_path, file_size, digest.hexdigest(), validated_mime, conversation_id
     finally:
@@ -1109,8 +1153,8 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             },
         )
 
-    @app.delete("/attachments/{attachment_id}")
-    async def delete_attachment(attachment_id: str, http_request: Request) -> dict[str, object]:
+    @app.delete("/attachments/{attachment_id}", status_code=204)
+    async def delete_attachment(attachment_id: str, http_request: Request) -> Response:
         _require_local_user(http_request, detail="Attachments are local only")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
             raise HTTPException(status_code=404, detail="Attachment not found")
@@ -1143,13 +1187,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         try:
             if resolved_target.exists():
                 resolved_target.unlink()
-            if expected_dir.is_dir() and not expected_dir.is_symlink():
-                shutil.rmtree(expected_dir)
         except OSError as exc:
             raise HTTPException(
                 status_code=500,
                 detail=f"Failed to delete attachment file: {exc}",
             ) from exc
+
+        if expected_dir.is_dir() and not expected_dir.is_symlink():
+            try:
+                shutil.rmtree(expected_dir)
+            except OSError as exc:
+                _LOGGER.warning(
+                    "Attachment file %s deleted, but failed to remove directory %s: %s",
+                    attachment_id,
+                    expected_dir,
+                    exc,
+                )
 
         try:
             app.state.repo.delete_attachment(attachment_id)
@@ -1161,7 +1214,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 detail="Attachment is referenced by a message and cannot be deleted",
             ) from None
 
-        return {"id": record.id, "deleted": True}
+        return Response(status_code=204)
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest, http_request: Request) -> PostMessageResponse:

@@ -153,26 +153,127 @@ function isUncHostChar(ch: string): boolean {
 	);
 }
 
-function isWindowsPathBodyChar(source: string, idx: number, limit: number): boolean {
-	if (idx >= limit) return false;
-	const ch = source[idx];
-	if (ch === "$") {
-		return (idx > 0 && source[idx - 1] === "\\") || (idx + 1 < limit && source[idx + 1] === "\\");
+function hasRawCjkOutsideBraces(text: string): boolean {
+	let depth = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		const ch = text[i];
+		if (ch === "\\" && i + 1 < text.length) {
+			const next = text[i + 1];
+			if (next === "{") {
+				depth += 1;
+				i += 1;
+				continue;
+			}
+			if (next === "}") {
+				if (depth > 0) depth -= 1;
+				i += 1;
+				continue;
+			}
+			if (next === "\\") {
+				i += 1;
+				continue;
+			}
+		}
+		if (ch === "{") {
+			depth += 1;
+			continue;
+		}
+		if (ch === "}") {
+			if (depth > 0) depth -= 1;
+			continue;
+		}
+		if (depth === 0 && CJK_OR_FULLWIDTH_RE.test(ch)) {
+			return true;
+		}
 	}
-	return !WINDOWS_PATH_STOP_RE.test(ch);
+	return false;
 }
 
 /**
  * Finds Windows filesystem paths (`C:\...`, `\\server\share\...`, `.\...`, `..\...`)
- * outside code spans in linear time. Allows `$` inside path segments adjacent to `\`
- * (such as `C:\$Recycle.Bin` and `\\server\c$\share`) while stopping before trailing
- * inline math like `C:\temp$x$` or `C:\$Recycle.Bin$x$`.
+ * outside code spans in linear time. Allows `$` starting a path component (preceded by a
+ * single `\`, e.g. `C:\$Recycle.Bin`) or ending a path component (followed by `\` or path
+ * end, e.g. `\\server\c$\share` and `\\server\IPC$`) only when it does not form a closed
+ * `$...$` inline formula (so `C:\temp$\alpha$目录` and `C:\temp$x$` still render math).
  */
-function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[] {
+function findWindowsPathSpans(
+	source: string,
+	codeSpans: CodeSpan[],
+	checkInlineMath = true,
+): TextSpan[] {
 	if (!source.includes("\\")) return [];
 	const spans: TextSpan[] = [];
+	const rawDollars =
+		checkInlineMath && source.includes("$") ? indexDollarRuns(source, codeSpans) : null;
+	let rawDollarIdx = 0;
 	let codeIdx = 0;
 	let i = 0;
+
+	const startsClosedInlineMathAt = (idx: number, limit: number): boolean => {
+		if (!rawDollars) return false;
+		const { runs, nextDouble } = rawDollars;
+		while (rawDollarIdx < runs.length && runs[rawDollarIdx].start + runs[rawDollarIdx].len <= idx) {
+			rawDollarIdx += 1;
+		}
+		const run = rawDollarIdx < runs.length ? runs[rawDollarIdx] : null;
+		if (!run || run.start !== idx) return false;
+
+		if (run.len === 2) {
+			const openEnd = idx + 2;
+			if (openEnd >= limit) return false;
+			const firstChar = source[openEnd];
+			if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return false;
+			const closeIdx = nextDouble[rawDollarIdx];
+			if (closeIdx === -1) return false;
+			const k = runs[closeIdx].start;
+			return k > openEnd && k < limit && !/\s/.test(source[k - 1]) && k - openEnd <= MAX_MATH_LENGTH;
+		}
+
+		if (run.len === 1) {
+			const openEnd = idx + 1;
+			if (openEnd >= limit) return false;
+			const firstChar = source[openEnd];
+			if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return false;
+			const closeRun = rawDollarIdx + 1 < runs.length ? runs[rawDollarIdx + 1] : null;
+			if (!closeRun || closeRun.segId !== run.segId || closeRun.len !== 1) return false;
+			const k = closeRun.start;
+			if (k <= openEnd || k >= limit || k - openEnd > MAX_MATH_LENGTH) return false;
+			if (/\s/.test(source[k - 1])) return false;
+			const afterClose = source[k + 1] ?? "";
+			if (afterClose === "$" || /\d/.test(afterClose) || afterClose === "\\") return false;
+			const inner = source.slice(openEnd, k);
+			if (hasRawCjkOutsideBraces(inner)) return false;
+			if (inner.includes("\\") && stripWindowsPaths(inner).hadPath) return false;
+			if (TRAILING_PROSE_PUNCT_RE.test(inner) && /[A-Za-z\\]/.test(afterClose)) return false;
+			if (isCurrencyAmountOpening(inner, afterClose)) return false;
+			return true;
+		}
+
+		return false;
+	};
+
+	const isBodyChar = (idx: number, limit: number): boolean => {
+		if (idx >= limit) return false;
+		const ch = source[idx];
+		if (ch === "$") {
+			// Component starting with `$` after a single `\` (e.g. `C:\$Recycle.Bin`):
+			// single `\` escapes `$` in Markdown, so it cannot open inline math.
+			if (idx > 0 && source[idx - 1] === "\\" && (idx < 2 || source[idx - 2] !== "\\")) {
+				return true;
+			}
+			// Component ending with `$` (e.g. `\\server\c$\share`, `\\server\IPC$`):
+			// only treat as part of the path when followed by `\` or path end AND not
+			// opening a closed `$...$` formula (e.g. `C:\temp$\alpha$目录`).
+			const nextIsSepOrEnd =
+				idx + 1 >= limit ||
+				source[idx + 1] === "\\" ||
+				WINDOWS_PATH_STOP_RE.test(source[idx + 1]);
+			if (!nextIsSepOrEnd) return false;
+			if (startsClosedInlineMathAt(idx, limit)) return false;
+			return true;
+		}
+		return !WINDOWS_PATH_STOP_RE.test(ch);
+	};
 
 	while (i < source.length) {
 		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= i) {
@@ -209,7 +310,7 @@ function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[]
 				hostEnd > i + 2 &&
 				hostEnd < limit &&
 				source[hostEnd] === "\\" &&
-				isWindowsPathBodyChar(source, hostEnd + 1, limit)
+				isBodyChar(hostEnd + 1, limit)
 			) {
 				bodyStart = hostEnd + 1;
 			} else {
@@ -221,13 +322,13 @@ function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[]
 				i + 2 < limit &&
 				source[i + 1] === "." &&
 				source[i + 2] === "\\" &&
-				isWindowsPathBodyChar(source, i + 3, limit)
+				isBodyChar(i + 3, limit)
 			) {
 				bodyStart = i + 3;
 			} else if (
 				i + 1 < limit &&
 				source[i + 1] === "\\" &&
-				isWindowsPathBodyChar(source, i + 2, limit)
+				isBodyChar(i + 2, limit)
 			) {
 				bodyStart = i + 2;
 			}
@@ -235,7 +336,7 @@ function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[]
 
 		if (bodyStart !== -1) {
 			let end = bodyStart;
-			while (end < limit && isWindowsPathBodyChar(source, end, limit)) {
+			while (end < limit && isBodyChar(end, limit)) {
 				end += 1;
 			}
 			spans.push({ start: i, end });
@@ -250,7 +351,7 @@ function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[]
 }
 
 function stripWindowsPaths(text: string): { stripped: string; hadPath: boolean } {
-	const spans = findWindowsPathSpans(text, []);
+	const spans = findWindowsPathSpans(text, [], false);
 	if (spans.length === 0) {
 		return { stripped: text, hadPath: false };
 	}

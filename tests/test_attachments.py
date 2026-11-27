@@ -134,15 +134,21 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
             ("zip.txt", b"PK\x03\x04\x14\x00\x00\x00", "text/plain"),
             ("elf.txt", b"\x7fELF\x02\x01\x01\x00", "text/plain"),
             ("bin.txt", b"hello\x00world", "text/plain"),
+            ("mid_binary.txt", b"a" * (20 * 1024) + b"\x00BINARY", "text/plain"),
+            ("tail_nul.txt", b"a" * (70 * 1024) + b"\x00BINARY", "text/plain"),
+            ("tail_c0.txt", b"a" * (70 * 1024) + b"\x01\x02\x03\x04" * 200, "text/plain"),
+            ("bad_utf16.txt", b"\xff\xfe\x00\x00", "text/plain"),
         ):
             res = client.post("/attachments", files={"file": (spoof_name, payload, mime)})
             assert res.status_code == 415, f"{spoof_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Legitimate text attachments (including ID3 CSV header, <svg>/<html> docs, GB18030, and >1KB UTF-8)
-        # must be accepted and still downloaded as sandboxed attachments with nosniff.
-        long_utf8 = ("中文记录,内容\n" * 120).encode("utf-8")
-        assert len(long_utf8) > 1024
+        # Legitimate text attachments (including ID3 CSV, <svg>/<html> docs, cp1252/ANSI, Shift-JIS,
+        # GBK/GB18030, UTF-16 BOM, and >72 KiB text) must be accepted and served as sandboxed attachments.
+        long_utf8 = ("中文记录,内容\n" * 4500).encode("utf-8")
+        assert len(long_utf8) > 72 * 1024
+        long_utf16 = ("hello café 你好\r\n" * 2600).encode("utf-16")
+        assert len(long_utf16) > 72 * 1024
         for ok_name, payload, expected_mime in (
             ("tracks.csv", b"ID3,title,artist\n1,Track One,Alice\n", "text/csv"),
             (
@@ -155,8 +161,13 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
                 b"# UI Guide\n\n```html\n<!doctype html><html><body><svg><rect width='10'/></svg></body></html>\n```\n",
                 "text/markdown",
             ),
-            ("gbk_table.csv", "ID3,标题\n1,中文示例\n".encode("gb18030"), "text/csv"),
+            ("cafe_cp1252.csv", "id,item\n1,café\n".encode("cp1252"), "text/csv"),
+            ("ansi_notes.txt", b"Caf\xe9 \x93ANSI\x94 \x80100\r\n", "text/plain"),
+            ("sjis_menu.csv", "ID3,名前\n1,カフェ\n".encode("shift_jis"), "text/csv"),
+            ("gbk_table.csv", "ID3,标题\n1,中文示例\n".encode("gbk"), "text/csv"),
+            ("utf16_notes.txt", "hello café 你好\r\n".encode("utf-16"), "text/plain"),
             ("long_utf8.csv", long_utf8, "text/csv"),
+            ("long_utf16.txt", long_utf16, "text/plain"),
         ):
             up_text = client.post("/attachments", files={"file": (ok_name, payload, "application/octet-stream")})
             assert up_text.status_code == 201, f"{ok_name} should be accepted: {up_text.text}"
@@ -202,7 +213,7 @@ def test_delete_attachment_lifecycle_guards_and_referenced_conflict(tmp_path):
     app = create_app(db_path, workspace=tmp_path)
 
     with _local_client(app) as client:
-        # 1. Unreferenced attachment: DELETE succeeds, disk removed, subsequent GET/touch/DELETE return 404
+        # 1. Unreferenced attachment: DELETE succeeds with 204, disk removed, subsequent GET/touch/DELETE return 404
         up = client.post("/attachments", files={"file": ("draft-note.txt", b"temporary draft", "text/plain")})
         assert up.status_code == 201
         att_id = up.json()["id"]
@@ -226,8 +237,8 @@ def test_delete_attachment_lifecycle_guards_and_referenced_conflict(tmp_path):
         assert client.delete("/attachments/..%2Fsecret").status_code == 404
 
         del_res = client.delete(f"/attachments/{att_id}")
-        assert del_res.status_code == 200
-        assert del_res.json() == {"id": att_id, "deleted": True}
+        assert del_res.status_code == 204
+        assert del_res.content == b""
         assert not att_dir.exists()
         assert client.get(f"/attachments/{att_id}").status_code == 404
         assert client.post(f"/attachments/{att_id}/touch").status_code == 404
@@ -298,6 +309,35 @@ def test_delete_attachment_disk_error_returns_500_and_preserves_db_row(tmp_path,
         get_res = client.get(f"/attachments/{att_id}")
         assert get_res.status_code == 200
         assert get_res.content == b"busy file"
+
+
+def test_delete_attachment_dir_cleanup_failure_returns_204_and_logs(tmp_path, monkeypatch, caplog):
+    """If the file is unlinked and only removing the enclosing directory fails, DELETE deletes DB row, logs, and returns 204."""
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    app = create_app(db_dir / "core.db", workspace=tmp_path)
+
+    with _local_client(app) as client:
+        up = client.post("/attachments", files={"file": ("clean-me.txt", b"bye", "text/plain")})
+        assert up.status_code == 201
+        att_id = up.json()["id"]
+        att_dir = (db_dir / "attachments" / att_id).resolve()
+        target_file = att_dir / "clean-me.txt"
+        assert target_file.is_file()
+
+        def _fail_rmtree(path, *args, **kwargs):
+            raise OSError("directory busy")
+
+        monkeypatch.setattr("lavender.server.shutil.rmtree", _fail_rmtree)
+
+        with caplog.at_level("WARNING", logger="lavender.server"):
+            del_res = client.delete(f"/attachments/{att_id}")
+
+        assert del_res.status_code == 204
+        assert del_res.content == b""
+        assert not target_file.exists()
+        assert client.get(f"/attachments/{att_id}").status_code == 404
+        assert any("directory busy" in rec.message for rec in caplog.records)
 
 
 
