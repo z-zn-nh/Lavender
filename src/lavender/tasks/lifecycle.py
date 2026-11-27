@@ -16,12 +16,11 @@ from typing import Literal, TypeVar
 from uuid import uuid4
 
 from lavender.artifacts import public_artifacts
-from lavender.constants import HOT_HOURS, WARM_DAYS
+from lavender.constants import HOT_HOURS, SNAPSHOT_META_KIND, WARM_DAYS
 from lavender.db import Repository
 from lavender.events.models import EXTERNAL_SOURCE_FACT
 from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Task
 from lavender.models.common import utcnow
-from lavender.router.security import SNAPSHOT_META_KIND
 
 from .archive import _last_activity, _trusted_activity_stamps
 from .dossier import _cooldown_reason, _hold_reason

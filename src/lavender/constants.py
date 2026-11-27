@@ -79,6 +79,7 @@ ACTIVITY_OUTPUT_TOTAL = 65536     # bytes per activity before "…(已截断)"
 ACTIVITY_TRUNCATED = "…(已截断)"
 
 # Layered security (TASK-22).
+SNAPSHOT_META_KIND = "snapshot_meta"
 TRASH_PURGE_INTERVAL_S = 3600.0   # hourly trash sweep; a startup purge runs first
 
 # Global model accounting (W5s). USD admission is opt-in per period.

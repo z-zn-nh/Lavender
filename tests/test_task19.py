@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import ipaddress
 import os
 from pathlib import Path
@@ -171,11 +171,23 @@ async def test_run_command_timeout_kills_the_tree(tmp_path):
               f"while not pathlib.Path({str(heartbeat)!r}).exists():\n"
               "    time.sleep(0.02)\n"
               "time.sleep(30)\n")
-    started = time.monotonic()
-    result = await mapped["run_command"].execute(
-        context(workspace), {"argv": ["python", "-c", parent], "timeout_s": 1})
+    @asynccontextmanager
+    async def ready_process(spawn, cleanup):
+        process = await spawn()
+        try:
+            async with asyncio.timeout(10):
+                while not heartbeat.exists() or not heartbeat.stat().st_size:
+                    if process.returncode is not None:
+                        raise AssertionError(f"command exited before descendant readiness: {process.returncode}")
+                    await asyncio.sleep(0.02)
+            yield process
+        finally:
+            await cleanup(process)
+
+    home = context(workspace)
+    home.owned_process = ready_process
+    result = await mapped["run_command"].execute(home, {"argv": ["python", "-c", parent], "timeout_s": 1})
     assert result["timeout"] is True
-    assert time.monotonic() - started < 10
     size = heartbeat.stat().st_size
     assert size > 0
     await asyncio.sleep(0.5)

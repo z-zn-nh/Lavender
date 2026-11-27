@@ -1105,7 +1105,8 @@ class Router:
                 prepared = True
                 needs_act = bool(messages or any(event.id not in stopped for event in completions))
                 if needs_act:
-                    await self._act(conversation_id, messages, results, TurnState())
+                    await self._act(conversation_id, messages, results, TurnState(),
+                                    completion_only=not messages)
             except TurnAborted as exc:
                 self._abort_turn(conversation_id, messages, finished, exc.reason.value, WATCHDOG_NOTICE)
             except asyncio.CancelledError:
@@ -1144,7 +1145,7 @@ class Router:
             return True
 
     async def _act(self, conversation_id: str, messages: list[Message],
-                   results: list[ToolResult], turn: TurnState) -> None:
+                   results: list[ToolResult], turn: TurnState, *, completion_only: bool = False) -> None:
         forwarded_ids = self._forwarded_correction_ids(conversation_id, messages)
         routed_targets = self._routed_correction_targets(conversation_id, messages)
         if forwarded_ids:
@@ -1182,7 +1183,7 @@ class Router:
                     else {mid for mid in available if mid in routed_targets and mid not in applied_routed}
                 )
                 reply_ids = [mid for mid in ids if mid not in unapplied_routed]
-                if response.text and reply_ids:
+                if response.text and (reply_ids or completion_only):
                     text = plain_reply(response.text, "\n".join(m.content for m in messages)
                                        or self._user_text(conversation_id))
                     # No await between this read and reply: a task can finish while

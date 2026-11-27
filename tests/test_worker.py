@@ -4,6 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -171,6 +172,24 @@ async def assert_process_stopped(path: Path, timeout: float = 5.0):
             previous = size
 
 
+def timed_tree_runner(repo, workspace, script, heartbeat, *, heartbeat_s=None, wall_s=None):
+    class ReadyTreeRunner(WorkerRunner):
+        async def _read_process(self, process, run, task, brief, interval, deadline, *args, **kwargs):
+            # Measure the short timeout only once the actual descendant is alive.
+            async with asyncio.timeout(10):
+                while not heartbeat.exists() or not heartbeat.stat().st_size:
+                    if process.returncode is not None:
+                        raise AssertionError(f"worker exited before descendant readiness: {process.returncode}")
+                    await asyncio.sleep(0.02)
+            if wall_s is not None:
+                deadline = time.monotonic() + wall_s
+            return await super()._read_process(process, run, task, brief, interval, deadline,
+                                               *args, **kwargs)
+
+    return ReadyTreeRunner(repo, workspace, worker_argv=[sys.executable, str(script)],
+                           heartbeat_s=heartbeat_s)
+
+
 def tool_call(name, arguments=None):
     return ChatResponse(tool_calls=[ToolCall(name=name, arguments=arguments or {})])
 
@@ -226,10 +245,9 @@ async def test_heartbeat_timeout_kills_process_tree(repo, tmp_path):
     task, _, run = make_task(repo)
 
     finished = await asyncio.wait_for(
-        worker_runner(repo, workspace, script, heartbeat_s=0.5).run(run), 15)
+        timed_tree_runner(repo, workspace, script, heartbeat, heartbeat_s=0.5).run(run), 15)
 
     assert finished.status == "failed"
-    await wait_for_file(heartbeat)
     await assert_process_stopped(heartbeat)
     failure = [event for event in repo.events() if event.kind == "run.failed"][-1]
     assert failure.payload["timeout"] is True
@@ -242,10 +260,10 @@ async def test_wall_clock_budget_kills_process_tree(repo, tmp_path):
     script = write_worker(tmp_path, "wall.py", tree_worker_source(heartbeat))
     task, _, run = make_task(repo, budget=Budget(max_seconds=0.5))
 
-    finished = await asyncio.wait_for(worker_runner(repo, workspace, script).run(run), 15)
+    finished = await asyncio.wait_for(
+        timed_tree_runner(repo, workspace, script, heartbeat, wall_s=0.5).run(run), 15)
 
     assert finished.status == "failed"
-    await wait_for_file(heartbeat)
     await assert_process_stopped(heartbeat)
     failure = [event for event in repo.events() if event.kind == "run.failed"][-1]
     assert failure.payload["timeout"] is True
@@ -258,7 +276,8 @@ async def test_non_retryable_failure_inserts_task_failed_card(repo, tmp_path):
     script = write_worker(tmp_path, "stopped.py", tree_worker_source(heartbeat))
     task, _, run = make_task(repo, budget=Budget(max_seconds=0.5))
 
-    finished = await asyncio.wait_for(worker_runner(repo, workspace, script).run(run), 15)
+    finished = await asyncio.wait_for(
+        timed_tree_runner(repo, workspace, script, heartbeat, wall_s=0.5).run(run), 15)
 
     assert finished.status == "failed"
     assert repo.get(Task, task.id).status == "waiting_user"

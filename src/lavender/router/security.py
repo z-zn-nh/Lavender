@@ -37,6 +37,7 @@ import subprocess
 import time
 import uuid
 
+from lavender.constants import SNAPSHOT_META_KIND
 from lavender.redaction import redact
 
 log = logging.getLogger(__name__)
@@ -46,7 +47,6 @@ TRASH_NAME = ".trash"
 MANIFEST_NAME = ".manifest"
 VERSIONS_NAME = ".versions"
 VERSION_KEEP = 10
-SNAPSHOT_META_KIND = "snapshot_meta"
 SNAPSHOT_META_SUFFIX = ".snapshot-meta.json"
 
 CATEGORIES = ("read", "write", "overwrite", "delete", "execute", "send", "spend", "outside")
