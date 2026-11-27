@@ -121,17 +121,7 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 const WINDOWS_PATH_RE =
 	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
 const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
-const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
-const PATH_END_FULLWIDTH_PUNCT_RE = /[，。；：！？、）】」』”》’]/;
 const UNC_HOST_INVALID_RE = /[\s\\$<>:"/|?*`"'，。；：！？、（）【】《》「」『』“”‘’]/;
-const PATH_OPEN_TO_CLOSE_QUOTE: Record<string, string> = {
-	'"': '"',
-	"'": "'",
-	"\u201c": "\u201d",
-	"\u2018": "\u2019",
-	"\u300c": "\u300d",
-	"\u300e": "\u300f",
-};
 
 function isAsciiLetter(ch: string): boolean {
 	const code = ch.charCodeAt(0);
@@ -174,59 +164,36 @@ function matchWindowsPathPrefixLen(source: string, idx: number): number {
 }
 
 /**
- * Advances the Windows path state monotonically from `fromPos` up to `toPos`.
- * A path starts at a drive letter (`X:\`), UNC (`\\<host>`), or relative prefix (`.\`, `..\`).
- * - When preceded by an opening quote (`"`, `'`, `“`, `‘`, `「`, `『`), the path stays active
- *   across spaces, CJK, and punctuation until the matching closing quote or a newline.
- * - Otherwise, it persists across ASCII spaces and in-segment CJK, terminating on newline,
- *   fullwidth punctuation, sentence-ending ASCII punctuation (`,` / `.` / `;` before whitespace
- *   or EOL), or whitespace immediately followed by a CJK character.
+ * Conservatively tracks whether a Windows path prefix (`X:\`, `\\<host>`, `.\`, or `..\`)
+ * has appeared earlier on the current line. Resets only on newline (`\n` / `\r`) so
+ * paths with arbitrary spaces, CJK segments, or punctuation never lose `\$` backslashes.
  */
-function advanceWindowsPathState(
+function advanceLineWindowsPathState(
 	source: string,
 	fromPos: number,
 	toPos: number,
-	inPath: boolean,
-	closeQuote: string | null,
-): { inPath: boolean; closeQuote: string | null; nextPos: number } {
-	let active = inPath;
-	let closing = closeQuote;
+	lineHasPath: boolean,
+): { lineHasPath: boolean; nextPos: number } {
+	let hasPath = lineHasPath;
 	let i = fromPos;
 	while (i < toPos) {
-		if (!active) {
-			const prefixLen = matchWindowsPathPrefixLen(source, i);
-			if (prefixLen > 0) {
-				active = true;
-				closing = i > 0 ? (PATH_OPEN_TO_CLOSE_QUOTE[source[i - 1]] ?? null) : null;
-				i += prefixLen;
-				continue;
-			}
+		const ch = source[i];
+		if (ch === "\n" || ch === "\r") {
+			hasPath = false;
 			i += 1;
 			continue;
 		}
-		const ch = source[i];
-		if (closing !== null) {
-			if (ch === "\n" || ch === "\r" || ch === closing) {
-				active = false;
-				closing = null;
+		if (!hasPath) {
+			const prefixLen = matchWindowsPathPrefixLen(source, i);
+			if (prefixLen > 0) {
+				hasPath = true;
+				i += prefixLen;
+				continue;
 			}
-		} else if (ch === "\n" || ch === "\r" || ch === '"' || PATH_END_FULLWIDTH_PUNCT_RE.test(ch)) {
-			active = false;
-		} else if (
-			(ch === "," || ch === "." || ch === ";" || ch === "'") &&
-			(i + 1 >= source.length || /[\s\r\n]/.test(source[i + 1]))
-		) {
-			active = false;
-		} else if (
-			(ch === " " || ch === "\t") &&
-			i + 1 < source.length &&
-			CJK_CHAR_RE.test(source[i + 1])
-		) {
-			active = false;
 		}
 		i += 1;
 	}
-	return { inPath: active, closeQuote: closing, nextPos: i };
+	return { lineHasPath: hasPath, nextPos: i };
 }
 
 /**
@@ -472,14 +439,14 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 	}
 	const codeSpans = findCodeSpans(source);
 	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans);
+	const hasEscapedDollar = source.includes("\\$");
 	const tokens: InlineToken[] = [];
 	const deadMarkerUntil: Record<string, number> = {};
 	let codeIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
 	let pathScanPos = 0;
-	let inWindowsPath = false;
-	let windowsPathCloseQuote: string | null = null;
+	let lineHasWindowsPath = false;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -489,11 +456,15 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		}
 		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
 		if (nextCode && pos === nextCode.start) {
+			if (hasEscapedDollar) {
+				lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
+				if (nextCode.value.includes("\n") || nextCode.value.includes("\r")) {
+					lineHasWindowsPath = false;
+				}
+				pathScanPos = nextCode.end;
+			}
 			tokens.push({ type: "code", value: nextCode.value });
 			pos = nextCode.end;
-			pathScanPos = pos;
-			inWindowsPath = false;
-			windowsPathCloseQuote = null;
 			continue;
 		}
 
@@ -511,11 +482,10 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			}
 			const bsCount = bsEnd - pos;
 			if (bsCount === 1 && bsEnd < mathLimit && source[bsEnd] === "$") {
-				const state = advanceWindowsPathState(source, pathScanPos, pos, inWindowsPath, windowsPathCloseQuote);
-				inWindowsPath = state.inPath;
-				windowsPathCloseQuote = state.closeQuote;
+				const state = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath);
+				lineHasWindowsPath = state.lineHasPath;
 				pathScanPos = Math.max(state.nextPos, bsEnd);
-				if (!inWindowsPath) {
+				if (!lineHasWindowsPath) {
 					pushTextToken(tokens, "$");
 					pos = bsEnd + 1;
 					pathScanPos = pos;
@@ -535,11 +505,12 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			if (run && run.start === pos) {
 				const math = matchIndexedInlineMath(source, pos, mathLimit, dollarRuns, dollarIdx, nextDouble);
 				if (math) {
+					if (hasEscapedDollar) {
+						lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
+						pathScanPos = math.end;
+					}
 					tokens.push({ type: "math", value: math.value });
 					pos = math.end;
-					pathScanPos = pos;
-					inWindowsPath = false;
-					windowsPathCloseQuote = null;
 					continue;
 				}
 				const runEnd = Math.min(run.start + run.len, mathLimit);
@@ -592,9 +563,6 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						tokens.push({ type: "em", children });
 					}
 					pos = closeIdx + marker.length;
-					pathScanPos = pos;
-					inWindowsPath = false;
-					windowsPathCloseQuote = null;
 					continue;
 				}
 				deadMarkerUntil[marker] = lineEnd;
@@ -615,15 +583,16 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					}
 				}
 				if (!crossesCode) {
+					if (hasEscapedDollar) {
+						lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
+						pathScanPos = linkEnd;
+					}
 					tokens.push({
 						type: "link",
 						href: linkMatch[2],
 						children: parseInline(linkMatch[1], depth + 1),
 					});
 					pos = linkEnd;
-					pathScanPos = pos;
-					inWindowsPath = false;
-					windowsPathCloseQuote = null;
 					continue;
 				}
 			}
