@@ -266,7 +266,7 @@ def _powershell() -> str:
 def command_prefixes(env=None) -> dict[str, list[str]]:
     """Allowed program name -> argv prefix. Names match basename without extension."""
     values = os.environ if env is None else env
-    prefixes = {"python": [sys.executable, "-I"], "powershell": [_powershell(), "-NoProfile"]}
+    prefixes = {"python": [sys.executable, "-I", "-X", "utf8"], "powershell": [_powershell(), "-NoProfile"]}
     raw = values.get("LAVENDER_ROUTER_COMMANDS")
     if raw:
         data = json.loads(raw)

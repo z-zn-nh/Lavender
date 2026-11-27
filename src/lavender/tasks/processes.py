@@ -109,6 +109,12 @@ class _WindowsJob:
 async def spawn_process(*argv: str, shell: bool = False,
                         sandbox_workspace: Path | None = None,
                         sandbox_tasks_root: Path | None = None, **options) -> asyncio.subprocess.Process:
+    # The protocol and captured output are UTF-8, even under a legacy console.
+    env = options.get("env")
+    env = os.environ if env is None else env
+    options["env"] = {key: value for key, value in env.items()
+                      if key.upper() not in {"PYTHONUTF8", "PYTHONIOENCODING"}}
+    options["env"].update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     if os.name != "nt":
         return await asyncio.create_subprocess_exec(*argv, **options)
     if sandbox_workspace is not None:
@@ -124,7 +130,7 @@ async def spawn_process(*argv: str, shell: bool = False,
         # The bootstrap joins before starting user code. Assigning a newly spawned
         # CLI in the parent races with that CLI spawning children and exiting.
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(Path(__file__).resolve()), job.name,
+            sys.executable, "-I", "-X", "utf8", str(Path(__file__).resolve()), job.name,
             ("sandbox-" if sandbox_workspace is not None else "") + ("shell" if shell else "exec"),
             *([str(sandbox_workspace), str(sandbox_tasks_root)] if sandbox_workspace is not None else []), *argv,
             creationflags=subprocess.CREATE_NO_WINDOW, **options,

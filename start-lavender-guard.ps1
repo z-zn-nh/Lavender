@@ -44,6 +44,9 @@ try {
     Push-Location -LiteralPath $repo
     try {
         [IO.Directory]::CreateDirectory($logs) | Out-Null
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $env:PYTHONUTF8 = '1'
+        $env:PYTHONIOENCODING = 'utf-8'
         # In Windows PowerShell, redirected native stderr must not abort the pipeline.
         $global:LASTEXITCODE = 1
         & {
