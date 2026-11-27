@@ -422,15 +422,20 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$a+b$", expectedMath: ["a+b"], mustContainText: [] },
 		{ input: "$x^2$", expectedMath: ["x^2"], mustContainText: [] },
 
-		// Must only parse \alpha, keeping leading currency amount verbatim
+		// Must only parse trailing formula, keeping leading currency amount verbatim
 		{ input: "cost $5 and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5 and"] },
 		{ input: "花了 $5+税，然后按$\\alpha$计算", expectedMath: ["\\alpha"], mustContainText: ["花了 $5+税，然后按", "计算"] },
 		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
 		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
 		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
+		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 \\$OFF，按", "计算"] },
+		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
+		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
+		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
 
 		// Must remain verbatim plain text / code (no math parsed)
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
+		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
 		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"] },
 		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"] },

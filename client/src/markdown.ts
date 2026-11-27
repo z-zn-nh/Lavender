@@ -118,6 +118,9 @@ const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、�
 const PROSE_WORD_PAIR_RE = /\b[A-Za-z]{2,}(?:_[A-Za-z0-9]+)*\s+[A-Za-z]{2,}/;
 const TRAILING_WORD_RE = /[A-Za-z]{2}$/;
 const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
+const WINDOWS_PATH_RE =
+	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
+const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$))/;
 
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
@@ -126,37 +129,54 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
  * Preconditions already enforced by `matchIndexedInlineMath`:
  * - `inner` is non-empty, <= `MAX_MATH_LENGTH`, single-line, contains no code
  *   spans, and has neither leading nor trailing whitespace.
- * - `afterClose` is neither `$` nor a digit (which already rejects `$5-$10`
- *   and `$5 和 $10`).
+ * - `afterClose` is neither `$` nor a digit (which already rejects `$5-$10`,
+ *   `$5 and $10`, and `$5 和 $10`).
  *
- * Hard rule: any digit-led `inner` containing a backslash `\` (TeX commands,
- * `\\`, `\{`, `\quad`, environments like `\begin{aligned}`, etc.) is always
- * treated as a formula and skips all currency/prose checks.
+ * Explicit TeX rule: after ignoring Windows filesystem paths (`C:\temp`,
+ * `\\server\share`, `.\dir`), if `inner` contains an explicit TeX structure
+ * (`\<letters>` such as `\text`, `\frac`, `\quad`, `\begin`, or a TeX line
+ * break `\\`), it is treated as a formula and skips all currency checks.
+ * Escaped non-command backslashes like `\$` (e.g. `\$OFF`) and Windows path
+ * backslashes do NOT count as TeX evidence.
  *
- * For backslash-free digit-led `inner`, reject as currency if any of 3 rules holds:
- * 1. Raw CJK/fullwidth characters appear
- *    (rejects `$10，按$`, `$10元，按$x$`, `花了 $5+税，然后按$\alpha$计算`).
- * 2. Two adjacent multi-letter ASCII words are separated by whitespace
+ * Otherwise, reject digit-led `inner` as currency if any of 4 rules holds:
+ * 1. It contains a Windows filesystem path (e.g. `$5 C:\temp$x$`).
+ * 2. Raw CJK/fullwidth characters appear
+ *    (rejects `$10，按$`, `$10元，按$x$`, `花了 $5+税，然后按$\alpha$计算`,
+ *     `费用 $5，折扣码 \$OFF，按$x$计算`).
+ * 3. Two adjacent multi-letter ASCII words are separated by whitespace
  *    (rejects `cost $5+tax and$\alpha$`, `cost $5×tax and$\alpha$`,
  *     `cost $5+tax_rate and$\alpha$`; keeps `$2 mm$`, `$2 + sin(x)$`, `$2 x$`).
- * 3. `inner` ends with prose punctuation (`[,;:?]`), or ends with a
+ * 4. `inner` ends with prose punctuation (`[,;:?]`), or ends with a
  *    multi-letter word while `afterClose` starts a letter or `\` (meaning the
  *    closing `$` is actually the opening `$` of the next formula, as in
  *    `cost $5 and$x$` and `cost $5 and$\alpha$`; keeps `$2+3$kg` and `$2 mm$`).
  */
 function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
-	if (!/^\d/.test(inner) || inner.includes("\\")) {
+	if (!/^\d/.test(inner)) {
 		return false;
 	}
-	// Rule 1: raw CJK/fullwidth text.
+	let hasWindowsPath = false;
+	if (inner.includes("\\")) {
+		const withoutPaths = inner.replace(WINDOWS_PATH_RE, " ");
+		if (EXPLICIT_TEX_RE.test(withoutPaths)) {
+			return false;
+		}
+		hasWindowsPath = withoutPaths !== inner;
+	}
+	// Rule 1: Windows filesystem path without explicit TeX structure.
+	if (hasWindowsPath) {
+		return true;
+	}
+	// Rule 2: raw CJK/fullwidth text.
 	if (CJK_OR_FULLWIDTH_RE.test(inner)) {
 		return true;
 	}
-	// Rule 2: two adjacent multi-letter words separated by whitespace (English prose).
+	// Rule 3: two adjacent multi-letter words separated by whitespace (English prose).
 	if (PROSE_WORD_PAIR_RE.test(inner)) {
 		return true;
 	}
-	// Rule 3: trailing prose punctuation, or trailing word glued to the next `$formula`.
+	// Rule 4: trailing prose punctuation, or trailing word glued to the next `$formula`.
 	if (TRAILING_PROSE_PUNCT_RE.test(inner)) {
 		return true;
 	}
