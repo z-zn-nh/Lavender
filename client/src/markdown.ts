@@ -447,6 +447,8 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 	let pos = 0;
 	let pathScanPos = 0;
 	let lineHasWindowsPath = false;
+	let tailSegEnd = -1;
+	let tailSegHasSlash = false;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -486,10 +488,25 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				lineHasWindowsPath = state.lineHasPath;
 				pathScanPos = Math.max(state.nextPos, bsEnd);
 				if (!lineHasWindowsPath) {
-					pushTextToken(tokens, "$");
-					pos = bsEnd + 1;
-					pathScanPos = pos;
-					continue;
+					if (pos >= tailSegEnd) {
+						let k = bsEnd + 1;
+						let hasSlash = false;
+						while (k < mathLimit && !/\s/.test(source[k])) {
+							const sc = source[k];
+							if (sc === "/" || (sc === "\\" && source[k + 1] !== "$")) {
+								hasSlash = true;
+							}
+							k += 1;
+						}
+						tailSegEnd = k;
+						tailSegHasSlash = hasSlash;
+					}
+					if (!tailSegHasSlash) {
+						pushTextToken(tokens, "$");
+						pos = bsEnd + 1;
+						pathScanPos = pos;
+						continue;
+					}
 				}
 			}
 			pushTextToken(tokens, source.slice(pos, bsEnd));

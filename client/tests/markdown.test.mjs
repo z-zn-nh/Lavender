@@ -490,7 +490,12 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
+		{ input: "\\$Recycle.Bin\\desktop.ini", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\desktop.ini"] },
+		{ input: "打开 \\$Recycle.Bin\\desktop.ini 看看", expectedMath: [], mustContainText: ["打开 \\$Recycle.Bin\\desktop.ini 看看"] },
+		{ input: "\\$Recycle.Bin\\S-1-5-21\\$R1234.txt", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\S-1-5-21\\$R1234.txt"] },
+		{ input: "\\$cache/data.txt", expectedMath: [], mustContainText: ["\\$cache/data.txt"] },
 		{ input: "\\$OFF", expectedMath: [], mustContainText: ["$OFF"] },
+		{ input: "价格 \\$5，折扣 \\$OFF", expectedMath: [], mustContainText: ["价格 $5，折扣 $OFF"] },
 		{ input: "\\$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "价格\\$5 与 价格：\\$5 与 (\\$5)", expectedMath: [], mustContainText: ["价格$5 与 价格：$5 与 ($5)"] },
 		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 $OFF 与 $100"] },
@@ -514,6 +519,14 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const recycleBin = renderMarkdown("C:\\$Recycle.Bin").html;
 	assert.ok(recycleBin.includes("C:\\$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must stay verbatim");
 	assert.ok(!recycleBin.includes("C:$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must not strip backslash");
+	const rootRelRecycle = renderMarkdown("\\$Recycle.Bin\\desktop.ini").html;
+	assert.ok(rootRelRecycle.includes("\\$Recycle.Bin\\desktop.ini"), "drive-root relative path \\$Recycle.Bin\\desktop.ini must stay verbatim");
+	const rootRelNested = renderMarkdown("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt").html;
+	assert.ok(rootRelNested.includes("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt"), "nested drive-root path with second \\$ must stay verbatim");
+	const proseRootRelRecycle = renderMarkdown("打开 \\$Recycle.Bin\\desktop.ini 看看").html;
+	assert.ok(proseRootRelRecycle.includes("打开 \\$Recycle.Bin\\desktop.ini 看看"), "drive-root relative path in prose must stay verbatim");
+	const priceAndDiscount = renderMarkdown("价格 \\$5，折扣 \\$OFF").html;
+	assert.ok(priceAndDiscount.includes("价格 $5，折扣 $OFF") && !priceAndDiscount.includes("\\$"), "prose \\$5 and \\$OFF without slashes must unescape");
 	const cjkWinPath = renderMarkdown("C:\\项目\\$cache\\data.txt").html;
 	assert.ok(cjkWinPath.includes("C:\\项目\\$cache\\data.txt"), "Windows path with CJK segment must preserve \\$");
 	assert.ok(!cjkWinPath.includes("C:\\项目$cache"), "Windows path with CJK segment must not strip backslash");
