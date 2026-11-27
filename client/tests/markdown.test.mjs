@@ -475,6 +475,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "Price:\\$5 与 US\\$5", expectedMath: [], mustContainText: ["Price:$5 与 US$5"] },
 		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo$bar"] },
 		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["$10-$20"] },
+		{ input: '"D:\\2026 项目\\$cache\\data.txt"', expectedMath: [], mustContainText: ["D:\\2026 项目\\$cache\\data.txt"] },
+		{ input: "「D:\\我的 文档\\$x」", expectedMath: [], mustContainText: ["「D:\\我的 文档\\$x」"] },
+		{ input: "“C:\\a b\\$c”", expectedMath: [], mustContainText: ["“C:\\a b\\$c”"] },
+		{ input: "“D:\\2026，项目；测试\\$x” 价格\\$5", expectedMath: [], mustContainText: ["“D:\\2026，项目；测试\\$x” 价格$5"] },
 		{ input: "在 C:\\Program Files\\$cache\\data.txt 里找配置", expectedMath: [], mustContainText: ["在 C:\\Program Files\\$cache\\data.txt 里找配置"] },
 		{ input: "C:\\Program Files (x86)\\$cache\\data.txt", expectedMath: [], mustContainText: ["C:\\Program Files (x86)\\$cache\\data.txt"] },
 		{ input: "C:\\temp，价格\\$5", expectedMath: [], mustContainText: ["C:\\temp，价格$5"] },
@@ -515,6 +519,13 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const quotedSpacesPath = renderMarkdown('"C:\\Program Files\\$cache\\data.txt"').html;
 	assert.ok(quotedSpacesPath.includes("C:\\Program Files\\$cache\\data.txt"), "quoted Windows path with spaces must preserve \\$");
 	assert.ok(!quotedSpacesPath.includes("Program Files$cache"), "quoted Windows path with spaces must not strip backslash");
+	const quotedCjkSpacesPath = renderMarkdown('"D:\\2026 项目\\$cache\\data.txt"').html;
+	assert.ok(quotedCjkSpacesPath.includes("D:\\2026 项目\\$cache\\data.txt"), "quoted Windows path with space+CJK must preserve \\$");
+	assert.ok(!quotedCjkSpacesPath.includes("2026 项目$cache"), "quoted Windows path with space+CJK must not strip backslash");
+	const cornerQuotedCjkSpaces = renderMarkdown("「D:\\我的 文档\\$x」").html;
+	assert.ok(cornerQuotedCjkSpaces.includes("「D:\\我的 文档\\$x」") && !cornerQuotedCjkSpaces.includes("文档$x"), "corner-quoted Windows path with space+CJK must preserve \\$");
+	const smartQuotedPath = renderMarkdown("“C:\\a b\\$c”").html;
+	assert.ok(smartQuotedPath.includes("“C:\\a b\\$c”") && !smartQuotedPath.includes("b$c"), "smart-quoted Windows path must preserve \\$");
 	const unquotedSpacesPath = renderMarkdown("在 C:\\Program Files\\$cache\\data.txt 里找配置").html;
 	assert.ok(unquotedSpacesPath.includes("在 C:\\Program Files\\$cache\\data.txt 里找配置"), "unquoted Windows path with spaces must preserve \\$");
 	assert.ok(!unquotedSpacesPath.includes("Program Files$cache"), "unquoted Windows path with spaces must not strip backslash");
