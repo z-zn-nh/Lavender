@@ -613,3 +613,178 @@ def test_trash_and_version_listing_helpers(tmp_path):
         safe_workspace_path(workspace, "../outside.txt")
     with pytest.raises(ValueError):
         sec.safe_rel("../x")
+
+
+def test_safe_rmtree_refuses_chmod_on_hardlinked_readonly_file(tmp_path):
+    import os
+    import stat
+
+    workspace = tmp_path / "home"
+    workspace.mkdir()
+    outside = tmp_path / "outside-readonly.txt"
+    outside.write_text("keep readonly", encoding="utf-8")
+
+    # Create a trash entry containing a hard link to the external file plus a separate single-link readonly file.
+    trash_root = workspace / ".trash"
+    entry_linked = trash_root / "20200101-000000-linked"
+    entry_linked.mkdir(parents=True)
+    linked_in_trash = entry_linked / "linked.txt"
+    try:
+        os.link(outside, linked_in_trash)
+    except (AttributeError, OSError, NotImplementedError) as exc:
+        pytest.skip(f"hard links unsupported on this filesystem: {exc}")
+
+    if linked_in_trash.lstat().st_nlink <= 1:
+        pytest.skip("filesystem did not report st_nlink > 1 for hard link")
+
+    entry_single = trash_root / "20200101-000000-single"
+    entry_single.mkdir(parents=True)
+    single_ro = entry_single / "solo.txt"
+    single_ro.write_text("solo", encoding="utf-8")
+
+    sec._write_manifest(workspace, {
+        "id": entry_linked.name,
+        "created_at": "2020-01-01T00:00:00+00:00",
+        "files": [{"path": "linked.txt", "type": "file", "size": 13, "files": 1}],
+    })
+    sec._write_manifest(workspace, {
+        "id": entry_single.name,
+        "created_at": "2020-01-01T00:00:00+00:00",
+        "files": [{"path": "solo.txt", "type": "file", "size": 4, "files": 1}],
+    })
+
+    os.chmod(outside, stat.S_IREAD)
+    os.chmod(single_ro, stat.S_IREAD)
+    try:
+        if os.name == "nt":
+            # On Windows, unlinking a read-only file fails with PermissionError(winerror=5);
+            # _safe_rmtree must refuse to chmod st_nlink > 1 so the external link stays read-only.
+            with pytest.raises(PermissionError):
+                sec._safe_rmtree(entry_linked, trash_root)
+            st_out = outside.lstat()
+            readonly_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+            assert st_out.st_file_attributes & readonly_flag
+            assert not (st_out.st_mode & stat.S_IWRITE)
+            assert linked_in_trash.exists()
+
+            # purge_trash skips the hard-linked read-only entry without mutating the external file,
+            # while still purging the ordinary single-link read-only entry.
+            removed = purge_trash(workspace, 7)
+            assert removed == [entry_single.name]
+            assert not entry_single.exists()
+            assert entry_linked.exists()
+            st_out_after = outside.lstat()
+            assert st_out_after.st_file_attributes & readonly_flag
+            assert not (st_out_after.st_mode & stat.S_IWRITE)
+        else:
+            # On POSIX, unlink on a read-only file in a writable dir succeeds without chmod;
+            # verify the external file keeps its read-only mode regardless.
+            removed = purge_trash(workspace, 7)
+            assert set(removed) == {entry_linked.name, entry_single.name}
+            assert not (outside.lstat().st_mode & stat.S_IWUSR)
+    finally:
+        for path in (outside, linked_in_trash, single_ro):
+            if path.exists():
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_safe_rmtree_only_chmods_when_failure_is_readonly(tmp_path, monkeypatch):
+    import errno
+    import os
+    import shutil
+    import stat
+
+    trash_root = tmp_path / ".trash"
+    entry = trash_root / "entry-non-ro"
+    entry.mkdir(parents=True)
+    writable_file = entry / "writable.txt"
+    writable_file.write_text("ok", encoding="utf-8")
+    readonly_file = entry / "readonly.txt"
+    readonly_file.write_text("ro", encoding="utf-8")
+    os.chmod(readonly_file, stat.S_IREAD)
+
+    chmod_calls: list[Path] = []
+    real_chmod = os.chmod
+
+    def tracking_chmod(p, mode, *args, **kwargs):
+        chmod_calls.append(Path(p))
+        return real_chmod(p, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", tracking_chmod)
+
+    try:
+        # 1. PermissionError on a writable file (e.g. ACL denial) must NOT chmod or retry.
+        def fake_rmtree_acl(path, *, onexc=None):
+            err = PermissionError(errno.EACCES, "acl denied")
+            if os.name == "nt":
+                err.winerror = 5
+            onexc(lambda _: (_ for _ in ()).throw(AssertionError("should not retry")), str(writable_file), err)
+
+        monkeypatch.setattr(shutil, "rmtree", fake_rmtree_acl)
+        with pytest.raises(PermissionError):
+            sec._safe_rmtree(entry, trash_root)
+        assert chmod_calls == []
+
+        # 2. Sharing violation (winerror=32) even on a read-only file must NOT chmod or retry on Windows.
+        if os.name == "nt":
+            def fake_rmtree_sharing(path, *, onexc=None):
+                err = PermissionError(errno.EACCES, "sharing violation")
+                err.winerror = 32
+                onexc(lambda _: (_ for _ in ()).throw(AssertionError("should not retry")), str(readonly_file), err)
+
+            monkeypatch.setattr(shutil, "rmtree", fake_rmtree_sharing)
+            with pytest.raises(PermissionError):
+                sec._safe_rmtree(entry, trash_root)
+            assert chmod_calls == []
+
+        # 3. Non-PermissionError OSError on a read-only file must NOT chmod or retry.
+        def fake_rmtree_busy(path, *, onexc=None):
+            err = OSError(errno.EBUSY, "device busy")
+            onexc(lambda _: (_ for _ in ()).throw(AssertionError("should not retry")), str(readonly_file), err)
+
+        monkeypatch.setattr(shutil, "rmtree", fake_rmtree_busy)
+        with pytest.raises(OSError):
+            sec._safe_rmtree(entry, trash_root)
+        assert chmod_calls == []
+    finally:
+        real_chmod(readonly_file, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_restore_trash_does_not_pair_unmarked_user_snapshot_meta_file(tmp_path):
+    workspace = tmp_path / "home"
+    (workspace / "notes").mkdir(parents=True)
+    (workspace / "notes" / "memo.txt").write_text("old memo", encoding="utf-8")
+    (workspace / "notes.snapshot-meta.json").write_text('{"user": true}\n', encoding="utf-8")
+
+    # User deletes both via trash_delete -> manifest does NOT mark kind="snapshot_meta".
+    deleted = trash_delete(workspace, ["notes", "notes.snapshot-meta.json"], reason="cleanup")
+    assert not (workspace / "notes").exists()
+    assert not (workspace / "notes.snapshot-meta.json").exists()
+
+    # Case 1: Only `notes` collides -> `notes` gets .restored-<ts>, user file restores to original name.
+    (workspace / "notes").mkdir()
+    (workspace / "notes" / "current.txt").write_text("current", encoding="utf-8")
+    restored = restore_trash(workspace, deleted["id"])
+    assert "notes.snapshot-meta.json" in restored["restored"]
+    assert (workspace / "notes.snapshot-meta.json").read_text(encoding="utf-8") == '{"user": true}\n'
+    renamed_dirs = [r for r in restored["restored"] if r.startswith("notes.restored-")]
+    assert len(renamed_dirs) == 1
+    assert not any(r.endswith(".snapshot-meta.json") and r != "notes.snapshot-meta.json" for r in restored["restored"])
+    assert (workspace / renamed_dirs[0] / "memo.txt").read_text(encoding="utf-8") == "old memo"
+
+    # Case 2: Only `notes.snapshot-meta.json` collides -> `notes` restores to `notes` (not paired/renamed).
+    workspace2 = tmp_path / "home2"
+    (workspace2 / "notes").mkdir(parents=True)
+    (workspace2 / "notes" / "memo.txt").write_text("old memo 2", encoding="utf-8")
+    (workspace2 / "notes.snapshot-meta.json").write_text('{"user": 2}\n', encoding="utf-8")
+    deleted2 = trash_delete(workspace2, ["notes", "notes.snapshot-meta.json"], reason="cleanup2")
+    (workspace2 / "notes.snapshot-meta.json").write_text('{"new": true}\n', encoding="utf-8")
+
+    restored2 = restore_trash(workspace2, deleted2["id"])
+    assert "notes" in restored2["restored"]
+    assert (workspace2 / "notes" / "memo.txt").read_text(encoding="utf-8") == "old memo 2"
+    assert (workspace2 / "notes.snapshot-meta.json").read_text(encoding="utf-8") == '{"new": true}\n'
+    renamed_meta = [r for r in restored2["restored"] if r.startswith("notes.snapshot-meta.json.restored-")]
+    assert len(renamed_meta) == 1
+    assert (workspace2 / renamed_meta[0]).read_text(encoding="utf-8") == '{"user": 2}\n'
+

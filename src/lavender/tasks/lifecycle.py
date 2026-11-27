@@ -8,8 +8,9 @@ from datetime import UTC, datetime, timedelta
 import errno
 import hashlib
 import json
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 from typing import Literal, TypeVar
 from uuid import uuid4
@@ -20,6 +21,7 @@ from lavender.db import Repository
 from lavender.events.models import EXTERNAL_SOURCE_FACT
 from lavender.models import Approval, Brief, Event, Feedback, Result, Run, Task
 from lavender.models.common import utcnow
+from lavender.router.security import SNAPSHOT_META_KIND
 
 from .archive import _last_activity, _trusted_activity_stamps
 from .dossier import _cooldown_reason, _hold_reason
@@ -470,39 +472,63 @@ def _formal_artifact_dirs(
     return dirs, errors
 
 
+def _normalize_snapshot_ref(raw_ref: str) -> tuple[str, str] | None:
+    """Normalize a workspace-relative ``.lavender/(snapshots|shared_snapshots)/<seg>`` ref."""
+    text = raw_ref.strip()
+    if not text or "\x00" in text:
+        return None
+    drive, tail = ntpath.splitdrive(text)
+    if drive or text.startswith(("/", "\\")):
+        return None
+    pure = PurePosixPath(tail.replace("\\", "/"))
+    if pure.is_absolute() or any(part == ".." for part in pure.parts):
+        return None
+    parts = [part for part in pure.parts if part not in ("", ".")]
+    if len(parts) == 3 and parts[0] == ".lavender" and parts[1] in {"snapshots", "shared_snapshots"}:
+        seg = parts[2]
+        if _is_safe_id_segment(seg):
+            return parts[1], seg
+    return None
+
+
 def _workspace_run_trash_candidates(
     workspace_root: Path,
     runs: Sequence[Run],
-) -> list[tuple[Path, str, bool]]:
-    """Collect workspace-level run/snapshot dirs and their sibling snapshot metadata sidecars."""
-    candidates: list[tuple[Path, str, bool]] = []
+) -> list[tuple[Path, str, bool, str | None]]:
+    """Collect workspace-level run/snapshot dirs and their sibling snapshot metadata sidecars.
+
+    Each tuple is ``(path, rel, expect_file, snapshot_meta_for)``, where
+    ``snapshot_meta_for`` is the paired snapshot directory's POSIX relative path
+    for metadata sidecar entries and ``None`` otherwise.
+    """
+    candidates: list[tuple[Path, str, bool, str | None]] = []
     seen: set[str] = set()
 
-    def _add(path: Path, rel: str, expect_file: bool) -> None:
+    def _add(path: Path, rel: str, expect_file: bool, snapshot_meta_for: str | None = None) -> None:
         if rel in seen:
             return
         seen.add(rel)
-        candidates.append((path, rel, expect_file))
+        candidates.append((path, rel, expect_file, snapshot_meta_for))
 
     for run in runs:
         if _is_safe_id_segment(run.id):
             for subroot in _WORKSPACE_RUN_TRASH_SUBDIRS:
                 run_sub = workspace_root / ".lavender" / subroot / run.id
-                _add(run_sub, f".lavender/{subroot}/{run.id}", False)
+                run_rel = f".lavender/{subroot}/{run.id}"
+                _add(run_sub, run_rel, False)
                 if subroot in {"snapshots", "shared_snapshots"}:
                     meta_sub = snapshot_meta_path(run_sub)
-                    _add(meta_sub, f".lavender/{subroot}/{meta_sub.name}", True)
+                    _add(meta_sub, f".lavender/{subroot}/{meta_sub.name}", True, run_rel)
         raw_ref = getattr(run, "snapshot_ref", None)
         if isinstance(raw_ref, str) and raw_ref.strip():
-            normalized = raw_ref.strip().replace("\\", "/").lstrip("./")
-            prefix = ".lavender/snapshots/"
-            if normalized.startswith(prefix):
-                seg = normalized[len(prefix):]
-                if _is_safe_id_segment(seg):
-                    ref_sub = workspace_root / ".lavender" / "snapshots" / seg
-                    _add(ref_sub, f".lavender/snapshots/{seg}", False)
-                    meta_ref = snapshot_meta_path(ref_sub)
-                    _add(meta_ref, f".lavender/snapshots/{meta_ref.name}", True)
+            parsed = _normalize_snapshot_ref(raw_ref)
+            if parsed is not None:
+                subroot, seg = parsed
+                ref_sub = workspace_root / ".lavender" / subroot / seg
+                ref_rel = f".lavender/{subroot}/{seg}"
+                _add(ref_sub, ref_rel, False)
+                meta_ref = snapshot_meta_path(ref_sub)
+                _add(meta_ref, f".lavender/{subroot}/{meta_ref.name}", True, ref_rel)
     return candidates
 
 
@@ -527,7 +553,7 @@ def _validate_candidate_trees(
                 walk_plain_tree(sub, include_internal=True)
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
-    for run_sub, _, expect_file in _workspace_run_trash_candidates(workspace_root, runs):
+    for run_sub, _, expect_file, _ in _workspace_run_trash_candidates(workspace_root, runs):
         if _lstat_if_present(run_sub) is None:
             continue
         try:
@@ -876,7 +902,7 @@ def _teardown_to_recoverable_trash(
     safe_task_path(workspace_root, manifest_dir, allow_missing=True, expect_file=False)
 
     task_dir = workspace_root / "tasks" / task.id
-    candidates: list[tuple[Path, str]] = []
+    candidates: list[tuple[Path, str, str | None]] = []
     wt_state = report.worktree
     wt_path = wt_state.worktree_path if wt_state is not None else None
     wt_resolved = wt_path.resolve() if wt_path is not None else None
@@ -890,22 +916,22 @@ def _teardown_to_recoverable_trash(
             if wt_resolved is not None and src.resolve() == wt_resolved:
                 continue
             safe_task_path(task_dir, src, allow_missing=False, expect_file=False)
-            candidates.append((src, f"tasks/{task.id}/{name}"))
+            candidates.append((src, f"tasks/{task.id}/{name}", None))
 
-    for src, rel, expect_file in _workspace_run_trash_candidates(workspace_root, runs):
+    for src, rel, expect_file, snapshot_meta_for in _workspace_run_trash_candidates(workspace_root, runs):
         if _lstat_if_present(src) is None:
             continue
         safe_task_path(workspace_root, src, allow_missing=False, expect_file=expect_file)
-        candidates.append((src, rel))
+        candidates.append((src, rel, snapshot_meta_for))
 
     if not candidates and wt_path is None:
         return None
 
     # Pre-validate all directory trees before creating trash entry or moving anything.
-    measured_candidates: list[tuple[Path, str, int, int]] = []
-    for src, rel in candidates:
+    measured_candidates: list[tuple[Path, str, int, int, str | None]] = []
+    for src, rel, snapshot_meta_for in candidates:
         count, size = _measure_plain_tree(src)
-        measured_candidates.append((src, rel, count, size))
+        measured_candidates.append((src, rel, count, size, snapshot_meta_for))
 
     wt_count, wt_size = (0, 0)
     wt_rel: str | None = None
@@ -922,7 +948,7 @@ def _teardown_to_recoverable_trash(
     trash_anchor = _existing_ancestor(trash_root)
     if trash_anchor is not None:
         trash_dev = trash_anchor.lstat().st_dev
-        for src, _, _, _ in measured_candidates:
+        for src, _, _, _, _ in measured_candidates:
             if src.lstat().st_dev != trash_dev:
                 raise OSError(errno.EXDEV, f"cross-device move refused for {src} -> {trash_root}")
         if wt_path is not None and wt_path.lstat().st_dev != trash_dev:
@@ -940,7 +966,7 @@ def _teardown_to_recoverable_trash(
     manifest_replaced = False
 
     try:
-        for src, rel, count, size in measured_candidates:
+        for src, rel, count, size, snapshot_meta_for in measured_candidates:
             dest = entry_dir.joinpath(*rel.split("/"))
             safe_task_path(workspace_root, dest, allow_missing=True, expect_file=False)
             if _lstat_if_present(dest) is not None:
@@ -951,12 +977,16 @@ def _teardown_to_recoverable_trash(
             entry_type = "dir" if dest.is_dir() else "file"
             moved.append((entry_type, src, dest, None))
             total_bytes += size
-            files_manifest.append({
+            manifest_item: dict = {
                 "path": rel,
                 "type": entry_type,
                 "size": size,
                 "files": count,
-            })
+            }
+            if snapshot_meta_for is not None:
+                manifest_item["kind"] = SNAPSHOT_META_KIND
+                manifest_item["snapshot_path"] = snapshot_meta_for
+            files_manifest.append(manifest_item)
 
         if wt_path is not None and wt_state is not None and wt_rel is not None:
             wt_dest = entry_dir.joinpath(*wt_rel.split("/"))

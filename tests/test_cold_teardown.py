@@ -1120,3 +1120,149 @@ def test_restore_trash_collision_keeps_snapshot_sidecar_paired(
     assert not meta.exists()
 
 
+def test_restore_trash_sidecar_only_collision_picks_mutually_free_pair(
+    repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lavender.router import security as sec
+    from lavender.tasks.snapshots import (
+        SNAPSHOT_FORMAT_VERSION,
+        _snapshot_version,
+        snapshot_directory,
+        snapshot_meta_path,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(repo, goal="sidecar-only collision", artifacts=[])
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "note.txt").write_text("v1\n", encoding="utf-8")
+    snap = workspace / ".lavender" / "snapshots" / run.id
+    snapshot_directory(src_dir, snap)
+    meta = snapshot_meta_path(snap)
+
+    scheduler = Scheduler(repo, workspace)
+    scheduler.tick(now=task.viewed_at + WARM_WINDOW + timedelta(minutes=2))
+    entries = list_trash(workspace)
+    assert len(entries) == 1
+    manifest = entries[0]
+    meta_rel = f".lavender/snapshots/{run.id}.snapshot-meta.json"
+    snap_rel = f".lavender/snapshots/{run.id}"
+    meta_entry = next(item for item in manifest["files"] if item["path"] == meta_rel)
+    assert meta_entry["kind"] == sec.SNAPSHOT_META_KIND
+    assert meta_entry["snapshot_path"] == snap_rel
+
+    # Only the sidecar path collides (snapshot directory path itself is free).
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text('{"sentinel": true}\n', encoding="utf-8")
+    # Also occupy the first `.restored-<stamp>` sidecar candidate to test multi-step paired avoidance.
+    fixed_stamp = "20261127-120000-000000"
+    monkeypatch.setattr(sec, "_stamp", lambda: fixed_stamp)
+    first_meta_collision = snap.with_name(f"{snap.name}.restored-{fixed_stamp}.snapshot-meta.json")
+    first_meta_collision.write_text('{"sentinel2": true}\n', encoding="utf-8")
+
+    restored = restore_trash(workspace, manifest["id"])
+    # Original snapshot path must NOT be used because its sidecar slot was occupied.
+    assert not snap.exists()
+    assert meta.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+    assert first_meta_collision.read_text(encoding="utf-8") == '{"sentinel2": true}\n'
+
+    expected_snap_rel = f".lavender/snapshots/{run.id}.restored-{fixed_stamp}-1"
+    expected_meta_rel = f"{expected_snap_rel}.snapshot-meta.json"
+    assert expected_snap_rel in restored["restored"]
+    assert expected_meta_rel in restored["restored"]
+    restored_snap = workspace / expected_snap_rel
+    assert restored_snap.is_dir()
+    assert (restored_snap / "note.txt").read_text(encoding="utf-8") == "v1\n"
+    assert snapshot_meta_path(restored_snap).is_file()
+    assert _snapshot_version(restored_snap) == SNAPSHOT_FORMAT_VERSION
+
+
+def test_cold_teardown_collects_non_run_id_snapshot_ref_and_sidecar(
+    repo: Repository, tmp_path: Path,
+) -> None:
+    from lavender.router import security as sec
+    from lavender.tasks.lifecycle import _normalize_snapshot_ref
+    from lavender.tasks.snapshots import (
+        SNAPSHOT_FORMAT_VERSION,
+        _snapshot_version,
+        snapshot_directory,
+        snapshot_meta_path,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    # Verify normalization helper handles leading `./`, backslashes, trailing slashes, and rejects escapes.
+    assert _normalize_snapshot_ref(".lavender/snapshots/custom-a") == ("snapshots", "custom-a")
+    assert _normalize_snapshot_ref("./.lavender/snapshots/custom-b") == ("snapshots", "custom-b")
+    assert _normalize_snapshot_ref(".\\.lavender\\snapshots\\custom-c\\") == ("snapshots", "custom-c")
+    assert _normalize_snapshot_ref(".lavender/shared_snapshots/shared-a") == ("shared_snapshots", "shared-a")
+    for bad in (
+        "",
+        "../outside",
+        "/.lavender/snapshots/abs",
+        "C:\\.lavender\\snapshots\\drive",
+        ".lavender/snapshots/../escape",
+        ".lavender/snapshots/nested/extra",
+        "lavender/snapshots/missing-dot",
+    ):
+        assert _normalize_snapshot_ref(bad) is None
+
+    task, brief, run1, _ = _make_completed_daily_task(repo, goal="custom snapshot_ref", artifacts=[])
+    run2 = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run2.id, "delivered")
+    run3 = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(run3.id, "delivered")
+    viewed_at = _next_utc(run3.created_at)
+    repo.update_task(task.id, viewed_at=viewed_at)
+    task = repo.get(Task, task.id)
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "data.txt").write_text("payload\n", encoding="utf-8")
+
+    snap1 = workspace / ".lavender" / "snapshots" / "custom-snap-1"
+    snap2 = workspace / ".lavender" / "snapshots" / "dot-prefix-2"
+    snap3 = workspace / ".lavender" / "shared_snapshots" / "custom-shared-3"
+    for snap in (snap1, snap2, snap3):
+        snapshot_directory(src_dir, snap)
+
+    repo.update_run(run1.id, snapshot_ref=".lavender/snapshots/custom-snap-1")
+    repo.update_run(run2.id, snapshot_ref="./.lavender/snapshots/dot-prefix-2")
+    repo.update_run(run3.id, snapshot_ref=".\\.lavender\\shared_snapshots\\custom-shared-3")
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "cold"
+    for snap in (snap1, snap2, snap3):
+        assert not snap.exists()
+        assert not snapshot_meta_path(snap).exists()
+
+    entries = list_trash(workspace)
+    assert len(entries) == 1
+    manifest = entries[0]
+    by_path = {item["path"]: item for item in manifest["files"]}
+    expected_snaps = [
+        ".lavender/snapshots/custom-snap-1",
+        ".lavender/snapshots/dot-prefix-2",
+        ".lavender/shared_snapshots/custom-shared-3",
+    ]
+    for srel in expected_snaps:
+        mrel = f"{srel}.snapshot-meta.json"
+        assert srel in by_path and by_path[srel]["type"] == "dir"
+        assert mrel in by_path and by_path[mrel]["type"] == "file"
+        assert by_path[mrel]["kind"] == sec.SNAPSHOT_META_KIND
+        assert by_path[mrel]["snapshot_path"] == srel
+
+    restored = restore_trash(workspace, manifest["id"])
+    for srel in expected_snaps:
+        assert srel in restored["restored"]
+        assert f"{srel}.snapshot-meta.json" in restored["restored"]
+        assert _snapshot_version(workspace / srel) == SNAPSHOT_FORMAT_VERSION
+
+
+

@@ -115,51 +115,53 @@ function findCodeSpans(source: string): CodeSpan[] {
 }
 
 const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/;
-const DIGIT_LED_OPERAND_PART = String.raw`\(*(?:\d+(?:[.,]\d+)*(?:[A-Za-z]\d*)?|[A-Za-z]\d*)\)*`;
-const DIGIT_LED_OP_PART = String.raw`[+\-*\/=<>×÷·⋅−≈≠≤≥±∓]`;
-const DIGIT_LED_ALTERNATING_MATH_RE = new RegExp(
-	`^${DIGIT_LED_OPERAND_PART}(?:\\s*${DIGIT_LED_OP_PART}\\s*[+-−]?${DIGIT_LED_OPERAND_PART})+$`,
-);
-const CURRENCY_LEADING_SEP_RE = /^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—+\-*/=<>×÷·⋅−≈≠≤≥±∓])/;
+const TEX_COMMAND_WITH_ARGS_RE = /\\[A-Za-z]+(?:\{[^{}]*\})*/g;
+const PROSE_WORD_PAIR_RE = /\b[A-Za-z]{2,}(?:_[A-Za-z0-9]+)*\s+[A-Za-z]{2,}/;
+const TRAILING_WORD_RE = /[A-Za-z]{2}$/;
+const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 
-function hasDigitLedTexStructure(inner: string): boolean {
-	// Pure numeric formula such as `$2$` or `$3.14$`
-	if (/^\d+(?:[.,]\d+)*$/.test(inner)) {
-		return true;
-	}
-	// Explicit TeX command/escape (`\text{元}`, `\alpha`, `\,`) or scripts/braces (`^`, `_`, `{`, `}`).
-	// Bare arithmetic operators (e.g. `+` in `$5+税，然后按$\alpha$`) are NOT sufficient evidence on their own.
-	if (/\\(?:[A-Za-z]+|[^A-Za-z\s])|[{}^_]/.test(inner)) {
-		return true;
-	}
-	// Structural math: alternating operands and ASCII/Unicode math operators with no CJK and no multi-letter prose words.
-	// This preserves formulas like `$2+3$kg` or `$2×3$kg` without mistaking `$5+tax and$\alpha$` for math.
-	if (!CJK_OR_FULLWIDTH_RE.test(inner) && !/[A-Za-z]{2,}/.test(inner) && DIGIT_LED_ALTERNATING_MATH_RE.test(inner)) {
-		return true;
-	}
-	return false;
-}
-
+/**
+ * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
+ * a currency amount bleeding into prose rather than a genuine inline formula.
+ *
+ * Preconditions already enforced by `matchIndexedInlineMath`:
+ * - `inner` is non-empty, <= `MAX_MATH_LENGTH`, single-line, contains no code
+ *   spans, and has neither leading nor trailing whitespace.
+ * - `afterClose` is neither `$` nor a digit (which already rejects `$5-$10`
+ *   and `$5 和 $10`).
+ *
+ * For digit-led `inner`, we first strip explicit TeX commands and their braced
+ * arguments (such as `\text{元}` or `\sin`) so legitimate TeX is never
+ * misread as prose, then reject `inner` as currency if any of 3 rules holds:
+ * 1. Raw CJK/fullwidth characters remain outside TeX commands
+ *    (rejects `$10，按$`, `$10元，按$x$`, `花了 $5+税，然后按$\alpha$计算`;
+ *     keeps `$2\text{元}$`).
+ * 2. Two adjacent multi-letter ASCII words are separated by whitespace
+ *    (rejects `cost $5+tax and$\alpha$`, `cost $5×tax and$\alpha$`,
+ *     `cost $5+tax_rate and$\alpha$`; keeps `$2 mm$`, `$2 + sin(x)$`, `$2 x$`).
+ * 3. `inner` ends with prose punctuation (`[,;:?]`), or ends with a
+ *    multi-letter word while `afterClose` starts a letter or `\` (meaning the
+ *    closing `$` is actually the opening `$` of the next formula, as in
+ *    `cost $5 and$x$` and `cost $5 and$\alpha$`; keeps `$2+3$kg` and `$2 mm$`).
+ */
 function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 	if (!/^\d/.test(inner)) {
 		return false;
 	}
-	if (hasDigitLedTexStructure(inner)) {
-		return false;
-	}
-	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `$5+税，然后按$\alpha$`,
-	// `cost $5 and$x$`, `cost $5 and$\alpha$`, `cost $5+tax and$\alpha$`, `cost $5×tax and$\alpha$`) while keeping
-	// genuine digit-led formulas like `$2$`, `$2 x$`, `$2 + 3$`, `$2+3$kg`, `$2^{10}$`, `$2\text{元}$`.
-	if (CJK_OR_FULLWIDTH_RE.test(inner)) {
+	const plain = inner.replace(TEX_COMMAND_WITH_ARGS_RE, "");
+	// Rule 1: raw CJK/fullwidth text outside TeX commands.
+	if (CJK_OR_FULLWIDTH_RE.test(plain)) {
 		return true;
 	}
-	if (!CURRENCY_LEADING_SEP_RE.test(inner)) {
-		return false;
-	}
-	if (/[A-Za-z]{2,}/.test(inner)) {
+	// Rule 2: two adjacent multi-letter words separated by whitespace (English prose).
+	if (PROSE_WORD_PAIR_RE.test(plain)) {
 		return true;
 	}
-	if (/[,;:!?]$/.test(inner) || /[A-Za-z\\]/.test(afterClose)) {
+	// Rule 3: trailing prose punctuation, or trailing word glued to the next `$formula`.
+	if (TRAILING_PROSE_PUNCT_RE.test(plain)) {
+		return true;
+	}
+	if (TRAILING_WORD_RE.test(plain) && /[A-Za-z\\]/.test(afterClose)) {
 		return true;
 	}
 	return false;

@@ -382,3 +382,63 @@ test("mixed code, emphasis, and formula long line scales linearly on doubling (2
 	);
 });
 
+test("table-driven LaTeX formula vs currency amount classification", () => {
+	const extractInlineMathValues = (input) => {
+		const values = [];
+		const walk = (tokens) => {
+			for (const token of tokens) {
+				if (token.type === "math") {
+					values.push(token.value);
+				} else if ("children" in token && Array.isArray(token.children)) {
+					walk(token.children);
+				}
+			}
+		};
+		for (const block of parseMarkdown(input)) {
+			if (block.type === "paragraph" || block.type === "heading") {
+				walk(block.content);
+			}
+		}
+		return values;
+	};
+
+	const cases = [
+		// Must render as formulas
+		{ input: "$2+3$kg", expectedMath: ["2+3"], mustContainText: ["kg"] },
+		{ input: "计算 $2 + sin(x)$ 的值", expectedMath: ["2 + sin(x)"], mustContainText: ["计算 ", " 的值"] },
+		{ input: "在 $2 mm$ 和 $3 cm$ 之间换算", expectedMath: ["2 mm", "3 cm"], mustContainText: ["在 ", " 和 ", " 之间换算"] },
+		{ input: "$2\\text{元}$", expectedMath: ["2\\text{元}"], mustContainText: ["元"] },
+		{ input: "$2$", expectedMath: ["2"], mustContainText: [] },
+		{ input: "$2 x$", expectedMath: ["2 x"], mustContainText: [] },
+		{ input: "$2^{10}$", expectedMath: ["2^{10}"], mustContainText: [] },
+		{ input: "$2 + 3$", expectedMath: ["2 + 3"], mustContainText: [] },
+		{ input: "$a+b$", expectedMath: ["a+b"], mustContainText: [] },
+		{ input: "$x^2$", expectedMath: ["x^2"], mustContainText: [] },
+
+		// Must only parse \alpha, keeping leading currency amount verbatim
+		{ input: "cost $5 and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5 and"] },
+		{ input: "花了 $5+税，然后按$\\alpha$计算", expectedMath: ["\\alpha"], mustContainText: ["花了 $5+税，然后按", "计算"] },
+		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
+		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
+		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
+
+		// Must remain verbatim plain text / code (no math parsed)
+		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
+		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
+		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"] },
+		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"] },
+	];
+
+	for (const { input, expectedMath, mustContainText } of cases) {
+		const mathValues = extractInlineMathValues(input);
+		assert.deepEqual(mathValues, expectedMath, `unexpected inline math tokens for ${JSON.stringify(input)}`);
+		const { html } = renderMarkdown(input);
+		const inlineCount = (html.match(/data-slot="markdown-math-inline"/g) ?? []).length;
+		assert.equal(inlineCount, expectedMath.length, `unexpected rendered inline math count for ${JSON.stringify(input)}`);
+		for (const snippet of mustContainText) {
+			assert.ok(html.includes(snippet), `expected HTML for ${JSON.stringify(input)} to contain ${JSON.stringify(snippet)}`);
+		}
+	}
+});
+
+

@@ -46,6 +46,8 @@ TRASH_NAME = ".trash"
 MANIFEST_NAME = ".manifest"
 VERSIONS_NAME = ".versions"
 VERSION_KEEP = 10
+SNAPSHOT_META_KIND = "snapshot_meta"
+SNAPSHOT_META_SUFFIX = ".snapshot-meta.json"
 
 CATEGORIES = ("read", "write", "overwrite", "delete", "execute", "send", "spend", "outside")
 DECISIONS = ("auto", "log", "approve", "deny")
@@ -279,6 +281,21 @@ def _stamp() -> str:
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
 
 
+def _is_readonly_failure(tinfo: os.stat_result, exc: BaseException) -> bool:
+    """Return True only when deletion failed due to a read-only attribute/permission."""
+    if not isinstance(exc, PermissionError):
+        return False
+    if os.name == "nt":
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None and winerror != 5:  # ERROR_ACCESS_DENIED
+            return False
+        readonly_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+        return bool(getattr(tinfo, "st_file_attributes", 0) & readonly_flag) or not bool(
+            tinfo.st_mode & stat.S_IWRITE
+        )
+    return not bool(tinfo.st_mode & stat.S_IWUSR)
+
+
 def _safe_rmtree(path: Path, root: Path) -> None:
     path, root = Path(path), Path(root)
     resolved, root_resolved = path.resolve(), root.resolve()
@@ -293,15 +310,22 @@ def _safe_rmtree(path: Path, root: Path) -> None:
         try:
             tinfo = tpath.lstat()
         except OSError:
-            tinfo = None
-        if tinfo is not None and not (
-            stat.S_ISLNK(tinfo.st_mode) or (getattr(tinfo, "st_file_attributes", 0) & reparse_flag)
-        ):
-            if stat.S_ISDIR(tinfo.st_mode):
-                os.chmod(tpath, stat.S_IRWXU)
-            elif stat.S_ISREG(tinfo.st_mode):
-                os.chmod(tpath, stat.S_IWRITE | stat.S_IREAD)
-        func(target)
+            raise exc
+        if stat.S_ISLNK(tinfo.st_mode) or (getattr(tinfo, "st_file_attributes", 0) & reparse_flag):
+            raise exc
+        if not _is_readonly_failure(tinfo, exc):
+            raise exc
+        if stat.S_ISDIR(tinfo.st_mode):
+            os.chmod(tpath, stat.S_IRWXU)
+            func(target)
+            return
+        if stat.S_ISREG(tinfo.st_mode):
+            if tinfo.st_nlink > 1:
+                raise exc
+            os.chmod(tpath, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+            return
+        raise exc
 
     shutil.rmtree(path, onexc=_onexc)
 
@@ -475,6 +499,81 @@ def _repair_worktree_via_git(destination: Path, wt_meta: dict) -> None:
         )
 
 
+def _path_occupied(path: Path) -> bool:
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _pick_restore_destination(base: Path, stamp: str) -> Path:
+    if not _path_occupied(base):
+        return base
+    candidate = base.with_name(f"{base.name}.restored-{stamp}")
+    if not _path_occupied(candidate):
+        return candidate
+    index = 1
+    while True:
+        candidate = base.with_name(f"{base.name}.restored-{stamp}-{index}")
+        if not _path_occupied(candidate):
+            return candidate
+        index += 1
+
+
+def _pick_paired_restore_destinations(snap_base: Path, stamp: str) -> tuple[Path, Path]:
+    def _pair(snap_dest: Path) -> tuple[Path, Path]:
+        return snap_dest, snap_dest.with_name(f"{snap_dest.name}{SNAPSHOT_META_SUFFIX}")
+
+    snap_dest, meta_dest = _pair(snap_base)
+    if not _path_occupied(snap_dest) and not _path_occupied(meta_dest):
+        return snap_dest, meta_dest
+    snap_dest, meta_dest = _pair(snap_base.with_name(f"{snap_base.name}.restored-{stamp}"))
+    if not _path_occupied(snap_dest) and not _path_occupied(meta_dest):
+        return snap_dest, meta_dest
+    index = 1
+    while True:
+        snap_dest, meta_dest = _pair(snap_base.with_name(f"{snap_base.name}.restored-{stamp}-{index}"))
+        if not _path_occupied(snap_dest) and not _path_occupied(meta_dest):
+            return snap_dest, meta_dest
+        index += 1
+
+
+def _snapshot_meta_target_rel(item: dict, rel: str) -> str | None:
+    """Return the paired snapshot rel ONLY for entries explicitly marked as snapshot metadata."""
+    if item.get("kind") != SNAPSHOT_META_KIND:
+        return None
+    raw_snap = item.get("snapshot_path")
+    if isinstance(raw_snap, str) and raw_snap.strip():
+        try:
+            snap_rel = safe_rel(raw_snap)
+        except ValueError:
+            return None
+        return snap_rel if rel == f"{snap_rel}{SNAPSHOT_META_SUFFIX}" else None
+    if rel.endswith(SNAPSHOT_META_SUFFIX):
+        try:
+            return safe_rel(rel[:-len(SNAPSHOT_META_SUFFIX)])
+        except ValueError:
+            return None
+    return None
+
+
+def _move_restored_entry(
+    source: Path,
+    destination: Path,
+    rel: str,
+    wt_meta: dict | None,
+    wt_trash_rel: str | None,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if wt_meta is not None and wt_trash_rel == rel:
+        if not _restore_worktree_via_git(source, destination, wt_meta):
+            shutil.move(str(source), str(destination))
+            _repair_worktree_via_git(destination, wt_meta)
+    else:
+        shutil.move(str(source), str(destination))
+
+
 def restore_trash(workspace: str | Path, entry_id: str) -> dict:
     """Restore one trash entry; a colliding target becomes ``name.restored-<ts>``."""
     workspace = Path(workspace)
@@ -495,37 +594,46 @@ def restore_trash(workspace: str | Path, entry_id: str) -> dict:
             wt_trash_rel = None
     stamp = _stamp()
     restored: list[str] = []
-    restored_map: dict[str, str] = {}
-    meta_suffix = ".snapshot-meta.json"
-    items = list(manifest.get("files") or [])
-    ordered_items = [
-        *[item for item in items if not str(item.get("path", "")).endswith(meta_suffix)],
-        *[item for item in items if str(item.get("path", "")).endswith(meta_suffix)],
-    ]
-    for item in ordered_items:
+
+    present: list[tuple[dict, str, Path]] = []
+    for item in manifest.get("files") or []:
+        if not isinstance(item, dict):
+            continue
         rel = safe_rel(item.get("path"))
         source = entry.joinpath(*rel.split("/"))
-        if not source.exists():
+        if not _path_occupied(source):
             continue
-        target_rel = rel
-        if rel.endswith(meta_suffix):
-            base_rel = rel[:-len(meta_suffix)]
-            mapped_base = restored_map.get(base_rel)
-            if mapped_base and mapped_base != base_rel:
-                target_rel = f"{mapped_base}{meta_suffix}"
-        destination = _join(workspace, target_rel)
-        if destination.exists():
-            destination = destination.with_name(f"{destination.name}.restored-{stamp}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if wt_meta is not None and wt_trash_rel == rel:
-            if not _restore_worktree_via_git(source, destination, wt_meta):
-                shutil.move(str(source), str(destination))
-                _repair_worktree_via_git(destination, wt_meta)
-        else:
-            shutil.move(str(source), str(destination))
-        final_rel = destination.relative_to(workspace).as_posix()
-        restored_map[rel] = final_rel
-        restored.append(final_rel)
+        present.append((item, rel, source))
+
+    # Build snapshot <-> metadata pairings strictly from entries explicitly marked as snapshot_meta.
+    non_meta_rels = {
+        rel for item, rel, _ in present
+        if item.get("kind") != SNAPSHOT_META_KIND
+    }
+    paired_meta_by_snap: dict[str, int] = {}
+    consumed_meta_indices: set[int] = set()
+    for idx, (item, rel, _) in enumerate(present):
+        snap_rel = _snapshot_meta_target_rel(item, rel)
+        if snap_rel is not None and snap_rel in non_meta_rels and snap_rel not in paired_meta_by_snap:
+            paired_meta_by_snap[snap_rel] = idx
+            consumed_meta_indices.add(idx)
+
+    for idx, (item, rel, source) in enumerate(present):
+        if idx in consumed_meta_indices:
+            continue
+        meta_idx = paired_meta_by_snap.get(rel)
+        if meta_idx is not None:
+            _, meta_rel, meta_source = present[meta_idx]
+            snap_dest, meta_dest = _pick_paired_restore_destinations(_join(workspace, rel), stamp)
+            _move_restored_entry(source, snap_dest, rel, wt_meta, wt_trash_rel)
+            _move_restored_entry(meta_source, meta_dest, meta_rel, wt_meta, wt_trash_rel)
+            restored.append(snap_dest.relative_to(workspace).as_posix())
+            restored.append(meta_dest.relative_to(workspace).as_posix())
+            continue
+        destination = _pick_restore_destination(_join(workspace, rel), stamp)
+        _move_restored_entry(source, destination, rel, wt_meta, wt_trash_rel)
+        restored.append(destination.relative_to(workspace).as_posix())
+
     _safe_rmtree(entry, root)
     with _suppress_oserror():
         _manifest_path(workspace, entry_id).unlink()
@@ -1021,7 +1129,8 @@ def undo_payload(categories, result) -> dict | None:
 __all__ = [
     "CATEGORIES", "DECISIONS", "DANGEROUS_PATTERNS", "DEFAULT_ACTIONS",
     "DEFAULT_POLICY", "DEFAULT_PROTECTED", "GateResult", "MANIFEST_NAME",
-    "OUTBOUND_TOOL_RE", "POLICY_NAME", "ROUTER_APPROVABLE_TOOLS", "SecurityGuard",
+    "OUTBOUND_TOOL_RE", "POLICY_NAME", "ROUTER_APPROVABLE_TOOLS",
+    "SNAPSHOT_META_KIND", "SNAPSHOT_META_SUFFIX", "SecurityGuard",
     "TRASH_NAME", "USER_ONLY_TIERS", "VERSIONS_NAME", "VERSION_KEEP",
     "dangerous_matches", "find_protected", "latest_version", "list_trash",
     "list_versions", "load_policy", "measure", "policy_path", "purge_trash",
