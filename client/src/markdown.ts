@@ -120,7 +120,7 @@ const TRAILING_WORD_RE = /[A-Za-z]{2}$/;
 const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 const WINDOWS_PATH_RE =
 	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
-const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$))/;
+const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
 
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
@@ -133,10 +133,11 @@ const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$))/;
  *   `$5 and $10`, and `$5 和 $10`).
  *
  * Explicit TeX rule: after ignoring Windows filesystem paths (`C:\temp`,
- * `\\server\share`, `.\dir`), if `inner` contains an explicit TeX structure
- * (`\<letters>` such as `\text`, `\frac`, `\quad`, `\begin`, or a TeX line
- * break `\\`), it is treated as a formula and skips all currency checks.
- * Escaped non-command backslashes like `\$` (e.g. `\$OFF`) and Windows path
+ * `\\server\share`, `.\dir`), if `inner` contains an explicit TeX structure —
+ * `\<letters>` (such as `\text`, `\frac`, `\quad`, `\begin`), a TeX line break
+ * `\\`, or a TeX control symbol (`\{`, `\}`, `\,`, `\;`, `\:`, `\!`, `\|`,
+ * `\%`, `\&`, `\#`, `\_`, or control space `\ `) — it is treated as a formula
+ * and skips all currency checks. Escaped `\$` (e.g. `\$OFF`) and Windows path
  * backslashes do NOT count as TeX evidence.
  *
  * Otherwise, reject digit-led `inner` as currency if any of 4 rules holds:
