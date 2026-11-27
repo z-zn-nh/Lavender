@@ -279,14 +279,20 @@ def _ignore(root: Path, *, pi_session: bool, ignore_names: frozenset[str] = froz
     return ignored
 
 
+def delete_snapshot(snapshot: Path) -> None:
+    """Remove a snapshot directory and its sibling metadata sidecar."""
+    meta = snapshot_meta_path(snapshot)
+    if _lstat_if_present(snapshot) is not None:
+        rmtree_writable(snapshot)
+    if _lstat_if_present(meta) is not None:
+        rmtree_writable(meta)
+
+
 def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False,
                        ignore_names: frozenset[str] = frozenset()) -> None:
     source.mkdir(parents=True, exist_ok=True)
     meta = snapshot_meta_path(target)
-    if target.exists() or _lstat_if_present(target) is not None:
-        rmtree_writable(target)
-    if _lstat_if_present(meta) is not None:
-        rmtree_writable(meta)
+    delete_snapshot(target)
     shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session, ignore_names=ignore_names))
     meta.write_text(json.dumps({"version": SNAPSHOT_FORMAT_VERSION}) + "\n", encoding="utf-8")
 

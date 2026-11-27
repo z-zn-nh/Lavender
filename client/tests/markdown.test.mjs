@@ -300,8 +300,32 @@ test("unmatched $$ stays literal text and digit-led math formulas render cleanly
 	assert.equal((englishCurrencyPlusTax.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
 	assert.ok(englishCurrencyPlusTax.includes("cost $5+tax and"));
 
-	const digitPlusDigit = renderMarkdown("$2 + 3$").html;
-	assert.equal((digitPlusDigit.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	const unicodeOpCurrencyPlusTax = renderMarkdown("cost $5×tax and$\\alpha$").html;
+	assert.equal(
+		(unicodeOpCurrencyPlusTax.match(/data-slot="markdown-math-inline"/g) ?? []).length,
+		1,
+		"Unicode operator '×' in currency prose must not swallow trailing inline formula",
+	);
+	assert.ok(unicodeOpCurrencyPlusTax.includes("cost $5×tax and"));
+
+	for (const unitFormula of ["$2+3$kg", "$2×3$kg", "$10÷2$", "$2·3$", "$5−1$"]) {
+		const rendered = renderMarkdown(unitFormula).html;
+		assert.equal(
+			(rendered.match(/data-slot="markdown-math-inline"/g) ?? []).length,
+			1,
+			`${unitFormula} must render its formula as inline math`,
+		);
+	}
+	assert.ok(renderMarkdown("$2+3$kg").html.includes("kg"), "unit suffix after closing $ stays plain text");
+
+	for (const basicFormula of ["$2 + 3$", "$a+b$", "$x^2$"]) {
+		const rendered = renderMarkdown(basicFormula).html;
+		assert.equal(
+			(rendered.match(/data-slot="markdown-math-inline"/g) ?? []).length,
+			1,
+			`${basicFormula} must render as inline math`,
+		);
+	}
 });
 
 test("single-line repeated unclosed $$x scales linearly (doubling input size ratio < 3.0)", () => {

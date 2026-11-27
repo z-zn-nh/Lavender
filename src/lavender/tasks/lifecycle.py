@@ -24,7 +24,7 @@ from lavender.models.common import utcnow
 from .archive import _last_activity, _trusted_activity_stamps
 from .dossier import _cooldown_reason, _hold_reason
 from .snapshots import (
-    _lstat_if_present, is_link_or_reparse, safe_task_path, validate_relative_subpath,
+    _lstat_if_present, is_link_or_reparse, safe_task_path, snapshot_meta_path, validate_relative_subpath,
     walk_plain_tree,
 )
 from .worktree import (
@@ -470,6 +470,42 @@ def _formal_artifact_dirs(
     return dirs, errors
 
 
+def _workspace_run_trash_candidates(
+    workspace_root: Path,
+    runs: Sequence[Run],
+) -> list[tuple[Path, str, bool]]:
+    """Collect workspace-level run/snapshot dirs and their sibling snapshot metadata sidecars."""
+    candidates: list[tuple[Path, str, bool]] = []
+    seen: set[str] = set()
+
+    def _add(path: Path, rel: str, expect_file: bool) -> None:
+        if rel in seen:
+            return
+        seen.add(rel)
+        candidates.append((path, rel, expect_file))
+
+    for run in runs:
+        if _is_safe_id_segment(run.id):
+            for subroot in _WORKSPACE_RUN_TRASH_SUBDIRS:
+                run_sub = workspace_root / ".lavender" / subroot / run.id
+                _add(run_sub, f".lavender/{subroot}/{run.id}", False)
+                if subroot in {"snapshots", "shared_snapshots"}:
+                    meta_sub = snapshot_meta_path(run_sub)
+                    _add(meta_sub, f".lavender/{subroot}/{meta_sub.name}", True)
+        raw_ref = getattr(run, "snapshot_ref", None)
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            normalized = raw_ref.strip().replace("\\", "/").lstrip("./")
+            prefix = ".lavender/snapshots/"
+            if normalized.startswith(prefix):
+                seg = normalized[len(prefix):]
+                if _is_safe_id_segment(seg):
+                    ref_sub = workspace_root / ".lavender" / "snapshots" / seg
+                    _add(ref_sub, f".lavender/snapshots/{seg}", False)
+                    meta_ref = snapshot_meta_path(ref_sub)
+                    _add(meta_ref, f".lavender/snapshots/{meta_ref.name}", True)
+    return candidates
+
+
 def _validate_candidate_trees(
     workspace_root: Path,
     task_dir: Path,
@@ -491,18 +527,15 @@ def _validate_candidate_trees(
                 walk_plain_tree(sub, include_internal=True)
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
-    for run in runs:
-        if not _is_safe_id_segment(run.id):
+    for run_sub, _, expect_file in _workspace_run_trash_candidates(workspace_root, runs):
+        if _lstat_if_present(run_sub) is None:
             continue
-        for subroot in _WORKSPACE_RUN_TRASH_SUBDIRS:
-            run_sub = workspace_root / ".lavender" / subroot / run.id
-            if _lstat_if_present(run_sub) is None:
-                continue
-            try:
-                safe_task_path(workspace_root, run_sub, allow_missing=False, expect_file=False)
+        try:
+            safe_task_path(workspace_root, run_sub, allow_missing=False, expect_file=expect_file)
+            if not expect_file:
                 walk_plain_tree(run_sub, include_internal=True)
-            except (OSError, ValueError) as exc:
-                errors.append(str(exc))
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
     return errors
 
 
@@ -859,15 +892,11 @@ def _teardown_to_recoverable_trash(
             safe_task_path(task_dir, src, allow_missing=False, expect_file=False)
             candidates.append((src, f"tasks/{task.id}/{name}"))
 
-    for run in runs:
-        if not _is_safe_id_segment(run.id):
+    for src, rel, expect_file in _workspace_run_trash_candidates(workspace_root, runs):
+        if _lstat_if_present(src) is None:
             continue
-        for subroot in _WORKSPACE_RUN_TRASH_SUBDIRS:
-            src = workspace_root / ".lavender" / subroot / run.id
-            if _lstat_if_present(src) is None:
-                continue
-            safe_task_path(workspace_root, src, allow_missing=False, expect_file=False)
-            candidates.append((src, f".lavender/{subroot}/{run.id}"))
+        safe_task_path(workspace_root, src, allow_missing=False, expect_file=expect_file)
+        candidates.append((src, rel))
 
     if not candidates and wt_path is None:
         return None
@@ -919,11 +948,12 @@ def _teardown_to_recoverable_trash(
             dest.parent.mkdir(parents=True, exist_ok=True)
             # Atomic same-volume move only: EXDEV raises without copy+delete fallback.
             os.replace(src, dest)
-            moved.append(("dir", src, dest, None))
+            entry_type = "dir" if dest.is_dir() else "file"
+            moved.append((entry_type, src, dest, None))
             total_bytes += size
             files_manifest.append({
                 "path": rel,
-                "type": "dir" if dest.is_dir() else "file",
+                "type": entry_type,
                 "size": size,
                 "files": count,
             })

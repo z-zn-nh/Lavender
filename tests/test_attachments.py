@@ -1028,3 +1028,28 @@ def test_snapshot_preserves_user_file_colliding_with_legacy_version_marker(tmp_p
     assert rollback_directory(workdir, snapshot, failed)
     assert user_file.read_text(encoding="utf-8") == "user-config-v1"
     assert (failed / filename).read_text(encoding="utf-8") == "dirty-user-config"
+
+
+def test_delete_snapshot_removes_sidecar_without_orphan(tmp_path):
+    from lavender.tasks.snapshots import (
+        delete_snapshot,
+        set_readonly,
+        snapshot_directory,
+        snapshot_meta_path,
+    )
+
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    (workdir / "data.txt").write_text("payload", encoding="utf-8")
+
+    snapshot = tmp_path / "snapshots" / "run_del"
+    snapshot_directory(workdir, snapshot)
+    set_readonly(snapshot / "data.txt")
+    meta = snapshot_meta_path(snapshot)
+    assert snapshot.is_dir()
+    assert meta.is_file()
+
+    delete_snapshot(snapshot)
+    assert not snapshot.exists()
+    assert not meta.exists()
+

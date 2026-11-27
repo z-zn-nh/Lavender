@@ -32,6 +32,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import time
 import uuid
@@ -285,7 +286,24 @@ def _safe_rmtree(path: Path, root: Path) -> None:
         raise ValueError("refusing to remove a path outside the trash root")
     if path.is_symlink():
         raise ValueError("refusing to remove a symlink")
-    shutil.rmtree(path)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def _onexc(func, target, exc):
+        tpath = Path(target)
+        try:
+            tinfo = tpath.lstat()
+        except OSError:
+            tinfo = None
+        if tinfo is not None and not (
+            stat.S_ISLNK(tinfo.st_mode) or (getattr(tinfo, "st_file_attributes", 0) & reparse_flag)
+        ):
+            if stat.S_ISDIR(tinfo.st_mode):
+                os.chmod(tpath, stat.S_IRWXU)
+            elif stat.S_ISREG(tinfo.st_mode):
+                os.chmod(tpath, stat.S_IWRITE | stat.S_IREAD)
+        func(target)
+
+    shutil.rmtree(path, onexc=_onexc)
 
 
 # --------------------------------------------------------------------------- #
@@ -477,12 +495,25 @@ def restore_trash(workspace: str | Path, entry_id: str) -> dict:
             wt_trash_rel = None
     stamp = _stamp()
     restored: list[str] = []
-    for item in manifest.get("files") or []:
+    restored_map: dict[str, str] = {}
+    meta_suffix = ".snapshot-meta.json"
+    items = list(manifest.get("files") or [])
+    ordered_items = [
+        *[item for item in items if not str(item.get("path", "")).endswith(meta_suffix)],
+        *[item for item in items if str(item.get("path", "")).endswith(meta_suffix)],
+    ]
+    for item in ordered_items:
         rel = safe_rel(item.get("path"))
         source = entry.joinpath(*rel.split("/"))
         if not source.exists():
             continue
-        destination = _join(workspace, rel)
+        target_rel = rel
+        if rel.endswith(meta_suffix):
+            base_rel = rel[:-len(meta_suffix)]
+            mapped_base = restored_map.get(base_rel)
+            if mapped_base and mapped_base != base_rel:
+                target_rel = f"{mapped_base}{meta_suffix}"
+        destination = _join(workspace, target_rel)
         if destination.exists():
             destination = destination.with_name(f"{destination.name}.restored-{stamp}")
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -492,7 +523,9 @@ def restore_trash(workspace: str | Path, entry_id: str) -> dict:
                 _repair_worktree_via_git(destination, wt_meta)
         else:
             shutil.move(str(source), str(destination))
-        restored.append(destination.relative_to(workspace).as_posix())
+        final_rel = destination.relative_to(workspace).as_posix()
+        restored_map[rel] = final_rel
+        restored.append(final_rel)
     _safe_rmtree(entry, root)
     with _suppress_oserror():
         _manifest_path(workspace, entry_id).unlink()

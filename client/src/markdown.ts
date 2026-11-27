@@ -114,6 +114,14 @@ function findCodeSpans(source: string): CodeSpan[] {
 	return spans;
 }
 
+const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/;
+const DIGIT_LED_OPERAND_PART = String.raw`\(*(?:\d+(?:[.,]\d+)*(?:[A-Za-z]\d*)?|[A-Za-z]\d*)\)*`;
+const DIGIT_LED_OP_PART = String.raw`[+\-*\/=<>×÷·⋅−≈≠≤≥±∓]`;
+const DIGIT_LED_ALTERNATING_MATH_RE = new RegExp(
+	`^${DIGIT_LED_OPERAND_PART}(?:\\s*${DIGIT_LED_OP_PART}\\s*[+-−]?${DIGIT_LED_OPERAND_PART})+$`,
+);
+const CURRENCY_LEADING_SEP_RE = /^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—+\-*/=<>×÷·⋅−≈≠≤≥±∓])/;
+
 function hasDigitLedTexStructure(inner: string): boolean {
 	// Pure numeric formula such as `$2$` or `$3.14$`
 	if (/^\d+(?:[.,]\d+)*$/.test(inner)) {
@@ -122,6 +130,11 @@ function hasDigitLedTexStructure(inner: string): boolean {
 	// Explicit TeX command/escape (`\text{元}`, `\alpha`, `\,`) or scripts/braces (`^`, `_`, `{`, `}`).
 	// Bare arithmetic operators (e.g. `+` in `$5+税，然后按$\alpha$`) are NOT sufficient evidence on their own.
 	if (/\\(?:[A-Za-z]+|[^A-Za-z\s])|[{}^_]/.test(inner)) {
+		return true;
+	}
+	// Structural math: alternating operands and ASCII/Unicode math operators with no CJK and no multi-letter prose words.
+	// This preserves formulas like `$2+3$kg` or `$2×3$kg` without mistaking `$5+tax and$\alpha$` for math.
+	if (!CJK_OR_FULLWIDTH_RE.test(inner) && !/[A-Za-z]{2,}/.test(inner) && DIGIT_LED_ALTERNATING_MATH_RE.test(inner)) {
 		return true;
 	}
 	return false;
@@ -135,18 +148,21 @@ function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 		return false;
 	}
 	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `$5+税，然后按$\alpha$`,
-	// `cost $5 and$x$`, `cost $5 and$\alpha$`, `cost $5+tax and$\alpha$`) while keeping genuine
-	// digit-led formulas like `$2$`, `$2 x$`, `$2 + 3$`, `$2^{10}$`, `$2\text{元}$`.
-	if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/.test(inner)) {
+	// `cost $5 and$x$`, `cost $5 and$\alpha$`, `cost $5+tax and$\alpha$`, `cost $5×tax and$\alpha$`) while keeping
+	// genuine digit-led formulas like `$2$`, `$2 x$`, `$2 + 3$`, `$2+3$kg`, `$2^{10}$`, `$2\text{元}$`.
+	if (CJK_OR_FULLWIDTH_RE.test(inner)) {
 		return true;
 	}
-	if (!/^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—+\-*/=<>])/.test(inner)) {
+	if (!CURRENCY_LEADING_SEP_RE.test(inner)) {
 		return false;
+	}
+	if (/[A-Za-z]{2,}/.test(inner)) {
+		return true;
 	}
 	if (/[,;:!?]$/.test(inner) || /[A-Za-z\\]/.test(afterClose)) {
 		return true;
 	}
-	return afterClose === "(" && /[A-Za-z]{2,}/.test(inner);
+	return false;
 }
 
 interface DollarRun {

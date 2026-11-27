@@ -929,3 +929,194 @@ def test_evaluate_cold_teardown_checks_active_task_and_run(repo: Repository, tmp
     assert report2.hold is True
     assert "active_run" in report2.reasons
 
+
+def test_cold_teardown_archives_and_restores_snapshot_meta_sidecar(
+    repo: Repository, tmp_path: Path,
+) -> None:
+    from lavender.router.security import purge_trash
+    from lavender.tasks.snapshots import (
+        SNAPSHOT_FORMAT_VERSION,
+        _snapshot_version,
+        draft_matches_snapshot,
+        rollback_directory,
+        set_readonly,
+        snapshot_directory,
+        snapshot_meta_path,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, brief, run, _ = _make_completed_daily_task(
+        repo,
+        goal="sidecar cold lifecycle",
+        artifacts=[],
+    )
+    # Second run whose snapshot dir was removed earlier, leaving an orphan sidecar.
+    orphan_run = repo.add(Run(task_id=task.id, brief_id=brief.id, status="running"))
+    repo.finish_run(orphan_run.id, "failed")
+
+    draft_dir = workspace / "tasks" / task.id / "drafts" / run.id
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    app_file = draft_dir / "app.py"
+    app_file.write_text("v1\n", encoding="utf-8")
+
+    # Empty-of-attachments v2 snapshot: without its sidecar it would degrade to legacy v1
+    # and silently ignore newly created attachments/ entries on compare/rollback.
+    snapshot_dir = workspace / ".lavender" / "snapshots" / run.id
+    snapshot_directory(draft_dir, snapshot_dir)
+    repo.update_run(run.id, snapshot_ref=f".lavender/snapshots/{run.id}")
+    # Include a read-only file inside the snapshot to verify purge_trash handles Windows ACL/attrs.
+    set_readonly(snapshot_dir / "app.py")
+
+    meta_file = snapshot_meta_path(snapshot_dir)
+    assert meta_file.is_file()
+    assert _snapshot_version(snapshot_dir) == SNAPSHOT_FORMAT_VERSION
+
+    orphan_snap = workspace / ".lavender" / "snapshots" / orphan_run.id
+    orphan_meta = snapshot_meta_path(orphan_snap)
+    orphan_meta.write_text(json.dumps({"version": SNAPSHOT_FORMAT_VERSION}) + "\n", encoding="utf-8")
+
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task.id), t_cold) == "cold"
+    # Neither snapshot dir nor either sidecar may stay behind after cold teardown.
+    assert not snapshot_dir.exists()
+    assert not meta_file.exists()
+    assert not orphan_meta.exists()
+
+    entries = list_trash(workspace)
+    assert len(entries) == 1
+    manifest = entries[0]
+    manifest_paths = {item["path"]: item for item in manifest["files"]}
+    snap_rel = f".lavender/snapshots/{run.id}"
+    meta_rel = f".lavender/snapshots/{run.id}.snapshot-meta.json"
+    orphan_meta_rel = f".lavender/snapshots/{orphan_run.id}.snapshot-meta.json"
+    assert snap_rel in manifest_paths and manifest_paths[snap_rel]["type"] == "dir"
+    assert meta_rel in manifest_paths and manifest_paths[meta_rel]["type"] == "file"
+    assert orphan_meta_rel in manifest_paths and manifest_paths[orphan_meta_rel]["type"] == "file"
+
+    ledger = json.loads((workspace / "tasks" / task.id / "ledger.json").read_text(encoding="utf-8"))
+    assert meta_rel in ledger["trashed_paths"]
+
+    # Restore from trash and confirm restored snapshot preserves v2 semantics (not legacy v1).
+    restored = restore_trash(workspace, manifest["id"])
+    assert snap_rel in restored["restored"]
+    assert meta_rel in restored["restored"]
+    assert snapshot_dir.is_dir()
+    assert meta_file.is_file()
+    assert _snapshot_version(snapshot_dir) == SNAPSHOT_FORMAT_VERSION
+
+    workdir = tmp_path / "verify_restore_v2"
+    workdir.mkdir(parents=True)
+    (workdir / "app.py").write_text("v1\n", encoding="utf-8")
+    (workdir / "attachments").mkdir()
+    (workdir / "attachments" / "unexpected.txt").write_text("dirty\n", encoding="utf-8")
+    assert not draft_matches_snapshot(workdir, snapshot_dir)
+    failed_dir = workdir / ".failed_runs" / "check"
+    assert rollback_directory(workdir, snapshot_dir, failed_dir)
+    assert not (workdir / "attachments").exists()
+    assert (failed_dir / "attachments" / "unexpected.txt").is_file()
+
+    # Re-archive into trash and purge -> no orphan sidecar remains anywhere.
+    task2, _, run2, _ = _make_completed_daily_task(repo, goal="purge sidecar cleanup", artifacts=[])
+    snap2 = workspace / ".lavender" / "snapshots" / run2.id
+    snapshot_directory(workdir, snap2)
+    set_readonly(snap2 / "app.py")
+    meta2 = snapshot_meta_path(snap2)
+    t_cold2 = task2.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold2)
+    assert not meta2.exists()
+    trash_entries2 = list_trash(workspace)
+    assert len(trash_entries2) == 1
+    purged = purge_trash(workspace, 7, now=t_cold2.timestamp() + 10 * 86400)
+    assert purged == [trash_entries2[0]["id"]]
+    assert list_trash(workspace) == []
+    assert sorted((workspace / ".lavender" / "snapshots").glob("*.snapshot-meta.json")) == sorted([meta_file, orphan_meta])
+
+
+def test_cold_teardown_validates_sidecar_and_rolls_back_sidecar_on_exdev(
+    repo: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lavender.tasks.snapshots import snapshot_directory, snapshot_meta_path
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    # 1. Hard-linked (unsafe) sidecar triggers validation hold before touching disk.
+    task1, _, run1, _ = _make_completed_daily_task(repo, goal="unsafe sidecar", artifacts=[])
+    src_dir = tmp_path / "src1"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_text("hello\n", encoding="utf-8")
+    snap1 = workspace / ".lavender" / "snapshots" / run1.id
+    snapshot_directory(src_dir, snap1)
+    meta1 = snapshot_meta_path(snap1)
+    extra_link = tmp_path / "sidecar_hardlink.json"
+    os.link(meta1, extra_link)
+
+    report = evaluate_cold_teardown(repo, task1, workspace=workspace)
+    assert report.hold is True
+    assert "unsafe_draft_path" in report.reasons
+
+    # 2. EXDEV while moving sidecar rolls back the already-moved snapshot directory too.
+    task2, _, run2, _ = _make_completed_daily_task(repo, goal="exdev sidecar", artifacts=[])
+    snap2 = workspace / ".lavender" / "snapshots" / run2.id
+    snapshot_directory(src_dir, snap2)
+    meta2 = snapshot_meta_path(snap2)
+
+    orig_replace = os.replace
+
+    def fail_on_sidecar_replace(src, dst):
+        if Path(src) == meta2 and ".trash" in Path(dst).parts:
+            raise OSError(errno.EXDEV, "Invalid cross-device link on sidecar")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_sidecar_replace)
+    scheduler = Scheduler(repo, workspace)
+    t_cold = task2.viewed_at + WARM_WINDOW + timedelta(minutes=2)
+    scheduler.tick(now=t_cold)
+
+    assert stage(repo, repo.get(Task, task2.id), t_cold) == "warm"
+    assert snap2.is_dir() and (snap2 / "a.txt").is_file()
+    assert meta2.is_file()
+    assert list_trash(workspace) == []
+
+
+def test_restore_trash_collision_keeps_snapshot_sidecar_paired(
+    repo: Repository, tmp_path: Path,
+) -> None:
+    from lavender.tasks.snapshots import SNAPSHOT_FORMAT_VERSION, _snapshot_version, snapshot_directory, snapshot_meta_path
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+
+    task, _, run, _ = _make_completed_daily_task(repo, goal="restore collision sidecar", artifacts=[])
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "note.txt").write_text("v1\n", encoding="utf-8")
+    snap = workspace / ".lavender" / "snapshots" / run.id
+    snapshot_directory(src_dir, snap)
+    meta = snapshot_meta_path(snap)
+
+    scheduler = Scheduler(repo, workspace)
+    scheduler.tick(now=task.viewed_at + WARM_WINDOW + timedelta(minutes=2))
+    entry_id = list_trash(workspace)[0]["id"]
+
+    # Create a colliding directory at the original snapshot path before restoring.
+    snap.mkdir(parents=True, exist_ok=True)
+    restored = restore_trash(workspace, entry_id)
+
+    restored_snap_rels = [
+        r for r in restored["restored"]
+        if r.startswith(f".lavender/snapshots/{run.id}.restored-") and not r.endswith(".snapshot-meta.json")
+    ]
+    assert len(restored_snap_rels) == 1
+    restored_snap = workspace / restored_snap_rels[0]
+    assert restored_snap.is_dir()
+    assert snapshot_meta_path(restored_snap).is_file()
+    assert _snapshot_version(restored_snap) == SNAPSHOT_FORMAT_VERSION
+    assert not meta.exists()
+
+

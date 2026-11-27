@@ -60,7 +60,7 @@ from .delegate import (
 from .runner import KILL_TIMEOUT_S, LEASE_GRACE_S, ScriptRunner
 from .processes import spawn_process
 from .snapshots import (
-    _lstat_if_present, archive_pi_sessions, draft_matches_snapshot, is_link_or_reparse,
+    _lstat_if_present, archive_pi_sessions, delete_snapshot, draft_matches_snapshot, is_link_or_reparse,
     rollback_directory, rmtree_writable, safe_task_path, set_readonly, set_writable,
     snapshot_directory, validate_relative_subpath, walk_plain_files, walk_plain_tree,
 )
@@ -1217,8 +1217,7 @@ class WorkerRunner(ScriptRunner):
             set_readonly(fpath)
             hashes[rel] = _sha256_file(fpath)
         shared_snapshot = self.workspace / ".lavender" / "shared_snapshots" / run.id
-        if _lstat_if_present(shared_snapshot) is not None:
-            rmtree_writable(shared_snapshot)
+        delete_snapshot(shared_snapshot)
         shutil.copytree(shared_dir, shared_snapshot)
         return shared_dir, True, hashes, dirs, shared_snapshot
 
@@ -1363,7 +1362,7 @@ class WorkerRunner(ScriptRunner):
                 and _lstat_if_present(shared_snapshot) is not None
             ):
                 with suppress(OSError, shutil.Error, ValueError):
-                    rmtree_writable(shared_snapshot)
+                    delete_snapshot(shared_snapshot)
 
     def _outline_state(self, run: Run, task: Task, brief: Brief) -> tuple[bool, Approval | None, bool]:
         lead = task.kind == "single_step" and task.parent_task_id is None and not self._is_background_workdir(task, brief)
