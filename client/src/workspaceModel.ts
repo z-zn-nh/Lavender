@@ -69,10 +69,8 @@ export type ThemeMode = "dark" | "light";
 export const THEME_KEY = "lavender.theme";
 export const COLOR_THEME_KEY = "lavender.colorTheme";
 export const COLOR_THEME_BG_KEY = "lavender.colorThemeBg";
-export type ChatBgPreset = "photo" | "ascii" | "clear" | "grain" | "frosted" | "vignette" | "none";
+export type ChatBgPreset = "none";
 export const CHAT_BG_KEY = "lavender.chatBg";
-export type ChatWallpaperId = "lavender" | "cosmos";
-export const CHAT_WALLPAPER_KEY = "lavender.chatWallpaper";
 
 export interface ChatBgOption {
 	id: ChatBgPreset;
@@ -81,87 +79,34 @@ export interface ChatBgOption {
 	description: string;
 }
 
-export interface ChatWallpaperOption {
-	id: ChatWallpaperId;
-	label: string;
-	src: string;
-	description: string;
-}
-
-export const CHAT_WALLPAPERS: readonly ChatWallpaperOption[] = [
-	{ id: "lavender", label: "薰衣草暮色", src: "/wallpapers/lavender-mist.svg", description: "暮紫山岚与微光月影" },
-	{ id: "cosmos", label: "星际暮光", src: "/wallpapers/cosmos-horizon.jpg", description: "双月天际线与暖橘晚霞" },
-];
-
-const CHAT_WALLPAPER_IDS = new Set<string>(CHAT_WALLPAPERS.map(w => w.id));
-
-export function chatWallpaperSrc(id: ChatWallpaperId): string {
-	return CHAT_WALLPAPERS.find(w => w.id === id)?.src ?? CHAT_WALLPAPERS[0].src;
-}
-
-export function readChatWallpaper(storage?: Pick<Storage, "getItem"> | null): ChatWallpaperId {
-	try {
-		const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
-		const raw = store?.getItem(CHAT_WALLPAPER_KEY);
-		return raw && CHAT_WALLPAPER_IDS.has(raw) ? (raw as ChatWallpaperId) : "lavender";
-	} catch {
-		return "lavender";
-	}
-}
-
-export function applyChatWallpaper(wallpaper: ChatWallpaperId, persist = true): ChatWallpaperId {
-	if (persist && typeof localStorage !== "undefined") {
-		try {
-			localStorage.setItem(CHAT_WALLPAPER_KEY, wallpaper);
-		} catch {
-			// Ignore storage quota errors in restricted webviews.
-		}
-	}
-	return wallpaper;
-}
-
 export const CHAT_BG_OPTIONS: readonly ChatBgOption[] = [
-	{ id: "photo", label: "照片氛围", shortLabel: "照片", description: "顶部照片渐隐至纯黑背景" },
-	{ id: "clear", label: "原图清透", shortLabel: "原图", description: "锐利原图 + 柔顺天际渐变" },
-	{ id: "frosted", label: "柔焦磨砂", shortLabel: "磨砂", description: "虚化晕影底图 + 玻璃拟态卡片" },
-	{ id: "vignette", label: "深邃聚光", shortLabel: "聚光", description: "深色四周暗角 + 极简高对比" },
-	{ id: "grain", label: "胶片噪点", shortLabel: "噪点", description: "细腻颗粒噪点 + 半透明气泡" },
-	{ id: "ascii", label: "ASCII 字符", shortLabel: "字符", description: "原图转彩色等宽字符画背景" },
 	{ id: "none", label: "默认纯色", shortLabel: "纯色", description: "纯色主题背景" },
 ];
 
-const CHAT_BG_IDS = new Set<string>(CHAT_BG_OPTIONS.map(o => o.id));
-
 export function readChatBg(storage?: Pick<Storage, "getItem"> | null): ChatBgPreset {
 	try {
-		if (typeof window !== "undefined" && window.location?.search) {
-			const urlBg = new URLSearchParams(window.location.search).get("bg");
-			if (urlBg && CHAT_BG_IDS.has(urlBg)) return urlBg as ChatBgPreset;
-		}
 		const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
-		const raw = store?.getItem(CHAT_BG_KEY);
-		return raw && CHAT_BG_IDS.has(raw) ? (raw as ChatBgPreset) : "photo";
+		// Legacy stored presets ("photo", "ascii", "clear", "grain", "frosted", "vignette", etc.)
+		// gracefully fall back to the solid theme color ("none").
+		void store?.getItem(CHAT_BG_KEY);
 	} catch {
-		return "photo";
+		// Ignore restricted storage errors.
 	}
+	return "none";
 }
 
-export function applyChatBg(preset: ChatBgPreset, persist = true): ChatBgPreset {
+export function applyChatBg(_preset: ChatBgPreset = "none", persist = true): ChatBgPreset {
 	if (typeof document !== "undefined") {
-		if (preset === "none") {
-			delete document.documentElement.dataset.chatBg;
-		} else {
-			document.documentElement.dataset.chatBg = preset;
-		}
+		delete document.documentElement.dataset.chatBg;
 	}
 	if (persist && typeof localStorage !== "undefined") {
 		try {
-			localStorage.setItem(CHAT_BG_KEY, preset);
+			localStorage.setItem(CHAT_BG_KEY, "none");
 		} catch {
 			// Ignore storage quota errors in restricted webviews.
 		}
 	}
-	return preset;
+	return "none";
 }
 
 export function readTheme(storage?: Pick<Storage, "getItem"> | null): ThemeMode {

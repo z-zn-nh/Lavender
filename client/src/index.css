@@ -625,6 +625,10 @@
 		min-width: 0;
 	}
 
+	.conversation {
+		background: var(--background);
+	}
+
 	/* TASK-27 A1: a hairline divider against the main area. In the collapsed
 	   grid the track is 0 wide, so the border disappears with the sidebar. */
 	.sidebar {
@@ -997,73 +1001,9 @@
 		animation-delay: 0.36s;
 	}
 
-	/* Chat header veil and atmospheric background integration (monochrome black/white). */
+	/* Chat header veil. */
 	[data-chat-veil] {
 		transition: opacity 220ms ease-out;
-	}
-
-	.dark .conversation[data-chat-bg="photo"] [data-chat-veil] {
-		background: linear-gradient(
-			to bottom,
-			color-mix(in srgb, var(--veil-solid) 58%, transparent) 0px,
-			color-mix(in srgb, var(--veil-solid) 28%, transparent) var(--titlebar-h),
-			var(--veil-transparent) var(--chat-content-top)
-		) !important;
-	}
-
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]):not([data-chat-bg="photo"]) [data-chat-veil] {
-		background: linear-gradient(
-			to bottom,
-			var(--veil-solid) 0px,
-			color-mix(in srgb, var(--veil-solid) 86%, transparent) var(--titlebar-h),
-			color-mix(in srgb, var(--veil-solid) 40%, transparent) 94px,
-			var(--veil-transparent) var(--chat-content-top)
-		) !important;
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) [data-chat-veil] {
-		background: linear-gradient(
-			to bottom,
-			var(--veil-solid) 0px,
-			color-mix(in srgb, var(--veil-solid) 92%, transparent) var(--titlebar-h),
-			color-mix(in srgb, var(--veil-solid) 60%, transparent) 94px,
-			var(--veil-transparent) var(--chat-content-top)
-		) !important;
-	}
-
-	.conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-log {
-		-webkit-mask-image: linear-gradient(
-			to bottom,
-			transparent calc(var(--chat-header-h) - 8px),
-			#000 var(--chat-content-top),
-			#000 100%
-		);
-		mask-image: linear-gradient(
-			to bottom,
-			transparent calc(var(--chat-header-h) - 8px),
-			#000 var(--chat-content-top),
-			#000 100%
-		);
-	}
-
-	.chat-grain-overlay {
-		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.65'/%3E%3C/svg%3E");
-		background-size: 160px 160px;
-		mix-blend-mode: overlay;
-		opacity: 0.24;
-	}
-
-	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
-	.dark .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: color-mix(in srgb, var(--composer-bg) 80%, transparent);
-		border-color: var(--border);
-		backdrop-filter: blur(16px);
-	}
-
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .composer,
-	:root[data-theme="light"] .conversation[data-chat-bg]:not([data-chat-bg="none"]) .chat-status-capsule {
-		background: color-mix(in srgb, var(--composer-bg) 88%, transparent);
-		border-color: var(--border);
 	}
 
 	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */

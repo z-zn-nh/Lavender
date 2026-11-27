@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import Chat from "./Chat";
 import type { DraftRequest } from "./Chat";
-import AsciiBackdrop from "./AsciiBackdrop";
 import PageView from "./PageView";
 import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./Sidebar";
 import type { NavTarget, SettingsPage } from "./Sidebar";
@@ -26,71 +25,19 @@ import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
 import {
 	SIDEBAR_WIDTH_KEY,
-	CHAT_BG_OPTIONS,
-	CHAT_WALLPAPERS,
-	applyChatBg,
-	applyChatWallpaper,
 	applyColorTheme,
-	chatWallpaperSrc,
 	clampSidebarWidth,
 	errorText,
-	readChatBg,
-	readChatWallpaper,
 	readColorTheme,
 	readSidebarWidth,
 	readTheme,
 	stateLabels,
 } from "./workspaceModel";
-import type { BotState, ChatBgPreset, ChatWallpaperId, ThemeMode } from "./workspaceModel";
+import type { BotState, ThemeMode } from "./workspaceModel";
 import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
 import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
-import { PhotoBackground } from "@/components/photo-background";
 import { Button } from "@/components/ui/button";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuLabel,
-	DropdownMenuRadioGroup,
-	DropdownMenuRadioItem,
-	DropdownMenuSeparator,
-	DropdownMenuTrigger,
-} from "./components/ui/dropdown-menu";
-
-function ChatBackdrop({ preset, theme, src }: { preset: ChatBgPreset; theme: ThemeMode; src: string }) {
-	if (preset === "none") return null;
-	if (preset === "photo") return <PhotoBackground visible={theme === "dark"} />;
-	if (preset === "ascii") return <AsciiBackdrop src={src} theme={theme} />;
-	const isLight = theme === "light";
-
-	const imgClass = preset === "grain"
-		? "h-full w-full scale-105 object-cover object-center blur-[3px] brightness-[0.62] contrast-[1.18] saturate-[1.22]"
-		: preset === "frosted"
-			? `h-full w-full scale-110 object-cover object-center blur-[18px] ${isLight ? "brightness-[1.06] saturate-[1.10]" : "brightness-[0.78] saturate-[1.24]"}`
-			: preset === "vignette"
-				? "h-full w-full object-cover object-bottom brightness-[0.64] contrast-[1.12]"
-				: "h-full w-full object-cover object-center";
-
-	const scrimStyle: CSSProperties = isLight
-		? preset === "vignette"
-			? { background: "radial-gradient(ellipse 75% 68% at 50% 48%, color-mix(in srgb, var(--background) 54%, transparent) 0%, color-mix(in srgb, var(--background) 88%, transparent) 88%)" }
-			: preset === "frosted"
-				? { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 48%, transparent) 0%, color-mix(in srgb, var(--background) 62%, transparent) 100%)" }
-				: { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 58%, transparent) 0%, color-mix(in srgb, var(--background) 70%, transparent) 52%, color-mix(in srgb, var(--background) 82%, transparent) 100%)" }
-		: preset === "vignette"
-			? { background: "radial-gradient(ellipse 78% 70% at 50% 52%, color-mix(in srgb, var(--background) 18%, transparent) 0%, color-mix(in srgb, var(--background) 72%, transparent) 68%, color-mix(in srgb, var(--background) 92%, transparent) 100%)" }
-			: preset === "grain"
-				? { background: "linear-gradient(135deg, color-mix(in srgb, var(--background) 46%, transparent) 0%, color-mix(in srgb, var(--background) 52%, transparent) 55%, color-mix(in srgb, var(--background) 64%, transparent) 100%)" }
-				: preset === "frosted"
-					? { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 26%, transparent) 0%, color-mix(in srgb, var(--background) 44%, transparent) 65%, color-mix(in srgb, var(--background) 62%, transparent) 100%)" }
-					: { background: "linear-gradient(to bottom, color-mix(in srgb, var(--background) 34%, transparent) 0%, color-mix(in srgb, var(--background) 42%, transparent) 55%, color-mix(in srgb, var(--background) 68%, transparent) 100%)" };
-
-	return <div aria-hidden="true" className="chat-backdrop pointer-events-none absolute inset-0 -z-10 overflow-hidden select-none">
-		<img src={src} alt="" className={imgClass} decoding="async" />
-		<div className="absolute inset-0" style={scrimStyle} />
-		{preset === "grain" && <div className="chat-grain-overlay absolute inset-0" />}
-	</div>;
-}
 
 // Chat-top veil. Opaque window background across `--chat-header-h`,
 // then fades to transparent over `--chat-fade-h`.
@@ -136,8 +83,6 @@ export default function App() {
 		const initialColor = readColorTheme();
 		return applyColorTheme(initialColor, initialMode, false).theme;
 	});
-	const [chatBg, setChatBg] = useState<ChatBgPreset>(() => readChatBg());
-	const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaperId>(() => readChatWallpaper());
 
 	const handleThemeChange = useCallback((next: ThemeMode) => {
 		const resolved = applyColorTheme(colorTheme, next, true);
@@ -150,16 +95,6 @@ export default function App() {
 		setColorTheme(resolved.colorTheme);
 		setTheme(resolved.theme);
 	}, [theme]);
-
-	const handleChatBgChange = useCallback((next: ChatBgPreset) => {
-		setChatBg(applyChatBg(next));
-	}, []);
-
-	const handleChatWallpaperChange = useCallback((next: ChatWallpaperId) => {
-		setChatWallpaper(applyChatWallpaper(next));
-	}, []);
-
-	const wallpaperSrc = chatWallpaperSrc(chatWallpaper);
 
 	const avatarRef = useRef<HTMLDivElement>(null);
 	const prevAvatarRect = useRef<DOMRect | null>(null);
@@ -412,7 +347,6 @@ export default function App() {
 		: `${rightPanelHeaderReserve}px`;
 	const foregroundTask = running && background !== running.task.id ? running : null;
 	const hasWorkContent = Boolean(running || state !== "idle");
-	const activeBgLabel = CHAT_BG_OPTIONS.find(opt => opt.id === chatBg)?.shortLabel ?? "原图";
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 
 	return <div
@@ -505,31 +439,6 @@ export default function App() {
 								</>
 							)}
 						</Button>
-						<DropdownMenu>
-							<DropdownMenuTrigger asChild>
-								<Button type="button" variant="ghost" size="sm" aria-label="切换聊天背景">
-									<Icon name="image" size={14} />
-									<span className="hidden sm:inline">{activeBgLabel}</span>
-								</Button>
-							</DropdownMenuTrigger>
-							<DropdownMenuContent align="end" sideOffset={6} className="w-48 border-border">
-								<DropdownMenuLabel className="text-[11px] font-medium text-dim">视觉风格</DropdownMenuLabel>
-								<DropdownMenuRadioGroup value={chatBg} onValueChange={value => handleChatBgChange(value as ChatBgPreset)}>
-									{CHAT_BG_OPTIONS.map(opt => <DropdownMenuRadioItem key={opt.id} value={opt.id} className="text-xs">
-										{opt.label}
-									</DropdownMenuRadioItem>)}
-								</DropdownMenuRadioGroup>
-								{chatBg !== "photo" && chatBg !== "none" && <>
-									<DropdownMenuSeparator />
-									<DropdownMenuLabel className="text-[11px] font-medium text-dim">背景图片</DropdownMenuLabel>
-									<DropdownMenuRadioGroup value={chatWallpaper} onValueChange={value => handleChatWallpaperChange(value as ChatWallpaperId)}>
-										{CHAT_WALLPAPERS.map(wallpaper => <DropdownMenuRadioItem key={wallpaper.id} value={wallpaper.id} className="text-xs">
-											{wallpaper.label}
-										</DropdownMenuRadioItem>)}
-									</DropdownMenuRadioGroup>
-								</>}
-							</DropdownMenuContent>
-						</DropdownMenu>
 					</div>
 					);
 				})()}
@@ -575,8 +484,7 @@ export default function App() {
 						onDecide={data.decide} onOpenArtifact={openArtifact}
 						onSendInstruction={data.sendTaskInstruction} />
 				</div>}
-				{view === "chat" && <section className="conversation view-enter relative isolate flex min-h-0 min-w-0 flex-col" data-chat-bg={chatBg} aria-label="聊天">
-					<ChatBackdrop preset={chatBg} theme={theme} src={wallpaperSrc} />
+				{view === "chat" && <section className="conversation view-enter bg-background relative isolate flex min-h-0 min-w-0 flex-col" aria-label="聊天">
 					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
 						style={{ background: chatVeil }} />
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
@@ -635,7 +543,7 @@ export default function App() {
 		</div>}
 		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={data.refresh}
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
-		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} chatBg={chatBg} onChangeChatBg={handleChatBgChange} chatWallpaper={chatWallpaper} onChangeChatWallpaper={handleChatWallpaperChange} onClose={() => setSettings(null)} />}
+		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}

@@ -9,13 +9,7 @@ import {
 } from "./lotionThemes";
 import type { ColorThemeId } from "./lotionThemes";
 import type { SettingsPage } from "./Sidebar";
-import {
-	CHAT_BG_OPTIONS,
-	CHAT_WALLPAPERS,
-	type ChatBgPreset,
-	type ChatWallpaperId,
-	type ThemeMode,
-} from "./workspaceModel";
+import type { ThemeMode } from "./workspaceModel";
 import { Button } from "./components/ui/button";
 import {
 	Dialog,
@@ -25,16 +19,6 @@ import {
 } from "./components/ui/dialog";
 import { Input } from "./components/ui/input";
 import { ScrollArea } from "./components/ui/scroll-area";
-
-const BG_SWATCH: Record<ChatBgPreset, string> = {
-	photo: "bg-gradient-to-b from-zinc-400 via-zinc-700 to-zinc-950",
-	clear: "bg-gradient-to-br from-zinc-400 via-zinc-600 to-zinc-800",
-	frosted: "bg-gradient-to-br from-zinc-300/85 via-zinc-500/80 to-zinc-700/85",
-	vignette: "bg-gradient-to-br from-zinc-900 via-zinc-800 to-zinc-950",
-	grain: "bg-gradient-to-br from-zinc-700 via-zinc-800 to-zinc-950",
-	ascii: "bg-gradient-to-br from-zinc-500 via-zinc-700 to-zinc-900",
-	none: "bg-foreground/20",
-};
 
 function ThemeDots({ background, text, accent }: { background: string; text: string; accent: string }) {
 	return (
@@ -55,10 +39,6 @@ export default function SettingsDialog({
 	onChangeTheme,
 	colorTheme = DEFAULT_COLOR_THEME_ID,
 	onChangeColorTheme,
-	chatBg = "photo",
-	onChangeChatBg,
-	chatWallpaper = "lavender",
-	onChangeChatWallpaper,
 	onClose,
 }: {
 	page: SettingsPage;
@@ -69,10 +49,6 @@ export default function SettingsDialog({
 	onChangeTheme?: (theme: ThemeMode) => void;
 	colorTheme?: ColorThemeId;
 	onChangeColorTheme?: (colorTheme: ColorThemeId) => void;
-	chatBg?: ChatBgPreset;
-	onChangeChatBg?: (preset: ChatBgPreset) => void;
-	chatWallpaper?: ChatWallpaperId;
-	onChangeChatWallpaper?: (wallpaper: ChatWallpaperId) => void;
 	onClose: () => void;
 }) {
 	const titles = { rename: "怎么称呼我", persona: "人设", settings: "设置" };
@@ -194,40 +170,6 @@ export default function SettingsDialog({
 							})}
 						</div>
 					</ScrollArea>
-				</div>
-				<div className="flex flex-col gap-2 py-2.5 text-sm">
-					<div className="flex items-center justify-between">
-						<span className="text-muted-foreground">背景图片</span>
-						<span className="text-xs text-muted-foreground">{CHAT_WALLPAPERS.find(w => w.id === chatWallpaper)?.description}</span>
-					</div>
-					<div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="聊天背景图片">
-						{CHAT_WALLPAPERS.map(wallpaper => {
-							const active = chatWallpaper === wallpaper.id;
-							return <button key={wallpaper.id} type="button" role="radio" aria-checked={active}
-								onClick={() => onChangeChatWallpaper?.(wallpaper.id)}
-								className={`group flex items-center gap-2.5 rounded-[10px] border p-1.5 text-left transition-colors duration-150 ${active ? "border-ring/60 bg-primary/15 text-foreground" : "border-border bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-								<img src={wallpaper.src} alt="" className="h-9 w-12 shrink-0 rounded-[6px] object-cover ring-1 ring-border" />
-								<span className="min-w-0 flex-1 truncate text-xs font-medium">{wallpaper.label}</span>
-							</button>;
-						})}
-					</div>
-				</div>
-				<div className="flex flex-col gap-2 py-2.5 text-sm">
-					<div className="flex items-center justify-between">
-						<span className="text-muted-foreground">聊天背景</span>
-						<span className="text-xs text-muted-foreground">{CHAT_BG_OPTIONS.find(o => o.id === chatBg)?.description}</span>
-					</div>
-					<div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="聊天背景预设">
-						{CHAT_BG_OPTIONS.map(option => {
-							const active = chatBg === option.id;
-							return <button key={option.id} type="button" role="radio" aria-checked={active}
-								onClick={() => onChangeChatBg?.(option.id)}
-								className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${active ? "border-primary/50 bg-primary text-primary-foreground shadow-xs" : "border-border bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-								<span className={`size-2.5 shrink-0 rounded-full ring-1 ring-border ${BG_SWATCH[option.id]}`} aria-hidden="true" />
-								<span>{option.label}</span>
-							</button>;
-						})}
-					</div>
 				</div>
 				<div className="flex items-center justify-between py-2.5 text-sm"><span className="text-muted-foreground">服务连接</span><strong className="font-normal text-foreground">{connected ? "已连接" : "正在重连"}</strong></div>
 				<div className="flex items-center justify-between py-2.5 text-sm">
