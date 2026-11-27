@@ -121,79 +121,57 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
 const WINDOWS_PATH_RE =
 	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
 const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
-const UNC_HOST_INVALID_RE = /[\s\\$<>:"/|?*`"'，。；：！？、（）【】《》「」『』“”‘’]/;
+const CURRENCY_UNIT_CHARS = "kKmMw万亿";
+const CURRENCY_TRAILING_CHARS = "，。、；：！？）)」』”’,;:!?";
 
-function isAsciiLetter(ch: string): boolean {
-	const code = ch.charCodeAt(0);
-	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+function isAsciiDigitCode(code: number): boolean {
+	return code >= 48 && code <= 57;
 }
 
 /**
- * Checks whether a Windows path starts at `idx` (`X:\`, `\\<host>`, `.\`, or `..\`)
- * at a valid non-word boundary.
+ * Whitelist check for unescaping `\$` to `$`:
+ * 1. After `$` is a complete amount `\d+(?:[.,]\d+)*`, optionally followed by one
+ *    of `k`, `K`, `m`, `M`, `w`, `万`, `亿`.
+ * 2. Immediately after the amount is end-of-line, whitespace, or one of
+ *    `，。、；：！？）)」』”’,;:!?` (rejects filename suffixes like `.csv` and path separators).
  */
-function matchWindowsPathPrefixLen(source: string, idx: number): number {
-	const prev = idx > 0 ? source[idx - 1] : "";
-	if (
-		idx + 2 < source.length &&
-		isAsciiLetter(source[idx]) &&
-		source[idx + 1] === ":" &&
-		source[idx + 2] === "\\" &&
-		(!prev || !/[A-Za-z0-9_\\]/.test(prev))
-	) {
-		return 3;
+function isCurrencyAmountAfterDollar(source: string, start: number, lineEnd: number): boolean {
+	if (start >= lineEnd || !isAsciiDigitCode(source.charCodeAt(start))) {
+		return false;
 	}
-	if (
-		idx + 2 < source.length &&
-		source[idx] === "\\" &&
-		source[idx + 1] === "\\" &&
-		prev !== "\\" &&
-		!UNC_HOST_INVALID_RE.test(source[idx + 2])
-	) {
-		return 2;
-	}
-	if (source[idx] === "." && (!prev || !/[A-Za-z0-9_.\\]/.test(prev))) {
-		if (idx + 1 < source.length && source[idx + 1] === "\\") {
-			return 2;
-		}
-		if (idx + 2 < source.length && source[idx + 1] === "." && source[idx + 2] === "\\") {
-			return 3;
-		}
-	}
-	return 0;
-}
-
-/**
- * Conservatively tracks whether a Windows path prefix (`X:\`, `\\<host>`, `.\`, or `..\`)
- * has appeared earlier on the current line. Resets only on newline (`\n` / `\r`) so
- * paths with arbitrary spaces, CJK segments, or punctuation never lose `\$` backslashes.
- */
-function advanceLineWindowsPathState(
-	source: string,
-	fromPos: number,
-	toPos: number,
-	lineHasPath: boolean,
-): { lineHasPath: boolean; nextPos: number } {
-	let hasPath = lineHasPath;
-	let i = fromPos;
-	while (i < toPos) {
-		const ch = source[i];
-		if (ch === "\n" || ch === "\r") {
-			hasPath = false;
-			i += 1;
-			continue;
-		}
-		if (!hasPath) {
-			const prefixLen = matchWindowsPathPrefixLen(source, i);
-			if (prefixLen > 0) {
-				hasPath = true;
-				i += prefixLen;
-				continue;
-			}
-		}
+	let i = start + 1;
+	while (i < lineEnd && isAsciiDigitCode(source.charCodeAt(i))) {
 		i += 1;
 	}
-	return { lineHasPath: hasPath, nextPos: i };
+	while (
+		i + 1 < lineEnd &&
+		(source[i] === "." || source[i] === ",") &&
+		isAsciiDigitCode(source.charCodeAt(i + 1))
+	) {
+		i += 2;
+		while (i < lineEnd && isAsciiDigitCode(source.charCodeAt(i))) {
+			i += 1;
+		}
+	}
+	if (i < lineEnd && CURRENCY_UNIT_CHARS.includes(source[i])) {
+		i += 1;
+	}
+	if (i >= lineEnd) {
+		return true;
+	}
+	const next = source[i];
+	return /\s/.test(next) || CURRENCY_TRAILING_CHARS.includes(next);
+}
+
+function tokensContainBackslash(tokens: InlineToken[]): boolean {
+	for (const token of tokens) {
+		if (token.type === "text") {
+			if (token.value.includes("\\")) return true;
+		} else if ("children" in token && tokensContainBackslash(token.children)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -432,24 +410,19 @@ function findClosingDelimiter(
 }
 
 /** Splits one line/paragraph into inline tokens. */
-export function parseInline(source: string, depth = 0): InlineToken[] {
+export function parseInline(source: string, depth = 0, initialLineHasBackslash = false): InlineToken[] {
 	if (!source) return [];
 	if (depth >= MAX_INLINE_DEPTH) {
 		return [{ type: "text", value: source }];
 	}
 	const codeSpans = findCodeSpans(source);
 	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans);
-	const hasEscapedDollar = source.includes("\\$");
 	const tokens: InlineToken[] = [];
 	const deadMarkerUntil: Record<string, number> = {};
 	let codeIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
-	let pathScanPos = 0;
-	let lineHasWindowsPath = false;
-	let segFloor = 0;
-	let tailSegEnd = -1;
-	let tailSegHasPathSlash = false;
+	let lineHasLiteralBackslash = initialLineHasBackslash;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -457,25 +430,21 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= pos) {
 			codeIdx += 1;
 		}
-		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
-		if (nextCode && pos === nextCode.start) {
-			if (hasEscapedDollar) {
-				lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
-				if (nextCode.value.includes("\n") || nextCode.value.includes("\r")) {
-					lineHasWindowsPath = false;
-				}
-				pathScanPos = nextCode.end;
-			}
-			tokens.push({ type: "code", value: nextCode.value });
-			pos = nextCode.end;
-			segFloor = pos;
-			continue;
-		}
-
 		if (pos > lineEnd) {
+			lineHasLiteralBackslash = false;
 			const nextNl = source.indexOf("\n", pos);
 			lineEnd = nextNl === -1 ? source.length : nextNl;
 		}
+		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
+		if (nextCode && pos === nextCode.start) {
+			if (nextCode.value.includes("\n") || nextCode.value.includes("\r")) {
+				lineHasLiteralBackslash = false;
+			}
+			tokens.push({ type: "code", value: nextCode.value });
+			pos = nextCode.end;
+			continue;
+		}
+
 		const mathLimit = nextCode ? Math.min(nextCode.start, lineEnd) : lineEnd;
 		const ch = source[pos];
 
@@ -485,52 +454,19 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				bsEnd += 1;
 			}
 			const bsCount = bsEnd - pos;
-			if (bsCount === 1 && bsEnd + 1 < mathLimit && source[bsEnd] === "$") {
-				const afterDollarCode = source.charCodeAt(bsEnd + 1);
-				if (afterDollarCode >= 48 && afterDollarCode <= 57) {
-					const state = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath);
-					lineHasWindowsPath = state.lineHasPath;
-					pathScanPos = Math.max(state.nextPos, bsEnd);
-					if (!lineHasWindowsPath) {
-						if (pos >= tailSegEnd) {
-							const leftLimit = Math.max(segFloor, tailSegEnd);
-							let segStart = pos;
-							while (segStart > leftLimit && !/\s/.test(source[segStart - 1])) {
-								segStart -= 1;
-							}
-							let segEnd = bsEnd + 1;
-							while (segEnd < mathLimit && !/\s/.test(source[segEnd])) {
-								segEnd += 1;
-							}
-							let hasSlash = false;
-							let backslashCount = 0;
-							for (let k = segStart; k < segEnd; k += 1) {
-								const sc = source[k];
-								if (sc === "/") {
-									hasSlash = true;
-									break;
-								}
-								if (sc === "\\") {
-									backslashCount += 1;
-									if (backslashCount > 1) {
-										hasSlash = true;
-										break;
-									}
-								}
-							}
-							tailSegEnd = segEnd;
-							tailSegHasPathSlash = hasSlash;
-						}
-						if (!tailSegHasPathSlash) {
-							pushTextToken(tokens, "$");
-							pos = bsEnd + 1;
-							pathScanPos = pos;
-							continue;
-						}
-					}
-				}
+			if (
+				bsCount === 1 &&
+				!lineHasLiteralBackslash &&
+				bsEnd < mathLimit &&
+				source[bsEnd] === "$" &&
+				isCurrencyAmountAfterDollar(source, bsEnd + 1, lineEnd)
+			) {
+				pushTextToken(tokens, "$");
+				pos = bsEnd + 1;
+				continue;
 			}
 			pushTextToken(tokens, source.slice(pos, bsEnd));
+			lineHasLiteralBackslash = true;
 			pos = bsEnd;
 			continue;
 		}
@@ -543,13 +479,8 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			if (run && run.start === pos) {
 				const math = matchIndexedInlineMath(source, pos, mathLimit, dollarRuns, dollarIdx, nextDouble);
 				if (math) {
-					if (hasEscapedDollar) {
-						lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
-						pathScanPos = math.end;
-					}
 					tokens.push({ type: "math", value: math.value });
 					pos = math.end;
-					segFloor = pos;
 					continue;
 				}
 				const runEnd = Math.min(run.start + run.len, mathLimit);
@@ -593,7 +524,10 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				);
 				if (closeIdx !== -1) {
 					const inner = source.slice(pos + marker.length, closeIdx);
-					const children = parseInline(inner, depth + 1);
+					const children = parseInline(inner, depth + 1, lineHasLiteralBackslash);
+					if (!lineHasLiteralBackslash && inner.includes("\\") && tokensContainBackslash(children)) {
+						lineHasLiteralBackslash = true;
+					}
 					if (marker === "**" || marker === "__") {
 						tokens.push({ type: "strong", children });
 					} else if (marker === "~~") {
@@ -602,7 +536,6 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						tokens.push({ type: "em", children });
 					}
 					pos = closeIdx + marker.length;
-					segFloor = pos;
 					continue;
 				}
 				deadMarkerUntil[marker] = lineEnd;
@@ -623,17 +556,16 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					}
 				}
 				if (!crossesCode) {
-					if (hasEscapedDollar) {
-						lineHasWindowsPath = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath).lineHasPath;
-						pathScanPos = linkEnd;
+					const linkChildren = parseInline(linkMatch[1], depth + 1, lineHasLiteralBackslash);
+					if (!lineHasLiteralBackslash && linkMatch[1].includes("\\") && tokensContainBackslash(linkChildren)) {
+						lineHasLiteralBackslash = true;
 					}
 					tokens.push({
 						type: "link",
 						href: linkMatch[2],
-						children: parseInline(linkMatch[1], depth + 1),
+						children: linkChildren,
 					});
 					pos = linkEnd;
-					segFloor = pos;
 					continue;
 				}
 			}
