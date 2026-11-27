@@ -431,8 +431,8 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
 		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
 		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
-		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 $OFF，按", "计算"] },
-		{ input: "价格 \\$$x$", expectedMath: ["x"], mustContainText: ["价格 $"] },
+		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 \\$OFF，按", "计算"] },
+		{ input: "价格 \\$$x$", expectedMath: ["x"], mustContainText: ["价格 \\$"] },
 		{ input: "前缀 \\\\$x$", expectedMath: ["x"], mustContainText: ["前缀 \\\\"] },
 		{ input: "$\\$5$", expectedMath: ["\\$5"], mustContainText: [] },
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
@@ -474,8 +474,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "访问 \\\\server\\IPC$ 目录", expectedMath: [], mustContainText: ["\\\\server\\IPC$"] },
 		{ input: "相对路径 .\\$cache\\a.txt 与 ..\\$cache\\b.txt", expectedMath: [], mustContainText: [".\\$cache\\a.txt", "..\\$cache\\b.txt"] },
 		{ input: "Price:\\$5 与 US\\$5", expectedMath: [], mustContainText: ["Price:$5 与 US$5"] },
-		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo$bar"] },
+		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo\\$bar"] },
 		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["$10-$20"] },
+		{ input: "\\$5/月", expectedMath: [], mustContainText: ["$5/月"] },
+		{ input: "\\$2026\\report.txt", expectedMath: [], mustContainText: ["\\$2026\\report.txt"] },
 		{ input: "D:\\客户 资料\\$archive\\订单.csv", expectedMath: [], mustContainText: ["D:\\客户 资料\\$archive\\订单.csv"] },
 		{ input: '"D:\\2026 项目\\$cache\\data.txt"', expectedMath: [], mustContainText: ["D:\\2026 项目\\$cache\\data.txt"] },
 		{ input: "「D:\\我的 文档\\$x」", expectedMath: [], mustContainText: ["「D:\\我的 文档\\$x」"] },
@@ -490,15 +492,17 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
+		{ input: "\\$Recycle.Bin", expectedMath: [], mustContainText: ["\\$Recycle.Bin"] },
+		{ input: "\\$Work Files\\2026\\notes.txt", expectedMath: [], mustContainText: ["\\$Work Files\\2026\\notes.txt"] },
 		{ input: "\\$Recycle.Bin\\desktop.ini", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\desktop.ini"] },
 		{ input: "打开 \\$Recycle.Bin\\desktop.ini 看看", expectedMath: [], mustContainText: ["打开 \\$Recycle.Bin\\desktop.ini 看看"] },
 		{ input: "\\$Recycle.Bin\\S-1-5-21\\$R1234.txt", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\S-1-5-21\\$R1234.txt"] },
 		{ input: "\\$cache/data.txt", expectedMath: [], mustContainText: ["\\$cache/data.txt"] },
-		{ input: "\\$OFF", expectedMath: [], mustContainText: ["$OFF"] },
-		{ input: "价格 \\$5，折扣 \\$OFF", expectedMath: [], mustContainText: ["价格 $5，折扣 $OFF"] },
+		{ input: "\\$OFF", expectedMath: [], mustContainText: ["\\$OFF"] },
+		{ input: "价格 \\$5，折扣 \\$OFF", expectedMath: [], mustContainText: ["价格 $5，折扣 \\$OFF"] },
 		{ input: "\\$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "价格\\$5 与 价格：\\$5 与 (\\$5)", expectedMath: [], mustContainText: ["价格$5 与 价格：$5 与 ($5)"] },
-		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 $OFF 与 $100"] },
+		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 \\$OFF 与 $100"] },
 		{ input: "**\\$50** 优惠", expectedMath: [], mustContainText: ["$50</strong> 优惠"] },
 		{ input: "行内代码 `\\$OFF` 与 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">\\$OFF</code>", ">$2+3$</code>", ">$\\alpha$</code>"] },
 		{ input: "```\n\\$OFF\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["\\$OFF", "$2+3$", "$\\alpha$"] },
@@ -515,10 +519,18 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		}
 	}
 
-	// Non-path prose \$ must not retain the escaping backslash, while Windows paths and code preserve \$ verbatim.
+	// Only digit-led currency \$ (outside Windows path lines/segments) unescapes to $; non-digit \$ and paths stay verbatim.
 	const recycleBin = renderMarkdown("C:\\$Recycle.Bin").html;
 	assert.ok(recycleBin.includes("C:\\$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must stay verbatim");
 	assert.ok(!recycleBin.includes("C:$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must not strip backslash");
+	const bareRootRecycle = renderMarkdown("\\$Recycle.Bin").html;
+	assert.ok(bareRootRecycle.includes("\\$Recycle.Bin"), "bare drive-root path \\$Recycle.Bin must stay verbatim");
+	const spacedRootPath = renderMarkdown("\\$Work Files\\2026\\notes.txt").html;
+	assert.ok(spacedRootPath.includes("\\$Work Files\\2026\\notes.txt"), "spaced drive-root path \\$Work Files\\2026\\notes.txt must stay verbatim");
+	const currencyPerMonth = renderMarkdown("\\$5/月").html;
+	assert.ok(currencyPerMonth.includes("$5/月") && !currencyPerMonth.includes("\\$5/月"), "currency rate \\$5/月 must render as $5/月");
+	const digitRootPath = renderMarkdown("\\$2026\\report.txt").html;
+	assert.ok(digitRootPath.includes("\\$2026\\report.txt"), "digit-led drive-root path \\$2026\\report.txt must stay verbatim");
 	const rootRelRecycle = renderMarkdown("\\$Recycle.Bin\\desktop.ini").html;
 	assert.ok(rootRelRecycle.includes("\\$Recycle.Bin\\desktop.ini"), "drive-root relative path \\$Recycle.Bin\\desktop.ini must stay verbatim");
 	const rootRelNested = renderMarkdown("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt").html;
@@ -526,7 +538,7 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const proseRootRelRecycle = renderMarkdown("打开 \\$Recycle.Bin\\desktop.ini 看看").html;
 	assert.ok(proseRootRelRecycle.includes("打开 \\$Recycle.Bin\\desktop.ini 看看"), "drive-root relative path in prose must stay verbatim");
 	const priceAndDiscount = renderMarkdown("价格 \\$5，折扣 \\$OFF").html;
-	assert.ok(priceAndDiscount.includes("价格 $5，折扣 $OFF") && !priceAndDiscount.includes("\\$"), "prose \\$5 and \\$OFF without slashes must unescape");
+	assert.ok(priceAndDiscount.includes("价格 $5，折扣 \\$OFF") && !priceAndDiscount.includes("\\$5"), "digit-led \\$5 unescapes while non-digit \\$OFF preserves backslash");
 	const cjkWinPath = renderMarkdown("C:\\项目\\$cache\\data.txt").html;
 	assert.ok(cjkWinPath.includes("C:\\项目\\$cache\\data.txt"), "Windows path with CJK segment must preserve \\$");
 	assert.ok(!cjkWinPath.includes("C:\\项目$cache"), "Windows path with CJK segment must not strip backslash");
@@ -554,12 +566,11 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const pathNewlineDollar = renderMarkdown("C:\\temp\n\\$5").html;
 	assert.ok(pathNewlineDollar.includes("$5") && !pathNewlineDollar.includes("\\$5"), "newline resets per-line Windows path state before \\$5");
 	const priceAndUs = renderMarkdown("Price:\\$5 US\\$5 foo\\$bar").html;
-	assert.ok(priceAndUs.includes("Price:$5 US$5 foo$bar"), "Price:\\$5, US\\$5, and foo\\$bar must unescape \\$");
-	assert.ok(!priceAndUs.includes("\\$"), "non-path prose \\$ must not retain backslash");
+	assert.ok(priceAndUs.includes("Price:$5 US$5 foo\\$bar"), "Price:\\$5 and US\\$5 unescape while non-digit foo\\$bar stays verbatim");
 	const escapedDollarFive = renderMarkdown("\\$5").html;
 	assert.ok(escapedDollarFive.includes("$5") && !escapedDollarFive.includes("\\$5"), "line-start \\$5 must render as $5");
 	const proseEscaped = renderMarkdown("费用 $5，折扣码 \\$OFF，按$x$计算").html;
-	assert.ok(!proseEscaped.includes("\\$OFF"), "prose \\$ must render as literal $ without backslash");
+	assert.ok(proseEscaped.includes("\\$OFF"), "non-digit \\$OFF preserves backslash to match 79b86b56");
 	const inlineCodeEscaped = renderMarkdown("`\\$OFF`").html;
 	assert.ok(inlineCodeEscaped.includes("\\$OFF"), "inline code must preserve \\$ verbatim");
 	const fencedCodeEscaped = renderMarkdown("```txt\n\\$OFF\n```").html;

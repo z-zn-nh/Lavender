@@ -448,7 +448,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 	let pathScanPos = 0;
 	let lineHasWindowsPath = false;
 	let tailSegEnd = -1;
-	let tailSegHasSlash = false;
+	let tailSegHasPathSlash = false;
 	const firstNl = source.indexOf("\n", 0);
 	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
@@ -483,29 +483,35 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				bsEnd += 1;
 			}
 			const bsCount = bsEnd - pos;
-			if (bsCount === 1 && bsEnd < mathLimit && source[bsEnd] === "$") {
-				const state = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath);
-				lineHasWindowsPath = state.lineHasPath;
-				pathScanPos = Math.max(state.nextPos, bsEnd);
-				if (!lineHasWindowsPath) {
-					if (pos >= tailSegEnd) {
-						let k = bsEnd + 1;
-						let hasSlash = false;
-						while (k < mathLimit && !/\s/.test(source[k])) {
-							const sc = source[k];
-							if (sc === "/" || (sc === "\\" && source[k + 1] !== "$")) {
-								hasSlash = true;
+			if (bsCount === 1 && bsEnd + 1 < mathLimit && source[bsEnd] === "$") {
+				const afterDollarCode = source.charCodeAt(bsEnd + 1);
+				if (afterDollarCode >= 48 && afterDollarCode <= 57) {
+					const state = advanceLineWindowsPathState(source, pathScanPos, pos, lineHasWindowsPath);
+					lineHasWindowsPath = state.lineHasPath;
+					pathScanPos = Math.max(state.nextPos, bsEnd);
+					if (!lineHasWindowsPath) {
+						if (pos >= tailSegEnd) {
+							let k = bsEnd + 1;
+							let hasBackslash = false;
+							let slashCount = 0;
+							while (k < mathLimit && !/\s/.test(source[k])) {
+								const sc = source[k];
+								if (sc === "\\" && source[k + 1] !== "$") {
+									hasBackslash = true;
+								} else if (sc === "/") {
+									slashCount += 1;
+								}
+								k += 1;
 							}
-							k += 1;
+							tailSegEnd = k;
+							tailSegHasPathSlash = hasBackslash || slashCount >= 2;
 						}
-						tailSegEnd = k;
-						tailSegHasSlash = hasSlash;
-					}
-					if (!tailSegHasSlash) {
-						pushTextToken(tokens, "$");
-						pos = bsEnd + 1;
-						pathScanPos = pos;
-						continue;
+						if (!tailSegHasPathSlash) {
+							pushTextToken(tokens, "$");
+							pos = bsEnd + 1;
+							pathScanPos = pos;
+							continue;
+						}
 					}
 				}
 			}
