@@ -781,10 +781,13 @@ async def test_multipart_closing_boundary_strictness_and_upload_failure_cleanup(
         assert getattr(exc_info.value, "status_code", None) == 400
         assert list(att_root.glob(".tmp-*")) == []
 
-    # Chunk-split CRLF and direct EOF right after --boundary-- must succeed
+    # Chunk-split CRLF, direct EOF, and optional horizontal whitespace after --boundary-- must succeed
     for idx, good_chunks in enumerate((
         [part_head + f"--{boundary}--".encode("utf-8"), b"\r", b"\n"],
         [part_head + f"--{boundary}--".encode("utf-8")],
+        [part_head + f"--{boundary}-- \t\r\n".encode("utf-8")],
+        [part_head + f"--{boundary}--".encode("utf-8"), b" \t", b"\r", b"\n"],
+        [part_head + f"--{boundary}--   \t".encode("utf-8")],
     )):
         req = _FakeRequest(
             {"content-type": f"multipart/form-data; boundary={boundary}"},
@@ -925,3 +928,44 @@ async def test_worker_snapshot_and_rollback_preserve_repo_and_workdir_attachment
     assert failed2.status == "failed"
     assert (custom_workdir / "attachments" / "user_owned.txt").read_text(encoding="utf-8") == "keep-me"
     repo2.close()
+
+
+def test_legacy_unversioned_snapshot_preserves_attachments_on_rollback(tmp_path):
+    from lavender.tasks.snapshots import (
+        _SNAPSHOT_VERSION_FILE,
+        SNAPSHOT_FORMAT_VERSION,
+        draft_matches_snapshot,
+        rollback_directory,
+        snapshot_directory,
+    )
+
+    # Simulate an un-versioned pre-upgrade snapshot where attachments/ was omitted
+    workdir = tmp_path / "workdir"
+    (workdir / "attachments").mkdir(parents=True)
+    (workdir / "attachments" / "repo.txt").write_text("preexisting", encoding="utf-8")
+    (workdir / "app.py").write_text("v1", encoding="utf-8")
+
+    legacy_snapshot = tmp_path / "legacy_snapshot"
+    legacy_snapshot.mkdir()
+    (legacy_snapshot / "app.py").write_text("v1", encoding="utf-8")
+
+    assert draft_matches_snapshot(workdir, legacy_snapshot)
+    (workdir / "app.py").write_text("dirty-v2", encoding="utf-8")
+    failed_legacy = workdir / ".failed_runs" / "legacy_run"
+    assert rollback_directory(workdir, legacy_snapshot, failed_legacy)
+    assert (workdir / "app.py").read_text(encoding="utf-8") == "v1"
+    assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
+    assert not (failed_legacy / "attachments").exists()
+
+    # Versioned v2 snapshots include and restore attachments/ when not ignored
+    v2_snapshot = tmp_path / "v2_snapshot"
+    snapshot_directory(workdir, v2_snapshot)
+    assert (v2_snapshot / _SNAPSHOT_VERSION_FILE).read_text(encoding="utf-8").strip() == str(SNAPSHOT_FORMAT_VERSION)
+    assert (v2_snapshot / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
+    (workdir / "attachments" / "repo.txt").write_text("mutated", encoding="utf-8")
+    failed_v2 = workdir / ".failed_runs" / "v2_run"
+    assert rollback_directory(workdir, v2_snapshot, failed_v2)
+    assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
+    assert not (workdir / _SNAPSHOT_VERSION_FILE).exists()
+    assert (failed_v2 / "attachments" / "repo.txt").read_text(encoding="utf-8") == "mutated"
+

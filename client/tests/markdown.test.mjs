@@ -278,4 +278,40 @@ test("unmatched $$ stays literal text and digit-led math formulas render cleanly
 	const englishCurrencyBeforeMath = renderMarkdown("cost $5 and$x$").html;
 	assert.equal((englishCurrencyBeforeMath.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
 	assert.ok(englishCurrencyBeforeMath.includes("cost $5 and"));
+
+	const englishCurrencyBeforeTexMacro = renderMarkdown("cost $5 and$\\alpha$").html;
+	assert.equal((englishCurrencyBeforeTexMacro.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(englishCurrencyBeforeTexMacro.includes("cost $5 and"));
+
+	const digitLedCjkTex = renderMarkdown("$2\\text{元}$").html;
+	assert.equal((digitLedCjkTex.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(digitLedCjkTex.includes('class="katex"'));
+	assert.ok(digitLedCjkTex.includes("元"));
 });
+
+test("single-line repeated unclosed $$x scales linearly (doubling input size ratio < 3.0)", () => {
+	// Warm up JIT once
+	parseMarkdown("$$x ".repeat(2000));
+
+	const small = "$$x ".repeat(20000); // 80k chars
+	const large = "$$x ".repeat(40000); // 160k chars
+
+	const measure = (input) => {
+		const runs = [];
+		for (let i = 0; i < 5; i += 1) {
+			const start = performance.now();
+			const blocks = parseMarkdown(input);
+			runs.push(performance.now() - start);
+			assert.equal(blocks.filter(b => b.type === "math").length, 0);
+		}
+		runs.sort((a, b) => a - b);
+		return runs[Math.floor(runs.length / 2)];
+	};
+
+	const t80k = measure(small);
+	const t160k = measure(large);
+	// Linear O(n) doubles around ~2.0x; quadratic O(n^2) jumps ~4.0x.
+	const ratio = t160k / Math.max(t80k, 0.05);
+	assert.ok(ratio < 3.0, `80k=${t80k.toFixed(2)}ms, 160k=${t160k.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x (>= 3.0x suggests non-linear scaling)`);
+});
+

@@ -6,11 +6,15 @@ import {
 	buildMessagePayloadWithAttachments,
 	canSendComposerPayload,
 	classifyFileVisual,
+	EXPIRED_ATTACHMENT_MESSAGE,
 	extractFileExtension,
 	formatFileSize,
 	isImageMediaType,
+	markDraftAttachmentExpired,
 	MAX_ATTACHMENT_BYTES,
+	renewDraftAttachmentLeases,
 	resolveAttachmentFilename,
+	subscribeDraftLeaseRenewal,
 } from "../src/chatAttachments.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
@@ -152,7 +156,7 @@ test("Composer uses capsule pill shape at single line, smooth 24px on multiline,
 	assert.match(chat, /<ImagePreviewDialog/);
 });
 
-test("Attachments enforce 25 MB limit, disable native Tauri drag interception, upload via XHR, persist in history, and renew draft leases hourly", () => {
+test("Attachments enforce 25 MB limit, disable native Tauri drag interception, upload via XHR, persist in history, and renew draft leases hourly and on foreground", () => {
 	assert.equal(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
 	assert.equal(ATTACHMENT_TOUCH_INTERVAL_MS, 60 * 60 * 1000);
 	assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
@@ -165,9 +169,120 @@ test("Attachments enforce 25 MB limit, disable native Tauri drag interception, u
 
 	assert.match(chat, /超过 25 MB 限制/);
 	assert.match(chat, /uploadAttachment\(/);
-	assert.match(chat, /window\.setInterval\(renew,\s*ATTACHMENT_TOUCH_INTERVAL_MS\)/);
-	assert.match(chat, /touchAttachment\(item\.serverId\)/);
+	assert.match(chat, /subscribeDraftLeaseRenewal\(renew,\s*ATTACHMENT_TOUCH_INTERVAL_MS\)/);
+	assert.match(chat, /renewDraftAttachmentLeases\(/);
+	assert.match(chat, /touch:\s*touchAttachment/);
+	assert.match(chat, /markDraftAttachmentExpired/);
 	assert.match(chat, /function parseMessageAttachments\(/);
 	assert.match(chat, /if \(!content && \(!attachments \|\| attachments\.length === 0\)\) continue;/);
 	assert.match(chat, /postMessage\(\s*trimmed,\s*attachmentIds && attachmentIds\.length > 0 \? attachmentIds : undefined,?\s*\)/);
+});
+
+test("subscribeDraftLeaseRenewal renews immediately on focus and visible visibilitychange, and 404 invalidates the draft attachment and blocks sending", async () => {
+	let renewCalls = 0;
+	let clearedTimer = null;
+	const winListeners = new Map();
+	const docListeners = new Map();
+	const fakeDoc = {
+		visibilityState: "hidden",
+		addEventListener(type, listener) {
+			docListeners.set(type, listener);
+		},
+		removeEventListener(type, listener) {
+			if (docListeners.get(type) === listener) docListeners.delete(type);
+		},
+	};
+	const fakeWin = {
+		setInterval(_cb, ms) {
+			assert.equal(ms, ATTACHMENT_TOUCH_INTERVAL_MS);
+			return 42;
+		},
+		clearInterval(id) {
+			clearedTimer = id;
+		},
+		addEventListener(type, listener) {
+			winListeners.set(type, listener);
+		},
+		removeEventListener(type, listener) {
+			if (winListeners.get(type) === listener) winListeners.delete(type);
+		},
+	};
+
+	const unsubscribe = subscribeDraftLeaseRenewal(() => {
+		renewCalls += 1;
+	}, ATTACHMENT_TOUCH_INTERVAL_MS, fakeWin, fakeDoc);
+
+	// Hidden visibilitychange does not renew
+	docListeners.get("visibilitychange")?.();
+	assert.equal(renewCalls, 0);
+
+	// Returning visible triggers immediate renewal
+	fakeDoc.visibilityState = "visible";
+	docListeners.get("visibilitychange")?.();
+	assert.equal(renewCalls, 1);
+
+	// Window focus triggers immediate renewal
+	winListeners.get("focus")?.();
+	assert.equal(renewCalls, 2);
+
+	unsubscribe();
+	assert.equal(clearedTimer, 42);
+	assert.equal(winListeners.size, 0);
+	assert.equal(docListeners.size, 0);
+
+	// 404 from touchAttachment expires only the matching attachment and blocks sending via canSendComposerPayload
+	let draftItems = [
+		{
+			id: "local-1",
+			serverId: "srv-expired",
+			filename: "old.pdf",
+			mediaType: "application/pdf",
+			size: 100,
+			url: "blob:1",
+			status: "done",
+			progress: 100,
+		},
+		{
+			id: "local-2",
+			serverId: "srv-transient",
+			filename: "keep.txt",
+			mediaType: "text/plain",
+			size: 50,
+			url: "blob:2",
+			status: "done",
+			progress: 100,
+		},
+	];
+
+	await renewDraftAttachmentLeases({
+		items: draftItems,
+		touch: async (serverId) => {
+			if (serverId === "srv-expired") {
+				throw { status: 404, message: "Not Found" };
+			}
+			throw { status: 503, message: "Transient" };
+		},
+		onExpired: (targetId, serverId) => {
+			draftItems = markDraftAttachmentExpired(draftItems, targetId, serverId);
+		},
+	});
+
+	assert.equal(draftItems[0].status, "error");
+	assert.equal(draftItems[0].serverId, undefined);
+	assert.equal(draftItems[0].progress, 0);
+	assert.equal(draftItems[0].errorMessage, EXPIRED_ATTACHMENT_MESSAGE);
+
+	// Transient non-404 errors keep the attachment valid
+	assert.equal(draftItems[1].status, "done");
+	assert.equal(draftItems[1].serverId, "srv-transient");
+
+	// Existing send gate blocks sending while expired attachment is present
+	const gate = canSendComposerPayload({
+		text: "请查收",
+		attachments: draftItems,
+		sending: false,
+	});
+	assert.equal(gate.canSend, false);
+	assert.equal(gate.reason, "error");
+	assert.ok(gate.hint);
 });

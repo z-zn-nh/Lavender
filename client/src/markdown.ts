@@ -63,7 +63,9 @@ interface CodeSpan {
 }
 
 function findCodeSpans(source: string): CodeSpan[] {
-	const spans: CodeSpan[] = [];
+	if (!source.includes("`")) return [];
+	const runs: Array<{ start: number; len: number }> = [];
+	const byLen = new Map<number, number[]>();
 	let i = 0;
 	while (i < source.length) {
 		if (source[i] !== "`") {
@@ -74,104 +76,199 @@ function findCodeSpans(source: string): CodeSpan[] {
 		while (i + tickLen < source.length && source[i + tickLen] === "`") {
 			tickLen += 1;
 		}
-		let search = i + tickLen;
-		let matchedEnd = -1;
-		while (search < source.length) {
-			if (source[search] !== "`") {
-				search += 1;
-				continue;
-			}
-			let closeLen = 1;
-			while (search + closeLen < source.length && source[search + closeLen] === "`") {
-				closeLen += 1;
-			}
-			if (closeLen === tickLen) {
-				matchedEnd = search + closeLen;
-				break;
-			}
-			search += closeLen;
+		const runIdx = runs.length;
+		runs.push({ start: i, len: tickLen });
+		let list = byLen.get(tickLen);
+		if (!list) {
+			list = [];
+			byLen.set(tickLen, list);
 		}
-		if (matchedEnd !== -1) {
-			let value = source.slice(i + tickLen, matchedEnd - tickLen);
-			if (value.length >= 2 && value.startsWith(" ") && value.endsWith(" ") && /[^ ]/.test(value)) {
-				value = value.slice(1, -1);
-			}
-			spans.push({ start: i, end: matchedEnd, value });
-			i = matchedEnd;
-		} else {
-			i += tickLen;
+		list.push(runIdx);
+		i += tickLen;
+	}
+
+	const spans: CodeSpan[] = [];
+	const nextPtr = new Map<number, number>();
+	let r = 0;
+	while (r < runs.length) {
+		const open = runs[r];
+		const list = byLen.get(open.len)!;
+		let ptr = nextPtr.get(open.len) ?? 0;
+		while (ptr < list.length && list[ptr] <= r) {
+			ptr += 1;
 		}
+		nextPtr.set(open.len, ptr);
+		if (ptr >= list.length) {
+			r += 1;
+			continue;
+		}
+		const close = runs[list[ptr]];
+		const matchedEnd = close.start + close.len;
+		let value = source.slice(open.start + open.len, close.start);
+		if (value.length >= 2 && value.startsWith(" ") && value.endsWith(" ") && /[^ ]/.test(value)) {
+			value = value.slice(1, -1);
+		}
+		spans.push({ start: open.start, end: matchedEnd, value });
+		r = list[ptr] + 1;
 	}
 	return spans;
+}
+
+function hasDigitLedTexStructure(inner: string): boolean {
+	// Pure numeric formula such as `$2$` or `$3.14$`
+	if (/^\d+(?:[.,]\d+)*$/.test(inner)) {
+		return true;
+	}
+	// Explicit TeX command/escape (`\text{元}`, `\alpha`, `\,`), scripts/braces (`^`, `_`, `{`, `}`),
+	// or mathematical operators (`=`, `+`, `*`, `/`, `<`, `>`, etc.).
+	if (/\\(?:[A-Za-z]+|[^A-Za-z\s])|[{}^_=<>+*/×÷≈≠≤≥±∓·⋅∏∑∫√∞]/.test(inner)) {
+		return true;
+	}
+	return false;
 }
 
 function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 	if (!/^\d/.test(inner)) {
 		return false;
 	}
-	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `$5 and$x$`)
-	// while keeping genuine digit-led formulas like `$2$`, `$2 x$`, `$2^{10}$`.
-	if (/[\u4e00-\u9fff，。、；：！？（）【】《》]/.test(inner)) {
+	if (hasDigitLedTexStructure(inner)) {
+		return false;
+	}
+	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `cost $5 and$x$`, `cost $5 and$\alpha$`)
+	// while keeping genuine digit-led formulas like `$2$`, `$2 x$`, `$2^{10}$`, `$2\text{元}$`.
+	if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/.test(inner)) {
 		return true;
 	}
 	if (!/^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—-])/.test(inner)) {
 		return false;
 	}
-	return /[,;:]$/.test(inner) || /[A-Za-z]/.test(afterClose);
+	if (/[,;:!?]$/.test(inner) || /[A-Za-z\\]/.test(afterClose)) {
+		return true;
+	}
+	return afterClose === "(" && /[A-Za-z]{2,}/.test(inner);
 }
 
-function matchInlineMath(
+interface DollarRun {
+	start: number;
+	len: number;
+	segId: number;
+}
+
+function indexDollarRuns(source: string, codeSpans: CodeSpan[]): {
+	runs: DollarRun[];
+	nextDouble: Int32Array;
+} {
+	if (!source.includes("$")) {
+		return { runs: [], nextDouble: new Int32Array(0) };
+	}
+	const runs: DollarRun[] = [];
+	let codeIdx = 0;
+	let segId = 0;
+	let nextNewline = source.indexOf("\n", 0);
+	let cursor = 0;
+
+	while (cursor < source.length) {
+		const idx = source.indexOf("$", cursor);
+		if (idx === -1) break;
+
+		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= idx) {
+			codeIdx += 1;
+			segId += 1;
+		}
+		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
+		if (nextCode && idx >= nextCode.start) {
+			cursor = nextCode.end;
+			codeIdx += 1;
+			segId += 1;
+			continue;
+		}
+
+		if (nextNewline !== -1 && nextNewline < idx) {
+			segId += 1;
+			nextNewline = source.indexOf("\n", idx + 1);
+		}
+
+		let runLen = 1;
+		while (idx + runLen < source.length && source[idx + runLen] === "$") {
+			if (nextCode && idx + runLen >= nextCode.start) break;
+			runLen += 1;
+		}
+
+		const prevCodeEnd = codeIdx > 0 ? codeSpans[codeIdx - 1].end : 0;
+		let bs = 0;
+		while (idx - 1 - bs >= prevCodeEnd && source[idx - 1 - bs] === "\\") {
+			bs += 1;
+		}
+
+		if (bs % 2 === 1) {
+			if (runLen > 1) {
+				runs.push({ start: idx + 1, len: runLen - 1, segId });
+			}
+		} else {
+			runs.push({ start: idx, len: runLen, segId });
+		}
+		cursor = idx + runLen;
+	}
+
+	const nextDouble = new Int32Array(runs.length).fill(-1);
+	let lastDoubleIdx = -1;
+	let lastSegId = -1;
+	for (let i = runs.length - 1; i >= 0; i -= 1) {
+		const run = runs[i];
+		if (run.segId !== lastSegId) {
+			lastDoubleIdx = -1;
+			lastSegId = run.segId;
+		}
+		nextDouble[i] = lastDoubleIdx;
+		if (run.len >= 2) {
+			lastDoubleIdx = i;
+		}
+	}
+	return { runs, nextDouble };
+}
+
+function matchIndexedInlineMath(
 	source: string,
 	pos: number,
 	limit: number,
+	runs: DollarRun[],
+	runIdx: number,
+	nextDouble: Int32Array,
 ): { value: string; end: number } | null {
-	if (pos > 0 && source[pos - 1] === "\\") return null;
+	const run = runs[runIdx];
+	if (run.start !== pos) return null;
 
-	// Inline $$...$$ within the current non-code span
-	if (source[pos + 1] === "$") {
+	if (run.len === 2) {
 		const openEnd = pos + 2;
 		if (openEnd >= limit) return null;
 		const firstChar = source[openEnd];
 		if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return null;
-		for (let k = openEnd; k + 1 < limit; k += 1) {
-			const ch = source[k];
-			if (ch === "\n") return null;
-			if (ch === "\\") {
-				k += 1;
-				continue;
-			}
-			if (ch === "$" && source[k + 1] === "$") {
-				if (k > openEnd && !/\s/.test(source[k - 1]) && k - openEnd <= MAX_MATH_LENGTH) {
-					return { value: source.slice(openEnd, k).trim(), end: k + 2 };
-				}
-				return null;
-			}
+		const closeIdx = nextDouble[runIdx];
+		if (closeIdx === -1) return null;
+		const k = runs[closeIdx].start;
+		if (k > openEnd && !/\s/.test(source[k - 1]) && k - openEnd <= MAX_MATH_LENGTH) {
+			return { value: source.slice(openEnd, k).trim(), end: k + 2 };
 		}
 		return null;
 	}
 
-	// Single $...$ within the current non-code span
-	const openEnd = pos + 1;
-	if (openEnd >= limit) return null;
-	const firstChar = source[openEnd];
-	if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return null;
-	for (let k = openEnd; k < limit; k += 1) {
-		const ch = source[k];
-		if (ch === "\n") return null;
-		if (ch === "\\") {
-			k += 1;
-			continue;
-		}
-		if (ch === "$") {
-			if (k === openEnd || k - openEnd > MAX_MATH_LENGTH) return null;
-			if (/\s/.test(source[k - 1])) return null;
-			const afterClose = source[k + 1] ?? "";
-			if (afterClose === "$" || /\d/.test(afterClose)) return null;
-			const inner = source.slice(openEnd, k);
-			if (isCurrencyAmountOpening(inner, afterClose)) return null;
-			return { value: inner, end: k + 1 };
-		}
+	if (run.len === 1) {
+		const openEnd = pos + 1;
+		if (openEnd >= limit) return null;
+		const firstChar = source[openEnd];
+		if (!firstChar || firstChar === "$" || /\s/.test(firstChar)) return null;
+		const closeRun = runIdx + 1 < runs.length ? runs[runIdx + 1] : null;
+		if (!closeRun || closeRun.segId !== run.segId || closeRun.len !== 1) return null;
+		const k = closeRun.start;
+		if (k <= openEnd || k - openEnd > MAX_MATH_LENGTH) return null;
+		if (/\s/.test(source[k - 1])) return null;
+		const afterClose = source[k + 1] ?? "";
+		if (afterClose === "$" || /\d/.test(afterClose)) return null;
+		const inner = source.slice(openEnd, k);
+		if (isCurrencyAmountOpening(inner, afterClose)) return null;
+		return { value: inner, end: k + 1 };
 	}
+
 	return null;
 }
 
@@ -227,10 +324,14 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		return [{ type: "text", value: source }];
 	}
 	const codeSpans = findCodeSpans(source);
+	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans);
 	const tokens: InlineToken[] = [];
 	const deadMarkerUntil: Record<string, number> = {};
 	let codeIdx = 0;
+	let dollarIdx = 0;
 	let pos = 0;
+	const firstNl = source.indexOf("\n", 0);
+	let lineEnd = firstNl === -1 ? source.length : firstNl;
 
 	while (pos < source.length) {
 		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= pos) {
@@ -243,28 +344,42 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			continue;
 		}
 
-		const nextNewline = source.indexOf("\n", pos);
-		const lineEnd = nextNewline === -1 ? source.length : nextNewline;
+		if (pos > lineEnd) {
+			const nextNl = source.indexOf("\n", pos);
+			lineEnd = nextNl === -1 ? source.length : nextNl;
+		}
 		const mathLimit = nextCode ? Math.min(nextCode.start, lineEnd) : lineEnd;
 		const ch = source[pos];
 
 		if (ch === "$") {
-			const math = matchInlineMath(source, pos, mathLimit);
-			if (math) {
-				tokens.push({ type: "math", value: math.value });
-				pos = math.end;
+			while (dollarIdx < dollarRuns.length && dollarRuns[dollarIdx].start + dollarRuns[dollarIdx].len <= pos) {
+				dollarIdx += 1;
+			}
+			const run = dollarIdx < dollarRuns.length ? dollarRuns[dollarIdx] : null;
+			if (run && run.start === pos) {
+				const math = matchIndexedInlineMath(source, pos, mathLimit, dollarRuns, dollarIdx, nextDouble);
+				if (math) {
+					tokens.push({ type: "math", value: math.value });
+					pos = math.end;
+					continue;
+				}
+				const runEnd = Math.min(run.start + run.len, mathLimit);
+				pushTextToken(tokens, source.slice(pos, runEnd));
+				pos = runEnd;
 				continue;
 			}
-			let dollarRun = 1;
-			while (pos + dollarRun < mathLimit && source[pos + dollarRun] === "$") {
-				dollarRun += 1;
+			if (run && pos > run.start && pos < run.start + run.len) {
+				const runEnd = Math.min(run.start + run.len, mathLimit);
+				pushTextToken(tokens, source.slice(pos, runEnd));
+				pos = runEnd;
+				continue;
 			}
-			pushTextToken(tokens, source.slice(pos, pos + dollarRun));
-			pos += dollarRun;
+			pushTextToken(tokens, "$");
+			pos += 1;
 			continue;
 		}
 
-		if ((ch === "*" || ch === "_" || ch === "~") && (deadMarkerUntil[ch] ?? -1) < lineEnd) {
+		if (ch === "*" || ch === "_" || ch === "~") {
 			const isDouble = source[pos + 1] === ch;
 			if (ch === "~" && !isDouble) {
 				pushTextToken(tokens, "~");
@@ -277,29 +392,29 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 				continue;
 			}
 			const marker = isDouble ? ch + ch : ch;
-			const closeIdx = findClosingDelimiter(
-				source,
-				pos + marker.length,
-				marker,
-				codeSpans,
-				lineEnd,
-				ch === "_" && !isDouble,
-			);
-			if (closeIdx !== -1) {
-				const inner = source.slice(pos + marker.length, closeIdx);
-				const children = parseInline(inner, depth + 1);
-				if (marker === "**" || marker === "__") {
-					tokens.push({ type: "strong", children });
-				} else if (marker === "~~") {
-					tokens.push({ type: "del", children });
-				} else {
-					tokens.push({ type: "em", children });
+			if ((deadMarkerUntil[marker] ?? -1) < lineEnd) {
+				const closeIdx = findClosingDelimiter(
+					source,
+					pos + marker.length,
+					marker,
+					codeSpans,
+					lineEnd,
+					ch === "_" && !isDouble,
+				);
+				if (closeIdx !== -1) {
+					const inner = source.slice(pos + marker.length, closeIdx);
+					const children = parseInline(inner, depth + 1);
+					if (marker === "**" || marker === "__") {
+						tokens.push({ type: "strong", children });
+					} else if (marker === "~~") {
+						tokens.push({ type: "del", children });
+					} else {
+						tokens.push({ type: "em", children });
+					}
+					pos = closeIdx + marker.length;
+					continue;
 				}
-				pos = closeIdx + marker.length;
-				continue;
-			}
-			if (!isDouble) {
-				deadMarkerUntil[ch] = lineEnd;
+				deadMarkerUntil[marker] = lineEnd;
 			}
 		}
 
@@ -308,9 +423,14 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			const linkMatch = LINK_RE.exec(source.slice(pos, subLimit));
 			if (linkMatch) {
 				const linkEnd = pos + linkMatch[0].length;
-				const crossesCode = codeSpans.some(span =>
-					(pos > span.start && pos < span.end) || (linkEnd > span.start && linkEnd < span.end),
-				);
+				let crossesCode = false;
+				for (let j = codeIdx; j < codeSpans.length && codeSpans[j].start < linkEnd; j += 1) {
+					const span = codeSpans[j];
+					if ((pos > span.start && pos < span.end) || (linkEnd > span.start && linkEnd < span.end)) {
+						crossesCode = true;
+						break;
+					}
+				}
 				if (!crossesCode) {
 					tokens.push({
 						type: "link",

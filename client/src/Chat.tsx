@@ -54,8 +54,11 @@ import {
 	canSendComposerPayload,
 	extractClipboardFiles,
 	isImageMediaType,
+	markDraftAttachmentExpired,
 	MAX_ATTACHMENT_BYTES,
+	renewDraftAttachmentLeases,
 	resolveAttachmentFilename,
+	subscribeDraftLeaseRenewal,
 	type ChatAttachment,
 	type DraftAttachmentItem,
 } from "./chatAttachments";
@@ -2368,17 +2371,18 @@ export default function Chat({
 
 	useEffect(() => {
 		if (!hasUploadedDraftAttachments) return;
+		const inFlightServerIds = new Set<string>();
 		const renew = () => {
-			for (const item of draftAttachmentsRef.current) {
-				if (item.status === "done" && item.serverId) {
-					void touchAttachment(item.serverId).catch(() => {
-						// Ignore transient renewal errors; next interval or send validates.
-					});
-				}
-			}
+			void renewDraftAttachmentLeases({
+				items: draftAttachmentsRef.current,
+				touch: touchAttachment,
+				inFlightServerIds,
+				onExpired: (targetId, serverId) => {
+					setDraftAttachments(prev => markDraftAttachmentExpired(prev, targetId, serverId));
+				},
+			});
 		};
-		const timer = window.setInterval(renew, ATTACHMENT_TOUCH_INTERVAL_MS);
-		return () => window.clearInterval(timer);
+		return subscribeDraftLeaseRenewal(renew, ATTACHMENT_TOUCH_INTERVAL_MS);
 	}, [hasUploadedDraftAttachments]);
 
 	useEffect(() => {

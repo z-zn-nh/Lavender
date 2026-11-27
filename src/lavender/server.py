@@ -393,6 +393,11 @@ async def _stream_multipart_attachment(
                 raise HTTPException(status_code=400, detail="Malformed multipart boundary")
 
             if state == "AFTER_CLOSE":
+                ws = 0
+                while ws < len(buf) and buf[ws] in (32, 9):
+                    ws += 1
+                if ws:
+                    del buf[:ws]
                 if len(buf) == 0:
                     return eof
                 if buf.startswith(b"\r\n"):

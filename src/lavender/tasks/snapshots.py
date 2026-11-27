@@ -14,6 +14,9 @@ from .runtime_state import cleanup_cli_state
 
 
 PI_SESSION_DIR = ".lavender/pi-session"
+SNAPSHOT_FORMAT_VERSION = 2
+_SNAPSHOT_VERSION_FILE = ".lavender-snapshot-version"
+_LEGACY_SNAPSHOT_IGNORE = frozenset({"attachments"})
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 NON_DELIVERABLE_DIRS = frozenset({
     ".lavender", "drafts", "shared", "attachments", ".failed_runs", ".lavender-cli-tmp", "snapshots",
@@ -33,6 +36,24 @@ def _lstat_if_present(path: Path) -> os.stat_result | None:
         return path.lstat()
     except FileNotFoundError:
         return None
+
+
+def _snapshot_version(snapshot: Path) -> int:
+    marker = snapshot / _SNAPSHOT_VERSION_FILE
+    info = _lstat_if_present(marker)
+    if info is None or is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+        return 1
+    try:
+        version = int(marker.read_text(encoding="utf-8").strip())
+        return version if version >= 1 else 1
+    except (OSError, ValueError):
+        return 1
+
+
+def _effective_snapshot_ignore(snapshot: Path, ignore_names: frozenset[str]) -> frozenset[str]:
+    if _snapshot_version(snapshot) < SNAPSHOT_FORMAT_VERSION:
+        return frozenset(ignore_names) | _LEGACY_SNAPSHOT_IGNORE
+    return ignore_names
 
 
 def set_readonly(path: Path) -> None:
@@ -199,7 +220,7 @@ def _ignore(root: Path, *, pi_session: bool, ignore_names: frozenset[str] = froz
         return {
             name for name in names
             if internal_path(name)
-            or (at_root and name.casefold() in ignored_roots)
+            or (at_root and (name == _SNAPSHOT_VERSION_FILE or name.casefold() in ignored_roots))
             or (pi_session and (prefix / name).as_posix().casefold() == PI_SESSION_DIR)
         }
     return ignored
@@ -211,6 +232,7 @@ def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False,
     if target.exists() or _lstat_if_present(target) is not None:
         rmtree_writable(target)
     shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session, ignore_names=ignore_names))
+    (target / _SNAPSHOT_VERSION_FILE).write_text(f"{SNAPSHOT_FORMAT_VERSION}\n", encoding="utf-8")
 
 
 def draft_matches_snapshot(source: Path, snapshot: Path,
@@ -218,12 +240,13 @@ def draft_matches_snapshot(source: Path, snapshot: Path,
     """Compare draft bytes, never follow task-created links or count Pi runtime files."""
     if not snapshot.is_dir():
         return False
-    ignored_roots = {name.casefold() for name in ignore_names}
+    effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names)
+    ignored_roots = {name.casefold() for name in effective_ignore}
 
     def walk(folder, prefix=Path()):
         at_root = prefix == Path()
         for path in folder.iterdir():
-            if at_root and path.name.casefold() in ignored_roots:
+            if at_root and (path.name == _SNAPSHOT_VERSION_FILE or path.name.casefold() in ignored_roots):
                 continue
             relative = prefix / path.name
             if internal_path(path.name) or relative.as_posix().casefold() in {
@@ -291,15 +314,18 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
                        pi_archive: Path | None = None,
                        ignore_names: frozenset[str] = frozenset()) -> bool:
     """Move the dirty tree aside, then restore the snapshot in place."""
-    ignored_roots = {name.casefold() for name in ignore_names}
     try:
         source.mkdir(parents=True, exist_ok=True)
         if not snapshot.is_dir() or not cleanup_cli_state(source):
             return False
+        effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names)
+        ignored_roots = {name.casefold() for name in effective_ignore}
         # Walk only the trusted snapshot. Inspect dirty counterparts without
         # recursively traversing them, and fail before moving any changed types.
         for entry in snapshot.rglob("*"):
             relative = entry.relative_to(snapshot)
+            if relative.parts == (_SNAPSHOT_VERSION_FILE,):
+                continue
             if relative.parts and relative.parts[0].casefold() in ignored_roots:
                 continue
             if pi_session and (relative.as_posix().casefold() == PI_SESSION_DIR or
@@ -326,7 +352,7 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
                 rmtree_writable(destination)
             shutil.move(str(entry), str(destination))
         for entry in list(snapshot.iterdir()):
-            if entry.name.casefold() in ignored_roots:
+            if entry.name == _SNAPSHOT_VERSION_FILE or entry.name.casefold() in ignored_roots:
                 continue
             destination = source / entry.name
             # copy2 accepts a directory destination; that would silently restore
@@ -334,7 +360,11 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
             if destination.exists() or destination.is_symlink():
                 return False
             if entry.is_dir():
-                shutil.copytree(entry, destination, ignore=_ignore(snapshot, pi_session=pi_session, ignore_names=ignore_names))
+                shutil.copytree(
+                    entry,
+                    destination,
+                    ignore=_ignore(snapshot, pi_session=pi_session, ignore_names=effective_ignore),
+                )
             else:
                 shutil.copy2(entry, destination)
     except (OSError, shutil.Error, ValueError):

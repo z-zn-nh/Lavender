@@ -248,3 +248,100 @@ export function resolveAttachmentFilename(file: Pick<File, "name" | "type">, ind
 		: "bin";
 	return `pasted-${Date.now()}-${index + 1}.${ext}`;
 }
+
+export const EXPIRED_ATTACHMENT_MESSAGE = "附件已失效，请重传";
+
+export function isAttachmentNotFoundError(exc: unknown): boolean {
+	return (
+		typeof exc === "object"
+		&& exc !== null
+		&& "status" in exc
+		&& (exc as { status?: unknown }).status === 404
+	);
+}
+
+export function markDraftAttachmentExpired(
+	items: readonly DraftAttachmentItem[],
+	targetId: string,
+	serverId: string,
+	message = EXPIRED_ATTACHMENT_MESSAGE,
+): DraftAttachmentItem[] {
+	let changed = false;
+	const next = items.map(item => {
+		if (item.id !== targetId || item.serverId !== serverId || item.status !== "done") {
+			return item;
+		}
+		changed = true;
+		return {
+			...item,
+			status: "error" as const,
+			progress: 0,
+			serverId: undefined,
+			errorMessage: message,
+		};
+	});
+	return changed ? next : (items as DraftAttachmentItem[]);
+}
+
+export async function renewDraftAttachmentLeases(params: {
+	items: readonly DraftAttachmentItem[];
+	touch: (serverId: string) => Promise<unknown>;
+	onExpired: (targetId: string, serverId: string) => void;
+	inFlightServerIds?: Set<string>;
+}): Promise<void> {
+	const targets = params.items.filter(
+		(item): item is DraftAttachmentItem & { serverId: string } =>
+			item.status === "done" && Boolean(item.serverId),
+	);
+	await Promise.all(
+		targets.map(async item => {
+			const serverId = item.serverId;
+			if (params.inFlightServerIds?.has(serverId)) return;
+			params.inFlightServerIds?.add(serverId);
+			try {
+				await params.touch(serverId);
+			} catch (exc) {
+				if (isAttachmentNotFoundError(exc)) {
+					params.onExpired(item.id, serverId);
+				}
+			} finally {
+				params.inFlightServerIds?.delete(serverId);
+			}
+		}),
+	);
+}
+
+export interface LeaseRenewalWindowTarget {
+	setInterval: (cb: () => void, ms: number) => number;
+	clearInterval: (id: number) => void;
+	addEventListener: (type: "focus", listener: () => void) => void;
+	removeEventListener: (type: "focus", listener: () => void) => void;
+}
+
+export interface LeaseRenewalDocumentTarget {
+	readonly visibilityState?: string;
+	addEventListener: (type: "visibilitychange", listener: () => void) => void;
+	removeEventListener: (type: "visibilitychange", listener: () => void) => void;
+}
+
+export function subscribeDraftLeaseRenewal(
+	renew: () => void,
+	intervalMs = ATTACHMENT_TOUCH_INTERVAL_MS,
+	win: LeaseRenewalWindowTarget = window,
+	doc: LeaseRenewalDocumentTarget | undefined = typeof document === "undefined" ? undefined : document,
+): () => void {
+	const onFocus = () => renew();
+	const onVisibilityChange = () => {
+		if (!doc || doc.visibilityState === "visible") {
+			renew();
+		}
+	};
+	const timer = win.setInterval(renew, intervalMs);
+	win.addEventListener("focus", onFocus);
+	doc?.addEventListener("visibilitychange", onVisibilityChange);
+	return () => {
+		win.clearInterval(timer);
+		win.removeEventListener("focus", onFocus);
+		doc?.removeEventListener("visibilitychange", onVisibilityChange);
+	};
+}
