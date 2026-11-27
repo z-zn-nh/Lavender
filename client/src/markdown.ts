@@ -170,6 +170,75 @@ function isWindowsPathDollarPrefix(
 	return false;
 }
 
+const QUOTED_PATH_CLOSERS: Record<string, string> = {
+	'"': '"',
+	"'": "'",
+	"\u201c": "\u201d",
+	"\u300c": "\u300d",
+};
+
+function startsWithWindowsPathPrefix(source: string, idx: number, limit: number): boolean {
+	if (idx + 2 < limit && isAsciiLetter(source[idx]) && source[idx + 1] === ":" && source[idx + 2] === "\\") {
+		return true;
+	}
+	if (idx + 2 < limit && source[idx] === "\\" && source[idx + 1] === "\\" && !TOKEN_SEP_RE.test(source[idx + 2])) {
+		return true;
+	}
+	if (idx + 1 < limit && source[idx] === "." && source[idx + 1] === "\\") {
+		return true;
+	}
+	if (idx + 2 < limit && source[idx] === "." && source[idx + 1] === "." && source[idx + 2] === "\\") {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Finds same-line paired quote spans (`"..."`, `'...'`, `“...”`, `「...」`) outside code spans
+ * whose inner content starts with a Windows path prefix (`X:\`, `\\`, `.\`, `..\`) in linear time.
+ * Used solely to keep `\$` verbatim inside quoted Windows paths that contain spaces
+ * (e.g. `"C:\Program Files\$cache\data.txt"`).
+ */
+function findQuotedWindowsPathSpans(source: string, codeSpans: CodeSpan[]): Array<{ start: number; end: number }> {
+	if (!source.includes("\\$")) return [];
+	const spans: Array<{ start: number; end: number }> = [];
+	const deadCloseUntil: Record<string, number> = {};
+	let codeIdx = 0;
+	let i = 0;
+	let nextNl = source.indexOf("\n", 0);
+	let lineEnd = nextNl === -1 ? source.length : nextNl;
+
+	while (i < source.length) {
+		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= i) {
+			codeIdx += 1;
+		}
+		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
+		if (nextCode && i >= nextCode.start) {
+			i = nextCode.end;
+			continue;
+		}
+		if (i > lineEnd) {
+			nextNl = source.indexOf("\n", i);
+			lineEnd = nextNl === -1 ? source.length : nextNl;
+		}
+		const limit = nextCode ? Math.min(nextCode.start, lineEnd) : lineEnd;
+		const closeCh = QUOTED_PATH_CLOSERS[source[i]];
+		if (closeCh && startsWithWindowsPathPrefix(source, i + 1, limit)) {
+			if ((deadCloseUntil[closeCh] ?? -1) < limit) {
+				const closeIdx = source.indexOf(closeCh, i + 1);
+				if (closeIdx !== -1 && closeIdx < limit) {
+					spans.push({ start: i + 1, end: closeIdx });
+					i = closeIdx + 1;
+					continue;
+				}
+				deadCloseUntil[closeCh] = limit;
+			}
+		}
+		i += 1;
+	}
+	return spans;
+}
+
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
  * a currency amount bleeding into prose rather than a genuine inline formula.
@@ -412,10 +481,12 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		return [{ type: "text", value: source }];
 	}
 	const codeSpans = findCodeSpans(source);
+	const quotedWinPathSpans = findQuotedWindowsPathSpans(source, codeSpans);
 	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans);
 	const tokens: InlineToken[] = [];
 	const deadMarkerUntil: Record<string, number> = {};
 	let codeIdx = 0;
+	let quotedWinIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
 	let tokenStart = 0;
@@ -452,6 +523,13 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			}
 			const bsCount = bsEnd - pos;
 			if (bsCount === 1 && bsEnd < mathLimit && source[bsEnd] === "$") {
+				while (quotedWinIdx < quotedWinPathSpans.length && quotedWinPathSpans[quotedWinIdx].end <= pos) {
+					quotedWinIdx += 1;
+				}
+				const inQuotedWinPath =
+					quotedWinIdx < quotedWinPathSpans.length &&
+					pos >= quotedWinPathSpans[quotedWinIdx].start &&
+					pos < quotedWinPathSpans[quotedWinIdx].end;
 				while (tokenScanPos < pos) {
 					const tc = source[tokenScanPos];
 					if (TOKEN_SEP_RE.test(tc)) {
@@ -462,7 +540,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					}
 					tokenScanPos += 1;
 				}
-				if (!isWindowsPathDollarPrefix(source, tokenStart, pos, tokenHasPathBs)) {
+				if (!inQuotedWinPath && !isWindowsPathDollarPrefix(source, tokenStart, pos, tokenHasPathBs)) {
 					pushTextToken(tokens, "$");
 					pos = bsEnd + 1;
 					tokenScanPos = pos;

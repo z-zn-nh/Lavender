@@ -111,29 +111,39 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
     app = create_app(db_path, workspace=tmp_path)
 
     with _local_client(app) as client:
-        # Executable / scriptable extensions must be rejected with 415 and clear detail
+        # Blocked executable/active-document extensions must be rejected with 415 and clear detail
         for bad_name, payload, mime in (
             ("dropper.exe", b"MZ\x90\x00\x03\x00\x00\x00", "application/octet-stream"),
+            ("lib.dll", b"MZ\x90\x00\x03\x00\x00\x00", "application/octet-stream"),
+            ("setup.msi", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "application/octet-stream"),
+            ("saver.scr", b"MZ\x90\x00\x03\x00\x00\x00", "application/octet-stream"),
+            ("legacy.com", b"\xeb\xfe", "application/octet-stream"),
             ("page.html", b"<!doctype html><html><script>alert(1)</script></html>", "text/html"),
+            ("page.htm", b"<html><body>hi</body></html>", "text/html"),
             ("vector.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/svg+xml"),
-            ("script.js", b"alert(1);", "application/javascript"),
-            ("noext", b"plain text without extension", "text/plain"),
+            ("doc.xhtml", b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"/>', "application/xhtml+xml"),
         ):
             res = client.post("/attachments", files={"file": (bad_name, payload, mime)})
             assert res.status_code == 415, f"{bad_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Spoofed extension / content mismatches and binary blobs in text extensions must be rejected with 415
+        # Spoofed extension / content mismatches, executable binaries (PE/ELF/Mach-O), and binary blobs
+        # in text or extensionless files must be rejected with 415
         for spoof_name, payload, mime in (
             ("evil.png", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/png"),
             ("fake.png", b"not actually a png file", "image/png"),
             ("fake.pdf", b"not actually a pdf file", "application/pdf"),
             ("pe.txt", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "text/plain"),
+            ("pe_noext", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "application/octet-stream"),
+            ("macho.py", b"\xcf\xfa\xed\xfe\x07\x00\x00\x01\x03\x00\x00\x00", "text/x-python"),
+            ("macho_noext", b"\xfe\xed\xfa\xcf\x00\x00\x00\x07", "application/octet-stream"),
+            ("elf_noext", b"\x7fELF\x02\x01\x01\x00", "application/octet-stream"),
             ("img.txt", b"\x89PNG\r\n\x1a\nfake-png", "text/plain"),
             ("jpg.txt", b"\xff\xd8\xff\xe0\x00\x10JFIF", "text/plain"),
             ("zip.txt", b"PK\x03\x04\x14\x00\x00\x00", "text/plain"),
             ("elf.txt", b"\x7fELF\x02\x01\x01\x00", "text/plain"),
             ("bin.txt", b"hello\x00world", "text/plain"),
+            ("README", b"hello\x00binary-readme", "application/octet-stream"),
             ("mid_binary.txt", b"a" * (20 * 1024) + b"\x00BINARY", "text/plain"),
             ("tail_nul.txt", b"a" * (70 * 1024) + b"\x00BINARY", "text/plain"),
             ("tail_c0.txt", b"a" * (70 * 1024) + b"\x01\x02\x03\x04" * 200, "text/plain"),
@@ -143,14 +153,16 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
             assert res.status_code == 415, f"{spoof_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Legitimate text attachments (including ID3 CSV, <svg>/<html> docs, cp1252/ANSI, Shift-JIS,
-        # GBK/GB18030, UTF-16 BOM, and >72 KiB text) must be accepted and served as sandboxed attachments.
+        # Legitimate text/source/script/extensionless attachments (including ID3 CSV, <svg>/<html> docs,
+        # cp1252/ANSI, Shift-JIS, GBK, UTF-16 BOM, >72 KiB text, code files, and README/Makefile) must
+        # be accepted and served as sandboxed attachment downloads.
         long_utf8 = ("中文记录,内容\n" * 4500).encode("utf-8")
         assert len(long_utf8) > 72 * 1024
         long_utf16 = ("hello café 你好\r\n" * 2600).encode("utf-16")
         assert len(long_utf16) > 72 * 1024
         for ok_name, payload, expected_mime in (
             ("tracks.csv", b"ID3,title,artist\n1,Track One,Alice\n", "text/csv"),
+            ("mz_notes.csv", b"MZ,title\n1,Ticker Note\n", "text/csv"),
             (
                 "icons.csv",
                 b'name,markup\ncircle,"<svg xmlns=""http://www.w3.org/2000/svg""><circle r=""4""/></svg>"\n',
@@ -161,6 +173,15 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
                 b"# UI Guide\n\n```html\n<!doctype html><html><body><svg><rect width='10'/></svg></body></html>\n```\n",
                 "text/markdown",
             ),
+            ("example.py", b"def greet(name: str) -> str:\n    return f'hello {name}'\n", "text/x-python"),
+            ("settings.ts", b"export const settings = { theme: 'light' } as const;\n", "text/plain"),
+            ("README", b"Lavender Workspace\n==================\nRun pnpm dev.\n", "text/plain"),
+            ("Makefile", b"test:\n\tpython -m pytest\n", "text/plain"),
+            ("script.ps1", b"Write-Output 'hello from powershell'\r\n", "text/plain"),
+            ("build.bat", b"@echo off\r\necho building\r\n", "text/plain"),
+            ("app.js", b"console.log('hello');\n", "text/javascript"),
+            ("config.xml", b'<?xml version="1.0" encoding="UTF-8"?><config><enabled>true</enabled></config>\n', "application/xml"),
+            (".gitignore", b"node_modules/\n.venv/\n", "text/plain"),
             ("cafe_cp1252.csv", "id,item\n1,café\n".encode("cp1252"), "text/csv"),
             ("ansi_notes.txt", b"Caf\xe9 \x93ANSI\x94 \x80100\r\n", "text/plain"),
             ("sjis_menu.csv", "ID3,名前\n1,カフェ\n".encode("shift_jis"), "text/csv"),

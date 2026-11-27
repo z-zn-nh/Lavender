@@ -458,6 +458,14 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "清理C:\\$Recycle.Bin", expectedMath: [], mustContainText: ["清理C:\\$Recycle.Bin"] },
 		{ input: "C:\\项目\\$cache\\data.txt", expectedMath: [], mustContainText: ["C:\\项目\\$cache\\data.txt"] },
 		{ input: "保存到C:\\项目\\$cache\\data.txt", expectedMath: [], mustContainText: ["保存到C:\\项目\\$cache\\data.txt"] },
+		{ input: '"C:\\Program Files\\$cache\\data.txt"', expectedMath: [], mustContainText: ["C:\\Program Files\\$cache\\data.txt"] },
+		{ input: "'C:\\Program Files\\$cache\\data.txt'", expectedMath: [], mustContainText: ["C:\\Program Files\\$cache\\data.txt"] },
+		{ input: "“C:\\Program Files\\$cache\\data.txt”", expectedMath: [], mustContainText: ["“C:\\Program Files\\$cache\\data.txt”"] },
+		{ input: "「C:\\Program Files\\$cache\\data.txt」", expectedMath: [], mustContainText: ["「C:\\Program Files\\$cache\\data.txt」"] },
+		{ input: "`C:\\Program Files\\$cache\\data.txt`", expectedMath: [], mustContainText: [">C:\\Program Files\\$cache\\data.txt</code>"] },
+		{ input: '"\\\\server\\Program Files\\$cache\\data.txt"', expectedMath: [], mustContainText: ["\\\\server\\Program Files\\$cache\\data.txt"] },
+		{ input: '".\\My Folder\\$cache\\data.txt" 和 \\$OFF', expectedMath: [], mustContainText: [".\\My Folder\\$cache\\data.txt", " 和 $OFF"] },
+		{ input: '"Price:\\$5" 与 “US\\$5”', expectedMath: [], mustContainText: ["Price:$5", "“US$5”"] },
 		{ input: "清理 C:\\$Recycle.Bin 和 D:\\dir\\$RECYCLE.BIN\\temp", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin", "D:\\dir\\$RECYCLE.BIN\\temp"] },
 		{ input: "**C:\\$Recycle.Bin**", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin</strong>"] },
 		{ input: "\\\\server\\c$\\share", expectedMath: [], mustContainText: ["\\\\server\\c$\\share"] },
@@ -498,6 +506,9 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const cjkWinPath = renderMarkdown("C:\\项目\\$cache\\data.txt").html;
 	assert.ok(cjkWinPath.includes("C:\\项目\\$cache\\data.txt"), "Windows path with CJK segment must preserve \\$");
 	assert.ok(!cjkWinPath.includes("C:\\项目$cache"), "Windows path with CJK segment must not strip backslash");
+	const quotedSpacesPath = renderMarkdown('"C:\\Program Files\\$cache\\data.txt"').html;
+	assert.ok(quotedSpacesPath.includes("C:\\Program Files\\$cache\\data.txt"), "quoted Windows path with spaces must preserve \\$");
+	assert.ok(!quotedSpacesPath.includes("Program Files$cache"), "quoted Windows path with spaces must not strip backslash");
 	const priceAndUs = renderMarkdown("Price:\\$5 US\\$5 foo\\$bar").html;
 	assert.ok(priceAndUs.includes("Price:$5 US$5 foo$bar"), "Price:\\$5, US\\$5, and foo\\$bar must unescape \\$");
 	assert.ok(!priceAndUs.includes("\\$"), "non-path prose \\$ must not retain backslash");

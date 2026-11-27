@@ -301,29 +301,112 @@ _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES: dict[str, str] = {
     ".webm": "video/webm",
     ".mkv": "video/x-matroska",
 }
+_ATTACHMENT_BLOCKED_EXTS: frozenset[str] = frozenset({
+    ".exe",
+    ".dll",
+    ".msi",
+    ".scr",
+    ".com",
+    ".html",
+    ".htm",
+    ".svg",
+    ".svgz",
+    ".xhtml",
+})
 _ATTACHMENT_TEXT_EXT_MIMES: dict[str, str] = {
     ".txt": "text/plain",
     ".md": "text/markdown",
     ".markdown": "text/markdown",
+    ".rst": "text/plain",
     ".csv": "text/csv",
     ".tsv": "text/tab-separated-values",
     ".json": "application/json",
     ".jsonl": "application/json",
+    ".jsonc": "application/json",
+    ".ipynb": "application/json",
     ".yaml": "text/yaml",
     ".yml": "text/yaml",
     ".toml": "application/toml",
+    ".xml": "application/xml",
     ".ini": "text/plain",
     ".cfg": "text/plain",
+    ".conf": "text/plain",
+    ".env": "text/plain",
     ".log": "text/plain",
     ".sql": "text/plain",
     ".diff": "text/plain",
     ".patch": "text/plain",
+    ".py": "text/x-python",
+    ".ts": "text/plain",
+    ".tsx": "text/plain",
+    ".js": "text/javascript",
+    ".jsx": "text/javascript",
+    ".mjs": "text/javascript",
+    ".cjs": "text/javascript",
+    ".sh": "text/plain",
+    ".bash": "text/plain",
+    ".zsh": "text/plain",
+    ".ps1": "text/plain",
+    ".bat": "text/plain",
+    ".cmd": "text/plain",
+    ".c": "text/plain",
+    ".h": "text/plain",
+    ".cpp": "text/plain",
+    ".hpp": "text/plain",
+    ".cc": "text/plain",
+    ".cs": "text/plain",
+    ".java": "text/plain",
+    ".kt": "text/plain",
+    ".go": "text/plain",
+    ".rs": "text/plain",
+    ".rb": "text/plain",
+    ".php": "text/plain",
+    ".lua": "text/plain",
+    ".r": "text/plain",
+    ".m": "text/plain",
+    ".swift": "text/plain",
+    ".dart": "text/plain",
+    ".vue": "text/plain",
+    ".svelte": "text/plain",
+    ".css": "text/css",
+    ".scss": "text/plain",
+    ".less": "text/plain",
+    ".gradle": "text/plain",
+    ".properties": "text/plain",
+    ".dockerfile": "text/plain",
+    ".makefile": "text/plain",
+    ".gitignore": "text/plain",
+    ".editorconfig": "text/plain",
+    ".tex": "text/plain",
+    ".bib": "text/plain",
 }
+_MACHO_MAGICS: tuple[bytes, ...] = (
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
 _LOGGER = logging.getLogger(__name__)
 _ALLOWED_C0_BYTES = frozenset((0x09, 0x0A, 0x0C, 0x0D, 0x1B))
 _TEXT_HEAD_LIMIT = 64 * 1024
 _TEXT_TAIL_LIMIT = 8 * 1024
 _MAX_BINARY_CONTROL_RATIO = 0.01
+
+
+def _is_executable_binary_magic(head: bytes) -> bool:
+    """Detect PE (MZ/PE), ELF, and Mach-O executable binary headers."""
+    if head.startswith(b"\x7fELF") or head.startswith(_MACHO_MAGICS):
+        return True
+    if head.startswith(b"MZ"):
+        if len(head) >= 64:
+            e_lfanew = int.from_bytes(head[60:64], "little")
+            if 0 < e_lfanew <= len(head) - 4 and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+                return True
+        if len(head) >= 4 and (head[2:4] == b"\x90\x00" or head[2] == 0x00 or b"\x00" in head[:64]):
+            return True
+    return False
 
 
 def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
@@ -405,10 +488,17 @@ def _validate_text_attachment(head: bytes, ext: str, *, tail: bytes = b"") -> No
 
 
 def _validate_attachment_type(head: bytes, filename: str, *, tail: bytes = b"") -> str:
-    """Validate uploaded attachment against extension + magic-byte allowlist."""
+    """Validate uploaded attachment against extension + magic-byte rules."""
     ext = Path(filename).suffix.lower()
+    if ext in _ATTACHMENT_BLOCKED_EXTS:
+        raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
+
+    if _is_executable_binary_magic(head):
+        raise HTTPException(status_code=415, detail="不支持可执行二进制文件")
+
     if not ext:
-        raise HTTPException(status_code=415, detail="不支持的文件类型：缺少文件扩展名")
+        _validate_text_attachment(head, "无扩展名文件", tail=tail)
+        return "text/plain"
 
     if ext in _ATTACHMENT_IMAGE_EXT_MIMES:
         expected_mime = _ATTACHMENT_IMAGE_EXT_MIMES[ext]
