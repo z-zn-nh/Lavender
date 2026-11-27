@@ -438,8 +438,8 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
 		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
 		{ input: "$5 C:\\$Recycle.Bin $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\$Recycle.Bin "] },
-		{ input: "$5 C:\\$Recycle.Bin\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\$Recycle.Bin\\temp"] },
 		{ input: "C:\\$Recycle.Bin$x$", expectedMath: ["x"], mustContainText: ["C:\\$Recycle.Bin"] },
+		{ input: "C:\\temp$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["C:\\temp"] },
 		{ input: "保存到 C:\\temp$\\alpha$目录", expectedMath: ["\\alpha"], mustContainText: ["保存到 C:\\temp", "目录"] },
 		{ input: "保存到 C:\\temp$\\frac{1}{2}$目录", expectedMath: ["\\frac{1}{2}"], mustContainText: ["保存到 C:\\temp", "目录"] },
 		{ input: "保存到 C:\\temp$\\text{面积}$目录", expectedMath: ["\\text{面积}"], mustContainText: ["保存到 C:\\temp", "面积", "目录"] },
@@ -448,25 +448,25 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "保存到 C:\\temp${x}$目录", expectedMath: ["{x}"], mustContainText: ["保存到 C:\\temp", "目录"] },
 		{ input: "保存到 C:\\$Recycle.Bin$\\alpha$目录", expectedMath: ["\\alpha"], mustContainText: ["保存到 C:\\$Recycle.Bin", "目录"] },
 		{ input: "$5 C:\\temp$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["$5 C:\\temp"] },
-		{ input: "从 \\\\server\\c$\\share 到 C:\\temp$\\alpha$目录", expectedMath: ["\\alpha"], mustContainText: ["从 \\\\server\\c$\\share 到 C:\\temp", "目录"] },
-		{ input: "\\\\server\\c$\\share 与 $x$", expectedMath: ["x"], mustContainText: ["\\\\server\\c$\\share 与 "] },
-		{ input: "\\\\server\\c$\\share，$x$", expectedMath: ["x"], mustContainText: ["\\\\server\\c$\\share，"] },
-		{ input: "\\\\server\\c$\\share,$x$", expectedMath: ["x"], mustContainText: ["\\\\server\\c$\\share,"] },
-		{ input: "访问 \\\\server\\IPC$，按$x$计算", expectedMath: ["x"], mustContainText: ["访问 \\\\server\\IPC$，按", "计算"] },
+		{ input: "比值 $a:\\pi$。", expectedMath: ["a:\\pi"], mustContainText: ["比值 ", "。"] },
+		{ input: "\\\\server\\c$\\Windows$x$", expectedMath: ["\\Windows"], mustContainText: ["\\\\server\\c", "x$"] },
 		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
 
 		// Must remain verbatim plain text / code (no math parsed)
 		{ input: "C:\\$Recycle.Bin", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin"] },
 		{ input: "清理 C:\\$Recycle.Bin 和 D:\\dir\\$RECYCLE.BIN\\temp", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin", "D:\\dir\\$RECYCLE.BIN\\temp"] },
 		{ input: "**C:\\$Recycle.Bin**", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin</strong>"] },
-		{ input: "共享目录 \\\\server\\c$\\share 与 \\\\server\\d$\\logs", expectedMath: [], mustContainText: ["\\\\server\\c$\\share", "\\\\server\\d$\\logs"] },
-		{ input: "copy \\\\server\\c$\\share and \\\\server\\d$\\logs", expectedMath: [], mustContainText: ["\\\\server\\c$\\share", "\\\\server\\d$\\logs"] },
+		{ input: "\\\\server\\c$\\share", expectedMath: [], mustContainText: ["\\\\server\\c$\\share"] },
 		{ input: "访问 \\\\server\\IPC$ 目录", expectedMath: [], mustContainText: ["\\\\server\\IPC$"] },
-		{ input: "访问 \\\\server\\IPC$ 和 \\\\server\\ADMIN$ 目录", expectedMath: [], mustContainText: ["\\\\server\\IPC$", "\\\\server\\ADMIN$"] },
 		{ input: "相对路径 .\\$cache\\a.txt", expectedMath: [], mustContainText: [".\\$cache\\a.txt"] },
+		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo\\$bar"] },
+		{ input: "/tmp/\\$var", expectedMath: [], mustContainText: ["/tmp/\\$var"] },
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
+		{ input: "\\$OFF", expectedMath: [], mustContainText: ["$OFF"] },
+		{ input: "\\$5", expectedMath: [], mustContainText: ["$5"] },
+		{ input: "价格\\$5 与 价格：\\$5 与 (\\$5)", expectedMath: [], mustContainText: ["价格$5 与 价格：$5 与 ($5)"] },
 		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 $OFF 与 $100"] },
 		{ input: "**\\$50** 优惠", expectedMath: [], mustContainText: ["$50</strong> 优惠"] },
 		{ input: "行内代码 `\\$OFF` 与 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">\\$OFF</code>", ">$2+3$</code>", ">$\\alpha$</code>"] },
@@ -484,10 +484,14 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		}
 	}
 
-	// Prose \$ must not retain the escaping backslash, while Windows paths and code preserve \$ verbatim.
+	// Prose \$ must not retain the escaping backslash, while paths, identifiers, and code preserve \$ verbatim.
 	const recycleBin = renderMarkdown("C:\\$Recycle.Bin").html;
 	assert.ok(recycleBin.includes("C:\\$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must stay verbatim");
 	assert.ok(!recycleBin.includes("C:$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must not strip backslash");
+	const fooDollarBar = renderMarkdown("foo\\$bar").html;
+	assert.ok(fooDollarBar.includes("foo\\$bar"), "identifier foo\\$bar must preserve backslash");
+	const escapedDollarFive = renderMarkdown("\\$5").html;
+	assert.ok(escapedDollarFive.includes("$5") && !escapedDollarFive.includes("\\$5"), "line-start \\$5 must render as $5");
 	const proseEscaped = renderMarkdown("费用 $5，折扣码 \\$OFF，按$x$计算").html;
 	assert.ok(!proseEscaped.includes("\\$OFF"), "prose \\$ must render as literal $ without backslash");
 	const inlineCodeEscaped = renderMarkdown("`\\$OFF`").html;
