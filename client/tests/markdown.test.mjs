@@ -437,9 +437,17 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$\\$5$", expectedMath: ["\\$5"], mustContainText: [] },
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
 		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
+		{ input: "$5 C:\\$Recycle.Bin $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\$Recycle.Bin "] },
+		{ input: "$5 C:\\$Recycle.Bin\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\$Recycle.Bin\\temp"] },
+		{ input: "C:\\$Recycle.Bin$x$", expectedMath: ["x"], mustContainText: ["C:\\$Recycle.Bin"] },
 		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
 
 		// Must remain verbatim plain text / code (no math parsed)
+		{ input: "C:\\$Recycle.Bin", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin"] },
+		{ input: "清理 C:\\$Recycle.Bin 和 D:\\dir\\$RECYCLE.BIN\\temp", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin", "D:\\dir\\$RECYCLE.BIN\\temp"] },
+		{ input: "**C:\\$Recycle.Bin**", expectedMath: [], mustContainText: ["C:\\$Recycle.Bin</strong>"] },
+		{ input: "共享目录 \\\\server\\c$\\share 与 \\\\server\\d$\\logs", expectedMath: [], mustContainText: ["\\\\server\\c$\\share", "\\\\server\\d$\\logs"] },
+		{ input: "相对路径 .\\$cache\\a.txt", expectedMath: [], mustContainText: [".\\$cache\\a.txt"] },
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
@@ -460,7 +468,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		}
 	}
 
-	// Prose \$ must not retain the escaping backslash, while code spans/blocks preserve \$ verbatim.
+	// Prose \$ must not retain the escaping backslash, while Windows paths and code preserve \$ verbatim.
+	const recycleBin = renderMarkdown("C:\\$Recycle.Bin").html;
+	assert.ok(recycleBin.includes("C:\\$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must stay verbatim");
+	assert.ok(!recycleBin.includes("C:$Recycle.Bin"), "Windows path C:\\$Recycle.Bin must not strip backslash");
 	const proseEscaped = renderMarkdown("费用 $5，折扣码 \\$OFF，按$x$计算").html;
 	assert.ok(!proseEscaped.includes("\\$OFF"), "prose \\$ must render as literal $ without backslash");
 	const inlineCodeEscaped = renderMarkdown("`\\$OFF`").html;

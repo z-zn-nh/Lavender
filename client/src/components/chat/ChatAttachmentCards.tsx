@@ -223,7 +223,7 @@ export function DraftImageCard({
 }: {
 	attachment: DraftAttachmentItem;
 	onPreviewImage?: () => void;
-	onRetry: () => void;
+	onRetry?: () => void;
 	onRemove: () => void;
 }) {
 	const isUploading = attachment.status === "uploading";
@@ -278,7 +278,7 @@ export function DraftImageCard({
 					</>
 				)}
 
-				{isError && (
+				{isError && onRetry && (
 					<button
 						type="button"
 						onClick={onRetry}
@@ -289,6 +289,15 @@ export function DraftImageCard({
 						<RotateCw className="size-4" />
 						<span className="text-[10px] font-medium">重试</span>
 					</button>
+				)}
+
+				{isError && !onRetry && (
+					<div
+						title={attachment.errorMessage ? `${attachment.filename}：${attachment.errorMessage}` : attachment.filename}
+						className="absolute inset-0 z-10 flex flex-col items-center justify-center px-1 text-center rounded-2xl bg-destructive/20 text-destructive"
+					>
+						<span className="text-[10px] font-medium leading-tight">不支持</span>
+					</div>
 				)}
 			</div>
 
@@ -338,13 +347,14 @@ export function DraftAttachmentStrip({
 			onWheel={handleWheel}
 			className="scrollbar-none flex w-full items-center gap-2 overflow-x-auto px-1 pt-2 pb-1"
 		>
-			{attachments.map(item =>
-				isImageMediaType(item.mediaType, item.filename) ? (
+			{attachments.map(item => {
+				const retryHandler = item.retryable === false ? undefined : () => onRetry(item.id);
+				return isImageMediaType(item.mediaType, item.filename) ? (
 					<DraftImageCard
 						key={item.id}
 						attachment={item}
 						onPreviewImage={() => onPreviewImage(item)}
-						onRetry={() => onRetry(item.id)}
+						onRetry={retryHandler}
 						onRemove={() => onRemove(item.id)}
 					/>
 				) : (
@@ -357,11 +367,11 @@ export function DraftAttachmentStrip({
 						status={item.status}
 						progress={item.progress}
 						errorMessage={item.errorMessage}
-						onRetry={() => onRetry(item.id)}
+						onRetry={retryHandler}
 						onRemove={() => onRemove(item.id)}
 					/>
-				),
-			)}
+				);
+			})}
 		</div>
 	);
 }

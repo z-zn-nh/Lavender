@@ -123,20 +123,51 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
             assert res.status_code == 415, f"{bad_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Spoofed extension / content mismatches must be rejected with 415
+        # Spoofed extension / content mismatches and binary blobs in text extensions must be rejected with 415
         for spoof_name, payload, mime in (
             ("evil.png", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/png"),
             ("fake.png", b"not actually a png file", "image/png"),
             ("fake.pdf", b"not actually a pdf file", "application/pdf"),
-            ("notes.txt", b"<!doctype html><html><script>alert(1)</script></html>", "text/plain"),
-            ("vector.txt", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "text/plain"),
             ("pe.txt", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "text/plain"),
             ("img.txt", b"\x89PNG\r\n\x1a\nfake-png", "text/plain"),
+            ("jpg.txt", b"\xff\xd8\xff\xe0\x00\x10JFIF", "text/plain"),
+            ("zip.txt", b"PK\x03\x04\x14\x00\x00\x00", "text/plain"),
+            ("elf.txt", b"\x7fELF\x02\x01\x01\x00", "text/plain"),
             ("bin.txt", b"hello\x00world", "text/plain"),
         ):
             res = client.post("/attachments", files={"file": (spoof_name, payload, mime)})
             assert res.status_code == 415, f"{spoof_name} should be rejected with 415"
             assert res.json().get("detail")
+
+        # Legitimate text attachments (including ID3 CSV header, <svg>/<html> docs, GB18030, and >1KB UTF-8)
+        # must be accepted and still downloaded as sandboxed attachments with nosniff.
+        long_utf8 = ("中文记录,内容\n" * 120).encode("utf-8")
+        assert len(long_utf8) > 1024
+        for ok_name, payload, expected_mime in (
+            ("tracks.csv", b"ID3,title,artist\n1,Track One,Alice\n", "text/csv"),
+            (
+                "icons.csv",
+                b'name,markup\ncircle,"<svg xmlns=""http://www.w3.org/2000/svg""><circle r=""4""/></svg>"\n',
+                "text/csv",
+            ),
+            (
+                "README.md",
+                b"# UI Guide\n\n```html\n<!doctype html><html><body><svg><rect width='10'/></svg></body></html>\n```\n",
+                "text/markdown",
+            ),
+            ("gbk_table.csv", "ID3,标题\n1,中文示例\n".encode("gb18030"), "text/csv"),
+            ("long_utf8.csv", long_utf8, "text/csv"),
+        ):
+            up_text = client.post("/attachments", files={"file": (ok_name, payload, "application/octet-stream")})
+            assert up_text.status_code == 201, f"{ok_name} should be accepted: {up_text.text}"
+            meta = up_text.json()
+            assert meta["mime"] == expected_mime
+            dl_text = client.get(meta["url"])
+            assert dl_text.status_code == 200
+            assert dl_text.content == payload
+            assert dl_text.headers["content-disposition"].startswith("attachment;")
+            assert dl_text.headers["content-security-policy"] == "sandbox; default-src 'none'"
+            assert dl_text.headers["x-content-type-options"] == "nosniff"
 
         att_dir = tmp_path / "attachments"
         leftover_tmp = list(att_dir.glob(".tmp-*")) if att_dir.exists() else []
@@ -234,6 +265,39 @@ def test_delete_attachment_lifecycle_guards_and_referenced_conflict(tmp_path):
         tamper_del = client.delete(f"/attachments/{tamper_id}")
         assert tamper_del.status_code == 400
         assert outside_file.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_delete_attachment_disk_error_returns_500_and_preserves_db_row(tmp_path, monkeypatch):
+    """If deleting the attachment file on disk fails, DELETE returns 500 and keeps the DB row intact."""
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    app = create_app(db_dir / "core.db", workspace=tmp_path)
+
+    with _local_client(app) as client:
+        up = client.post("/attachments", files={"file": ("locked.txt", b"busy file", "text/plain")})
+        assert up.status_code == 201
+        att_id = up.json()["id"]
+        target_file = (db_dir / "attachments" / att_id / "locked.txt").resolve()
+        assert target_file.is_file()
+
+        orig_unlink = Path.unlink
+
+        def _fail_locked_unlink(self, *args, **kwargs):
+            if self.resolve() == target_file:
+                raise PermissionError("file is locked")
+            return orig_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", _fail_locked_unlink)
+
+        del_res = client.delete(f"/attachments/{att_id}")
+        assert del_res.status_code == 500
+        assert "locked" in del_res.json()["detail"].lower()
+
+        # File and DB record must remain intact after failed disk deletion
+        assert target_file.is_file()
+        get_res = client.get(f"/attachments/{att_id}")
+        assert get_res.status_code == 200
+        assert get_res.content == b"busy file"
 
 
 

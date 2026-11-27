@@ -118,9 +118,151 @@ const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、�
 const PROSE_WORD_PAIR_RE = /\b[A-Za-z]{2,}(?:_[A-Za-z0-9]+)*\s+[A-Za-z]{2,}/;
 const TRAILING_WORD_RE = /[A-Za-z]{2}$/;
 const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
-const WINDOWS_PATH_RE =
-	/(?:^|[^A-Za-z0-9_\\])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\|\.{1,2}\\)[^\s${}，。、；：！？（）【】《》]*/g;
 const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
+const WINDOWS_PATH_STOP_RE = /[\s`*{}\[\]<>"'，。、；：！？（）【】《》]/;
+
+interface TextSpan {
+	start: number;
+	end: number;
+}
+
+function isAsciiLetter(ch: string): boolean {
+	const code = ch.charCodeAt(0);
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isPathBoundaryBlocked(ch: string | undefined, blockDot = false): boolean {
+	if (!ch) return false;
+	if (ch === "\\" || ch === "_") return true;
+	if (blockDot && ch === ".") return true;
+	const code = ch.charCodeAt(0);
+	return (
+		(code >= 48 && code <= 57) ||
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122)
+	);
+}
+
+function isUncHostChar(ch: string): boolean {
+	if (ch === "." || ch === "_" || ch === "-") return true;
+	const code = ch.charCodeAt(0);
+	return (
+		(code >= 48 && code <= 57) ||
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122)
+	);
+}
+
+function isWindowsPathBodyChar(source: string, idx: number, limit: number): boolean {
+	if (idx >= limit) return false;
+	const ch = source[idx];
+	if (ch === "$") {
+		return (idx > 0 && source[idx - 1] === "\\") || (idx + 1 < limit && source[idx + 1] === "\\");
+	}
+	return !WINDOWS_PATH_STOP_RE.test(ch);
+}
+
+/**
+ * Finds Windows filesystem paths (`C:\...`, `\\server\share\...`, `.\...`, `..\...`)
+ * outside code spans in linear time. Allows `$` inside path segments adjacent to `\`
+ * (such as `C:\$Recycle.Bin` and `\\server\c$\share`) while stopping before trailing
+ * inline math like `C:\temp$x$` or `C:\$Recycle.Bin$x$`.
+ */
+function findWindowsPathSpans(source: string, codeSpans: CodeSpan[]): TextSpan[] {
+	if (!source.includes("\\")) return [];
+	const spans: TextSpan[] = [];
+	let codeIdx = 0;
+	let i = 0;
+
+	while (i < source.length) {
+		while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= i) {
+			codeIdx += 1;
+		}
+		const nextCode = codeIdx < codeSpans.length ? codeSpans[codeIdx] : null;
+		if (nextCode && i >= nextCode.start) {
+			i = nextCode.end;
+			continue;
+		}
+		const limit = nextCode ? nextCode.start : source.length;
+		const ch = source[i];
+		let bodyStart = -1;
+
+		if (
+			isAsciiLetter(ch) &&
+			i + 2 < limit &&
+			source[i + 1] === ":" &&
+			source[i + 2] === "\\" &&
+			!isPathBoundaryBlocked(i > 0 ? source[i - 1] : undefined)
+		) {
+			bodyStart = i + 3;
+		} else if (
+			ch === "\\" &&
+			i + 1 < limit &&
+			source[i + 1] === "\\" &&
+			!isPathBoundaryBlocked(i > 0 ? source[i - 1] : undefined)
+		) {
+			let hostEnd = i + 2;
+			while (hostEnd < limit && isUncHostChar(source[hostEnd])) {
+				hostEnd += 1;
+			}
+			if (
+				hostEnd > i + 2 &&
+				hostEnd < limit &&
+				source[hostEnd] === "\\" &&
+				isWindowsPathBodyChar(source, hostEnd + 1, limit)
+			) {
+				bodyStart = hostEnd + 1;
+			} else {
+				i = hostEnd > i + 2 ? hostEnd : i + 2;
+				continue;
+			}
+		} else if (ch === "." && !isPathBoundaryBlocked(i > 0 ? source[i - 1] : undefined, true)) {
+			if (
+				i + 2 < limit &&
+				source[i + 1] === "." &&
+				source[i + 2] === "\\" &&
+				isWindowsPathBodyChar(source, i + 3, limit)
+			) {
+				bodyStart = i + 3;
+			} else if (
+				i + 1 < limit &&
+				source[i + 1] === "\\" &&
+				isWindowsPathBodyChar(source, i + 2, limit)
+			) {
+				bodyStart = i + 2;
+			}
+		}
+
+		if (bodyStart !== -1) {
+			let end = bodyStart;
+			while (end < limit && isWindowsPathBodyChar(source, end, limit)) {
+				end += 1;
+			}
+			spans.push({ start: i, end });
+			i = end;
+			continue;
+		}
+
+		i += 1;
+	}
+
+	return spans;
+}
+
+function stripWindowsPaths(text: string): { stripped: string; hadPath: boolean } {
+	const spans = findWindowsPathSpans(text, []);
+	if (spans.length === 0) {
+		return { stripped: text, hadPath: false };
+	}
+	let out = "";
+	let cursor = 0;
+	for (const span of spans) {
+		out += text.slice(cursor, span.start) + " ";
+		cursor = span.end;
+	}
+	out += text.slice(cursor);
+	return { stripped: out, hadPath: true };
+}
 
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
@@ -133,12 +275,12 @@ const EXPLICIT_TEX_RE = /\\(?:[A-Za-z]+|\\(?!$)|[{},;:!|%&#_ ])/;
  *   `$5 and $10`, and `$5 和 $10`).
  *
  * Explicit TeX rule: after ignoring Windows filesystem paths (`C:\temp`,
- * `\\server\share`, `.\dir`), if `inner` contains an explicit TeX structure —
- * `\<letters>` (such as `\text`, `\frac`, `\quad`, `\begin`), a TeX line break
- * `\\`, or a TeX control symbol (`\{`, `\}`, `\,`, `\;`, `\:`, `\!`, `\|`,
- * `\%`, `\&`, `\#`, `\_`, or control space `\ `) — it is treated as a formula
- * and skips all currency checks. Escaped `\$` (e.g. `\$OFF`) and Windows path
- * backslashes do NOT count as TeX evidence.
+ * `C:\$Recycle.Bin`, `\\server\share`, `.\dir`), if `inner` contains an explicit
+ * TeX structure — `\<letters>` (such as `\text`, `\frac`, `\quad`, `\begin`), a
+ * TeX line break `\\`, or a TeX control symbol (`\{`, `\}`, `\,`, `\;`, `\:`,
+ * `\!`, `\|`, `\%`, `\&`, `\#`, `\_`, or control space `\ `) — it is treated as a
+ * formula and skips all currency checks. Escaped `\$` (e.g. `\$OFF`) and Windows
+ * path backslashes do NOT count as TeX evidence.
  *
  * Otherwise, reject digit-led `inner` as currency if any of 4 rules holds:
  * 1. It contains a Windows filesystem path (e.g. `$5 C:\temp$x$`).
@@ -159,11 +301,11 @@ function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 	}
 	let hasWindowsPath = false;
 	if (inner.includes("\\")) {
-		const withoutPaths = inner.replace(WINDOWS_PATH_RE, " ");
+		const { stripped: withoutPaths, hadPath } = stripWindowsPaths(inner);
 		if (EXPLICIT_TEX_RE.test(withoutPaths)) {
 			return false;
 		}
-		hasWindowsPath = withoutPaths !== inner;
+		hasWindowsPath = hadPath;
 	}
 	// Rule 1: Windows filesystem path without explicit TeX structure.
 	if (hasWindowsPath) {
@@ -193,7 +335,11 @@ interface DollarRun {
 	segId: number;
 }
 
-function indexDollarRuns(source: string, codeSpans: CodeSpan[]): {
+function indexDollarRuns(
+	source: string,
+	codeSpans: CodeSpan[],
+	winPathSpans: TextSpan[] = [],
+): {
 	runs: DollarRun[];
 	nextDouble: Int32Array;
 } {
@@ -202,6 +348,7 @@ function indexDollarRuns(source: string, codeSpans: CodeSpan[]): {
 	}
 	const runs: DollarRun[] = [];
 	let codeIdx = 0;
+	let winIdx = 0;
 	let segId = 0;
 	let nextNewline = source.indexOf("\n", 0);
 	let cursor = 0;
@@ -222,6 +369,16 @@ function indexDollarRuns(source: string, codeSpans: CodeSpan[]): {
 			continue;
 		}
 
+		while (winIdx < winPathSpans.length && winPathSpans[winIdx].end <= idx) {
+			winIdx += 1;
+		}
+		const nextWin = winIdx < winPathSpans.length ? winPathSpans[winIdx] : null;
+		if (nextWin && idx >= nextWin.start) {
+			cursor = nextWin.end;
+			winIdx += 1;
+			continue;
+		}
+
 		if (nextNewline !== -1 && nextNewline < idx) {
 			segId += 1;
 			nextNewline = source.indexOf("\n", idx + 1);
@@ -230,12 +387,15 @@ function indexDollarRuns(source: string, codeSpans: CodeSpan[]): {
 		let runLen = 1;
 		while (idx + runLen < source.length && source[idx + runLen] === "$") {
 			if (nextCode && idx + runLen >= nextCode.start) break;
+			if (nextWin && idx + runLen >= nextWin.start) break;
 			runLen += 1;
 		}
 
 		const prevCodeEnd = codeIdx > 0 ? codeSpans[codeIdx - 1].end : 0;
+		const prevWinEnd = winIdx > 0 ? winPathSpans[winIdx - 1].end : 0;
+		const prevStop = Math.max(prevCodeEnd, prevWinEnd);
 		let bs = 0;
-		while (idx - 1 - bs >= prevCodeEnd && source[idx - 1 - bs] === "\\") {
+		while (idx - 1 - bs >= prevStop && source[idx - 1 - bs] === "\\") {
 			bs += 1;
 		}
 
@@ -364,10 +524,12 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		return [{ type: "text", value: source }];
 	}
 	const codeSpans = findCodeSpans(source);
-	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans);
+	const winPathSpans = findWindowsPathSpans(source, codeSpans);
+	const { runs: dollarRuns, nextDouble } = indexDollarRuns(source, codeSpans, winPathSpans);
 	const tokens: InlineToken[] = [];
 	const deadMarkerUntil: Record<string, number> = {};
 	let codeIdx = 0;
+	let winPathIdx = 0;
 	let dollarIdx = 0;
 	let pos = 0;
 	const firstNl = source.indexOf("\n", 0);
@@ -381,6 +543,16 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		if (nextCode && pos === nextCode.start) {
 			tokens.push({ type: "code", value: nextCode.value });
 			pos = nextCode.end;
+			continue;
+		}
+
+		while (winPathIdx < winPathSpans.length && winPathSpans[winPathIdx].end <= pos) {
+			winPathIdx += 1;
+		}
+		const nextWinPath = winPathIdx < winPathSpans.length ? winPathSpans[winPathIdx] : null;
+		if (nextWinPath && pos === nextWinPath.start) {
+			pushTextToken(tokens, source.slice(nextWinPath.start, nextWinPath.end));
+			pos = nextWinPath.end;
 			continue;
 		}
 
@@ -503,8 +675,11 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			}
 		}
 
-		// Consume a run of plain characters up to the next inline trigger or code span.
+		// Consume a run of plain characters up to the next inline trigger, code span, or Windows path.
 		let nextStop = nextCode ? nextCode.start : source.length;
+		if (nextWinPath && nextWinPath.start < nextStop) {
+			nextStop = nextWinPath.start;
+		}
 		for (let scan = pos + 1; scan < nextStop; scan += 1) {
 			const sc = source[scan];
 			if (sc === "`" || sc === "\\" || sc === "$" || sc === "*" || sc === "_" || sc === "~" || sc === "[") {

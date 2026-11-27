@@ -15,6 +15,7 @@ export interface DraftAttachmentItem extends ChatAttachment {
 	progress: number;
 	serverId?: string;
 	errorMessage?: string;
+	retryable?: boolean;
 	isBlobUrl?: boolean;
 	file?: File;
 }
@@ -188,9 +189,17 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 	};
 }
 
+export function isAttachmentUploadRetryable(error: unknown): boolean {
+	if (error && typeof error === "object" && "status" in error) {
+		const status = (error as { status?: unknown }).status;
+		if (status === 415) return false;
+	}
+	return true;
+}
+
 export function canSendComposerPayload(params: {
 	text: string;
-	attachments: readonly (Pick<DraftAttachmentItem, "status"> & Partial<Pick<DraftAttachmentItem, "errorMessage">>)[];
+	attachments: readonly (Pick<DraftAttachmentItem, "status"> & Partial<Pick<DraftAttachmentItem, "errorMessage" | "retryable">>)[];
 	sending: boolean;
 }): {
 	canSend: boolean;
@@ -203,10 +212,11 @@ export function canSendComposerPayload(params: {
 	const firstError = params.attachments.find(item => item.status === "error");
 	if (firstError) {
 		const detail = firstError.errorMessage?.trim();
+		const actionHint = firstError.retryable === false ? "请移除后再发送" : "请重试或移除后再发送";
 		return {
 			canSend: false,
 			reason: "error",
-			hint: detail ? `${detail}，请重试或移除后再发送` : "有附件处理失败，请重试或移除后再发送",
+			hint: detail ? `${detail}，${actionHint}` : `有附件处理失败，${actionHint}`,
 		};
 	}
 	const hasUploading = params.attachments.some(item => item.status === "uploading");

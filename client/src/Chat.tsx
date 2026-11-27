@@ -53,6 +53,7 @@ import {
 	ATTACHMENT_TOUCH_INTERVAL_MS,
 	canSendComposerPayload,
 	extractClipboardFiles,
+	isAttachmentUploadRetryable,
 	isImageMediaType,
 	markDraftAttachmentExpired,
 	MAX_ATTACHMENT_BYTES,
@@ -2229,6 +2230,7 @@ export default function Chat({
 							status: "done",
 							progress: 100,
 							errorMessage: undefined,
+							retryable: undefined,
 						};
 					}),
 				);
@@ -2240,6 +2242,7 @@ export default function Chat({
 				if (exc instanceof DOMException && exc.name === "AbortError") {
 					return;
 				}
+				const retryable = isAttachmentUploadRetryable(exc);
 				setDraftAttachments(prev =>
 					prev.map(item =>
 						item.id === id
@@ -2248,6 +2251,7 @@ export default function Chat({
 									status: "error",
 									progress: 0,
 									errorMessage: errorText(exc) || "上传失败",
+									retryable,
 								}
 							: item,
 					),
@@ -2314,12 +2318,12 @@ export default function Chat({
 	const retryDraftAttachment = useCallback(
 		(id: string) => {
 			const target = draftAttachmentsRef.current.find(item => item.id === id);
-			if (!target?.file) return;
+			if (!target?.file || target.retryable === false) return;
 			setSendBlockedHint(null);
 			setDraftAttachments(prev =>
 				prev.map(item =>
 					item.id === id
-						? { ...item, status: "uploading", progress: 5, errorMessage: undefined }
+						? { ...item, status: "uploading", progress: 5, errorMessage: undefined, retryable: undefined }
 						: item,
 				),
 			);

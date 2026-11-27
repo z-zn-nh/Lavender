@@ -10,6 +10,7 @@ import {
 	EXPIRED_ATTACHMENT_MESSAGE,
 	extractFileExtension,
 	formatFileSize,
+	isAttachmentUploadRetryable,
 	isImageMediaType,
 	markDraftAttachmentExpired,
 	MAX_ATTACHMENT_BYTES,
@@ -131,12 +132,25 @@ test("canSendComposerPayload enforces attachment upload/error states and allows 
 
 	const rejected415 = canSendComposerPayload({
 		text: "带非法附件",
-		attachments: [{ status: "error", errorMessage: "不支持的文件类型：.exe" }],
+		attachments: [{ status: "error", errorMessage: "不支持的文件类型：.exe", retryable: false }],
 		sending: false,
 	});
 	assert.equal(rejected415.canSend, false);
 	assert.equal(rejected415.reason, "error");
 	assert.match(rejected415.hint ?? "", /不支持的文件类型：\.exe/);
+	assert.match(rejected415.hint ?? "", /请移除后再发送/);
+	assert.doesNotMatch(rejected415.hint ?? "", /请重试/);
+
+	assert.equal(isAttachmentUploadRetryable(new ApiError(415, "不支持的文件类型：.exe")), false);
+	assert.equal(isAttachmentUploadRetryable({ status: 415 }), false);
+	assert.equal(isAttachmentUploadRetryable(new ApiError(500, "Server error")), true);
+	assert.equal(isAttachmentUploadRetryable(new ApiError(0, "网络错误，上传失败")), true);
+	assert.equal(isAttachmentUploadRetryable(new Error("transient")), true);
+
+	assert.match(chat, /isAttachmentUploadRetryable\(exc\)/);
+	assert.match(chat, /if \(!target\?\.file \|\| target\.retryable === false\) return;/);
+	assert.match(cards, /item\.retryable === false \? undefined : \(\) => onRetry\(item\.id\)/);
+	assert.match(cards, /\{isError && onRetry && \(/);
 
 	const busy = canSendComposerPayload({
 		text: "hello",

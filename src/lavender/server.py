@@ -1,6 +1,7 @@
 """Single-process HTTP/WebSocket entry point. Run with one uvicorn worker."""
 
 import asyncio
+import codecs
 import hashlib
 import mimetypes
 import re
@@ -317,31 +318,8 @@ _ATTACHMENT_TEXT_EXT_MIMES: dict[str, str] = {
     ".diff": "text/plain",
     ".patch": "text/plain",
 }
-_EXECUTABLE_MAGICS = (
-    b"\x7fELF",
-    b"\xfe\xed\xfa\xce",
-    b"\xfe\xed\xfa\xcf",
-    b"\xce\xfa\xed\xfe",
-    b"\xcf\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"\x00asm",
-)
-_BINARY_DISGUISED_MAGICS = (
-    b"\x89PNG\r\n\x1a\n",
-    b"\xff\xd8\xff",
-    b"GIF87a",
-    b"GIF89a",
-    b"%PDF-",
-    b"\x1f\x8b",
-    b"PK\x03\x04",
-    b"PK\x05\x06",
-    b"PK\x07\x08",
-    b"7z\xbc\xaf\x27\x1c",
-    b"\x1a\x45\xdf\xa3",
-    b"OggS",
-    b"fLaC",
-    b"ID3",
-)
+_ALLOWED_TEXT_CONTROLS = frozenset("\t\n\x0b\x0c\r\x1b")
+_TEXT_HEAD_LIMIT = 1024
 
 
 def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
@@ -360,17 +338,36 @@ def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
     return False
 
 
-def _is_valid_utf16_text(head: bytes) -> bool:
-    if not head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return False
-    even_len = len(head) - (len(head) % 2)
-    if even_len < 2:
-        return False
-    try:
-        decoded = head[:even_len].decode("utf-16")
-    except UnicodeDecodeError:
-        return False
-    return "\x00" not in decoded
+def _has_binary_controls(text: str) -> bool:
+    return any((ord(ch) < 32 and ch not in _ALLOWED_TEXT_CONTROLS) or ord(ch) == 127 for ch in text)
+
+
+def _decode_text_sample(head: bytes) -> str | None:
+    """Decode the sampled prefix as UTF-16 (with BOM), UTF-8, or GB18030, tolerating split multibyte tails."""
+    final = len(head) < _TEXT_HEAD_LIMIT
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return codecs.getincrementaldecoder("utf-16")("strict").decode(head, final=final)
+        except UnicodeDecodeError:
+            return None
+    if b"\x00" in head:
+        return None
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return codecs.getincrementaldecoder(encoding)("strict").decode(head, final=final)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _validate_text_attachment(head: bytes, ext: str) -> None:
+    if not head:
+        return
+    decoded = _decode_text_sample(head)
+    if decoded is None:
+        raise HTTPException(status_code=415, detail=f"文件内容包含二进制数据或无法按文本解码，与扩展名 {ext} 不符")
+    if _has_binary_controls(decoded):
+        raise HTTPException(status_code=415, detail=f"文件内容包含二进制控制字符，与扩展名 {ext} 不符")
 
 
 def _validate_attachment_type(head: bytes, filename: str) -> str:
@@ -422,22 +419,7 @@ def _validate_attachment_type(head: bytes, filename: str) -> str:
         return _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES[ext]
 
     if ext in _ATTACHMENT_TEXT_EXT_MIMES:
-        if head:
-            if head.startswith(_EXECUTABLE_MAGICS) or (
-                head.startswith(b"MZ") and len(head) >= 4 and b"\x00" in head[:64]
-            ):
-                raise HTTPException(status_code=415, detail=f"文件内容包含可执行程序特征，与扩展名 {ext} 不符")
-            if (
-                head.startswith(_BINARY_DISGUISED_MAGICS)
-                or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] in (b"WEBP", b"WAVE"))
-                or (len(head) >= 12 and head[4:8] == b"ftyp")
-            ):
-                raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
-            if b"\x00" in head and not _is_valid_utf16_text(head):
-                raise HTTPException(status_code=415, detail=f"文件内容包含二进制数据，与扩展名 {ext} 不符")
-            sniffed = _sniff_attachment_mime(head, filename)
-            if sniffed in {"text/html", "image/svg+xml", "application/xml"}:
-                raise HTTPException(status_code=415, detail=f"文件内容包含脚本或标记语言特征，与扩展名 {ext} 不符")
+        _validate_text_attachment(head, ext)
         return _ATTACHMENT_TEXT_EXT_MIMES[ext]
 
     raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
@@ -1152,6 +1134,23 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         ):
             raise HTTPException(status_code=400, detail="Invalid attachment storage path")
 
+        if app.state.repo.is_attachment_referenced(attachment_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Attachment is referenced by a message and cannot be deleted",
+            )
+
+        try:
+            if resolved_target.exists():
+                resolved_target.unlink()
+            if expected_dir.is_dir() and not expected_dir.is_symlink():
+                shutil.rmtree(expected_dir)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to delete attachment file: {exc}",
+            ) from exc
+
         try:
             app.state.repo.delete_attachment(attachment_id)
         except KeyError:
@@ -1162,11 +1161,6 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 detail="Attachment is referenced by a message and cannot be deleted",
             ) from None
 
-        if resolved_target.is_file():
-            with suppress(OSError):
-                resolved_target.unlink(missing_ok=True)
-        if expected_dir.is_dir() and not expected_dir.is_symlink():
-            shutil.rmtree(expected_dir, ignore_errors=True)
         return {"id": record.id, "deleted": True}
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
