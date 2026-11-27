@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ApiError, touchAttachment } from "../src/api.ts";
+import { ApiError, deleteAttachment, touchAttachment } from "../src/api.ts";
 import {
 	ATTACHMENT_TOUCH_INTERVAL_MS,
 	buildMessagePayloadWithAttachments,
@@ -15,6 +15,7 @@ import {
 	MAX_ATTACHMENT_BYTES,
 	renewDraftAttachmentLeases,
 	resolveAttachmentFilename,
+	splitFilenameForDisplay,
 	subscribeDraftLeaseRenewal,
 } from "../src/chatAttachments.ts";
 
@@ -76,6 +77,27 @@ test("formatFileSize and extension/image helpers format cleanly", () => {
 
 	assert.match(resolveAttachmentFilename({ name: "", type: "image/png" }, 0), /^pasted-.*-1\.png$/);
 	assert.equal(resolveAttachmentFilename({ name: "  spec.pdf ", type: "application/pdf" }, 0), "spec.pdf");
+
+	assert.deepEqual(splitFilenameForDisplay("upload-fail-test-very-long.txt"), {
+		stem: "upload-fail-test-very-long",
+		extension: ".txt",
+	});
+	assert.deepEqual(splitFilenameForDisplay("release-bundle-v2.tar.gz"), {
+		stem: "release-bundle-v2",
+		extension: ".tar.gz",
+	});
+	assert.deepEqual(splitFilenameForDisplay(".gitignore"), {
+		stem: ".gitignore",
+		extension: "",
+	});
+	assert.deepEqual(splitFilenameForDisplay("Makefile"), {
+		stem: "Makefile",
+		extension: "",
+	});
+	assert.deepEqual(splitFilenameForDisplay("report v2.0 final"), {
+		stem: "report v2.0 final",
+		extension: "",
+	});
 });
 
 test("canSendComposerPayload enforces attachment upload/error states and allows attachment-only messages", () => {
@@ -107,6 +129,15 @@ test("canSendComposerPayload enforces attachment upload/error states and allows 
 	assert.equal(errored.reason, "error");
 	assert.ok(errored.hint);
 
+	const rejected415 = canSendComposerPayload({
+		text: "带非法附件",
+		attachments: [{ status: "error", errorMessage: "不支持的文件类型：.exe" }],
+		sending: false,
+	});
+	assert.equal(rejected415.canSend, false);
+	assert.equal(rejected415.reason, "error");
+	assert.match(rejected415.hint ?? "", /不支持的文件类型：\.exe/);
+
 	const busy = canSendComposerPayload({
 		text: "hello",
 		attachments: [{ status: "done" }],
@@ -131,14 +162,18 @@ test("buildMessagePayloadWithAttachments separates clean UI displayText from wir
 	assert.equal(withText.wireContent, "请帮我看一下这两份材料\n\n[附件: 设计稿.png, 预算.xlsx]");
 });
 
-test("ChatAttachmentCards renders horizontal 204x68 file cards, 68px image cards, progress ring, and no title hints", () => {
-	assert.match(cards, /h-\[68px\][\s\S]*?w-\[204px\][\s\S]*?w-\[208px\]/);
+test("ChatAttachmentCards renders horizontal 204x64 file cards, single-line extension-preserving filename truncation with hover title, and 68px image cards", () => {
+	assert.match(cards, /h-\[64px\][\s\S]*?w-\[204px\][\s\S]*?w-\[208px\]/);
 	assert.match(cards, /rounded-2xl/);
 	assert.match(cards, /size-\[68px\]/);
-	assert.match(cards, /line-clamp-2/);
+	assert.doesNotMatch(cards, /line-clamp-2/);
+	assert.doesNotMatch(cards, /break-all/);
+	assert.match(cards, /splitFilenameForDisplay\(filename\)/);
+	assert.match(cards, /data-slot="file-attachment-name"[\s\S]*?title=\{filename\}/);
+	assert.match(cards, /<span className="min-w-0 truncate">\{stem\}<\/span>/);
+	assert.match(cards, /<span className="shrink-0 whitespace-nowrap">\{extension\}<\/span>/);
 	assert.match(cards, /UploadProgressRing/);
 	assert.match(cards, /ImagePreviewDialog/);
-	assert.doesNotMatch(cards, /\stitle=/, "Attachment cards must use aria-label instead of title attributes");
 });
 
 test("Composer uses capsule pill shape at single line, smooth 24px on multiline, strip above composer, paste/drop, and Backspace delete", () => {
@@ -161,10 +196,12 @@ test("Attachments enforce 25 MB limit, disable native Tauri drag interception, u
 	assert.equal(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
 	assert.equal(ATTACHMENT_TOUCH_INTERVAL_MS, 60 * 60 * 1000);
 	assert.equal(tauriConf.app?.windows?.[0]?.dragDropEnabled, false);
+	assert.equal(typeof deleteAttachment, "function");
 
 	assert.match(api, /export function uploadAttachment\(/);
 	assert.match(api, /xhr\.upload\.onprogress/);
 	assert.match(api, /export function touchAttachment\(/);
+	assert.match(api, /export function deleteAttachment\(/);
 	assert.match(api, /\/attachments\/\$\{encodeURIComponent\(id\)\}\/touch/);
 	assert.match(api, /export function postMessage\([\s\S]*?attachments\?: string\[\]/);
 

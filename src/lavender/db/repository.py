@@ -2443,17 +2443,7 @@ class Repository:
             base = Path(self.db_path).resolve().parent
         return (base / "attachments").resolve()
 
-    def cleanup_orphan_attachments(
-        self,
-        attachments_root: Path | None = None,
-        *,
-        workspace: str | Path | None = None,
-        max_age_hours: float = 24.0,
-        now: datetime | None = None,
-    ) -> int:
-        root = (attachments_root or self.attachments_root(workspace)).resolve()
-        cutoff = (now or utcnow()) - timedelta(hours=max_age_hours)
-
+    def _referenced_attachment_ids(self) -> set[str]:
         referenced: set[str] = set()
         for row in self.connection.execute(
             "SELECT attachments FROM messages WHERE attachments IS NOT NULL AND attachments != '[]'",
@@ -2467,6 +2457,37 @@ class Repository:
             for item in items:
                 if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
                     referenced.add(item["id"])
+        return referenced
+
+    def is_attachment_referenced(self, attachment_id: str) -> bool:
+        return attachment_id in self._referenced_attachment_ids()
+
+    def delete_attachment(self, attachment_id: str) -> Attachment:
+        """Delete an unreferenced attachment row. Raises KeyError if missing, ValueError if referenced by a message."""
+        self._require_no_transaction("delete_attachment")
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT * FROM attachments WHERE id = ?", (attachment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(attachment_id)
+            if attachment_id in self._referenced_attachment_ids():
+                raise ValueError("Attachment is referenced by a message and cannot be deleted")
+            self.connection.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+        return Attachment.model_validate(dict(row))
+
+    def cleanup_orphan_attachments(
+        self,
+        attachments_root: Path | None = None,
+        *,
+        workspace: str | Path | None = None,
+        max_age_hours: float = 24.0,
+        now: datetime | None = None,
+    ) -> int:
+        root = (attachments_root or self.attachments_root(workspace)).resolve()
+        cutoff = (now or utcnow()) - timedelta(hours=max_age_hours)
+
+        referenced = self._referenced_attachment_ids()
 
         stale: list[tuple[str, str]] = []
         for row in self.connection.execute("SELECT id, created_at, last_touched, storage_path FROM attachments"):

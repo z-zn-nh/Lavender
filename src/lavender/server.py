@@ -270,6 +270,179 @@ def _sniff_attachment_mime(head: bytes, filename: str) -> str:
     return guessed or "application/octet-stream"
 
 
+_ATTACHMENT_IMAGE_EXT_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+}
+_ATTACHMENT_ZIP_EXT_MIMES: dict[str, str] = {
+    ".zip": "application/zip",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+}
+_ATTACHMENT_AUDIO_VIDEO_EXT_MIMES: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".m4a": "audio/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+}
+_ATTACHMENT_TEXT_EXT_MIMES: dict[str, str] = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".json": "application/json",
+    ".jsonl": "application/json",
+    ".yaml": "text/yaml",
+    ".yml": "text/yaml",
+    ".toml": "application/toml",
+    ".ini": "text/plain",
+    ".cfg": "text/plain",
+    ".log": "text/plain",
+    ".sql": "text/plain",
+    ".diff": "text/plain",
+    ".patch": "text/plain",
+}
+_EXECUTABLE_MAGICS = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\x00asm",
+)
+_BINARY_DISGUISED_MAGICS = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"%PDF-",
+    b"\x1f\x8b",
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"7z\xbc\xaf\x27\x1c",
+    b"\x1a\x45\xdf\xa3",
+    b"OggS",
+    b"fLaC",
+    b"ID3",
+)
+
+
+def _matches_audio_video_magic(ext: str, head: bytes) -> bool:
+    if ext == ".mp3":
+        return head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == ".wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == ".ogg":
+        return head.startswith(b"OggS")
+    if ext == ".flac":
+        return head.startswith(b"fLaC")
+    if ext in {".mp4", ".m4a", ".mov"}:
+        return len(head) >= 12 and head[4:8] == b"ftyp"
+    if ext in {".webm", ".mkv"}:
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
+def _is_valid_utf16_text(head: bytes) -> bool:
+    if not head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    even_len = len(head) - (len(head) % 2)
+    if even_len < 2:
+        return False
+    try:
+        decoded = head[:even_len].decode("utf-16")
+    except UnicodeDecodeError:
+        return False
+    return "\x00" not in decoded
+
+
+def _validate_attachment_type(head: bytes, filename: str) -> str:
+    """Validate uploaded attachment against extension + magic-byte allowlist."""
+    ext = Path(filename).suffix.lower()
+    if not ext:
+        raise HTTPException(status_code=415, detail="不支持的文件类型：缺少文件扩展名")
+
+    if ext in _ATTACHMENT_IMAGE_EXT_MIMES:
+        expected_mime = _ATTACHMENT_IMAGE_EXT_MIMES[ext]
+        sniffed = _sniff_attachment_mime(head, filename)
+        if sniffed != expected_mime:
+            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+        return expected_mime
+
+    if ext == ".pdf":
+        if not head.startswith(b"%PDF-"):
+            raise HTTPException(status_code=415, detail="文件内容与扩展名 .pdf 不符")
+        return "application/pdf"
+
+    if ext in _ATTACHMENT_ZIP_EXT_MIMES:
+        if not head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+        return _ATTACHMENT_ZIP_EXT_MIMES[ext]
+
+    if ext in {".gz", ".tgz"}:
+        if not head.startswith(b"\x1f\x8b"):
+            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+        return "application/gzip"
+
+    if ext == ".7z":
+        if not head.startswith(b"7z\xbc\xaf\x27\x1c"):
+            raise HTTPException(status_code=415, detail="文件内容与扩展名 .7z 不符")
+        return "application/x-7z-compressed"
+
+    if ext == ".tar":
+        if not (len(head) >= 262 and head[257:262] == b"ustar"):
+            raise HTTPException(status_code=415, detail="文件内容与扩展名 .tar 不符")
+        return "application/x-tar"
+
+    if ext == ".rtf":
+        if not head.startswith(b"{\\rtf"):
+            raise HTTPException(status_code=415, detail="文件内容与扩展名 .rtf 不符")
+        return "application/rtf"
+
+    if ext in _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES:
+        if not _matches_audio_video_magic(ext, head):
+            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+        return _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES[ext]
+
+    if ext in _ATTACHMENT_TEXT_EXT_MIMES:
+        if head:
+            if head.startswith(_EXECUTABLE_MAGICS) or (
+                head.startswith(b"MZ") and len(head) >= 4 and b"\x00" in head[:64]
+            ):
+                raise HTTPException(status_code=415, detail=f"文件内容包含可执行程序特征，与扩展名 {ext} 不符")
+            if (
+                head.startswith(_BINARY_DISGUISED_MAGICS)
+                or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] in (b"WEBP", b"WAVE"))
+                or (len(head) >= 12 and head[4:8] == b"ftyp")
+            ):
+                raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+            if b"\x00" in head and not _is_valid_utf16_text(head):
+                raise HTTPException(status_code=415, detail=f"文件内容包含二进制数据，与扩展名 {ext} 不符")
+            sniffed = _sniff_attachment_mime(head, filename)
+            if sniffed in {"text/html", "image/svg+xml", "application/xml"}:
+                raise HTTPException(status_code=415, detail=f"文件内容包含脚本或标记语言特征，与扩展名 {ext} 不符")
+        return _ATTACHMENT_TEXT_EXT_MIMES[ext]
+
+    raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
+
+
 async def _stream_multipart_attachment(
     request: Request,
     root: Path,
@@ -543,9 +716,9 @@ async def _stream_multipart_attachment(
             tmp_fh.close()
             tmp_fh = None
 
-        sniffed_mime = _sniff_attachment_mime(bytes(head_buf), safe_name)
+        validated_mime = _validate_attachment_type(bytes(head_buf), safe_name)
         returned = True
-        return safe_name, tmp_path, file_size, digest.hexdigest(), sniffed_mime, conversation_id
+        return safe_name, tmp_path, file_size, digest.hexdigest(), validated_mime, conversation_id
     finally:
         if not returned:
             if tmp_fh is not None:
@@ -788,7 +961,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins(),
-        allow_methods=["GET", "POST", "PATCH"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["*"],
     )
 
@@ -953,6 +1126,48 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    @app.delete("/attachments/{attachment_id}")
+    async def delete_attachment(attachment_id: str, http_request: Request) -> dict[str, object]:
+        _require_local_user(http_request, detail="Attachments are local only")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attachment_id):
+            raise HTTPException(status_code=404, detail="Attachment not found")
+        try:
+            record = app.state.repo.get_attachment(attachment_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Attachment not found") from None
+
+        root = _attachments_root()
+        raw_dir = root / attachment_id
+        expected_dir = raw_dir.resolve()
+        raw_target = root / record.storage_path
+        resolved_target = raw_target.resolve()
+        if (
+            raw_dir.is_symlink()
+            or raw_target.is_symlink()
+            or not expected_dir.is_relative_to(root)
+            or expected_dir == root
+            or not resolved_target.is_relative_to(expected_dir)
+            or resolved_target == expected_dir
+        ):
+            raise HTTPException(status_code=400, detail="Invalid attachment storage path")
+
+        try:
+            app.state.repo.delete_attachment(attachment_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Attachment not found") from None
+        except ValueError:
+            raise HTTPException(
+                status_code=409,
+                detail="Attachment is referenced by a message and cannot be deleted",
+            ) from None
+
+        if resolved_target.is_file():
+            with suppress(OSError):
+                resolved_target.unlink(missing_ok=True)
+        if expected_dir.is_dir() and not expected_dir.is_symlink():
+            shutil.rmtree(expected_dir, ignore_errors=True)
+        return {"id": record.id, "deleted": True}
 
     @app.post("/messages", response_model=PostMessageResponse, status_code=202)
     async def post_message(request: PostMessageRequest, http_request: Request) -> PostMessageResponse:

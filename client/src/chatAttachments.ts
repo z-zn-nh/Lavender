@@ -57,6 +57,29 @@ export function extractFileExtension(filename: string): string {
 	return ext.toUpperCase();
 }
 
+const COMPOUND_EXTENSIONS = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+
+export function splitFilenameForDisplay(filename: string): { stem: string; extension: string } {
+	const lower = filename.toLowerCase();
+	for (const compound of COMPOUND_EXTENSIONS) {
+		if (lower.endsWith(compound) && filename.length > compound.length) {
+			return {
+				stem: filename.slice(0, -compound.length),
+				extension: filename.slice(-compound.length),
+			};
+		}
+	}
+	const dotIdx = filename.lastIndexOf(".");
+	if (dotIdx <= 0 || dotIdx === filename.length - 1) {
+		return { stem: filename, extension: "" };
+	}
+	const ext = filename.slice(dotIdx);
+	if (ext.length > 12 || !/^\.[A-Za-z0-9][A-Za-z0-9_-]*$/.test(ext)) {
+		return { stem: filename, extension: "" };
+	}
+	return { stem: filename.slice(0, dotIdx), extension: ext };
+}
+
 export function isImageMediaType(mediaType?: string, filename?: string): boolean {
 	const mime = (mediaType ?? "").toLowerCase();
 	if (mime.startsWith("image/")) return true;
@@ -167,7 +190,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 
 export function canSendComposerPayload(params: {
 	text: string;
-	attachments: readonly Pick<DraftAttachmentItem, "status">[];
+	attachments: readonly (Pick<DraftAttachmentItem, "status"> & Partial<Pick<DraftAttachmentItem, "errorMessage">>)[];
 	sending: boolean;
 }): {
 	canSend: boolean;
@@ -177,12 +200,13 @@ export function canSendComposerPayload(params: {
 	if (params.sending) {
 		return { canSend: false, reason: "sending", hint: null };
 	}
-	const hasError = params.attachments.some(item => item.status === "error");
-	if (hasError) {
+	const firstError = params.attachments.find(item => item.status === "error");
+	if (firstError) {
+		const detail = firstError.errorMessage?.trim();
 		return {
 			canSend: false,
 			reason: "error",
-			hint: "有附件处理失败，请重试或移除后再发送",
+			hint: detail ? `${detail}，请重试或移除后再发送` : "有附件处理失败，请重试或移除后再发送",
 		};
 	}
 	const hasUploading = params.attachments.some(item => item.status === "uploading");

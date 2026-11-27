@@ -640,6 +640,12 @@ export function touchAttachment(
   });
 }
 
+export function deleteAttachment(id: string): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>(`/attachments/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
 export function postMessage(content: string, attachments?: string[]): Promise<PostMessageResponse> {
   const payload: { conversation_id: string; content: string; attachments?: string[] } = {
     conversation_id: "default",

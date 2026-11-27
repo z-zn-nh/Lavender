@@ -128,6 +128,8 @@
 	/* Soft-tray card surface tokens (derived from active Monochrome/Lotion palette). */
 	--card-tray-bg: color-mix(in srgb, var(--muted) 72%, color-mix(in srgb, var(--foreground) 5%, var(--background)));
 	--card-tray-border: color-mix(in srgb, var(--border) 65%, transparent);
+	--card-tray-outer-shadow: none;
+	--card-tray-surface-bg: var(--card);
 	--card-tray-surface-border: color-mix(in srgb, var(--border) 82%, transparent);
 	--card-tray-shadow:
 		0 1px 2px color-mix(in srgb, var(--foreground) 4%, transparent),
@@ -216,13 +218,16 @@
 	--avatar-eyes: #09090b;
 	--avatar-halo-rgb: 212 212 216;
 
-	/* Dark mode weakens diffused shadow and emphasizes crisp hairline borders. */
-	--card-tray-bg: color-mix(in srgb, var(--muted) 48%, var(--background));
-	--card-tray-border: color-mix(in srgb, var(--border) 70%, transparent);
-	--card-tray-surface-border: var(--border);
+	/* Dark mode separates outer soft tray from elevated inner card with crisp border, 1px top highlight, and depth shadow. */
+	--card-tray-bg: color-mix(in srgb, var(--background) 94%, var(--foreground));
+	--card-tray-border: color-mix(in srgb, var(--foreground) 8%, var(--border));
+	--card-tray-outer-shadow: 0 4px 18px rgb(0 0 0 / 48%);
+	--card-tray-surface-bg: color-mix(in srgb, var(--card) 89%, var(--foreground));
+	--card-tray-surface-border: color-mix(in srgb, var(--foreground) 18%, var(--border));
 	--card-tray-shadow:
-		0 1px 2px color-mix(in srgb, var(--background) 34%, transparent),
-		0 6px 16px color-mix(in srgb, var(--background) 20%, transparent);
+		inset 0 1px 0 color-mix(in srgb, var(--foreground) 20%, transparent),
+		0 1px 2px rgb(0 0 0 / 62%),
+		0 10px 26px -4px rgb(0 0 0 / 72%);
 }
 
 @layer base {
@@ -1081,5 +1086,6 @@
 		border-radius: 27px;
 		background: var(--card-tray-bg);
 		border: 1px solid var(--card-tray-border);
+		box-shadow: var(--card-tray-outer-shadow);
 	}
 }

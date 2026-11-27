@@ -20,6 +20,7 @@ import {
 	classifyFileVisual,
 	formatFileSize,
 	isImageMediaType,
+	splitFilenameForDisplay,
 	type ChatAttachment,
 	type DraftAttachmentItem,
 	type FileCategory,
@@ -108,6 +109,7 @@ export function FileAttachmentCard({
 	onRemove?: () => void;
 }) {
 	const visual = classifyFileVisual(mediaType, filename);
+	const { stem, extension } = splitFilenameForDisplay(filename);
 	const isUploading = status === "uploading";
 	const isError = status === "error";
 
@@ -116,7 +118,7 @@ export function FileAttachmentCard({
 			data-slot="file-attachment-card"
 			data-mode={mode}
 			data-state={status}
-			className={`relative h-[68px] shrink-0 select-none ${
+			className={`relative h-[64px] shrink-0 select-none ${
 				mode === "draft" ? "w-[204px]" : "w-[208px] max-w-full"
 			}`}
 		>
@@ -130,22 +132,30 @@ export function FileAttachmentCard({
 				}`}
 			>
 				<div
-					className={`flex size-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl ${visual.iconTileClass} ${
+					className={`flex size-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl ${visual.iconTileClass} ${
 						isError ? "opacity-55" : ""
 					}`}
 				>
 					<CategoryLucideIcon category={visual.category} />
-					<span className="max-w-[38px] truncate text-[9px] font-bold leading-none tracking-tight uppercase">
+					<span className="max-w-[36px] truncate text-[9px] font-bold leading-none tracking-tight uppercase">
 						{visual.extBadge}
 					</span>
 				</div>
 
 				<div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 pr-1">
-					<p className="line-clamp-2 break-all text-[12px] font-medium leading-[1.3] text-foreground">
-						{filename}
+					<p
+						data-slot="file-attachment-name"
+						title={filename}
+						className="flex min-w-0 items-baseline text-[12px] font-medium leading-[1.3] text-foreground"
+					>
+						<span className="min-w-0 truncate">{stem}</span>
+						{extension && <span className="shrink-0 whitespace-nowrap">{extension}</span>}
 					</p>
 					{isError ? (
-						<p className="truncate text-[11px] font-medium leading-tight text-destructive">
+						<p
+							title={errorMessage ?? "上传失败"}
+							className="truncate text-[11px] font-medium leading-tight text-destructive"
+						>
 							{errorMessage ?? "上传失败"}
 						</p>
 					) : isUploading ? (
@@ -273,6 +283,7 @@ export function DraftImageCard({
 						type="button"
 						onClick={onRetry}
 						aria-label={`重试 ${attachment.filename}`}
+						title={attachment.errorMessage ? `${attachment.filename}：${attachment.errorMessage}` : attachment.filename}
 						className="absolute inset-0 z-10 flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-2xl bg-destructive/20 text-destructive transition-colors hover:bg-destructive/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive focus-visible:ring-inset"
 					>
 						<RotateCw className="size-4" />

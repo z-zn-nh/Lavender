@@ -1,14 +1,21 @@
 import * as React from "react"
 import { cn } from "@/lib/utils"
 
-function Card({ className, ...props }: React.ComponentProps<"div">) {
+const CARD_VARIANT_CLASSES = {
+  default: "gap-6 rounded-xl border bg-card py-6 text-card-foreground shadow-sm",
+  tray: "gap-4 rounded-[20px] border border-[color:var(--card-tray-surface-border)] bg-[var(--card-tray-surface-bg)] py-5 text-card-foreground [box-shadow:var(--card-tray-shadow)]",
+} as const
+
+function Card({
+  className,
+  variant = "default",
+  ...props
+}: React.ComponentProps<"div"> & { variant?: keyof typeof CARD_VARIANT_CLASSES }) {
   return (
     <div
       data-slot="card"
-      className={cn(
-        "flex flex-col gap-6 rounded-xl border bg-card py-6 text-card-foreground shadow-sm",
-        className
-      )}
+      data-variant={variant}
+      className={cn("flex flex-col", CARD_VARIANT_CLASSES[variant], className)}
       {...props}
     />
   )

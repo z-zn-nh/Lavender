@@ -431,7 +431,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
 		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
 		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
-		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 \\$OFF，按", "计算"] },
+		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 $OFF，按", "计算"] },
+		{ input: "价格 \\$$x$", expectedMath: ["x"], mustContainText: ["价格 $"] },
+		{ input: "前缀 \\\\$x$", expectedMath: ["x"], mustContainText: ["前缀 \\\\"] },
+		{ input: "$\\$5$", expectedMath: ["\\$5"], mustContainText: [] },
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
 		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
 		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
@@ -440,8 +443,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
-		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"] },
-		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"] },
+		{ input: "折扣码 \\$OFF 与 \\$100", expectedMath: [], mustContainText: ["折扣码 $OFF 与 $100"] },
+		{ input: "**\\$50** 优惠", expectedMath: [], mustContainText: ["$50</strong> 优惠"] },
+		{ input: "行内代码 `\\$OFF` 与 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">\\$OFF</code>", ">$2+3$</code>", ">$\\alpha$</code>"] },
+		{ input: "```\n\\$OFF\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["\\$OFF", "$2+3$", "$\\alpha$"] },
 	];
 
 	for (const { input, expectedMath, mustContainText } of cases) {
@@ -454,6 +459,14 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 			assert.ok(html.includes(snippet), `expected HTML for ${JSON.stringify(input)} to contain ${JSON.stringify(snippet)}`);
 		}
 	}
+
+	// Prose \$ must not retain the escaping backslash, while code spans/blocks preserve \$ verbatim.
+	const proseEscaped = renderMarkdown("费用 $5，折扣码 \\$OFF，按$x$计算").html;
+	assert.ok(!proseEscaped.includes("\\$OFF"), "prose \\$ must render as literal $ without backslash");
+	const inlineCodeEscaped = renderMarkdown("`\\$OFF`").html;
+	assert.ok(inlineCodeEscaped.includes("\\$OFF"), "inline code must preserve \\$ verbatim");
+	const fencedCodeEscaped = renderMarkdown("```txt\n\\$OFF\n```").html;
+	assert.ok(fencedCodeEscaped.includes("\\$OFF"), "fenced code block must preserve \\$ verbatim");
 
 	// Unclosed braces must never throw or degrade to super-linear time.
 	for (const malformed of ["$2\\text{未闭合$", "$2\\text{a{b$", "$2\\text{unclosed"]) {
@@ -482,5 +495,6 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		`unclosed brace scaling: small=${tSmall.toFixed(2)}ms, large=${tLarge.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x`,
 	);
 });
+
 
 

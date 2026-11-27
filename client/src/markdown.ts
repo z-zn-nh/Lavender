@@ -391,6 +391,25 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		const mathLimit = nextCode ? Math.min(nextCode.start, lineEnd) : lineEnd;
 		const ch = source[pos];
 
+		if (ch === "\\") {
+			let bsEnd = pos;
+			while (bsEnd < mathLimit && source[bsEnd] === "\\") {
+				bsEnd += 1;
+			}
+			const bsCount = bsEnd - pos;
+			if (bsEnd < mathLimit && source[bsEnd] === "$" && bsCount % 2 === 1) {
+				if (bsCount > 1) {
+					pushTextToken(tokens, "\\".repeat(bsCount - 1));
+				}
+				pushTextToken(tokens, "$");
+				pos = bsEnd + 1;
+				continue;
+			}
+			pushTextToken(tokens, source.slice(pos, bsEnd));
+			pos = bsEnd;
+			continue;
+		}
+
 		if (ch === "$") {
 			while (dollarIdx < dollarRuns.length && dollarRuns[dollarIdx].start + dollarRuns[dollarIdx].len <= pos) {
 				dollarIdx += 1;
@@ -488,7 +507,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 		let nextStop = nextCode ? nextCode.start : source.length;
 		for (let scan = pos + 1; scan < nextStop; scan += 1) {
 			const sc = source[scan];
-			if (sc === "`" || sc === "$" || sc === "*" || sc === "_" || sc === "~" || sc === "[") {
+			if (sc === "`" || sc === "\\" || sc === "$" || sc === "*" || sc === "_" || sc === "~" || sc === "[") {
 				nextStop = scan;
 				break;
 			}

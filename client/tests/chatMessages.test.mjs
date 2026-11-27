@@ -16,7 +16,9 @@ test("ScatteredPhotoStack renders 2-4 angled vertical cards, +N badge for >4, an
 	assert.match(cards, /-ml-10 sm:-ml-12/);
 	assert.match(cards, /-ml-12 sm:-ml-14/);
 	assert.match(cards, /\+\{extraCount\}/);
-	assert.doesNotMatch(cards, /\stitle=/);
+	const photoStackSection = /export function ScatteredPhotoStack[\s\S]*?(?=\nexport function |\nfunction |$)/.exec(cards)?.[0] ?? "";
+	assert.ok(photoStackSection.length > 0);
+	assert.doesNotMatch(photoStackSection, /\stitle=/);
 });
 
 test("ImagePreviewDialog supports multi-image navigation, keyboard arrows, and thumbnail strip", () => {

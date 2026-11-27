@@ -111,59 +111,130 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
     app = create_app(db_path, workspace=tmp_path)
 
     with _local_client(app) as client:
-        # Spoofed SVG disguised as image/png
-        svg_payload = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
-        up_svg = client.post(
-            "/attachments",
-            files={"file": ("evil.png", svg_payload, "image/png")},
-        )
-        assert up_svg.status_code == 201
-        svg_meta = up_svg.json()
-        assert svg_meta["mime"] == "image/svg+xml"
+        # Executable / scriptable extensions must be rejected with 415 and clear detail
+        for bad_name, payload, mime in (
+            ("dropper.exe", b"MZ\x90\x00\x03\x00\x00\x00", "application/octet-stream"),
+            ("page.html", b"<!doctype html><html><script>alert(1)</script></html>", "text/html"),
+            ("vector.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/svg+xml"),
+            ("script.js", b"alert(1);", "application/javascript"),
+            ("noext", b"plain text without extension", "text/plain"),
+        ):
+            res = client.post("/attachments", files={"file": (bad_name, payload, mime)})
+            assert res.status_code == 415, f"{bad_name} should be rejected with 415"
+            assert res.json().get("detail")
 
-        dl_svg = client.get(svg_meta["url"])
-        assert dl_svg.status_code == 200
-        assert dl_svg.headers["content-disposition"].startswith("attachment;")
-        assert dl_svg.headers["content-security-policy"] == "sandbox; default-src 'none'"
-        assert dl_svg.headers["x-content-type-options"] == "nosniff"
+        # Spoofed extension / content mismatches must be rejected with 415
+        for spoof_name, payload, mime in (
+            ("evil.png", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/png"),
+            ("fake.png", b"not actually a png file", "image/png"),
+            ("fake.pdf", b"not actually a pdf file", "application/pdf"),
+            ("notes.txt", b"<!doctype html><html><script>alert(1)</script></html>", "text/plain"),
+            ("vector.txt", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "text/plain"),
+            ("pe.txt", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "text/plain"),
+            ("img.txt", b"\x89PNG\r\n\x1a\nfake-png", "text/plain"),
+            ("bin.txt", b"hello\x00world", "text/plain"),
+        ):
+            res = client.post("/attachments", files={"file": (spoof_name, payload, mime)})
+            assert res.status_code == 415, f"{spoof_name} should be rejected with 415"
+            assert res.json().get("detail")
 
-        # HTML disguised as text/plain
-        html_payload = b"<!doctype html><html><script>alert(1)</script></html>"
-        up_html = client.post(
-            "/attachments",
-            files={"file": ("notes.txt", html_payload, "text/plain")},
-        )
-        assert up_html.status_code == 201
-        assert up_html.json()["mime"] == "text/html"
-        dl_html = client.get(up_html.json()["url"])
-        assert dl_html.status_code == 200
-        assert dl_html.headers["content-disposition"].startswith("attachment;")
-        assert dl_html.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        att_dir = tmp_path / "attachments"
+        leftover_tmp = list(att_dir.glob(".tmp-*")) if att_dir.exists() else []
+        assert leftover_tmp == []
 
-        # Plain bytes pretending to be image/png must NOT be classified inline
-        fake_png = client.post(
-            "/attachments",
-            files={"file": ("fake.png", b"not actually a png file", "image/png")},
-        )
-        assert fake_png.status_code == 201
-        assert fake_png.json()["mime"] == "application/octet-stream"
-        dl_fake = client.get(fake_png.json()["url"])
-        assert dl_fake.headers["content-disposition"].startswith("attachment;")
-        assert dl_fake.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        # Valid PNG still uploads cleanly; test defense-in-depth GET re-sniffing if file is later tampered on disk
+        valid_png = b"\x89PNG\r\n\x1a\nvalid-png-payload"
+        up_ok = client.post("/attachments", files={"file": ("ok.png", valid_png, "image/png")})
+        assert up_ok.status_code == 201
+        ok_meta = up_ok.json()
+        assert ok_meta["mime"] == "image/png"
 
-    # Even if DB record claimed image/png, GET re-sniffs disk magic bytes
-    repo = Repository(db_path)
-    repo.connection.execute("UPDATE attachments SET mime = ? WHERE id = ?", ("image/png", svg_meta["id"]))
-    repo.connection.commit()
-    repo.close()
+    # Even if file on disk were tampered into SVG while DB still says image/png, GET re-sniffs disk bytes
+    stored = tmp_path / "attachments" / ok_meta["id"] / "ok.png"
+    stored.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
 
     app2 = create_app(db_path, workspace=tmp_path)
     with _local_client(app2) as client2:
-        dl_tampered = client2.get(svg_meta["url"])
+        dl_tampered = client2.get(ok_meta["url"])
         assert dl_tampered.status_code == 200
         assert dl_tampered.headers["content-disposition"].startswith("attachment;")
         assert dl_tampered.headers["content-type"].startswith("application/octet-stream")
         assert dl_tampered.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        assert dl_tampered.headers["x-content-type-options"] == "nosniff"
+
+
+def test_delete_attachment_lifecycle_guards_and_referenced_conflict(tmp_path):
+    """DELETE /attachments/{id} deletes unreferenced files and rejects message-referenced attachments with 409."""
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    db_path = db_dir / "core.db"
+    app = create_app(db_path, workspace=tmp_path)
+
+    with _local_client(app) as client:
+        # 1. Unreferenced attachment: DELETE succeeds, disk removed, subsequent GET/touch/DELETE return 404
+        up = client.post("/attachments", files={"file": ("draft-note.txt", b"temporary draft", "text/plain")})
+        assert up.status_code == 201
+        att_id = up.json()["id"]
+        att_dir = db_dir / "attachments" / att_id
+        assert (att_dir / "draft-note.txt").is_file()
+
+        # Local-only / Origin guards on DELETE
+        remote = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.55", 50430))
+        assert remote.delete(f"/attachments/{att_id}").status_code == 403
+        foreign = TestClient(
+            app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50431),
+            headers={"Origin": "https://evil.example"},
+        )
+        assert foreign.delete(f"/attachments/{att_id}").status_code == 403
+        assert (att_dir / "draft-note.txt").is_file()
+
+        # Invalid / missing IDs return 404
+        assert client.delete("/attachments/missing-id").status_code == 404
+        assert client.delete("/attachments/..%2Fsecret").status_code == 404
+
+        del_res = client.delete(f"/attachments/{att_id}")
+        assert del_res.status_code == 200
+        assert del_res.json() == {"id": att_id, "deleted": True}
+        assert not att_dir.exists()
+        assert client.get(f"/attachments/{att_id}").status_code == 404
+        assert client.post(f"/attachments/{att_id}/touch").status_code == 404
+        assert client.delete(f"/attachments/{att_id}").status_code == 404
+
+        # 2. Message-referenced attachment: DELETE rejected with 409 to preserve immutable message history
+        up_ref = client.post("/attachments", files={"file": ("referenced.txt", b"keep forever", "text/plain")})
+        assert up_ref.status_code == 201
+        ref_id = up_ref.json()["id"]
+        msg_res = client.post("/messages", json={"content": "see attachment", "attachments": [ref_id]})
+        assert msg_res.status_code == 202
+
+        ref_del = client.delete(f"/attachments/{ref_id}")
+        assert ref_del.status_code == 409
+        assert "referenced" in ref_del.json()["detail"].lower()
+        assert client.get(f"/attachments/{ref_id}").status_code == 200
+
+        # 3. Tampered storage_path escaping attachments/{id} is rejected with 400 and never deletes outside files
+        outside_file = db_dir / "outside-secret.txt"
+        outside_file.write_text("do-not-delete", encoding="utf-8")
+        up_tamper = client.post("/attachments", files={"file": ("legit.txt", b"ok", "text/plain")})
+        assert up_tamper.status_code == 201
+        tamper_id = up_tamper.json()["id"]
+
+        repo = Repository(db_path)
+        try:
+            with repo.connection:
+                repo.connection.execute(
+                    "UPDATE attachments SET storage_path = ? WHERE id = ?",
+                    ("../outside-secret.txt", tamper_id),
+                )
+        finally:
+            repo.close()
+
+        tamper_del = client.delete(f"/attachments/{tamper_id}")
+        assert tamper_del.status_code == 400
+        assert outside_file.read_text(encoding="utf-8") == "do-not-delete"
+
 
 
 def test_attachment_streaming_limit_partial_cleanup_and_field_order(tmp_path):

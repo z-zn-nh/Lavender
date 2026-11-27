@@ -333,26 +333,36 @@ test("CSP img-src contains only 'self' data: blob: http://127.0.0.1:8000 and car
 
 test("CardTray centralizes soft-tray card surface tokens across light, dark, and Lotion themes", () => {
   const cardTray = read("../src/cards/CardTray.tsx");
+  const uiCard = read("../src/components/ui/card.tsx");
   const indexCss = read("../src/index.css");
 
-  // Shared component & surface class live centrally in CardTray + index.css (no framer-motion, no hardcoded colors).
+  // Shared component & surface class live centrally in CardTray + ui/card + index.css (no framer-motion, no hardcoded colors).
   assert.match(cardTray, /export function CardTray\b/);
   assert.match(cardTray, /export const CARD_TRAY_SURFACE_CLASS\b/);
   assert.match(cardTray, /data-slot="card-tray"/);
   assert.match(cardTray, /rounded-\[20px\]/);
+  assert.match(cardTray, /--card-tray-surface-bg/);
   assert.match(cardTray, /--card-tray-surface-border/);
   assert.match(cardTray, /--card-tray-shadow/);
   assert.doesNotMatch(cardTray, /framer-motion/);
   assert.doesNotMatch(cardTray, /#[0-9a-fA-F]{3,8}|rgba?\(|oklch\(/);
+  assert.match(uiCard, /CARD_VARIANT_CLASSES/);
+  assert.match(uiCard, /tray:/);
+  assert.match(uiCard, /data-variant=\{variant\}/);
 
-  // Light and dark CSS tokens derive from theme variables via color-mix without hardcoded colors.
+  // Light and dark CSS tokens derive from theme variables via color-mix so Monochrome & all 46 Lotion themes stay harmonious.
   assert.match(indexCss, /--card-tray-bg:\s*color-mix\(/);
   assert.match(indexCss, /--card-tray-border:\s*color-mix\(/);
+  assert.match(indexCss, /--card-tray-outer-shadow:\s*none;/);
+  assert.match(indexCss, /--card-tray-surface-bg:\s*var\(--card\);/);
   assert.match(indexCss, /--card-tray-surface-border:\s*color-mix\(/);
   assert.match(indexCss, /--card-tray-shadow:/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-bg:\s*color-mix\(in srgb, var\(--muted\)/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-border:\s*var\(--border\)/);
-  assert.match(indexCss, /\.card-tray\s*\{[\s\S]*?padding:\s*7px;[\s\S]*?border-radius:\s*27px;[\s\S]*?background:\s*var\(--card-tray-bg\)/);
+  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-bg:\s*color-mix\(in srgb, var\(--background\)/);
+  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-outer-shadow:\s*0 4px 18px rgb\(0 0 0 \/ 48%\);/);
+  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-bg:\s*color-mix\(in srgb, var\(--card\)/);
+  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-border:\s*color-mix\(in srgb, var\(--foreground\)/);
+  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-shadow:[\s\S]*?inset 0 1px 0 color-mix\(in srgb, var\(--foreground\)[\s\S]*?rgb\(0 0 0 \//);
+  assert.match(indexCss, /\.card-tray\s*\{[\s\S]*?padding:\s*7px;[\s\S]*?border-radius:\s*27px;[\s\S]*?background:\s*var\(--card-tray-bg\);[\s\S]*?box-shadow:\s*var\(--card-tray-outer-shadow\);/);
 
   // CardRenderer wraps every card in CardTray, uses hairline dividers and capsule pills, and omits framer-motion.
   assert.doesNotMatch(cardRenderer, /framer-motion/);
@@ -368,4 +378,5 @@ test("CardTray centralizes soft-tray card surface tokens across light, dark, and
   assert.ok(forwardedSection.length > 0);
   assert.ok(forwardedSection.indexOf("转发自 Task") < forwardedSection.indexOf("renderSingleEntry(item)"));
 });
+
 
