@@ -408,6 +408,10 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "计算 $2 + sin(x)$ 的值", expectedMath: ["2 + sin(x)"], mustContainText: ["计算 ", " 的值"] },
 		{ input: "在 $2 mm$ 和 $3 cm$ 之间换算", expectedMath: ["2 mm", "3 cm"], mustContainText: ["在 ", " 和 ", " 之间换算"] },
 		{ input: "$2\\text{元}$", expectedMath: ["2\\text{元}"], mustContainText: ["元"] },
+		{ input: "$2\\text{面积 {平方米}}$", expectedMath: ["2\\text{面积 {平方米}}"], mustContainText: ["面积", "平方米"] },
+		{ input: "$2\\frac{1}{2}$", expectedMath: ["2\\frac{1}{2}"], mustContainText: [] },
+		{ input: "$2\\text{a{b{c}}}$", expectedMath: ["2\\text{a{b{c}}}"], mustContainText: [] },
+		{ input: "$2\\text{集合 \\{a, b\\}}$", expectedMath: ["2\\text{集合 \\{a, b\\}}"], mustContainText: ["集合"] },
 		{ input: "$2$", expectedMath: ["2"], mustContainText: [] },
 		{ input: "$2 x$", expectedMath: ["2 x"], mustContainText: [] },
 		{ input: "$2^{10}$", expectedMath: ["2^{10}"], mustContainText: [] },
@@ -439,6 +443,33 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 			assert.ok(html.includes(snippet), `expected HTML for ${JSON.stringify(input)} to contain ${JSON.stringify(snippet)}`);
 		}
 	}
+
+	// Unclosed braces must never throw or degrade to super-linear time.
+	for (const malformed of ["$2\\text{未闭合$", "$2\\text{a{b$", "$2\\text{unclosed"]) {
+		assert.doesNotThrow(() => parseMarkdown(malformed));
+		assert.doesNotThrow(() => renderMarkdown(malformed));
+	}
+	const makeUnclosed = (repeat) => `$2${"\\a{".repeat(repeat)} 税$`;
+	parseMarkdown(makeUnclosed(200));
+	const measureUnclosed = (input) => {
+		const runs = [];
+		for (let i = 0; i < 5; i += 1) {
+			const t0 = performance.now();
+			parseMarkdown(input);
+			runs.push(performance.now() - t0);
+		}
+		runs.sort((a, b) => a - b);
+		return runs[Math.floor(runs.length / 2)];
+	};
+	// Each chunk is <= MAX_MATH_LENGTH (4096); repeat chunks to test linear scaling on doubling.
+	const chunk = makeUnclosed(400) + " ";
+	const tSmall = measureUnclosed(chunk.repeat(40));
+	const tLarge = measureUnclosed(chunk.repeat(80));
+	const ratio = tLarge / Math.max(tSmall, 0.2);
+	assert.ok(
+		ratio < 3.0 && tLarge < 500,
+		`unclosed brace scaling: small=${tSmall.toFixed(2)}ms, large=${tLarge.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x`,
+	);
 });
 
 

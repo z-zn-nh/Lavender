@@ -115,10 +115,81 @@ function findCodeSpans(source: string): CodeSpan[] {
 }
 
 const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/;
-const TEX_COMMAND_WITH_ARGS_RE = /\\[A-Za-z]+(?:\{[^{}]*\})*/g;
 const PROSE_WORD_PAIR_RE = /\b[A-Za-z]{2,}(?:_[A-Za-z0-9]+)*\s+[A-Za-z]{2,}/;
 const TRAILING_WORD_RE = /[A-Za-z]{2}$/;
 const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
+
+function isAsciiLetter(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Computes matching closing brace indices in a single O(n) pass.
+ * Backslash-escaped characters (`\{`, `\}`, `\\`) are skipped so escaped
+ * braces never participate in nesting depth. Unclosed `{` entries remain `-1`.
+ */
+function buildBracePairs(input: string): Int32Array {
+	const pairs = new Int32Array(input.length).fill(-1);
+	const stack: number[] = [];
+	for (let i = 0; i < input.length; i += 1) {
+		const ch = input[i];
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "{") {
+			stack.push(i);
+		} else if (ch === "}" && stack.length > 0) {
+			pairs[stack.pop()!] = i;
+		}
+	}
+	return pairs;
+}
+
+/**
+ * Strips explicit TeX commands (`\cmd`) and any immediately following balanced
+ * `{...}` arguments (including arbitrarily nested braces, ignoring `\{`/`\}`)
+ * in linear O(n) time. Unclosed braces are left intact without re-scanning.
+ */
+function stripTexCommandsWithArgs(input: string): string {
+	if (!input.includes("\\")) {
+		return input;
+	}
+	const bracePairs = input.includes("{") ? buildBracePairs(input) : null;
+	let out = "";
+	let copyStart = 0;
+	let i = 0;
+	const len = input.length;
+	while (i < len) {
+		if (input[i] !== "\\") {
+			i += 1;
+			continue;
+		}
+		let j = i + 1;
+		if (j < len && isAsciiLetter(input.charCodeAt(j))) {
+			out += input.slice(copyStart, i);
+			while (j < len && isAsciiLetter(input.charCodeAt(j))) {
+				j += 1;
+			}
+			while (bracePairs && j < len && input[j] === "{") {
+				const closeIdx = bracePairs[j];
+				if (closeIdx === -1) {
+					break;
+				}
+				j = closeIdx + 1;
+			}
+			i = j;
+			copyStart = j;
+			continue;
+		}
+		// Skip non-letter escapes (`\\`, `\{`, `\}`, `\,`) as a 2-char unit.
+		i = Math.min(i + 2, len);
+	}
+	if (copyStart < len) {
+		out += input.slice(copyStart);
+	}
+	return out;
+}
 
 /**
  * Decides whether a digit-led single-dollar candidate `$<inner>$` is actually
@@ -131,11 +202,12 @@ const TRAILING_PROSE_PUNCT_RE = /[,;:?]$/;
  *   and `$5 和 $10`).
  *
  * For digit-led `inner`, we first strip explicit TeX commands and their braced
- * arguments (such as `\text{元}` or `\sin`) so legitimate TeX is never
- * misread as prose, then reject `inner` as currency if any of 3 rules holds:
+ * arguments (such as `\text{元}`, `\text{面积 {平方米}}`, `\frac{1}{2}`, or
+ * `\sin`) via linear-time brace pairing so legitimate TeX is never misread as
+ * prose, then reject `inner` as currency if any of 3 rules holds:
  * 1. Raw CJK/fullwidth characters remain outside TeX commands
  *    (rejects `$10，按$`, `$10元，按$x$`, `花了 $5+税，然后按$\alpha$计算`;
- *     keeps `$2\text{元}$`).
+ *     keeps `$2\text{元}$`, `$2\text{面积 {平方米}}$`).
  * 2. Two adjacent multi-letter ASCII words are separated by whitespace
  *    (rejects `cost $5+tax and$\alpha$`, `cost $5×tax and$\alpha$`,
  *     `cost $5+tax_rate and$\alpha$`; keeps `$2 mm$`, `$2 + sin(x)$`, `$2 x$`).
@@ -148,7 +220,7 @@ function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 	if (!/^\d/.test(inner)) {
 		return false;
 	}
-	const plain = inner.replace(TEX_COMMAND_WITH_ARGS_RE, "");
+	const plain = stripTexCommandsWithArgs(inner);
 	// Rule 1: raw CJK/fullwidth text outside TeX commands.
 	if (CJK_OR_FULLWIDTH_RE.test(plain)) {
 		return true;
