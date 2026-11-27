@@ -82,6 +82,6 @@ test("user bubbles can never be clipped at the right edge (TASK-21b)", () => {
   // Long unbreakable text in the log scrolls vertically, never horizontally.
   assert.match(chat, /chat-log[^"]*overflow-y-auto overflow-x-hidden/);
   // Entries and the chat column are shrinkable flex/grid children.
-  assert.match(chat, /group\/msg-row flex w-full items-center gap-1\.5/);
+  assert.match(chat, /className=\{`flex w-full items-center \$\{/);
   assert.match(app, /className="conversation[^"]*\brelative isolate flex min-h-0 min-w-0 flex-col"/);
 });

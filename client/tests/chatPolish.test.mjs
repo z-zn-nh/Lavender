@@ -50,6 +50,7 @@ test("Chat wraps message bubbles with Radix ContextMenu for copy, quote, timesta
 	assert.match(chat, /引用回复/);
 	assert.match(chat, /showTimestamp \? "隐藏时间" : "显示时间"/);
 	assert.match(chat, /查看来源任务/);
+	assert.doesNotMatch(chat, /\bquoteButton\b|aria-label="引用此消息"|group\/msg-row/);
 });
 
 test("Chat assistant bubble and Markdown use Lotion theme tokens cleanly without title hints", () => {

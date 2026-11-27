@@ -1274,19 +1274,6 @@ function ChatBubbleRow({
 		});
 	}
 
-	const quoteButton = (
-		<Button
-			type="button"
-			variant="ghost"
-			size="icon-sm"
-			onClick={() => onQuoteWhole(entry)}
-			aria-label="引用此消息"
-			className="shrink-0 opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100"
-		>
-			<CornerUpLeft />
-		</Button>
-	);
-
 	return (
 		<div
 			ref={node => registerRef(entry.id, node)}
@@ -1319,27 +1306,23 @@ function ChatBubbleRow({
 
 						{hasScatteredPhotos && (
 							<div
-								className={`group/msg-row flex w-full items-center gap-1.5 ${
+								className={`flex w-full items-center ${
 									isUser ? "justify-end" : "justify-start"
 								} ${hasBubbleContent ? "mb-1.5" : ""}`}
 							>
-								{!hasBubbleContent && isUser && quoteButton}
 								<ScatteredPhotoStack
 									images={imageAttachments}
 									onOpenImagePreview={onOpenImagePreview}
 								/>
-								{!hasBubbleContent && !isUser && quoteButton}
 							</div>
 						)}
 
 						{hasBubbleContent && (
 							<div
-								className={`group/msg-row flex w-full items-center gap-1.5 ${
+								className={`flex w-full items-center ${
 									isUser ? "justify-end" : "justify-start"
 								}`}
 							>
-								{isUser && quoteButton}
-
 								<ContextMenu>
 									<ContextMenuTrigger asChild>
 										<Bubble
@@ -1432,8 +1415,6 @@ function ChatBubbleRow({
 										)}
 									</ContextMenuContent>
 								</ContextMenu>
-
-								{!isUser && quoteButton}
 							</div>
 						)}
 					</div>
