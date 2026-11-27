@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { ApiError, touchAttachment } from "../src/api.ts";
 import {
 	ATTACHMENT_TOUCH_INTERVAL_MS,
 	buildMessagePayloadWithAttachments,
@@ -286,3 +287,101 @@ test("subscribeDraftLeaseRenewal renews immediately on focus and visible visibil
 	assert.equal(gate.reason, "error");
 	assert.ok(gate.hint);
 });
+
+test("touchAttachment aborts hanging fetch on timeout, releases inFlightServerIds in finally, and succeeds on next retry", async () => {
+	assert.match(api, /AbortController/);
+	assert.match(api, /ATTACHMENT_TOUCH_TIMEOUT_MS/);
+
+	const originalFetch = globalThis.fetch;
+	let fetchCalls = 0;
+	let firstAborted = false;
+
+	globalThis.fetch = (_url, init) => {
+		fetchCalls += 1;
+		const attempt = fetchCalls;
+		if (attempt === 1) {
+			return new Promise((_resolve, reject) => {
+				init?.signal?.addEventListener(
+					"abort",
+					() => {
+						firstAborted = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					},
+					{ once: true },
+				);
+			});
+		}
+		return Promise.resolve({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			json: async () => ({ id: "srv-hang", last_touched: "2026-11-27T08:00:00Z" }),
+		});
+	};
+
+	try {
+		const draftItems = [
+			{
+				id: "local-hang",
+				serverId: "srv-hang",
+				filename: "spec.pdf",
+				mediaType: "application/pdf",
+				size: 128,
+				url: "blob:hang",
+				status: "done",
+				progress: 100,
+			},
+		];
+		const inFlightServerIds = new Set();
+		let expiredCalls = 0;
+
+		const firstRenewal = renewDraftAttachmentLeases({
+			items: draftItems,
+			touch: serverId => touchAttachment(serverId, { timeoutMs: 25 }),
+			onExpired: () => {
+				expiredCalls += 1;
+			},
+			inFlightServerIds,
+		});
+
+		// While the first touch request is still in-flight, duplicate renewals are skipped
+		assert.equal(inFlightServerIds.has("srv-hang"), true);
+		await renewDraftAttachmentLeases({
+			items: draftItems,
+			touch: serverId => touchAttachment(serverId, { timeoutMs: 25 }),
+			onExpired: () => {
+				expiredCalls += 1;
+			},
+			inFlightServerIds,
+		});
+		assert.equal(fetchCalls, 1);
+
+		// Wait for timeout to abort the hanging fetch and settle the first renewal
+		await firstRenewal;
+		assert.equal(firstAborted, true);
+		assert.equal(inFlightServerIds.has("srv-hang"), false, "inFlightServerIds must be cleared after timeout");
+		assert.equal(expiredCalls, 0, "timeout must not falsely mark attachment expired");
+
+		// Next renewal must not be wedged and succeeds on retry
+		await renewDraftAttachmentLeases({
+			items: draftItems,
+			touch: serverId => touchAttachment(serverId, { timeoutMs: 100 }),
+			onExpired: () => {
+				expiredCalls += 1;
+			},
+			inFlightServerIds,
+		});
+		assert.equal(fetchCalls, 2);
+		assert.equal(inFlightServerIds.has("srv-hang"), false);
+
+		// Standalone touchAttachment rejects with ApiError on timeout even if fetch ignores signal
+		globalThis.fetch = () => new Promise(() => {});
+		await assert.rejects(
+			() => touchAttachment("srv-hang", { timeoutMs: 20 }),
+			err => err instanceof ApiError && err.status === 0,
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+

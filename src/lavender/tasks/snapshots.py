@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import ntpath
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from .runtime_state import cleanup_cli_state
 PI_SESSION_DIR = ".lavender/pi-session"
 SNAPSHOT_FORMAT_VERSION = 2
 _SNAPSHOT_VERSION_FILE = ".lavender-snapshot-version"
+_SNAPSHOT_META_SUFFIX = ".snapshot-meta.json"
 _LEGACY_SNAPSHOT_IGNORE = frozenset({"attachments"})
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 NON_DELIVERABLE_DIRS = frozenset({
@@ -38,20 +40,71 @@ def _lstat_if_present(path: Path) -> os.stat_result | None:
         return None
 
 
-def _snapshot_version(snapshot: Path) -> int:
-    marker = snapshot / _SNAPSHOT_VERSION_FILE
-    info = _lstat_if_present(marker)
-    if info is None or is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
-        return 1
+def snapshot_meta_path(snapshot: Path) -> Path:
+    """Return the sibling metadata sidecar path stored outside the snapshot tree."""
+    return snapshot.with_name(f"{snapshot.name}{_SNAPSHOT_META_SUFFIX}")
+
+
+def _snapshot_metadata(snapshot: Path) -> tuple[int, bool]:
+    """Return (format_version, has_legacy_in_tree_marker) for a snapshot directory."""
+    meta = snapshot_meta_path(snapshot)
+    meta_info = _lstat_if_present(meta)
+    if meta_info is not None:
+        if is_link_or_reparse(meta_info) or not stat.S_ISREG(meta_info.st_mode):
+            return 1, False
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 1, False
+        if isinstance(data, dict):
+            version = data.get("version")
+            if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
+                return version, False
+        return 1, False
+
     try:
-        version = int(marker.read_text(encoding="utf-8").strip())
-        return version if version >= 1 else 1
+        marker_entry = next((p for p in snapshot.iterdir() if p.name == _SNAPSHOT_VERSION_FILE), None)
+    except OSError:
+        return 1, False
+    if marker_entry is None:
+        return 1, False
+    marker_info = _lstat_if_present(marker_entry)
+    if marker_info is None or is_link_or_reparse(marker_info) or not stat.S_ISREG(marker_info.st_mode):
+        return 1, False
+    try:
+        version = int(marker_entry.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        return 1
+        return 1, False
+    if version >= SNAPSHOT_FORMAT_VERSION:
+        return version, True
+    return 1, False
 
 
-def _effective_snapshot_ignore(snapshot: Path, ignore_names: frozenset[str]) -> frozenset[str]:
-    if _snapshot_version(snapshot) < SNAPSHOT_FORMAT_VERSION:
+def _snapshot_version(snapshot: Path) -> int:
+    return _snapshot_metadata(snapshot)[0]
+
+
+def _snapshot_has_dir(snapshot: Path, target_name: str) -> bool:
+    folded = target_name.casefold()
+    try:
+        for entry in snapshot.iterdir():
+            if entry.name.casefold() == folded:
+                info = entry.lstat()
+                return stat.S_ISDIR(info.st_mode) and not is_link_or_reparse(info)
+    except OSError:
+        return False
+    return False
+
+
+def _effective_snapshot_ignore(
+    snapshot: Path,
+    ignore_names: frozenset[str],
+    *,
+    version: int | None = None,
+) -> frozenset[str]:
+    if version is None:
+        version = _snapshot_version(snapshot)
+    if version < SNAPSHOT_FORMAT_VERSION and not _snapshot_has_dir(snapshot, "attachments"):
         return frozenset(ignore_names) | _LEGACY_SNAPSHOT_IGNORE
     return ignore_names
 
@@ -220,7 +273,7 @@ def _ignore(root: Path, *, pi_session: bool, ignore_names: frozenset[str] = froz
         return {
             name for name in names
             if internal_path(name)
-            or (at_root and (name == _SNAPSHOT_VERSION_FILE or name.casefold() in ignored_roots))
+            or (at_root and name.casefold() in ignored_roots)
             or (pi_session and (prefix / name).as_posix().casefold() == PI_SESSION_DIR)
         }
     return ignored
@@ -229,10 +282,13 @@ def _ignore(root: Path, *, pi_session: bool, ignore_names: frozenset[str] = froz
 def snapshot_directory(source: Path, target: Path, *, pi_session: bool = False,
                        ignore_names: frozenset[str] = frozenset()) -> None:
     source.mkdir(parents=True, exist_ok=True)
+    meta = snapshot_meta_path(target)
     if target.exists() or _lstat_if_present(target) is not None:
         rmtree_writable(target)
+    if _lstat_if_present(meta) is not None:
+        rmtree_writable(meta)
     shutil.copytree(source, target, ignore=_ignore(source, pi_session=pi_session, ignore_names=ignore_names))
-    (target / _SNAPSHOT_VERSION_FILE).write_text(f"{SNAPSHOT_FORMAT_VERSION}\n", encoding="utf-8")
+    meta.write_text(json.dumps({"version": SNAPSHOT_FORMAT_VERSION}) + "\n", encoding="utf-8")
 
 
 def draft_matches_snapshot(source: Path, snapshot: Path,
@@ -240,13 +296,15 @@ def draft_matches_snapshot(source: Path, snapshot: Path,
     """Compare draft bytes, never follow task-created links or count Pi runtime files."""
     if not snapshot.is_dir():
         return False
-    effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names)
+    version, skip_legacy_marker = _snapshot_metadata(snapshot)
+    effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names, version=version)
     ignored_roots = {name.casefold() for name in effective_ignore}
 
     def walk(folder, prefix=Path()):
         at_root = prefix == Path()
         for path in folder.iterdir():
-            if at_root and (path.name == _SNAPSHOT_VERSION_FILE or path.name.casefold() in ignored_roots):
+            if at_root and ((skip_legacy_marker and path.name == _SNAPSHOT_VERSION_FILE)
+                            or path.name.casefold() in ignored_roots):
                 continue
             relative = prefix / path.name
             if internal_path(path.name) or relative.as_posix().casefold() in {
@@ -318,13 +376,14 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
         source.mkdir(parents=True, exist_ok=True)
         if not snapshot.is_dir() or not cleanup_cli_state(source):
             return False
-        effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names)
+        version, skip_legacy_marker = _snapshot_metadata(snapshot)
+        effective_ignore = _effective_snapshot_ignore(snapshot, ignore_names, version=version)
         ignored_roots = {name.casefold() for name in effective_ignore}
         # Walk only the trusted snapshot. Inspect dirty counterparts without
         # recursively traversing them, and fail before moving any changed types.
         for entry in snapshot.rglob("*"):
             relative = entry.relative_to(snapshot)
-            if relative.parts == (_SNAPSHOT_VERSION_FILE,):
+            if skip_legacy_marker and relative.parts == (_SNAPSHOT_VERSION_FILE,):
                 continue
             if relative.parts and relative.parts[0].casefold() in ignored_roots:
                 continue
@@ -352,7 +411,7 @@ def rollback_directory(source: Path, snapshot: Path, failed: Path, *, pi_session
                 rmtree_writable(destination)
             shutil.move(str(entry), str(destination))
         for entry in list(snapshot.iterdir()):
-            if entry.name == _SNAPSHOT_VERSION_FILE or entry.name.casefold() in ignored_roots:
+            if (skip_legacy_marker and entry.name == _SNAPSHOT_VERSION_FILE) or entry.name.casefold() in ignored_roots:
                 continue
             destination = source / entry.name
             # copy2 accepts a directory destination; that would silently restore

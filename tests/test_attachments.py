@@ -937,9 +937,10 @@ def test_legacy_unversioned_snapshot_preserves_attachments_on_rollback(tmp_path)
         draft_matches_snapshot,
         rollback_directory,
         snapshot_directory,
+        snapshot_meta_path,
     )
 
-    # Simulate an un-versioned pre-upgrade snapshot where attachments/ was omitted
+    # 1. Pre-fix12 un-versioned snapshot WITHOUT attachments/ preserves preexisting attachments/
     workdir = tmp_path / "workdir"
     (workdir / "attachments").mkdir(parents=True)
     (workdir / "attachments" / "repo.txt").write_text("preexisting", encoding="utf-8")
@@ -957,15 +958,73 @@ def test_legacy_unversioned_snapshot_preserves_attachments_on_rollback(tmp_path)
     assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
     assert not (failed_legacy / "attachments").exists()
 
-    # Versioned v2 snapshots include and restore attachments/ when not ignored
+    # 2. fix12 un-versioned snapshot WITH attachments/ detects edits & restores attachments/ cleanly
+    fix12_snapshot = tmp_path / "fix12_snapshot"
+    (fix12_snapshot / "attachments").mkdir(parents=True)
+    (fix12_snapshot / "attachments" / "repo.txt").write_text("preexisting", encoding="utf-8")
+    (fix12_snapshot / "app.py").write_text("v1", encoding="utf-8")
+
+    (workdir / "attachments" / "repo.txt").write_text("mutated-in-fix12", encoding="utf-8")
+    assert not draft_matches_snapshot(workdir, fix12_snapshot)
+    failed_fix12 = workdir / ".failed_runs" / "fix12_run"
+    assert rollback_directory(workdir, fix12_snapshot, failed_fix12)
+    assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
+    assert (failed_fix12 / "attachments" / "repo.txt").read_text(encoding="utf-8") == "mutated-in-fix12"
+
+    # 3. Sidecar-versioned v2 snapshots include and restore attachments/ without placing marker inside tree
     v2_snapshot = tmp_path / "v2_snapshot"
     snapshot_directory(workdir, v2_snapshot)
-    assert (v2_snapshot / _SNAPSHOT_VERSION_FILE).read_text(encoding="utf-8").strip() == str(SNAPSHOT_FORMAT_VERSION)
+    assert not (v2_snapshot / _SNAPSHOT_VERSION_FILE).exists()
+    meta_file = snapshot_meta_path(v2_snapshot)
+    assert meta_file.is_file()
+    assert json.loads(meta_file.read_text(encoding="utf-8"))["version"] == SNAPSHOT_FORMAT_VERSION
     assert (v2_snapshot / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
     (workdir / "attachments" / "repo.txt").write_text("mutated", encoding="utf-8")
     failed_v2 = workdir / ".failed_runs" / "v2_run"
     assert rollback_directory(workdir, v2_snapshot, failed_v2)
     assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
-    assert not (workdir / _SNAPSHOT_VERSION_FILE).exists()
     assert (failed_v2 / "attachments" / "repo.txt").read_text(encoding="utf-8") == "mutated"
 
+    # 4. Backward compatibility for already-written legacy in-tree v2 marker (no sidecar)
+    legacy_in_tree_v2 = tmp_path / "legacy_in_tree_v2"
+    (legacy_in_tree_v2 / "attachments").mkdir(parents=True)
+    (legacy_in_tree_v2 / "attachments" / "repo.txt").write_text("preexisting", encoding="utf-8")
+    (legacy_in_tree_v2 / "app.py").write_text("v1", encoding="utf-8")
+    (legacy_in_tree_v2 / _SNAPSHOT_VERSION_FILE).write_text("2\n", encoding="utf-8")
+
+    (workdir / "attachments" / "repo.txt").write_text("mutated-compat", encoding="utf-8")
+    assert not draft_matches_snapshot(workdir, legacy_in_tree_v2)
+    failed_compat = workdir / ".failed_runs" / "compat_run"
+    assert rollback_directory(workdir, legacy_in_tree_v2, failed_compat)
+    assert (workdir / "attachments" / "repo.txt").read_text(encoding="utf-8") == "preexisting"
+    assert not (workdir / _SNAPSHOT_VERSION_FILE).exists()
+
+
+@pytest.mark.parametrize("filename", [".lavender-snapshot-version", ".Lavender-Snapshot-Version"])
+def test_snapshot_preserves_user_file_colliding_with_legacy_version_marker(tmp_path, filename):
+    from lavender.tasks.snapshots import (
+        draft_matches_snapshot,
+        rollback_directory,
+        snapshot_directory,
+        snapshot_meta_path,
+    )
+
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    user_file = workdir / filename
+    user_file.write_text("user-config-v1", encoding="utf-8")
+
+    snapshot = tmp_path / "snapshot"
+    snapshot_directory(workdir, snapshot)
+    assert snapshot_meta_path(snapshot).is_file()
+    assert (snapshot / filename).read_text(encoding="utf-8") == "user-config-v1"
+    assert draft_matches_snapshot(workdir, snapshot)
+
+    # Editing or deleting the colliding user file must be detected and rolled back
+    user_file.write_text("dirty-user-config", encoding="utf-8")
+    assert not draft_matches_snapshot(workdir, snapshot)
+
+    failed = workdir / ".failed_runs" / "collide_run"
+    assert rollback_directory(workdir, snapshot, failed)
+    assert user_file.read_text(encoding="utf-8") == "user-config-v1"
+    assert (failed / filename).read_text(encoding="utf-8") == "dirty-user-config"

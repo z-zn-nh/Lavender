@@ -287,6 +287,21 @@ test("unmatched $$ stays literal text and digit-led math formulas render cleanly
 	assert.equal((digitLedCjkTex.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
 	assert.ok(digitLedCjkTex.includes('class="katex"'));
 	assert.ok(digitLedCjkTex.includes("元"));
+
+	const currencyPlusTaxBeforeTex = renderMarkdown("花了 $5+税，然后按$\\alpha$计算").html;
+	assert.equal(
+		(currencyPlusTaxBeforeTex.match(/data-slot="markdown-math-inline"/g) ?? []).length,
+		1,
+		"operator '+' in currency prose must not swallow trailing inline formula",
+	);
+	assert.ok(currencyPlusTaxBeforeTex.includes("花了 $5+税，然后按"));
+
+	const englishCurrencyPlusTax = renderMarkdown("cost $5+tax and$\\alpha$").html;
+	assert.equal((englishCurrencyPlusTax.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
+	assert.ok(englishCurrencyPlusTax.includes("cost $5+tax and"));
+
+	const digitPlusDigit = renderMarkdown("$2 + 3$").html;
+	assert.equal((digitPlusDigit.match(/data-slot="markdown-math-inline"/g) ?? []).length, 1);
 });
 
 test("single-line repeated unclosed $$x scales linearly (doubling input size ratio < 3.0)", () => {
@@ -313,5 +328,33 @@ test("single-line repeated unclosed $$x scales linearly (doubling input size rat
 	// Linear O(n) doubles around ~2.0x; quadratic O(n^2) jumps ~4.0x.
 	const ratio = t160k / Math.max(t80k, 0.05);
 	assert.ok(ratio < 3.0, `80k=${t80k.toFixed(2)}ms, 160k=${t160k.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x (>= 3.0x suggests non-linear scaling)`);
+});
+
+test("mixed code, emphasis, and formula long line scales linearly on doubling (20k vs 40k ratio < 3.0)", () => {
+	const unit = "`c` *e* $x$ ";
+	parseMarkdown(unit.repeat(2000));
+
+	const small = unit.repeat(20000);
+	const large = unit.repeat(40000);
+
+	const measure = (input) => {
+		const runs = [];
+		for (let i = 0; i < 5; i += 1) {
+			const start = performance.now();
+			const blocks = parseMarkdown(input);
+			runs.push(performance.now() - start);
+			assert.equal(blocks.length, 1);
+		}
+		runs.sort((a, b) => a - b);
+		return runs[Math.floor(runs.length / 2)];
+	};
+
+	const t20k = measure(small);
+	const t40k = measure(large);
+	const ratio = t40k / Math.max(t20k, 1);
+	assert.ok(
+		ratio < 3.0 && t40k < 500,
+		`20k=${t20k.toFixed(2)}ms, 40k=${t40k.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x`,
+	);
 });
 

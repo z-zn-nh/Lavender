@@ -119,9 +119,9 @@ function hasDigitLedTexStructure(inner: string): boolean {
 	if (/^\d+(?:[.,]\d+)*$/.test(inner)) {
 		return true;
 	}
-	// Explicit TeX command/escape (`\text{元}`, `\alpha`, `\,`), scripts/braces (`^`, `_`, `{`, `}`),
-	// or mathematical operators (`=`, `+`, `*`, `/`, `<`, `>`, etc.).
-	if (/\\(?:[A-Za-z]+|[^A-Za-z\s])|[{}^_=<>+*/×÷≈≠≤≥±∓·⋅∏∑∫√∞]/.test(inner)) {
+	// Explicit TeX command/escape (`\text{元}`, `\alpha`, `\,`) or scripts/braces (`^`, `_`, `{`, `}`).
+	// Bare arithmetic operators (e.g. `+` in `$5+税，然后按$\alpha$`) are NOT sufficient evidence on their own.
+	if (/\\(?:[A-Za-z]+|[^A-Za-z\s])|[{}^_]/.test(inner)) {
 		return true;
 	}
 	return false;
@@ -134,12 +134,13 @@ function isCurrencyAmountOpening(inner: string, afterClose: string): boolean {
 	if (hasDigitLedTexStructure(inner)) {
 		return false;
 	}
-	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `cost $5 and$x$`, `cost $5 and$\alpha$`)
-	// while keeping genuine digit-led formulas like `$2$`, `$2 x$`, `$2^{10}$`, `$2\text{元}$`.
+	// Reject digit-led prose/currency fragments (e.g. `$10，按$`, `$10元，按$`, `$5+税，然后按$\alpha$`,
+	// `cost $5 and$x$`, `cost $5 and$\alpha$`, `cost $5+tax and$\alpha$`) while keeping genuine
+	// digit-led formulas like `$2$`, `$2 x$`, `$2 + 3$`, `$2^{10}$`, `$2\text{元}$`.
 	if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。、；：！？（）【】《》]/.test(inner)) {
 		return true;
 	}
-	if (!/^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—-])/.test(inner)) {
+	if (!/^\d+(?:[.,]\d+)*(?:\s|[.,;:!?)\]}~—+\-*/=<>])/.test(inner)) {
 		return false;
 	}
 	if (/[,;:!?]$/.test(inner) || /[A-Za-z\\]/.test(afterClose)) {
@@ -289,9 +290,10 @@ function findClosingDelimiter(
 	codeSpans: CodeSpan[],
 	lineEnd: number,
 	wordBoundary = false,
+	startCodeIdx = 0,
 ): number {
 	const dLen = delimiter.length;
-	let codeIdx = 0;
+	let codeIdx = startCodeIdx;
 	while (codeIdx < codeSpans.length && codeSpans[codeIdx].end <= start) {
 		codeIdx += 1;
 	}
@@ -400,6 +402,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					codeSpans,
 					lineEnd,
 					ch === "_" && !isDouble,
+					codeIdx,
 				);
 				if (closeIdx !== -1) {
 					const inner = source.slice(pos + marker.length, closeIdx);

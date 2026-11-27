@@ -581,9 +581,62 @@ export function uploadAttachment(
   });
 }
 
-export function touchAttachment(id: string): Promise<{ id: string; last_touched: string }> {
-  return request<{ id: string; last_touched: string }>(`/attachments/${encodeURIComponent(id)}/touch`, {
-    method: "POST",
+export const ATTACHMENT_TOUCH_TIMEOUT_MS = 10_000;
+
+export function touchAttachment(
+  id: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ id: string; last_touched: string }> {
+  const timeoutMs = options?.timeoutMs ?? ATTACHMENT_TOUCH_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => controller.abort();
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  let onControllerAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onControllerAbort = () => {
+      reject(timedOut ? new ApiError(0, "附件续租超时") : new DOMException("Aborted", "AbortError"));
+    };
+    if (controller.signal.aborted) {
+      onControllerAbort();
+    } else {
+      controller.signal.addEventListener("abort", onControllerAbort, { once: true });
+    }
+  });
+
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  const reqPromise = request<{ id: string; last_touched: string }>(
+    `/attachments/${encodeURIComponent(id)}/touch`,
+    {
+      method: "POST",
+      signal: controller.signal,
+    },
+  );
+  reqPromise.catch(() => {});
+
+  return Promise.race([reqPromise, abortPromise]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+    if (onControllerAbort) {
+      controller.signal.removeEventListener("abort", onControllerAbort);
+    }
   });
 }
 
