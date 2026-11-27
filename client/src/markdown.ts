@@ -447,6 +447,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 	let pos = 0;
 	let pathScanPos = 0;
 	let lineHasWindowsPath = false;
+	let segFloor = 0;
 	let tailSegEnd = -1;
 	let tailSegHasPathSlash = false;
 	const firstNl = source.indexOf("\n", 0);
@@ -467,6 +468,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 			}
 			tokens.push({ type: "code", value: nextCode.value });
 			pos = nextCode.end;
+			segFloor = pos;
 			continue;
 		}
 
@@ -491,20 +493,33 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					pathScanPos = Math.max(state.nextPos, bsEnd);
 					if (!lineHasWindowsPath) {
 						if (pos >= tailSegEnd) {
-							let k = bsEnd + 1;
-							let hasBackslash = false;
-							let slashCount = 0;
-							while (k < mathLimit && !/\s/.test(source[k])) {
-								const sc = source[k];
-								if (sc === "\\" && source[k + 1] !== "$") {
-									hasBackslash = true;
-								} else if (sc === "/") {
-									slashCount += 1;
-								}
-								k += 1;
+							const leftLimit = Math.max(segFloor, tailSegEnd);
+							let segStart = pos;
+							while (segStart > leftLimit && !/\s/.test(source[segStart - 1])) {
+								segStart -= 1;
 							}
-							tailSegEnd = k;
-							tailSegHasPathSlash = hasBackslash || slashCount >= 2;
+							let segEnd = bsEnd + 1;
+							while (segEnd < mathLimit && !/\s/.test(source[segEnd])) {
+								segEnd += 1;
+							}
+							let hasSlash = false;
+							let backslashCount = 0;
+							for (let k = segStart; k < segEnd; k += 1) {
+								const sc = source[k];
+								if (sc === "/") {
+									hasSlash = true;
+									break;
+								}
+								if (sc === "\\") {
+									backslashCount += 1;
+									if (backslashCount > 1) {
+										hasSlash = true;
+										break;
+									}
+								}
+							}
+							tailSegEnd = segEnd;
+							tailSegHasPathSlash = hasSlash;
 						}
 						if (!tailSegHasPathSlash) {
 							pushTextToken(tokens, "$");
@@ -534,6 +549,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 					}
 					tokens.push({ type: "math", value: math.value });
 					pos = math.end;
+					segFloor = pos;
 					continue;
 				}
 				const runEnd = Math.min(run.start + run.len, mathLimit);
@@ -586,6 +602,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						tokens.push({ type: "em", children });
 					}
 					pos = closeIdx + marker.length;
+					segFloor = pos;
 					continue;
 				}
 				deadMarkerUntil[marker] = lineEnd;
@@ -616,6 +633,7 @@ export function parseInline(source: string, depth = 0): InlineToken[] {
 						children: parseInline(linkMatch[1], depth + 1),
 					});
 					pos = linkEnd;
+					segFloor = pos;
 					continue;
 				}
 			}

@@ -475,9 +475,15 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "相对路径 .\\$cache\\a.txt 与 ..\\$cache\\b.txt", expectedMath: [], mustContainText: [".\\$cache\\a.txt", "..\\$cache\\b.txt"] },
 		{ input: "Price:\\$5 与 US\\$5", expectedMath: [], mustContainText: ["Price:$5 与 US$5"] },
 		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo\\$bar"] },
-		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["$10-$20"] },
-		{ input: "\\$5/月", expectedMath: [], mustContainText: ["$5/月"] },
+		// Strict no-exception slash rule: any / or additional \ in the same non-whitespace segment preserves backslashes.
+		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["\\$10-\\$20"] },
+		{ input: "\\$10 - \\$20", expectedMath: [], mustContainText: ["$10 - $20"] },
+		{ input: "\\$5/月", expectedMath: [], mustContainText: ["\\$5/月"] },
 		{ input: "\\$2026\\report.txt", expectedMath: [], mustContainText: ["\\$2026\\report.txt"] },
+		{ input: "\\$2026/report.txt", expectedMath: [], mustContainText: ["\\$2026/report.txt"] },
+		{ input: "\\$2026\\$archive", expectedMath: [], mustContainText: ["\\$2026\\$archive"] },
+		{ input: "\\$2026\\$2027", expectedMath: [], mustContainText: ["\\$2026\\$2027"] },
+		{ input: "\\$Recycle.Bin\\$5", expectedMath: [], mustContainText: ["\\$Recycle.Bin\\$5"] },
 		{ input: "D:\\客户 资料\\$archive\\订单.csv", expectedMath: [], mustContainText: ["D:\\客户 资料\\$archive\\订单.csv"] },
 		{ input: '"D:\\2026 项目\\$cache\\data.txt"', expectedMath: [], mustContainText: ["D:\\2026 项目\\$cache\\data.txt"] },
 		{ input: "「D:\\我的 文档\\$x」", expectedMath: [], mustContainText: ["「D:\\我的 文档\\$x」"] },
@@ -528,9 +534,19 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const spacedRootPath = renderMarkdown("\\$Work Files\\2026\\notes.txt").html;
 	assert.ok(spacedRootPath.includes("\\$Work Files\\2026\\notes.txt"), "spaced drive-root path \\$Work Files\\2026\\notes.txt must stay verbatim");
 	const currencyPerMonth = renderMarkdown("\\$5/月").html;
-	assert.ok(currencyPerMonth.includes("$5/月") && !currencyPerMonth.includes("\\$5/月"), "currency rate \\$5/月 must render as $5/月");
+	assert.ok(currencyPerMonth.includes("\\$5/月"), "strict slash rule intentionally preserves backslash in \\$5/月");
+	const spacedRange = renderMarkdown("\\$10 - \\$20").html;
+	assert.ok(spacedRange.includes("$10 - $20") && !spacedRange.includes("\\$"), "spaced currency range \\$10 - \\$20 must render as $10 - $20");
+	const unspacedRange = renderMarkdown("\\$10-\\$20").html;
+	assert.ok(unspacedRange.includes("\\$10-\\$20"), "strict slash rule preserves both backslashes in \\$10-\\$20");
 	const digitRootPath = renderMarkdown("\\$2026\\report.txt").html;
 	assert.ok(digitRootPath.includes("\\$2026\\report.txt"), "digit-led drive-root path \\$2026\\report.txt must stay verbatim");
+	const digitSlashPath = renderMarkdown("\\$2026/report.txt").html;
+	assert.ok(digitSlashPath.includes("\\$2026/report.txt"), "digit-led slash path \\$2026/report.txt must stay verbatim");
+	const digitNestedArchive = renderMarkdown("\\$2026\\$archive").html;
+	assert.ok(digitNestedArchive.includes("\\$2026\\$archive"), "digit-led nested path \\$2026\\$archive must stay verbatim");
+	const digitNestedDigit = renderMarkdown("\\$2026\\$2027").html;
+	assert.ok(digitNestedDigit.includes("\\$2026\\$2027"), "digit-led nested path \\$2026\\$2027 must stay verbatim");
 	const rootRelRecycle = renderMarkdown("\\$Recycle.Bin\\desktop.ini").html;
 	assert.ok(rootRelRecycle.includes("\\$Recycle.Bin\\desktop.ini"), "drive-root relative path \\$Recycle.Bin\\desktop.ini must stay verbatim");
 	const rootRelNested = renderMarkdown("\\$Recycle.Bin\\S-1-5-21\\$R1234.txt").html;
