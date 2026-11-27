@@ -127,35 +127,29 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
             assert res.status_code == 415, f"{bad_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Spoofed extension / content mismatches, executable binaries (PE/ELF/Mach-O), and binary blobs
-        # in text or extensionless files must be rejected with 415
+        # Only blocked extensions, PE/ELF/Mach-O executable binaries, and spoofed raster images /
+        # PDF / Office / zip files must be rejected with 415.
         for spoof_name, payload, mime in (
             ("evil.png", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/png"),
             ("fake.png", b"not actually a png file", "image/png"),
             ("fake.pdf", b"not actually a pdf file", "application/pdf"),
+            ("fake.zip", b"not actually a zip archive", "application/zip"),
+            ("fake.docx", b"not actually an office document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
             ("pe.txt", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "text/plain"),
+            ("pe.dwg", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "application/octet-stream"),
             ("pe_noext", b"MZ\x90\x00\x03\x00\x00\x00PE-stub", "application/octet-stream"),
             ("macho.py", b"\xcf\xfa\xed\xfe\x07\x00\x00\x01\x03\x00\x00\x00", "text/x-python"),
             ("macho_noext", b"\xfe\xed\xfa\xcf\x00\x00\x00\x07", "application/octet-stream"),
-            ("elf_noext", b"\x7fELF\x02\x01\x01\x00", "application/octet-stream"),
-            ("img.txt", b"\x89PNG\r\n\x1a\nfake-png", "text/plain"),
-            ("jpg.txt", b"\xff\xd8\xff\xe0\x00\x10JFIF", "text/plain"),
-            ("zip.txt", b"PK\x03\x04\x14\x00\x00\x00", "text/plain"),
             ("elf.txt", b"\x7fELF\x02\x01\x01\x00", "text/plain"),
-            ("bin.txt", b"hello\x00world", "text/plain"),
-            ("README", b"hello\x00binary-readme", "application/octet-stream"),
-            ("mid_binary.txt", b"a" * (20 * 1024) + b"\x00BINARY", "text/plain"),
-            ("tail_nul.txt", b"a" * (70 * 1024) + b"\x00BINARY", "text/plain"),
-            ("tail_c0.txt", b"a" * (70 * 1024) + b"\x01\x02\x03\x04" * 200, "text/plain"),
-            ("bad_utf16.txt", b"\xff\xfe\x00\x00", "text/plain"),
+            ("elf_noext", b"\x7fELF\x02\x01\x01\x00", "application/octet-stream"),
         ):
             res = client.post("/attachments", files={"file": (spoof_name, payload, mime)})
             assert res.status_code == 415, f"{spoof_name} should be rejected with 415"
             assert res.json().get("detail")
 
-        # Legitimate text/source/script/extensionless attachments (including ID3 CSV, <svg>/<html> docs,
-        # cp1252/ANSI, Shift-JIS, GBK, UTF-16 BOM, >72 KiB text, code files, and README/Makefile) must
-        # be accepted and served as sandboxed attachment downloads.
+        # All non-blocked extensions (known text/source, unknown text like .eml/.vtt/.srt, unknown binary
+        # like .dwg, and non-executable extensionless binaries) must be accepted with 201 and served as
+        # sandboxed attachment downloads.
         long_utf8 = ("中文记录,内容\n" * 4500).encode("utf-8")
         assert len(long_utf8) > 72 * 1024
         long_utf16 = ("hello café 你好\r\n" * 2600).encode("utf-16")
@@ -182,6 +176,14 @@ def test_attachment_svg_xss_html_and_spoofed_image_mime_blocked(tmp_path):
             ("app.js", b"console.log('hello');\n", "text/javascript"),
             ("config.xml", b'<?xml version="1.0" encoding="UTF-8"?><config><enabled>true</enabled></config>\n', "application/xml"),
             (".gitignore", b"node_modules/\n.venv/\n", "text/plain"),
+            ("message.eml", b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Hi\r\n\r\nHello!\r\n", "text/plain"),
+            ("captions.vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n", "text/plain"),
+            ("subtitles.srt", b"1\n00:00:01,000 --> 00:00:03,000\nHello world\n", "text/plain"),
+            ("drawing.dwg", b"AC1032\x00\x00\x00\x00\x00\x05\x00\x00\x01\x02\x03\x04", "application/octet-stream"),
+            ("raw_blob", b"\x00\x01\x02\x03non-executable-binary-payload\xff", "application/octet-stream"),
+            ("bin_notes.txt", b"hello\x00world", "application/octet-stream"),
+            ("tail_nul.txt", b"a" * (70 * 1024) + b"\x00BINARY", "application/octet-stream"),
+            ("bad_utf16.txt", b"\xff\xfe\x00\x00", "application/octet-stream"),
             ("cafe_cp1252.csv", "id,item\n1,café\n".encode("cp1252"), "text/csv"),
             ("ansi_notes.txt", b"Caf\xe9 \x93ANSI\x94 \x80100\r\n", "text/plain"),
             ("sjis_menu.csv", "ID3,名前\n1,カフェ\n".encode("shift_jis"), "text/csv"),

@@ -429,7 +429,7 @@ def _is_binary_control_byte(byte: int) -> bool:
     return (byte < 0x20 and byte not in _ALLOWED_C0_BYTES) or byte == 0x7F
 
 
-def _validate_utf16_text_attachment(head: bytes, tail: bytes, ext: str) -> None:
+def _is_valid_utf16_text_attachment(head: bytes, tail: bytes) -> bool:
     is_le = head.startswith(b"\xff\xfe")
     encoding = "utf-16-le" if is_le else "utf-16-be"
     byteorder = "little" if is_le else "big"
@@ -444,61 +444,43 @@ def _validate_utf16_text_attachment(head: bytes, tail: bytes, ext: str) -> None:
                     aligned_tail = aligned_tail[2:]
             tail_text = aligned_tail.decode(encoding)
     except UnicodeDecodeError:
-        raise HTTPException(
-            status_code=415,
-            detail=f"文件内容无法按 UTF-16 文本解码，与扩展名 {ext} 不符",
-        ) from None
+        return False
 
     for chunk in (head_text, tail_text):
         if not chunk:
             continue
         if "\x00" in chunk:
-            raise HTTPException(
-                status_code=415,
-                detail=f"文件内容包含二进制数据（NUL），与扩展名 {ext} 不符",
-            )
+            return False
         bad_controls = sum(1 for ch in chunk if _is_binary_control_byte(ord(ch)))
         if bad_controls / len(chunk) >= _MAX_BINARY_CONTROL_RATIO:
-            raise HTTPException(
-                status_code=415,
-                detail=f"文件内容包含过多二进制控制字符，与扩展名 {ext} 不符",
-            )
+            return False
+    return True
 
 
-def _validate_text_attachment(head: bytes, ext: str, *, tail: bytes = b"") -> None:
+def _is_valid_text_attachment(head: bytes, *, tail: bytes = b"") -> bool:
     if not head and not tail:
-        return
+        return True
     if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        _validate_utf16_text_attachment(head, tail, ext)
-        return
+        return _is_valid_utf16_text_attachment(head, tail)
     for chunk in (head, tail):
         if not chunk:
             continue
         if b"\x00" in chunk:
-            raise HTTPException(
-                status_code=415,
-                detail=f"文件内容包含二进制数据（NUL），与扩展名 {ext} 不符",
-            )
+            return False
         bad_controls = sum(1 for b in chunk if _is_binary_control_byte(b))
         if bad_controls / len(chunk) >= _MAX_BINARY_CONTROL_RATIO:
-            raise HTTPException(
-                status_code=415,
-                detail=f"文件内容包含过多二进制控制字符，与扩展名 {ext} 不符",
-            )
+            return False
+    return True
 
 
 def _validate_attachment_type(head: bytes, filename: str, *, tail: bytes = b"") -> str:
-    """Validate uploaded attachment against extension + magic-byte rules."""
+    """Validate uploaded attachment against blacklist + spoofed magic-byte rules."""
     ext = Path(filename).suffix.lower()
     if ext in _ATTACHMENT_BLOCKED_EXTS:
         raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
 
     if _is_executable_binary_magic(head):
         raise HTTPException(status_code=415, detail="不支持可执行二进制文件")
-
-    if not ext:
-        _validate_text_attachment(head, "无扩展名文件", tail=tail)
-        return "text/plain"
 
     if ext in _ATTACHMENT_IMAGE_EXT_MIMES:
         expected_mime = _ATTACHMENT_IMAGE_EXT_MIMES[ext]
@@ -517,36 +499,25 @@ def _validate_attachment_type(head: bytes, filename: str, *, tail: bytes = b"") 
             raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
         return _ATTACHMENT_ZIP_EXT_MIMES[ext]
 
-    if ext in {".gz", ".tgz"}:
-        if not head.startswith(b"\x1f\x8b"):
-            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+    if ext in {".gz", ".tgz"} and head.startswith(b"\x1f\x8b"):
         return "application/gzip"
 
-    if ext == ".7z":
-        if not head.startswith(b"7z\xbc\xaf\x27\x1c"):
-            raise HTTPException(status_code=415, detail="文件内容与扩展名 .7z 不符")
+    if ext == ".7z" and head.startswith(b"7z\xbc\xaf\x27\x1c"):
         return "application/x-7z-compressed"
 
-    if ext == ".tar":
-        if not (len(head) >= 262 and head[257:262] == b"ustar"):
-            raise HTTPException(status_code=415, detail="文件内容与扩展名 .tar 不符")
+    if ext == ".tar" and len(head) >= 262 and head[257:262] == b"ustar":
         return "application/x-tar"
 
-    if ext == ".rtf":
-        if not head.startswith(b"{\\rtf"):
-            raise HTTPException(status_code=415, detail="文件内容与扩展名 .rtf 不符")
+    if ext == ".rtf" and head.startswith(b"{\\rtf"):
         return "application/rtf"
 
-    if ext in _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES:
-        if not _matches_audio_video_magic(ext, head):
-            raise HTTPException(status_code=415, detail=f"文件内容与扩展名 {ext} 不符")
+    if ext in _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES and _matches_audio_video_magic(ext, head):
         return _ATTACHMENT_AUDIO_VIDEO_EXT_MIMES[ext]
 
-    if ext in _ATTACHMENT_TEXT_EXT_MIMES:
-        _validate_text_attachment(head, ext, tail=tail)
-        return _ATTACHMENT_TEXT_EXT_MIMES[ext]
+    if _is_valid_text_attachment(head, tail=tail):
+        return _ATTACHMENT_TEXT_EXT_MIMES.get(ext, "text/plain")
 
-    raise HTTPException(status_code=415, detail=f"不支持的文件类型：{ext}")
+    return "application/octet-stream"
 
 
 async def _stream_multipart_attachment(

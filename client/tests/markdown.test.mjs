@@ -475,7 +475,13 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "Price:\\$5 与 US\\$5", expectedMath: [], mustContainText: ["Price:$5 与 US$5"] },
 		{ input: "foo\\$bar", expectedMath: [], mustContainText: ["foo$bar"] },
 		{ input: "\\$10-\\$20", expectedMath: [], mustContainText: ["$10-$20"] },
+		{ input: "在 C:\\Program Files\\$cache\\data.txt 里找配置", expectedMath: [], mustContainText: ["在 C:\\Program Files\\$cache\\data.txt 里找配置"] },
+		{ input: "C:\\Program Files (x86)\\$cache\\data.txt", expectedMath: [], mustContainText: ["C:\\Program Files (x86)\\$cache\\data.txt"] },
 		{ input: "C:\\temp，价格\\$5", expectedMath: [], mustContainText: ["C:\\temp，价格$5"] },
+		{ input: "C:\\temp 价格\\$5", expectedMath: [], mustContainText: ["C:\\temp 价格$5"] },
+		{ input: "C:\\Users\\a b\\$x 和 US\\$5", expectedMath: [], mustContainText: ["C:\\Users\\a b\\$x 和 US$5"] },
+		{ input: "C:\\temp, price \\$5; next \\$6. done \\$7", expectedMath: [], mustContainText: ["C:\\temp, price $5; next $6. done $7"] },
+		{ input: "C:\\temp\n\\$5", expectedMath: [], mustContainText: ["C:\\temp", "$5"] },
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
@@ -509,6 +515,18 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 	const quotedSpacesPath = renderMarkdown('"C:\\Program Files\\$cache\\data.txt"').html;
 	assert.ok(quotedSpacesPath.includes("C:\\Program Files\\$cache\\data.txt"), "quoted Windows path with spaces must preserve \\$");
 	assert.ok(!quotedSpacesPath.includes("Program Files$cache"), "quoted Windows path with spaces must not strip backslash");
+	const unquotedSpacesPath = renderMarkdown("在 C:\\Program Files\\$cache\\data.txt 里找配置").html;
+	assert.ok(unquotedSpacesPath.includes("在 C:\\Program Files\\$cache\\data.txt 里找配置"), "unquoted Windows path with spaces must preserve \\$");
+	assert.ok(!unquotedSpacesPath.includes("Program Files$cache"), "unquoted Windows path with spaces must not strip backslash");
+	const pathThenUsDollar = renderMarkdown("C:\\Users\\a b\\$x 和 US\\$5").html;
+	assert.ok(pathThenUsDollar.includes("C:\\Users\\a b\\$x 和 US$5"), "space-before-CJK must end Windows path before US\\$5");
+	assert.ok(!pathThenUsDollar.includes("US\\$5"), "US\\$5 after CJK word boundary must unescape to US$5");
+	const pathSpaceCjkPrice = renderMarkdown("C:\\temp 价格\\$5").html;
+	assert.ok(pathSpaceCjkPrice.includes("C:\\temp 价格$5") && !pathSpaceCjkPrice.includes("价格\\$5"), "space-before-CJK must end Windows path before 价格\\$5");
+	const pathNewlineDollar = renderMarkdown("C:\\temp\n\\$5").html;
+	assert.ok(pathNewlineDollar.includes("$5") && !pathNewlineDollar.includes("\\$5"), "newline must end Windows path before \\$5");
+	const pathAsciiPunctDollar = renderMarkdown("C:\\temp, price \\$5; next \\$6. done \\$7").html;
+	assert.ok(pathAsciiPunctDollar.includes("C:\\temp, price $5; next $6. done $7") && !pathAsciiPunctDollar.includes("\\$"), "sentence-ending ASCII punctuation must end Windows path");
 	const priceAndUs = renderMarkdown("Price:\\$5 US\\$5 foo\\$bar").html;
 	assert.ok(priceAndUs.includes("Price:$5 US$5 foo$bar"), "Price:\\$5, US\\$5, and foo\\$bar must unescape \\$");
 	assert.ok(!priceAndUs.includes("\\$"), "non-path prose \\$ must not retain backslash");
