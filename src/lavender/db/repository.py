@@ -1540,6 +1540,8 @@ class Repository:
                  automation.next_fire_at.isoformat() if automation.next_fire_at else None,
                  automation.last_fired_at.isoformat() if automation.last_fired_at else None,
                  automation.archived_at.isoformat() if automation.archived_at else None))
+            if automation.action_kind == "rss_watch":
+                self._sync_rss_panel_worker(automation)
             if user_configured:
                 self._record_automation_setting(automation)
         self._notify()
@@ -1547,7 +1549,7 @@ class Repository:
 
     def save_automation(self, automation: Automation, *, user_configured: bool = False) -> Automation:
         with self.connection:
-            self.connection.execute(
+            cursor = self.connection.execute(
                 "UPDATE automations SET name = ?, enabled = ?, trigger_kind = ?, trigger = ?,"
                 " action_kind = ?, action = ?, output_kind = ?, next_fire_at = ?,"
                 " last_fired_at = ?, archived_at = ? WHERE id = ?",
@@ -1558,10 +1560,73 @@ class Repository:
                  automation.last_fired_at.isoformat() if automation.last_fired_at else None,
                  automation.archived_at.isoformat() if automation.archived_at else None,
                  automation.id))
+            if cursor.rowcount and automation.action_kind == "rss_watch":
+                self._sync_rss_panel_worker(automation)
             if user_configured:
                 self._record_automation_setting(automation)
         self._notify()
         return automation
+
+    def _sync_rss_panel_worker(self, watch: Automation) -> None:
+        status = "open" if watch.enabled and watch.archived_at is None else "paused"
+        cursor = self.connection.execute(
+            "UPDATE workers SET status = ? WHERE kind = 'subscribe' AND executor = 'rss_panel' AND trigger_ref = ?",
+            (status, watch.id),
+        )
+        if not cursor.rowcount:
+            task = Task(conversation_id="rss-panels", goal="RSS panel", kind="background")
+            self._insert(task)
+            self._insert(Brief(task_id=task.id, version=1, goal=task.goal))
+            self.connection.execute(
+                "INSERT INTO workers(id, kind, executor, status, trigger_ref, budget, output_target, task_id)"
+                " VALUES (?, 'subscribe', 'rss_panel', ?, ?, '{}', ?, ?)",
+                (task.id, status, watch.id, f"panel:{watch.id}", task.id),
+            )
+
+    def _record_rss_panel_delivery(self, feed_url: str, source_event_id: int) -> None:
+        watch = self.rss_watch_automation(feed_url)
+        if watch is None or not watch.enabled or watch.archived_at is not None:
+            return
+        worker = self.connection.execute(
+            "SELECT id, task_id FROM workers WHERE kind = 'subscribe' AND executor = 'rss_panel'"
+            " AND status = 'open' AND trigger_ref = ?", (watch.id,),
+        ).fetchone()
+        if worker is None:
+            return
+        brief = self.current_brief(worker["task_id"])
+        if brief is None:
+            raise RuntimeError("RSS panel Worker lacks its internal Brief")
+        # This DB-only projection executes atomically, without an external runner.
+        run = self._add_in_transaction(Run(task_id=brief.task_id, brief_id=brief.id, status="delivered"))
+        self.connection.execute(
+            "INSERT INTO worker_triggers(worker_id, source_event_id, run_id) VALUES (?, ?, ?)",
+            (worker["id"], source_event_id, run.id),
+        )
+
+    def rss_panel(self, panel_id: str) -> dict | None:
+        worker = self.connection.execute(
+            "SELECT workers.id, workers.status, automations.enabled, automations.archived_at FROM workers"
+            " JOIN automations ON automations.id = workers.trigger_ref WHERE workers.kind = 'subscribe'"
+            " AND workers.executor = 'rss_panel' AND automations.action_kind = 'rss_watch' AND automations.id = ?",
+            (panel_id,),
+        ).fetchone()
+        if worker is None:
+            return None
+        rows = self.connection.execute(
+            "SELECT source_events.id AS source_event_id, source_events.received_at,"
+            " substr(coalesce(json_extract(source_events.payload, '$.title'), ''), 1, 600) AS title"
+            " FROM worker_triggers JOIN source_events ON source_events.id = worker_triggers.source_event_id"
+            " WHERE worker_triggers.worker_id = ? AND worker_triggers.source_event_id IS NOT NULL"
+            " ORDER BY source_events.id DESC LIMIT 50", (worker["id"],),
+        )
+        return {"id": panel_id, "worker_id": worker["id"], "kind": "rss",
+                "enabled": bool(worker["enabled"] and worker["archived_at"] is None and worker["status"] == "open"),
+                "items": [{**dict(row), "trust": "untrusted"} for row in rows]}
+
+    def rss_panel_task_ids(self) -> set[str]:
+        return {row[0] for row in self.connection.execute(
+            "SELECT task_id FROM workers WHERE kind = 'subscribe' AND executor = 'rss_panel'",
+        )}
 
     def _record_automation_setting(self, automation: Automation) -> None:
         from lavender.automations import _conversation_id, rule_snapshot
@@ -1699,6 +1764,8 @@ class Repository:
                         "UPDATE automations SET last_fired_at = ?, next_fire_at = ?, enabled = ? WHERE id = ?",
                         (fired_at.isoformat() if fired else rule.last_fired_at.isoformat() if rule.last_fired_at else None,
                          next_at.isoformat() if next_at else None, int(next_at is not None), rule.id))
+                    if rule.action_kind == "rss_watch" and next_at is None:
+                        self._sync_rss_panel_worker(rule.model_copy(update={"enabled": False}))
         if fired or replayed or blocked_reason is not None:
             self._notify()
         return fired
@@ -2232,6 +2299,8 @@ class Repository:
                 "UPDATE source_events SET stage = ?, verdict = ?, owner_task_id = ?, automation_id = ?"
                 " WHERE id = ? RETURNING *",
                 (stage, verdict, owner_task_id, automation_id, delivery_key)).fetchone()
+            if row["rss_feed"] is not None and stage == "routed" and source_fact is not None:
+                self._record_rss_panel_delivery(row["rss_feed"], delivery_key)
             record = self._source_event_record(row)
         self._notify()
         return record

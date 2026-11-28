@@ -31,6 +31,21 @@ class ThreadsResponse(Model):
     threads: list[ThreadView]
 
 
+class RssPanelItem(Model):
+    source_event_id: int
+    received_at: AwareDatetime
+    title: str
+    trust: Literal["untrusted"]
+
+
+class RssPanelResponse(Model):
+    id: str
+    worker_id: str
+    kind: Literal["rss"]
+    enabled: bool
+    items: list[RssPanelItem]
+
+
 class AttachmentResponse(Model):
     id: str
     conversation_id: str

@@ -53,7 +53,7 @@ from lavender.models import (
 )
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
-    ExternalInboxItem, FoldersResponse, FolderView, ProfileRevertRequest, RssWatchRequest,
+    ExternalInboxItem, FoldersResponse, FolderView, ProfileRevertRequest, RssPanelResponse, RssWatchRequest,
     ThreadsResponse, ThreadView, VersionRestoreRequest,
 )
 from lavender.models.common import new_id, utcnow
@@ -1506,11 +1506,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         )
         return ThreadsResponse(threads=[ThreadView.model_validate(dict(row)) for row in rows])
 
+    @app.get("/panels/{panel_id}", response_model=RssPanelResponse,
+             responses={403: {"description": "Local user required"}, 404: {"description": "Panel not found"}})
+    async def get_panel(panel_id: str, request: Request) -> RssPanelResponse:
+        """Read the latest committed items for an RSS subscription panel without polling."""
+        _require_local_user(request, detail="Only trusted local users can read panels")
+        panel = app.state.repo.rss_panel(panel_id)
+        if panel is None:
+            raise HTTPException(status_code=404, detail="Panel not found")
+        return RssPanelResponse.model_validate(panel)
+
     @app.get("/tasks", response_model=TasksResponse)
     async def get_tasks(archived: Annotated[bool, Query()] = False) -> TasksResponse:
         repo = app.state.repo
+        panel_tasks = repo.rss_panel_task_ids()
         tasks = [task for task in repo.list(Task)
-                 if (task.archived_at is not None) == archived]
+                 if task.id not in panel_tasks and (task.archived_at is not None) == archived]
         if not tasks:
             return TasksResponse(tasks=[])
         events_by_conversation: dict[str, list[Event]] = {}

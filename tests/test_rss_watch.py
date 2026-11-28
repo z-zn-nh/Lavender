@@ -226,11 +226,14 @@ async def test_rss_watch_disabled_and_no_watch_do_not_fetch(repo):
     assert await poll(repo, FEED, fetch=lambda _: calls.append(True), now=now, scheduled=True) == []
     assert calls == []
     task = await _binding(repo)
-    set_rss_watch(repo, FEED, enabled=True, minutes=5, now=now)
+    watch = set_rss_watch(repo, FEED, enabled=True, minutes=5, now=now)
     set_rss_watch(repo, FEED, enabled=False, minutes=None, now=now)
     assert await poll(repo, FEED, fetch=lambda _: calls.append(True), now=now + MIN_POLL_INTERVAL,
                       scheduled=True) == []
-    assert calls == [] and not repo.source_events() and len(repo.list(Task)) == 1
+    assert calls == [] and not repo.source_events()
+    panel = repo.rss_panel(watch.id)
+    assert not panel["enabled"] and panel["items"] == []
+    assert {row.id for row in repo.list(Task)} == {task.id, panel["worker_id"]}
 
 
 @pytest.mark.asyncio
@@ -331,7 +334,7 @@ async def test_manual_baseline_then_scheduled_new_items_share_same_state(repo):
     task = await _binding(repo)
     judge = RejectJudge()
     assert await poll(repo, FEED, fetch=lambda _: XML, now=now, judge=judge) == []
-    set_rss_watch(repo, FEED, enabled=True, minutes=5, now=now)
+    watch = set_rss_watch(repo, FEED, enabled=True, minutes=5, now=now)
     records = await poll(repo, FEED, fetch=lambda _: NEW_XML, now=now + MIN_POLL_INTERVAL,
                          scheduled=True, judge=judge)
     assert len(records) == 1 and records[0].external_id == "new"
@@ -339,4 +342,6 @@ async def test_manual_baseline_then_scheduled_new_items_share_same_state(repo):
     assert len(repo.source_events()) == 1
     assert len([event for event in repo.events(conversation_id="chat")
                 if event.kind == "external.source_item"]) == 1
-    assert judge.calls == 0 and repo.list(Task) == [task]
+    panel = repo.rss_panel(watch.id)
+    assert judge.calls == 0 and {row.id for row in repo.list(Task)} == {task.id, panel["worker_id"]}
+    assert [item["source_event_id"] for item in panel["items"]] == [records[0].id]

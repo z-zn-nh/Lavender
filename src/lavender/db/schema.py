@@ -735,6 +735,24 @@ CREATE UNIQUE INDEX worker_triggers_schedule ON worker_triggers(worker_id, due_a
 CREATE UNIQUE INDEX worker_triggers_subscription ON worker_triggers(worker_id, source_event_id)
     WHERE source_event_id IS NOT NULL;
 """,
+    """
+-- V5-2b: one panel worker per explicit RSS watch, never per legacy owner.
+CREATE UNIQUE INDEX workers_rss_panel_watch ON workers(trigger_ref)
+    WHERE kind = 'subscribe' AND executor = 'rss_panel';
+CREATE TEMP TABLE rss_panel_seed AS
+SELECT id AS watch_id, lower(hex(randomblob(16))) AS task_id,
+       lower(hex(randomblob(16))) AS brief_id, created_at, enabled, archived_at
+FROM automations WHERE action_kind = 'rss_watch';
+INSERT INTO tasks(id, created_at, conversation_id, goal, kind, status, one_shot)
+SELECT task_id, created_at, 'rss-panels', 'RSS panel', 'background', 'open', 0 FROM rss_panel_seed;
+INSERT INTO briefs(id, created_at, task_id, version, goal, verify, permissions, budget, context)
+SELECT brief_id, created_at, task_id, 1, 'RSS panel', '[]', '{}', '{}', '{}' FROM rss_panel_seed;
+INSERT INTO workers(id, kind, executor, status, trigger_ref, budget, output_target, task_id)
+SELECT task_id, 'subscribe', 'rss_panel',
+       CASE WHEN enabled = 1 AND archived_at IS NULL THEN 'open' ELSE 'paused' END,
+       watch_id, '{}', 'panel:' || watch_id, task_id FROM rss_panel_seed;
+DROP TABLE rss_panel_seed;
+""",
 ]
 
 
@@ -1032,6 +1050,14 @@ returns that Run even after it reaches a terminal state; retries do not change
 the occurrence key. Callers must select a matching, authorized trigger before
 queuing. Legacy schedules, automation occurrences, and source receipt keys are
 unchanged. No keys are guessed for historical Runs.
+
+Migration 33 registers a zero-model subscription Worker per explicit RSS watch.
+The watch ID is also the panel ID. The existing RSS connector owns polling,
+baselines, source receipt deduplication, and legacy routing. On delivery to an
+explicit RSS owner, the core records one completed panel Run and its trigger
+key in the same transaction as the source receipt. It does not backfill old
+receipts, display unmatched items, or start a second poller. The local-only
+`GET /panels/{id}` projects the latest 50 delivered item titles (untrusted).
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
