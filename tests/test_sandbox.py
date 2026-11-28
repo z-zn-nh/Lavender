@@ -1204,30 +1204,61 @@ async def test_native_descendant_output_and_final_report_after_parent_exit(
             await asyncio.gather(running, return_exceptions=True)
 
 
-def test_native_workspace_accepts_mixed_short_and_long_paths(native_windows, tmp_path):
+@pytest.mark.parametrize("spelling", ["long", "short"])
+def test_native_workspace_accepts_mixed_short_and_long_paths(native_windows, tmp_path, spelling):
     from lavender.tasks.sandbox import WindowsAPI, validate_workspace, c, w
     root = tmp_path / "tasks with a long name"
     task = root / "task with a long name"
     task.mkdir(parents=True)
     api = WindowsAPI()
-    api.kernel.GetShortPathNameW.argtypes = [w.LPCWSTR, w.LPWSTR, w.DWORD]
-    api.kernel.GetShortPathNameW.restype = w.DWORD
+    alias_root, alias_task = root, task
+    if spelling == "short":
+        api.kernel.GetShortPathNameW.argtypes = [w.LPCWSTR, w.LPWSTR, w.DWORD]
+        api.kernel.GetShortPathNameW.restype = w.DWORD
 
-    def short(path):
-        buffer = c.create_unicode_buffer(32768)
-        assert api.kernel.GetShortPathNameW(str(path), buffer, len(buffer))
-        return Path(buffer.value)
+        def short(path):
+            buffer = c.create_unicode_buffer(32768)
+            size = api.kernel.GetShortPathNameW(str(path), buffer, len(buffer))
+            assert 0 < size < len(buffer), f"GetShortPathNameW({path}) returned {size}"
+            return Path(buffer.value)
 
-    short_root, short_task = short(root), short(task)
-    assert short_root != root, "test volume must provide 8.3 names"
-    assert validate_workspace(task, short_root).resolve() == task.resolve()
-    assert validate_workspace(short_task, root).resolve() == task.resolve()
-    with ExitStack() as stack:
-        api.label_workspace(task, stack, tasks_root=short_root)
-    for rejected, boundary in [(short_root, root), (tmp_path / "sibling", short_root),
-                               (short(Path.home()), Path(Path.home().anchor))]:
+        alias_root, alias_task = short(root), short(task)
+        # The API may succeed while returning a long component unchanged.
+        # Shorter ancestor components alone do not give either test directory an alias.
+        if alias_root.name == root.name or alias_task.name == task.name:
+            pytest.skip("this test volume does not provide 8.3 aliases for newly created directories")
+
+    for workspace, boundary in [(task, alias_root), (alias_task, root)]:
+        assert validate_workspace(workspace, boundary).resolve() == task.resolve()
+        with ExitStack() as stack:
+            api.label_workspace(workspace, stack, tasks_root=boundary)
+    for rejected, boundary in [(alias_root, root), (tmp_path / "sibling", alias_root),
+                               (Path.home(), Path(Path.home().anchor))]:
         with pytest.raises(ValueError, match="unsafe workspace"):
             validate_workspace(rejected, boundary)
+
+
+def test_workspace_compares_canonical_paths_without_replacing_original_spelling(tmp_path, monkeypatch):
+    from lavender.tasks.sandbox import validate_workspace
+    root = tmp_path.resolve() / "tasks with a long name"
+    task = root / "task with a long name"
+    short_root = root.with_name("TASKSW~1")
+    short_task = short_root / "TASKWI~1"
+    resolve = Path.resolve
+    aliases = {short_root: root, short_task: task}
+
+    def resolve_alias(path, *args, **kwargs):
+        if path in aliases:
+            return aliases[path]
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_alias)
+    assert validate_workspace(task, short_root) == task
+    assert validate_workspace(short_task, root) == short_task
+    with pytest.raises(ValueError, match="unsafe workspace"):
+        validate_workspace(short_root, root)
+    with pytest.raises(ValueError, match="unsafe workspace"):
+        validate_workspace(root.with_name("sibling"), short_root)
 
 
 def test_exit_idle_grace_configuration():
