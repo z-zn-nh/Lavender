@@ -387,8 +387,12 @@ class Repository:
         return self._decode(model, row)
 
     def _decode(self, model: type[R], row: sqlite3.Row) -> R:
+        values = dict(row)
+        if model is Approval:
+            # Provenance is available separately, never in the legacy DTO.
+            values = {key: value for key, value in values.items() if key in Approval.model_fields}
         return model.model_validate({key: json.loads(value) if key in JSON_FIELDS else value
-                                     for key, value in dict(row).items()})
+                                     for key, value in values.items()})
 
     def list(self, model: type[R], **filters) -> list[R]:
         if not filters.keys() <= model.model_fields.keys():
@@ -1265,35 +1269,138 @@ class Repository:
                         trust: Trust = "user_typed") -> Approval:
         if status not in {"approved", "denied"}:
             raise ValueError(f"Invalid approval status {status}")
-        approval = self.get(Approval, approval_id)
+        self._require_no_transaction("decide_approval")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            updated = self._decide_approval_in_transaction(self.get(Approval, approval_id), status, trust)
+            if trust == "user_typed":
+                self.connection.execute("UPDATE approvals SET decided_by = 'user' WHERE id = ?", (approval_id,))
+        self._notify()
+        return updated
+
+    def _decide_approval_in_transaction(self, approval: Approval, status: str, trust: Trust) -> Approval:
         if approval.status != "pending":
             raise ValueError("Approval is not pending")
         updated = Approval.model_validate({**approval.model_dump(), "status": status})
+        self._update(updated)
+        self._event(updated.conversation_id, "approval.decided", updated.model_dump(mode="json"), trust)
+        # Close waiting messages atomically with the decision.
+        for message_id in updated.message_ids:
+            try:
+                message = self.get(Message, message_id)
+            except KeyError:
+                continue
+            if message.conversation_id == updated.conversation_id and message.state == "waiting_user":
+                self._message_update(message, state="answered", waiting_handle_id=None)
+        if (status == "denied" and trust == "user_typed"
+                and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None):
+            task = self.get(Task, updated.task_id)
+            if task.conversation_id == updated.conversation_id and task.status in {"waiting_user", "open"}:
+                # A denied outline is terminal. Preserve the paused Run as history.
+                cancelled = task.model_copy(update={"status": "cancelled", "unarchived_at": None})
+                self._update(cancelled)
+                for run in self.list(Run, task_id=task.id, status="pending"):
+                    self._update(run.model_copy(update={"status": "cancelled", "lease_until": None}))
+                self._event(task.conversation_id, "task.updated", cancelled.model_dump(mode="json"))
+                self._event(task.conversation_id, "task.cancelled", {"task_id": task.id}, trust)
+        return updated
+
+    def approval_decision_metadata(self, approval_id: str) -> dict:
+        """Internal projection, excluded from the legacy Approval model and API."""
+        row = self.connection.execute(
+            "SELECT decided_by, authorizing_message_id, params_digest, session_generation, expires_at,"
+            " authorized_status, consumed_at FROM approvals WHERE id = ?", (approval_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(approval_id)
+        return dict(row)
+
+    def _approval_authorization_binding(self, approval: Approval) -> tuple[str, int]:
+        if approval.status != "pending":
+            raise ValueError("Approval is not pending")
+        if approval.action_tiers or approval.tool_name not in {"read_file", "list_dir"}:
+            raise ValueError("This approval requires a direct user decision")
+        thread = self.connection.execute(
+            "SELECT id, adapter, session_id, generation FROM threads WHERE task_id = ? AND session_id IS NOT NULL",
+            (approval.task_id,),
+        ).fetchone()
+        if thread is None:
+            raise ValueError("Approval has no active thread session")
+        generation = thread["generation"]
+        payload = [workspace_delivery_binding(approval), thread["id"], thread["adapter"], thread["session_id"]]
+        return hashlib.sha256(json.dumps(payload).encode()).hexdigest(), generation
+
+    def approval_authorization_binding(self, approval_id: str) -> tuple[str, int]:
+        """Snapshot the parameters and thread identity for a trusted consent proposal."""
+        return self._approval_authorization_binding(self.get(Approval, approval_id))
+
+    def _verify_approval_confirmation(self, approval: Approval, message_id: str) -> None:
+        _, quote = self.verify_user_messages(approval.conversation_id, [message_id])
+        message = self.get(Message, message_id)
+        if message.created_at <= approval.created_at or quote.strip() != "\u597d" or message.attachments:
+            raise ValueError("Approval requires an explicit user confirmation after creation")
+        if self.revoked_scopes(approval.conversation_id):
+            raise ValueError("Conversation has a permission revocation; require a direct decision")
+
+    def bind_approval_authorization(self, approval_id: str, status: str, *, authorizing_message_id: str,
+                                    params_digest: str, session_generation: int, expires_at: datetime) -> None:
+        """Bind once. Trusted callers must verify consent for this specific proposal first."""
+        if status not in {"approved", "denied"}:
+            raise ValueError(f"Invalid approval status {status}")
+        if expires_at.utcoffset() is None or type(session_generation) is not int:
+            raise ValueError("Authorization requires an aware expiry and integer generation")
+        self._require_no_transaction("bind_approval_authorization")
         with self.connection:
-            self._update(updated)
-            self._event(updated.conversation_id, "approval.decided",
-                        updated.model_dump(mode="json"), trust)
-            # A decided approval normally closes its waiting messages in the
-            # same transaction. Router recovery separately ignores legacy rows
-            # whose covered_by still points to the approval prompt.
-            for message_id in updated.message_ids:
-                try:
-                    message = self.get(Message, message_id)
-                except KeyError:
-                    continue
-                if message.conversation_id == updated.conversation_id and message.state == "waiting_user":
-                    self._message_update(message, state="answered", waiting_handle_id=None)
-            if (status == "denied" and trust == "user_typed"
-                    and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None):
-                task = self.get(Task, updated.task_id)
-                if task.conversation_id == updated.conversation_id and task.status in {"waiting_user", "open"}:
-                    # A denied outline is terminal. Preserve the paused Run as history.
-                    cancelled = task.model_copy(update={"status": "cancelled", "unarchived_at": None})
-                    self._update(cancelled)
-                    for run in self.list(Run, task_id=task.id, status="pending"):
-                        self._update(run.model_copy(update={"status": "cancelled", "lease_until": None}))
-                    self._event(task.conversation_id, "task.updated", cancelled.model_dump(mode="json"))
-                    self._event(task.conversation_id, "task.cancelled", {"task_id": task.id}, trust)
+            self.connection.execute("BEGIN IMMEDIATE")
+            if expires_at <= utcnow():
+                raise ValueError("Approval authorization has expired")
+            approval = self.get(Approval, approval_id)
+            if self._approval_authorization_binding(approval) != (params_digest, session_generation):
+                raise ValueError("Approval parameters or session have changed")
+            self._verify_approval_confirmation(approval, authorizing_message_id)
+            if self.connection.execute(
+                "SELECT 1 FROM approvals WHERE id = ? AND authorizing_message_id IS NOT NULL"
+                " OR authorizing_message_id = ?", (approval_id, authorizing_message_id),
+            ).fetchone():
+                raise ValueError("Approval or confirmation is already bound")
+            expiry = expires_at.isoformat()
+            self.connection.execute(
+                "UPDATE approvals SET authorizing_message_id = ?, params_digest = ?, session_generation = ?,"
+                " expires_at = ?, authorized_status = ? WHERE id = ?",
+                (authorizing_message_id, params_digest, session_generation, expiry, status, approval_id),
+            )
+            self._event(approval.conversation_id, "approval.authorization_bound", {
+                "approval_id": approval_id, "decision": status, "authorizing_message_id": authorizing_message_id,
+                "params_digest": params_digest, "session_generation": session_generation, "expires_at": expiry,
+            })
+        self._notify()
+
+    def consume_approval_authorization(self, approval_id: str, status: str) -> Approval:
+        """Atomically record one decision, without executing or forwarding the approved action."""
+        self._require_no_transaction("consume_approval_authorization")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            approval = self.get(Approval, approval_id)
+            binding = self._approval_authorization_binding(approval)
+            metadata = self.approval_decision_metadata(approval_id)
+            if (status not in {"approved", "denied"} or status != metadata["authorized_status"]
+                    or metadata["decided_by"] is not None or metadata["consumed_at"] is not None
+                    or binding != (metadata["params_digest"], metadata["session_generation"])):
+                raise ValueError("No matching approval authorization")
+            now = utcnow()
+            if now >= datetime.fromisoformat(metadata["expires_at"]):
+                raise ValueError("Approval authorization has expired")
+            self._verify_approval_confirmation(approval, metadata["authorizing_message_id"])
+            updated = self._decide_approval_in_transaction(approval, status, "core")
+            consumed_at = now.isoformat()
+            self.connection.execute(
+                "UPDATE approvals SET decided_by = 'router_on_behalf', consumed_at = ? WHERE id = ?",
+                (consumed_at, approval_id),
+            )
+            self._event(approval.conversation_id, "approval.authorization_consumed", {
+                "approval_id": approval_id, "decision": status,
+                "authorizing_message_id": metadata["authorizing_message_id"], "consumed_at": consumed_at,
+            })
         self._notify()
         return updated
 

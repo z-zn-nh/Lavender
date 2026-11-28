@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 30.
+then regenerate this document. Schema version: 31.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -246,6 +246,17 @@ automations and legacy Pi sessions do not imply Worker or folder registration.
 No folders or threads are inferred. Folder writers must use
 `normalize_folder_root()` before inserting a root; SQLite enforces uniqueness
 of the canonical key. Old rows, IDs, API shapes, and event bytes are unchanged.
+
+Migration 31 adds approval decision provenance and single-use authorization.
+Historical decisions are left unattributed. A new direct user decision records
+`decided_by='user'`; internal legacy decisions do not infer user authorization.
+A separate repository operation binds a confirmation message to one pending
+thread approval, an exact decision, a canonical parameter digest, a generation,
+and an expiry. Consuming it commits the decision and audit event together. A
+confirmation cannot be reused, even after expiry or a direct decision. The old
+approval projection stays unchanged. The authorization methods are not exposed
+through HTTP or Router tools; future callers must establish explicit consent
+for the exact proposal before calling the repository.
 
 ## Migration 1
 
@@ -988,4 +999,31 @@ WHERE task.kind = 'script' AND task.parent_task_id IS NULL
     AND json_type(brief.context, '$.script') IS 'object'
     AND json_extract(brief.context, '$.schedule.kind') IN ('once', 'interval', 'daily', 'weekly')
     AND json_type(brief.budget) IS 'object';
+```
+
+## Migration 31
+
+```sql
+-- V5-1b: new decision provenance only; never infer it for historical rows.
+ALTER TABLE approvals ADD COLUMN decided_by TEXT
+    CHECK (decided_by IS NULL OR decided_by IN ('user', 'router_on_behalf'));
+ALTER TABLE approvals ADD COLUMN authorizing_message_id TEXT REFERENCES messages(id);
+ALTER TABLE approvals ADD COLUMN params_digest TEXT;
+ALTER TABLE approvals ADD COLUMN session_generation INTEGER
+    CHECK (session_generation IS NULL OR (typeof(session_generation) = 'integer' AND session_generation >= 0));
+ALTER TABLE approvals ADD COLUMN expires_at TEXT;
+ALTER TABLE approvals ADD COLUMN authorized_status TEXT
+    CHECK (authorized_status IS NULL OR authorized_status IN ('approved', 'denied'));
+ALTER TABLE approvals ADD COLUMN consumed_at TEXT CHECK (
+    ((authorizing_message_id IS NULL AND params_digest IS NULL AND session_generation IS NULL
+      AND expires_at IS NULL AND authorized_status IS NULL)
+     OR (authorizing_message_id IS NOT NULL AND params_digest IS NOT NULL AND session_generation IS NOT NULL
+         AND expires_at IS NOT NULL AND authorized_status IS NOT NULL))
+    AND CASE WHEN decided_by = 'router_on_behalf' THEN
+        consumed_at IS NOT NULL AND authorized_status IS NOT NULL AND status = authorized_status
+    ELSE consumed_at IS NULL END
+    AND (decided_by IS NULL OR status <> 'pending')
+);
+CREATE UNIQUE INDEX approvals_authorization_message ON approvals(authorizing_message_id)
+    WHERE authorizing_message_id IS NOT NULL;
 ```
