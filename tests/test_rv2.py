@@ -1,18 +1,16 @@
 """Regressions from the independent re-review of b9e8a24 and 4b4d802."""
 
 import asyncio
-import json
 from pathlib import Path
-import shutil
 import signal
 import sqlite3
-import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from chat_render import render_chat
 from conftest import external_cli_config
 from fastapi.testclient import TestClient
 
@@ -220,27 +218,6 @@ async def test_core_stops_external_cli_writes(repo, tmp_path, monkeypatch, mode)
         await asyncio.gather(running, return_exceptions=True)
 
 
-def render_chat(events):
-    node = shutil.which("node")
-    assert node is not None, "Node is required to verify the migrated approval card"
-    client = Path(__file__).resolve().parents[1] / "client"
-    script = r'''
-const fs = require('fs'), ts = require('typescript'), Module = require('module');
-const React = require('react'), {renderToStaticMarkup} = require('react-dom/server');
-const mod = new Module(require('path').resolve('src/Chat.cjs'), module);
-mod.filename = require('path').resolve('src/Chat.cjs'); mod.paths = module.paths;
-mod.require = name => name === './api' ? {} : require(name);
-mod._compile(ts.transpileModule(fs.readFileSync('src/Chat.tsx', 'utf8'),
-  {compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS}}).outputText, mod.filename);
-process.stdout.write(renderToStaticMarkup(React.createElement(mod.exports.default,
-  {events:JSON.parse(fs.readFileSync(0,'utf8')),onOpenTask(){}})));
-'''
-    result = subprocess.run([node, "--single-threaded", "-e", script], cwd=client,
-                            input=json.dumps(events), capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr
-    return result.stdout
-
-
 @pytest.mark.parametrize("version", [6, 7])
 @pytest.mark.parametrize("action,status", [("approve", "approved"), ("reject", "denied")])
 def test_migrated_approval_card_visible_and_actionable(tmp_path, version, action, status):
@@ -276,16 +253,15 @@ def test_migrated_approval_card_visible_and_actionable(tmp_path, version, action
     app = create_app(path, FakeModelClient([]), [], tmp_path)
     with TestClient(app) as client:
         events = client.get("/events").json()["events"]
-        html = render_chat(events)
-        assert "Alice" in html and html.count(">Approve<") == 2 and html.count(">Reject<") == 2
         replay = client.get("/events", params={"after": cursor}).json()["events"]
-        assert "Alice" in render_chat(replay), "an existing event cursor must receive the repair"
+        repair, = [event for event in replay if event["kind"] == "approval.reassigned"]
+        assert repair["conversation_id"] == "default"
+        assert repair["payload"]["id"] == approval.id and repair["payload"]["task_id"] is None
         url = f"/conversations/default/approvals/{approval.id}/actions"
         assert client.post(url.replace("/default/", "/other/"), json={"action": action}).status_code == 409
         response = client.post(url, json={"action": action})
         assert response.status_code == 200 and response.json()["status"] == status
-        html = render_chat(client.get("/events").json()["events"])
-        assert f">{status}<" in html and html.count(">Approve<") == 1
+        decided = client.get("/events").json()["events"]
 
     repo = Repository(path)
     try:
@@ -296,3 +272,12 @@ def test_migrated_approval_card_visible_and_actionable(tmp_path, version, action
         assert len(repo.events()) == count
     finally:
         repo.close()
+
+    html = render_chat(events, tmp_path)
+    assert 'data-approval-card="action"' in html, "Chat must show approvals even without a transcript"
+    assert "Alice" in html and html.count(">同意</button>") == html.count(">拒绝</button>") == 2
+    assert "Alice" in render_chat(replay, tmp_path), "an existing event cursor must receive the repair"
+    html = render_chat(decided, tmp_path)
+    outcome = "已同意 · 继续执行" if status == "approved" else "已拒绝 · 已取消这一步"
+    assert f'role="status">{outcome}</p>' in html
+    assert html.count(">同意</button>") == html.count(">拒绝</button>") == 1

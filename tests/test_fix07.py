@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from chat_render import render_chat
 from lavender.db import Repository
 from lavender.db.schema import MIGRATIONS, migrate
 from lavender.models import Approval, Brief, FailedReport, Run, Task
@@ -201,31 +202,20 @@ async def test_batch_safe_arguments_are_literal(tmp_path):
     assert "['two words', 'plain']" in report.summary
 
 
-def test_07b_g1_chat_renders_approval_card():
-    import shutil
-    import subprocess
-    from pathlib import Path
-    node = shutil.which('node')
-    if node is None:
-        pytest.skip('Node unavailable')
-    client = Path(__file__).resolve().parents[1] / 'client'
-    script = r'''
-const fs = require('fs'), ts = require('typescript'), Module = require('module');
-const React = require('react'), {renderToStaticMarkup} = require('react-dom/server');
-const mod = new Module(require('path').resolve('src/Chat.cjs'), module);
-mod.filename = require('path').resolve('src/Chat.cjs');
-mod.paths = module.paths;
-mod.require = (name) => name === './api' ? {postMessage() {}, postConversationApproval() {}} : require(name);
-mod._compile(ts.transpileModule(fs.readFileSync('src/Chat.tsx', 'utf8'), {compilerOptions:{jsx:ts.JsxEmit.ReactJSX, module:ts.ModuleKind.CommonJS}}).outputText, mod.filename);
-const event = {id:1, conversation_id:'default', kind:'approvals.created', payload:{id:'approval', task_id:null, tool_name:'send', arguments:{to:'Alice'}, status:'pending'}};
-const render = events => renderToStaticMarkup(React.createElement(mod.exports.default, {events,onOpenTask(){}}));
-const html = render([event]);
-if (!html.includes('Approve') || !html.includes('Reject') || !html.includes('Alice')) throw new Error(html);
-const decided = render([event, {id:2, conversation_id:'default', kind:'approval.decided',payload:{id:'approval',status:'approved'}}]);
-if (decided.includes('>Approve<') || !decided.includes('approved')) throw new Error(decided);
-'''
-    result = subprocess.run([node, '--single-threaded', '-e', script], cwd=client, capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_07b_g1_chat_renders_approval_card(tmp_path):
+    approval = Approval(conversation_id='default', tool_name='send', action_tiers=['send'],
+                        arguments={'to': 'Alice'})
+    event = {'id': 1, 'conversation_id': 'default', 'kind': 'approvals.created',
+             'payload': approval.model_dump(mode='json')}
+    html = render_chat([event], tmp_path)
+    assert 'data-approval-card="action"' in html, 'Chat must show approvals even without a transcript'
+    assert 'Alice' in html and '>同意</button>' in html and '>拒绝</button>' in html
+
+    decision = {'id': 2, 'conversation_id': 'default', 'kind': 'approval.decided',
+                'payload': {'id': approval.id, 'status': 'approved'}}
+    decided = render_chat([event, decision], tmp_path)
+    assert 'role="status">已同意 · 继续执行</p>' in decided
+    assert '>同意</button>' not in decided and '>拒绝</button>' not in decided
 
 @pytest.mark.parametrize('delete', [False, True])
 def test_07a_s2_merge_rejects_parent_junction(repo, tmp_path, delete):
