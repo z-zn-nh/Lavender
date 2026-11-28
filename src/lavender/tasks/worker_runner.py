@@ -37,7 +37,7 @@ from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.artifacts import public_artifacts
 from lavender.redaction import redact, redact_line, redact_output
 from lavender.models import (
-    Approval, Brief, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
+    Approval, Brief, Budget, DeliveredReport, FailedReport, Message, ProgressEvent, Result, Run,
     SideEffect, SideEffectEvent, StuckReport, Task, Ticket, Usage, UsageEvent,
     worker_event_adapter,
 )
@@ -69,6 +69,7 @@ from .pi_lifecycle import PiDispatch, fallback_note, handoff_from_pi, pi_brief, 
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
 from .workspace_delivery import run_paths
+from .worker_registry import worker_budget, worker_for_task
 from .worktree import (
     coding_base_branch, coding_config, coding_repo_path, coding_worktree_dir,
     merge as merge_coding_worktree, prepare as prepare_coding_worktree,
@@ -979,6 +980,10 @@ class WorkerRunner(ScriptRunner):
         if current is not None and current.id != run.brief_id:
             run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
+        worker = worker_for_task(self.repo, task.id)
+        if worker is not None and not worker.allows(task, brief):
+            return run
+        limits = worker_budget(worker, brief.budget) if worker is not None else None
         if not self.outline_admitted(task) or not self.external_admitted(task, run, brief):
             return self.repo.get(Run, run.id)
         current = run
@@ -1033,9 +1038,11 @@ class WorkerRunner(ScriptRunner):
                     options = {} if adapter_usage is None else {"adapter_usage": adapter_usage, "run_buckets": run_buckets}
                     if outline_error is not None:
                         options["outline_error"] = outline_error
+                    if limits is not None:
+                        options["execution_budget"] = limits
                     outcome = await self._attempt(current, task, brief, **options)
             except Exception as exc:
-                if not self.is_pi_run(current):
+                if worker is not None or not self.is_pi_run(current):
                     raise
                 # Retries have their own Run IDs, not the scheduler's original ID.
                 return self.expire(current, task, str(exc), owner_gone=self.local_pi_owner_gone(current.id))
@@ -1098,8 +1105,8 @@ class WorkerRunner(ScriptRunner):
                 meter and (meter.failure_seen or meter.started.payload["probe"])
             )
             will_retry = retryable and current.retry_count < MAX_RETRIES
-            if task.kind == "background":
-                # A one-off background run is not steerable; tell chat once instead of retrying.
+            if task.kind == "background" or worker is not None:
+                # Do not automatically replay a registered occurrence with uncertain effects.
                 will_retry = False
             outline_retry = self._retry_run(current, task) if correct_outline and will_retry else None
             failed = self._fail(current, task, reason, outcome, retryable, will_retry, outline_retry=outline_retry)
@@ -1408,9 +1415,12 @@ class WorkerRunner(ScriptRunner):
         return frozenset(ignore)
 
     async def _attempt(self, run: Run, task: Task, brief: Brief, *, adapter_usage: AdapterUsage | None = None,
-                       run_buckets: tuple[str, ...] = (), outline_error: str | None = None) -> _Outcome:
+                       run_buckets: tuple[str, ...] = (), outline_error: str | None = None,
+                       execution_budget: Budget | None = None) -> _Outcome:
         is_bg = self._is_background_workdir(task, brief)
         lead, approval, planning = self._outline_state(run, task, brief)
+        if execution_budget is not None:
+            brief = brief.model_copy(update={"budget": execution_budget})
         planning = planning or (outline_error is not None and approval is None)
         approved = approval is not None
         coding_repo = coding_repo_path(brief) if not is_bg else None
@@ -1690,7 +1700,7 @@ class WorkerRunner(ScriptRunner):
             outcome.retryable = False
             # A failed Job drain can close its handle. Let _drain_owner check
             # that state before another kill can incorrectly mark it reaped.
-            if process is not None and not is_pi and not run_buckets:
+            if process is not None and not is_pi and not run_buckets and execution_budget is None:
                 await self._kill_tree(process)
         finally:
             self._processes.pop(run.id, None)
@@ -1698,7 +1708,8 @@ class WorkerRunner(ScriptRunner):
                 self._drain_model_later(model_session.model)
             try:
                 if process is not None:
-                    await self._drain_owner(run.id, process, confirm_tree=bool(run_buckets))
+                    await self._drain_owner(run.id, process, confirm_tree=(
+                        bool(run_buckets) or execution_budget is not None))
                     if adapter_usage is not None:
                         adapter_usage.owner_gone = True
                         await self._drain_adapter_receipts(process, adapter_usage)
@@ -2671,7 +2682,7 @@ class WorkerRunner(ScriptRunner):
     async def _cancel_run(self, run: Run, task: Task,
                           process: asyncio.subprocess.Process | None = None) -> None:
         if process is not None:
-            await self._drain_owner(run.id, process)
+            await self._drain_owner(run.id, process, confirm_tree=worker_for_task(self.repo, task.id) is not None)
         self._processes.pop(run.id, None)
         restored = self.rollback(run)
         try:

@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 import logging
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 
 from pydantic import ValidationError
@@ -36,10 +37,14 @@ from .delegate import (
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import EXTERNAL_SOURCE_FACT, pi_brief, unread_facts
+from .worker_registry import worker_for_task
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
 LOG = logging.getLogger(__name__)
 MAX_SOURCE_POLLS = 4
+REGISTERED_MODEL_SLOTS = 2
+REGISTERED_SCRIPT_SLOTS = 1
+REGISTERED_SCRIPT_INTERVAL_S = 1.0
 
 
 class _SubscriptionConfig(Model):
@@ -144,6 +149,8 @@ class Scheduler:
             else constants.max_active_workers()
         )
         self._running: dict[str, asyncio.Task] = {}
+        self._worker_slots: dict[str, str] = {}
+        self._script_ready_at = 0.0
         self._source_polls: dict[tuple[str, str], asyncio.Task] = {}
         self.rss_fetch = rss_fetch
         self.github_source: GitHubNotificationsSource | None = None
@@ -195,6 +202,7 @@ class Scheduler:
             runs = self.repo.list(Run, task_id=task.id)
             if (task.kind in {"multi_step", "single_step", "background"} and runs
                     and not is_delegated_child(self.repo, task)
+                    and worker_for_task(self.repo, task.id) is None
                     and runs[-1].status == "cancelled"
                     and (not task.parent_task_id or self.repo.get(Task, task.parent_task_id).status != "cancelled")):
                 self._queue(task)
@@ -494,6 +502,9 @@ class Scheduler:
             if run.lease_until is not None and run.lease_until > current:
                 continue
             task = self.repo.get(Task, run.task_id)
+            # A lease expiry does not prove a registered executor stopped.
+            if worker_for_task(self.repo, task.id) is not None:
+                continue
             if task.kind in {"single_step", "background"}:
                 if self.worker_runner.is_pi_run(run):
                     self.worker_runner.expire(run, task, "lease expired", owner_gone=False)
@@ -534,6 +545,7 @@ class Scheduler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
+        self._worker_slots.clear()
         # A cold Pi lease is not proof that its Job has stopped.
         unknown_owners = {run.task_id for run in self.repo.list(Run, status="running")
                           if run.task_id not in owned_tasks and self.worker_runner.is_pi_run(run)}
@@ -544,6 +556,8 @@ class Scheduler:
                       if e.kind == "pi.approval_applied" and e.trust == "core"
                       and e.payload.get("outcome") == "outline_approved")
         for run in self.repo.list(Run):
+            if worker_for_task(self.repo, run.task_id) is not None:
+                continue
             if run.task_id in unknown_owners or (run.status == "pending" and (
                     run.id in parked or self._usage_paused(run.task_id))):
                 continue
@@ -658,6 +672,7 @@ class Scheduler:
         if self.usage_guard is not None:
             self.usage_guard.limiter.cancel_task_waits(task_id)
         await self._stop_running(task_id)
+        self._require_worker_owner_stopped(task_id)
         for child in self.repo.list(Task, parent_task_id=task_id):
             if child.status not in {"completed", "cancelled"}:
                 await self.cancel_task(child.id, trust=trust)
@@ -696,6 +711,11 @@ class Scheduler:
             self.usage_guard.finish_cancel(task)
         return task
 
+    def _require_worker_owner_stopped(self, task_id: str) -> None:
+        if (worker_for_task(self.repo, task_id) is not None
+                and self.repo.list(Run, task_id=task_id, status="running")):
+            raise ValueError("Registered Worker process ownership is unconfirmed")
+
     async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
         """Stop active Runs without cancelling the Task or changing its schedule."""
         if task_id not in self._running and any(self.worker_runner.is_pi_run(run)
@@ -706,6 +726,7 @@ class Scheduler:
         existing = self._running.get(task_id)
         had_running = existing is not None and not existing.done()
         cancelled = await self._stop_running(task_id)
+        self._require_worker_owner_stopped(task_id)
         runs = self.repo.list(Run, task_id=task_id)
         if (cancelled and self.repo.get(Task, task_id).status == "running"
                 and (expected_run_id is None or (runs and runs[-1].id == expected_run_id))):
@@ -807,6 +828,17 @@ class Scheduler:
                 continue
             self._spawn(run)
 
+    def _registered_slot_available(self, lane: str) -> bool:
+        active = dict(self._worker_slots)
+        for row in self.repo.connection.execute(
+            "SELECT DISTINCT workers.task_id, workers.executor FROM workers"
+            " JOIN runs ON runs.task_id = workers.task_id WHERE runs.status = 'running'",
+        ):
+            active.setdefault(row["task_id"], "script" if row["executor"] == "script" else "model")
+        limit = REGISTERED_SCRIPT_SLOTS if lane == "script" else REGISTERED_MODEL_SLOTS
+        return (sum(slot == lane for slot in active.values()) < limit
+                and (lane != "script" or monotonic() >= self._script_ready_at))
+
     def _spawn(self, run: Run) -> None:
         if self._closing or self._stopping_tasks:
             return
@@ -827,6 +859,14 @@ class Scheduler:
         if self.repo.list(Run, task_id=task.id, status="running"):
             return
         brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
+        worker = worker_for_task(self.repo, task.id)
+        lane = None
+        if worker is not None:
+            if not worker.allows(task, brief):
+                return
+            lane = "script" if worker.executor == "script" else "model"
+            if not self._registered_slot_available(lane):
+                return
         if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
                 brief, scheduler=True, run_id=run.id):
             return
@@ -836,6 +876,10 @@ class Scheduler:
             return
         self._running[run.task_id] = asyncio.create_task(
             self._execute(stored), name=f"run:{run.id}")
+        if lane is not None:
+            self._worker_slots[task.id] = lane
+            if lane == "script":
+                self._script_ready_at = monotonic() + REGISTERED_SCRIPT_INTERVAL_S
 
     def _usage_paused(self, task_id: str) -> bool:
         return self.usage_guard is not None and self.usage_guard.is_paused(task_id)
@@ -869,6 +913,8 @@ class Scheduler:
                 task = self.repo.get(Task, run.task_id)
                 current = self.repo.get(Run, run.id)
                 if current.status in {"pending", "running"}:
+                    if task.id in self._worker_slots and current.status == "running":
+                        return  # An unexpected executor error does not confirm teardown.
                     if task.kind in {"single_step", "background"}:
                         self.worker_runner.expire(current, task, str(exc),
                                                   owner_gone=self.worker_runner.local_pi_owner_gone(current.id))
@@ -885,6 +931,7 @@ class Scheduler:
         finally:
             if self._running.get(run.task_id) is asyncio.current_task():
                 self._running.pop(run.task_id)
+                self._worker_slots.pop(run.task_id, None)
                 publish_cards(self)
                 if not self._closing:
                     if is_delegated_child(self.repo, task) and task.parent_task_id is not None:
@@ -927,6 +974,9 @@ class Scheduler:
                     self.repo.append_event(task.conversation_id, "schedule.skipped", {
                         "task_id": task.id, "reason": "subscription_cooldown",
                     })
+                elif worker_for_task(self.repo, task.id) is not None and self._busy(task.id):
+                    self.repo.append_event(task.conversation_id, "schedule.skipped",
+                                           {"task_id": task.id, "reason": "still_running"})
                 elif config.misfire_policy == "run_once":
                     self._queue(task, scheduled_for=schedule.next_fire_at)
                 else:
@@ -940,6 +990,9 @@ class Scheduler:
         brief = self.repo.current_brief(task.id)
         if brief is None:
             raise ValueError(f"Task {task.id} has no Brief")
+        if scheduled_for is not None and (worker := worker_for_task(self.repo, task.id)) is not None:
+            if worker.kind == "schedule" and worker.trigger_ref == task.id:
+                return self.repo.queue_worker_trigger(worker.id, due_at=scheduled_for)
         run = self.repo.add(Run(task_id=task.id, brief_id=brief.id, status="pending"))
         if scheduled_for is not None and pi_brief(brief):
             self.repo.append_event(task.conversation_id, "pi.subscription_update", {

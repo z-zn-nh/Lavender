@@ -19,6 +19,7 @@ from lavender.models.common import utcnow
 from lavender.models.script import ScriptBrief
 
 from .processes import spawn_process
+from .worker_registry import worker_budget, worker_for_task
 
 SUMMARY_LIMIT = 3000
 TAIL_LIMIT = 3000
@@ -51,7 +52,15 @@ class ScriptRunner:
                 or not script.is_file()):
             return self._reject(task, run, "script must be an existing .py file inside the workspace")
 
-        lease_s = config.script.timeout_s + LEASE_GRACE_S
+        worker = worker_for_task(self.repo, task.id)
+        timeout_s = config.script.timeout_s
+        if worker is not None:
+            if not worker.allows(task, brief):
+                return run
+            budget = worker_budget(worker, brief.budget)
+            if budget.max_seconds is not None:
+                timeout_s = min(timeout_s, budget.max_seconds)
+        lease_s = timeout_s + LEASE_GRACE_S
         run = self.repo.start_run(run.id, utcnow() + timedelta(seconds=lease_s))
         self.repo.update_task(task.id, status="running")
         renewal = asyncio.create_task(self._renew_lease(run.id, lease_s), name=f"lease:{run.id}")
@@ -77,7 +86,7 @@ class ScriptRunner:
             communicate = asyncio.ensure_future(process.communicate())
             try:
                 stdout, stderr = await asyncio.wait_for(
-                    asyncio.shield(communicate), config.script.timeout_s)
+                    asyncio.shield(communicate), timeout_s)
             except TimeoutError:
                 timed_out = True
                 await self._kill_tree(process)
@@ -85,6 +94,8 @@ class ScriptRunner:
         except asyncio.CancelledError:
             if process is not None:
                 await self._kill_tree(process)
+                if worker is not None and process.returncode is None:
+                    raise RuntimeError("Registered script process exit is unconfirmed")
             if communicate is not None:
                 with suppress(Exception):
                     await communicate
@@ -104,6 +115,8 @@ class ScriptRunner:
             self._processes.pop(run.id, None)
             if process is not None:
                 await self._kill_tree(process)
+                if worker is not None and process.returncode is None:
+                    raise RuntimeError("Registered script process exit is unconfirmed")
 
         out = (stdout or b"").decode("utf-8", "replace").replace("\r\n", "\n")
         err = (stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")
