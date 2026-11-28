@@ -937,20 +937,42 @@ async def test_stop_running_timeout_cancels_and_awaits_runner(repo, tmp_path, mo
     monkeypatch.setattr(scheduler.worker_runner, "request_stop", lambda _: True)
     monkeypatch.setattr(scheduler_module, "PI_STOP_GRACE_S", 0)
     monkeypatch.setattr(scheduler_module, "KILL_TIMEOUT_S", 0)
-    called = asyncio.Event()
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
 
     async def never_ends():
+        started.set()
         try:
             await asyncio.Future()
         finally:
-            assert "hung" not in scheduler._running
-            called.set()
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
 
     runner = scheduler._running["hung"] = asyncio.create_task(never_ends())
-    async with asyncio.timeout(8):
-        assert await scheduler._stop_running("hung")
-    assert called.is_set() and runner.cancelled()
-    assert "hung timed out; cancelling the runner" in caplog.text
+    stopper = None
+    try:
+        async with asyncio.timeout(15):
+            await started.wait()
+            stopper = asyncio.create_task(scheduler._stop_running("hung"))
+            await cleanup_started.wait()
+            # W6a keeps the runner registered until cleanup releases its slot.
+            assert scheduler._running.get("hung") is runner
+            assert not stopper.done()
+            release_cleanup.set()
+            assert await asyncio.shield(stopper)
+        assert cleanup_finished.is_set() and runner.cancelled()
+        assert "hung" not in scheduler._running
+        assert "hung timed out; cancelling the runner" in caplog.text
+    finally:
+        release_cleanup.set()
+        if stopper is not None:
+            await asyncio.gather(stopper, return_exceptions=True)
+        if not runner.done():
+            runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.parametrize("stop_first", [False, True])
