@@ -43,7 +43,7 @@ test("collapsed top-left icons align on titlebar row and persistent bottom-left 
 	assert.match(app, /sidebar-toggle absolute left-3 top-2/);
 	assert.match(app, /className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\] flex h-10 items-center gap-2 pt-2(?:\s+transition-\[padding\] duration-200 ease-out)? \$\{collapsed \? "pl-12" : "pl-3"\}`\}/);
 	// Persistent bottom-left Settings sits at bottom-2 left-3 without Connectors or vertical rail.
-	assert.match(app, /<button type="button" onClick=\{\(\) => setSettings\("settings"\)\} aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
+	assert.match(app, /<(?:button|Button) type="button"(?:\s+variant="outline"\s+size="icon-sm")? onClick=\{\(\) => setSettings\("settings"\)\} aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/);
 	// Minimal non-grid CSS padding clears bottom-left Settings button on narrow columns.
 	assert.match(css, /\.app\.sidebar-collapsed \.chat-log,\s*\.app\.sidebar-collapsed \.chat-log \+ div\s*\{[^}]*padding-left:\s*clamp\(0px,\s*calc\(920px - 100%\),\s*48px\);/);

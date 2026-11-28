@@ -250,7 +250,8 @@ export default function SearchDialog({
 		// 4. Quick workspace navigation
 		const navItems: Array<{ id: string; title: string; subtitle: string; keywords: string; icon: SearchResult["icon"]; action: () => void }> = [
 			{ id: "nav:chat", title: "回到聊天", subtitle: "Lavender 对话主视图", keywords: "聊天 chat lavender 对话", icon: "chat", action: onGoChat },
-			{ id: "nav:library", title: "打开 Library", subtitle: "已归档任务与资料", keywords: "library 库 归档 文档", icon: "file", action: () => onNavigate("library") },
+			{ id: "nav:library", title: "打开 Library", subtitle: "已归档任务与资料", keywords: "library 空间 库 归档 文档", icon: "file", action: () => onNavigate("library") },
+			{ id: "nav:plugins", title: "打开插件", subtitle: "扩展与工具插件（即将上线）", keywords: "插件 plugins 扩展", icon: "sparkle", action: () => onNavigate("plugins") },
 			{ id: "nav:automation", title: "打开自动化", subtitle: "定时与事件触发任务", keywords: "自动化 automation 定时", icon: "clock", action: () => onNavigate("automation") },
 			{ id: "nav:connectors", title: "打开连接器", subtitle: "外部服务与账号", keywords: "连接器 connectors 服务", icon: "plug", action: () => onNavigate("connectors") },
 			{ id: "nav:settings", title: "打开设置", subtitle: "外观与服务状态", keywords: "设置 settings 外观 亮色 暗色 演示", icon: "settings", action: () => onOpenSettings("settings") },

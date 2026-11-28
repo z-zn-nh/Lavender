@@ -23,7 +23,7 @@ test("collapse button is a single persistent toggle in App and never remounts (T
 	const toggles = app.match(/className="sidebar-toggle\b/g) ?? [];
 	assert.equal(toggles.length, 1, "App mounts one single persistent collapse toggle");
 	assert.doesNotMatch(sidebar, /onCollapse|展开侧边栏|收起侧边栏/, "Sidebar no longer renders a duplicate toggle");
-	assert.match(app, /return <div[\s\S]*?className=\{`app \$\{collapsed \? "sidebar-collapsed" : "sidebar-expanded"\}(?:[^`]*)`\}(?:[\s\S]*?)>\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<button type="button" onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
+	assert.match(app, /return <div[\s\S]*?className=\{`app \$\{collapsed \? "sidebar-collapsed" : "sidebar-expanded"\}(?:[^`]*)`\}(?:[\s\S]*?)>\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<(?:button|Button) type="button"(?:\s+variant="ghost"\s+size="icon-sm")? onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
 });
 
 test("top bar shows at most 4 colored bouncing Task balls plus +N overflow (TASK-31 / TASK-34)", () => {
@@ -66,7 +66,11 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 		["WindowControls.tsx", controls],
 		["activityView.tsx", activityView],
 	]) {
-		assert.doesNotMatch(src, /TooltipProvider|TooltipContent|TooltipTrigger|<Tooltip\b/, `${name} must not render Radix Tooltip`);
+		if (name === "Sidebar.tsx") {
+			assert.match(src, /aria-label="新建线程"[\s\S]*?disabled[\s\S]*?<TooltipContent>线程即将上线<\/TooltipContent>/);
+		} else {
+			assert.doesNotMatch(src, /TooltipProvider|TooltipContent|TooltipTrigger|<Tooltip\b/, `${name} must not render Radix Tooltip`);
+		}
 		assert.doesNotMatch(src, /<(?:button|span|textarea)\b[^>]*\stitle=/, `${name} must not set button/control title attributes`);
 	}
 	assert.match(app, /aria-label="设置"/);

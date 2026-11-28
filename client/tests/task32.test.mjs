@@ -32,16 +32,16 @@ test("page title sits inside top bar row both expanded and collapsed (TASK-32 #2
 	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+4px\)\]/);
 });
 
-test("Library and 自动化 stay in sidebar nav while connectors stays at bottom alongside Settings (TASK-33 #1 / TASK-34 #3)", () => {
-	const navMatch = /<nav[\s\S]*?<\/nav>/.exec(sidebar);
-	assert.ok(navMatch, "Sidebar renders <nav>");
-	assert.match(navMatch[0], /label="Library"/);
-	assert.match(navMatch[0], /label="自动化"/);
-	assert.doesNotMatch(navMatch[0], /连接器/);
-	const sidebarBottomMatch = /\{\/\* Bottom row: left spacer[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/.exec(sidebar);
-	assert.ok(sidebarBottomMatch, "Sidebar renders bottom row");
-	assert.match(sidebarBottomMatch[1], /size-8 shrink-0/);
-	assert.match(sidebarBottomMatch[1], /连接器/);
+test("空间 and 自动化 stay in sidebar nav while connectors stays at bottom alongside Settings (TASK-33 #1 / TASK-34 #3)", () => {
+	const navMatch = /<SidebarContent>[\s\S]*?<SidebarMenu>([\s\S]*?)<\/SidebarMenu>/.exec(sidebar);
+	assert.ok(navMatch, "Sidebar renders top nav SidebarMenu");
+	assert.match(navMatch[1], /onNavigate\("library"\)[\s\S]*?<span>空间<\/span>/);
+	assert.match(navMatch[1], /onNavigate\("automation"\)[\s\S]*?<span>自动化<\/span>/);
+	assert.doesNotMatch(navMatch[1], /连接器/);
+	const footerMatch = /<SidebarFooter>([\s\S]*?)<\/SidebarFooter>/.exec(sidebar);
+	assert.ok(footerMatch, "Sidebar renders SidebarFooter");
+	assert.match(footerMatch[1], /<span>设置<\/span>/);
+	assert.match(footerMatch[1], /连接器/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/, "collapsed bottom-left shows Settings only without Connectors");
 });

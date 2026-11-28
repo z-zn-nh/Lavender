@@ -16,23 +16,14 @@ import {
 	Plus,
 	Search,
 	Settings,
-	Sparkles,
 	Zap,
 } from "lucide-react";
 import type { AutomationItem, TaskStatus, TaskView } from "./api";
 import { desktop } from "./WindowControls";
 import type { AttentionCard } from "./workspaceModel";
 import { elapsedText, taskStatusLabels } from "./workspaceModel";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import {
-	CommandDialog,
-	CommandEmpty,
-	CommandGroup,
-	CommandInput,
-	CommandItem,
-	CommandList,
-	CommandSeparator,
-} from "@/components/ui/command";
 import {
 	Dialog,
 	DialogContent,
@@ -70,9 +61,15 @@ import {
 	SidebarMenuButton,
 	SidebarMenuItem,
 	SidebarProvider,
+	SidebarRail,
 	SidebarTrigger,
 	useSidebar,
 } from "@/components/ui/sidebar";
+import {
+	Tooltip,
+	TooltipContent,
+	TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 export type SettingsPage = "rename" | "persona" | "settings";
 export type NavTarget = "library" | "automation" | "connectors" | "plugins";
@@ -85,12 +82,12 @@ export const MAX_SIDEBAR_TASKS = 6;
 
 function ThreadStatusIcon({ status }: { status: TaskStatus }) {
 	if (status === "running") {
-		return <Loader2 strokeWidth={1.5} className="animate-spin" />;
+		return <Loader2 strokeWidth={1.5} className="mt-[2px] animate-spin" />;
 	}
 	if (status === "waiting_user") {
-		return <CircleDot strokeWidth={1.5} />;
+		return <CircleDot strokeWidth={1.5} className="mt-[2px]" />;
 	}
-	return <MessageSquare strokeWidth={1.5} />;
+	return <MessageSquare strokeWidth={1.5} className="mt-[2px]" />;
 }
 
 interface SidebarInnerProps {
@@ -98,17 +95,16 @@ interface SidebarInnerProps {
 	collapsed?: boolean;
 	onToggleCollapsed?: (collapsed: boolean) => void;
 	tasks: TaskView[];
-	archivedTasks: TaskView[];
-	automations: AutomationItem[];
 	pendingCards: AttentionCard[];
 	selectedTaskId: string | null;
-	searchOpen?: boolean;
-	onOpenSearchChange?: (open: boolean) => void;
-	onGoChat?: () => void;
+	width: number;
+	resizing: boolean;
 	onNavigate: (view: NavTarget) => void;
 	onSelectTask: (taskId: string) => void;
 	onOpenSearch?: () => void;
 	onOpenSettings?: (page: SettingsPage) => void;
+	onResizeStart?: (event: ReactPointerEvent<HTMLButtonElement>) => void;
+	onResizeReset?: () => void;
 }
 
 function SidebarInner({
@@ -116,29 +112,20 @@ function SidebarInner({
 	collapsed,
 	onToggleCollapsed,
 	tasks,
-	archivedTasks,
-	automations,
 	pendingCards,
 	selectedTaskId,
-	searchOpen,
-	onOpenSearchChange,
-	onGoChat,
+	width,
+	resizing,
 	onNavigate,
 	onSelectTask,
 	onOpenSearch,
 	onOpenSettings,
+	onResizeStart,
+	onResizeReset,
 }: SidebarInnerProps) {
 	const { isMobile } = useSidebar();
 	const [projectScope, setProjectScope] = useState<ProjectScope>("all");
-	const [internalCommandOpen, setInternalCommandOpen] = useState(false);
 	const [newFolderOpen, setNewFolderOpen] = useState(false);
-
-	const commandOpen = searchOpen ?? internalCommandOpen;
-	const setCommandOpen = (next: boolean) => {
-		if (onOpenSearchChange) onOpenSearchChange(next);
-		else setInternalCommandOpen(next);
-		if (next && !onOpenSearchChange) onOpenSearch?.();
-	};
 
 	const closeMobileDrawer = () => {
 		if (isMobile || (typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches)) {
@@ -151,22 +138,6 @@ function SidebarInner({
 		[tasks],
 	);
 
-	const searchableTasks = useMemo(() => {
-		const seen = new Set<string>();
-		const merged: Array<{ item: TaskView; archived: boolean }> = [];
-		for (const item of sortedTasks) {
-			if (seen.has(item.task.id)) continue;
-			seen.add(item.task.id);
-			merged.push({ item, archived: false });
-		}
-		for (const item of archivedTasks) {
-			if (seen.has(item.task.id)) continue;
-			seen.add(item.task.id);
-			merged.push({ item, archived: true });
-		}
-		return merged;
-	}, [archivedTasks, sortedTasks]);
-
 	const pendingCountByTask = useMemo(() => {
 		const map = new Map<string, number>();
 		for (const card of pendingCards) {
@@ -178,11 +149,6 @@ function SidebarInner({
 	}, [pendingCards]);
 
 	const scopeLabel = projectScope === "all" ? "All projects" : "No project";
-
-	const handleNewThread = () => {
-		onGoChat?.();
-		closeMobileDrawer();
-	};
 
 	const renderThreadItem = (item: TaskView) => {
 		const isActive = view === "task" && selectedTaskId === item.task.id;
@@ -203,20 +169,26 @@ function SidebarInner({
 					}}
 				>
 					<ThreadStatusIcon status={item.task.status} />
-					<ItemContent>
-						<ItemHeader>
-							<ItemTitle>{item.task.goal}</ItemTitle>
-							<span>{timeText}</span>
+					<ItemContent className="min-w-0 gap-0">
+						<ItemHeader className="w-full min-w-0 basis-auto">
+							<ItemTitle className="block min-w-0 flex-1 truncate text-[14px] leading-[20px] font-medium">
+								{item.task.goal}
+							</ItemTitle>
+							<span className="shrink-0 text-[12px] leading-[16px] font-normal tabular-nums text-sidebar-muted">
+								{timeText}
+							</span>
 						</ItemHeader>
-						<ItemDescription>
-							<span className="min-w-0 truncate">{metaText}</span>
-							{pendingCount > 0 && (
-								<span className="inline-flex shrink-0 items-center gap-1 text-warning">
-									<span aria-hidden="true">·</span>
-									<GitPullRequest className="size-3" strokeWidth={1.5} />
-									<span>{pendingCount}</span>
-								</span>
-							)}
+						<ItemDescription className="line-clamp-none block w-full min-w-0 font-mono text-[12px] leading-[16px] text-sidebar-muted">
+							<span className="flex w-full min-w-0 items-center gap-1 whitespace-nowrap">
+								<span className="min-w-0 truncate">{metaText}</span>
+								{pendingCount > 0 && (
+									<span className="inline-flex shrink-0 items-center gap-1 text-warning">
+										<span aria-hidden="true">·</span>
+										<GitPullRequest className="size-3" strokeWidth={1.5} />
+										<span>{pendingCount}</span>
+									</span>
+								)}
+							</span>
 						</ItemDescription>
 					</ItemContent>
 				</SidebarMenuButton>
@@ -262,10 +234,7 @@ function SidebarInner({
 								<SidebarMenuButton
 									size="sm"
 									aria-label="搜索"
-									onClick={() => {
-										if (onOpenSearch) onOpenSearch();
-										else setCommandOpen(true);
-									}}
+									onClick={() => onOpenSearch?.()}
 								>
 									<Search strokeWidth={1.5} />
 									<span>搜索</span>
@@ -299,6 +268,21 @@ function SidebarInner({
 								>
 									<Layers strokeWidth={1.5} />
 									<span>空间</span>
+								</SidebarMenuButton>
+							</SidebarMenuItem>
+
+							<SidebarMenuItem>
+								<SidebarMenuButton
+									size="sm"
+									isActive={view === "automation"}
+									aria-current={view === "automation" ? "page" : undefined}
+									onClick={() => {
+										onNavigate("automation");
+										closeMobileDrawer();
+									}}
+								>
+									<Zap strokeWidth={1.5} />
+									<span>自动化</span>
 								</SidebarMenuButton>
 							</SidebarMenuItem>
 
@@ -355,24 +339,31 @@ function SidebarInner({
 							<DropdownMenuContent align="end">
 								<DropdownMenuLabel>范围：{scopeLabel}</DropdownMenuLabel>
 								<DropdownMenuSeparator />
-								<DropdownMenuItem onSelect={handleNewThread}>
-									在当前范围新建线程
+								<DropdownMenuItem disabled>
+									在当前范围新建线程（即将上线）
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setProjectScope("all")}>
 									All projects
 								</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
-						<Button
-							type="button"
-							variant="ghost"
-							size="icon-xs"
-							aria-label="新建线程"
-							onClick={handleNewThread}
-							className="text-sidebar-icon hover:bg-sidebar-hover hover:text-sidebar-accent-foreground"
-						>
-							<Plus strokeWidth={1.5} />
-						</Button>
+						<Tooltip>
+							<TooltipTrigger asChild>
+								<span className="inline-flex">
+									<Button
+										type="button"
+										variant="ghost"
+										size="icon-xs"
+										aria-label="新建线程"
+										disabled
+										className="text-sidebar-icon"
+									>
+										<Plus strokeWidth={1.5} />
+									</Button>
+								</span>
+							</TooltipTrigger>
+							<TooltipContent>线程即将上线</TooltipContent>
+						</Tooltip>
 					</SidebarGroupLabel>
 
 					<SidebarGroupContent>
@@ -446,162 +437,6 @@ function SidebarInner({
 				</SidebarMenu>
 			</SidebarFooter>
 
-			<CommandDialog
-				open={commandOpen}
-				onOpenChange={setCommandOpen}
-				title="搜索"
-				description="搜索线程、自动化或工作区入口"
-			>
-				<CommandInput placeholder="搜索线程、空间、自动化…" />
-				<CommandList>
-					<CommandEmpty>未找到匹配结果</CommandEmpty>
-					{searchableTasks.length > 0 && (
-						<CommandGroup heading="线程">
-							{searchableTasks.map(({ item, archived }) => {
-								const statusLabel = taskStatusLabels[item.task.status] ?? item.task.status;
-								return (
-									<CommandItem
-										key={item.task.id}
-										value={`${item.task.goal} ${statusLabel} ${archived ? "已归档" : ""}`}
-										onSelect={() => {
-											setCommandOpen(false);
-											onSelectTask(item.task.id);
-											closeMobileDrawer();
-										}}
-									>
-										<ThreadStatusIcon status={item.task.status} />
-										<span className="truncate">{item.task.goal}</span>
-										<span className="ml-auto shrink-0 text-xs text-muted-foreground">
-											{archived ? "已归档" : statusLabel}
-										</span>
-									</CommandItem>
-								);
-							})}
-						</CommandGroup>
-					)}
-					{automations.length > 0 && (
-						<>
-							<CommandSeparator />
-							<CommandGroup heading="自动化">
-								{automations.map((auto) => (
-									<CommandItem
-										key={auto.id}
-										value={`${auto.name} ${auto.enabled ? "已开启" : "已暂停"}`}
-										onSelect={() => {
-											setCommandOpen(false);
-											onNavigate("automation");
-											closeMobileDrawer();
-										}}
-									>
-										<Zap strokeWidth={1.5} />
-										<span className="truncate">{auto.name}</span>
-										<span className="ml-auto shrink-0 text-xs text-muted-foreground">
-											{auto.enabled ? "已开启" : "已暂停"}
-										</span>
-									</CommandItem>
-								))}
-							</CommandGroup>
-						</>
-					)}
-					<CommandSeparator />
-					<CommandGroup heading="项目范围">
-						<CommandItem
-							value="All projects 全部项目"
-							onSelect={() => {
-								setCommandOpen(false);
-								setProjectScope("all");
-							}}
-						>
-							<Folder strokeWidth={1.5} />
-							<span>All projects</span>
-						</CommandItem>
-						<CommandItem
-							value="No project 未分组"
-							onSelect={() => {
-								setCommandOpen(false);
-								setProjectScope("none");
-							}}
-						>
-							<Inbox strokeWidth={1.5} />
-							<span>No project</span>
-						</CommandItem>
-					</CommandGroup>
-					<CommandSeparator />
-					<CommandGroup heading="导航">
-						{onGoChat && (
-							<CommandItem
-								value="回到聊天 对话 chat lavender"
-								onSelect={() => {
-									setCommandOpen(false);
-									onGoChat();
-									closeMobileDrawer();
-								}}
-							>
-								<Sparkles strokeWidth={1.5} />
-								<span>回到聊天</span>
-							</CommandItem>
-						)}
-						<CommandItem
-							value="空间 space library 成果库"
-							onSelect={() => {
-								setCommandOpen(false);
-								onNavigate("library");
-								closeMobileDrawer();
-							}}
-						>
-							<Layers strokeWidth={1.5} />
-							<span>空间</span>
-						</CommandItem>
-						<CommandItem
-							value="插件 plugins"
-							onSelect={() => {
-								setCommandOpen(false);
-								onNavigate("plugins");
-								closeMobileDrawer();
-							}}
-						>
-							<Blocks strokeWidth={1.5} />
-							<span>插件</span>
-						</CommandItem>
-						<CommandItem
-							value="自动化 automation"
-							onSelect={() => {
-								setCommandOpen(false);
-								onNavigate("automation");
-								closeMobileDrawer();
-							}}
-						>
-							<Zap strokeWidth={1.5} />
-							<span>自动化</span>
-						</CommandItem>
-						<CommandItem
-							value="连接器 connectors"
-							onSelect={() => {
-								setCommandOpen(false);
-								onNavigate("connectors");
-								closeMobileDrawer();
-							}}
-						>
-							<Plug strokeWidth={1.5} />
-							<span>连接器</span>
-						</CommandItem>
-						{onOpenSettings && (
-							<CommandItem
-								value="设置 settings 外观 主题"
-								onSelect={() => {
-									setCommandOpen(false);
-									onOpenSettings("settings");
-									closeMobileDrawer();
-								}}
-							>
-								<Settings strokeWidth={1.5} />
-								<span>设置</span>
-							</CommandItem>
-						)}
-					</CommandGroup>
-				</CommandList>
-			</CommandDialog>
-
 			<Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
 				<DialogContent>
 					<DialogHeader>
@@ -622,14 +457,33 @@ function SidebarInner({
 					</form>
 				</DialogContent>
 			</Dialog>
+
+			{!collapsed && (
+				<SidebarRail
+					role="separator"
+					aria-orientation="vertical"
+					aria-label="调整侧边栏宽度"
+					aria-valuemin={SIDEBAR_MIN_WIDTH}
+					aria-valuemax={SIDEBAR_MAX_WIDTH}
+					aria-valuenow={width}
+					title={undefined}
+					onClick={(event) => event.preventDefault()}
+					onPointerDown={onResizeStart}
+					onDoubleClick={onResizeReset}
+					className={cn(
+						"sidebar-resizer right-0 left-auto z-30 w-1.5 translate-x-0 cursor-col-resize after:left-auto after:right-0 after:w-px",
+						resizing ? "resizing after:bg-foreground/30" : "hover:after:bg-foreground/20",
+					)}
+				/>
+			)}
 		</ShadcnSidebar>
 	);
 }
 
 /**
- * Left navigation sidebar (v5): top collapse + new-folder bar, 搜索 (CommandDialog),
- * 插件 (placeholder), 空间 (real Space / Library), All projects scope dropdown,
- * grouped 2-line Threads list from real tasks, bottom 设置 + 连接器 footer, and 200-300px drag resizer.
+ * Left navigation sidebar (v5): top collapse + new-folder bar, 搜索 (opens SearchDialog),
+ * 插件 (placeholder), 空间 (real Space / Library), 自动化 (real Automation), All projects scope dropdown,
+ * grouped 2-line Threads list from real tasks, bottom 设置 + 连接器 footer, and 200-300px SidebarRail resizer.
  */
 export default function Sidebar({
 	view,
@@ -637,15 +491,10 @@ export default function Sidebar({
 	onToggleCollapsed,
 	activeTasks = [],
 	tasks,
-	archivedTasks = [],
-	automations = [],
 	pendingCards = [],
 	selectedTaskId = null,
 	width = SIDEBAR_DEFAULT_WIDTH,
 	resizing = false,
-	searchOpen,
-	onOpenSearchChange,
-	onGoChat,
 	onNavigate,
 	onSelectTask,
 	onOpenSearch,
@@ -671,7 +520,7 @@ export default function Sidebar({
 	onSelectTask: (taskId: string) => void;
 	onOpenSearch?: () => void;
 	onOpenSettings?: (page: SettingsPage) => void;
-	onResizeStart?: (event: ReactPointerEvent<HTMLDivElement>) => void;
+	onResizeStart?: (event: ReactPointerEvent<HTMLButtonElement>) => void;
 	onResizeReset?: () => void;
 }) {
 	const threadTasks = tasks ?? activeTasks;
@@ -695,38 +544,19 @@ export default function Sidebar({
 						collapsed={collapsed}
 						onToggleCollapsed={onToggleCollapsed}
 						tasks={threadTasks}
-						archivedTasks={archivedTasks}
-						automations={automations}
 						pendingCards={pendingCards}
 						selectedTaskId={selectedTaskId}
-						searchOpen={searchOpen}
-						onOpenSearchChange={onOpenSearchChange}
-						onGoChat={onGoChat}
+						width={width}
+						resizing={resizing}
 						onNavigate={onNavigate}
 						onSelectTask={onSelectTask}
 						onOpenSearch={onOpenSearch}
 						onOpenSettings={onOpenSettings}
+						onResizeStart={onResizeStart}
+						onResizeReset={onResizeReset}
 					/>
 				</SidebarProvider>
 			</div>
-			{!collapsed && (
-				<div
-					role="separator"
-					aria-orientation="vertical"
-					aria-label="调整侧边栏宽度"
-					aria-valuemin={SIDEBAR_MIN_WIDTH}
-					aria-valuemax={SIDEBAR_MAX_WIDTH}
-					aria-valuenow={width}
-					onPointerDown={onResizeStart}
-					onDoubleClick={onResizeReset}
-					className={`sidebar-resizer group absolute inset-y-0 right-0 z-30 flex w-1.5 cursor-col-resize justify-end ${resizing ? "resizing" : ""}`}
-				>
-					<span
-						aria-hidden="true"
-						className={`h-full w-px transition-colors duration-150 ${resizing ? "bg-foreground/30" : "bg-transparent group-hover:bg-foreground/20"}`}
-					/>
-				</div>
-			)}
 		</aside>
 	);
 }

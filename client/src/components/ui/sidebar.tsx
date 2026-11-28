@@ -170,7 +170,7 @@ function Sidebar({
       <div
         data-slot="sidebar"
         className={cn(
-          "flex h-full w-(--sidebar-width) flex-col bg-sidebar text-sidebar-foreground",
+          "relative flex h-full w-(--sidebar-width) flex-col bg-sidebar text-sidebar-foreground",
           className
         )}
         {...props}
@@ -485,7 +485,7 @@ const sidebarMenuButtonVariants = cva(
       size: {
         default: "h-8 py-1.5 text-[14px] leading-[20px]",
         sm: "h-[var(--sidebar-row-h)] py-1 text-[14px] leading-[20px]",
-        lg: "h-[var(--sidebar-thread-h)] items-start py-[4px] text-[14px] leading-[20px] group-data-[collapsible=icon]:p-0! [&>svg]:mt-[2px] [&_[data-slot=item-content]]:min-w-0 [&_[data-slot=item-content]]:gap-0 [&_[data-slot=item-header]]:w-full [&_[data-slot=item-header]]:min-w-0 [&_[data-slot=item-header]]:basis-auto [&_[data-slot=item-header]>span:last-child]:shrink-0 [&_[data-slot=item-header]>span:last-child]:text-[12px] [&_[data-slot=item-header]>span:last-child]:leading-[16px] [&_[data-slot=item-header]>span:last-child]:font-normal [&_[data-slot=item-header]>span:last-child]:text-sidebar-muted [&_[data-slot=item-header]>span:last-child]:tabular-nums [&_[data-slot=item-title]]:block [&_[data-slot=item-title]]:min-w-0 [&_[data-slot=item-title]]:flex-1 [&_[data-slot=item-title]]:truncate [&_[data-slot=item-title]]:text-[14px] [&_[data-slot=item-title]]:leading-[20px] [&_[data-slot=item-title]]:font-medium [&_[data-slot=item-description]]:line-clamp-none [&_[data-slot=item-description]]:flex! [&_[data-slot=item-description]]:w-full [&_[data-slot=item-description]]:min-w-0 [&_[data-slot=item-description]]:items-center [&_[data-slot=item-description]]:gap-1 [&_[data-slot=item-description]]:whitespace-nowrap [&_[data-slot=item-description]]:font-mono [&_[data-slot=item-description]]:text-[12px] [&_[data-slot=item-description]]:leading-[16px] [&_[data-slot=item-description]]:text-sidebar-muted",
+        lg: "h-[var(--sidebar-thread-h)] items-start py-[4px] text-[14px] leading-[20px] group-data-[collapsible=icon]:p-0",
       },
     },
     defaultVariants: {

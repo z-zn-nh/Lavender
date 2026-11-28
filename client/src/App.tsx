@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
+import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
 import UsageGuardNotices from "./UsageGuardNotices";
@@ -109,7 +110,7 @@ export default function App() {
 		}
 	}, []);
 
-	const handleSidebarResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+	const handleSidebarResizeStart = useCallback((event: ReactPointerEvent<HTMLElement>) => {
 		if (collapsed || event.button !== 0) return;
 		event.preventDefault();
 		const startX = event.clientX;
@@ -350,16 +351,16 @@ export default function App() {
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 
 	return <div
-		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""}`}
+		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
 		style={{ "--left-w": `${sidebarWidth}px` } as CSSProperties}>
 		{/* Persistent collapse/expand button (TASK-31 / TASK-32 / TASK-35): stays
 		    mounted at left-3 top-2 above sidebar & docked search rail. */}
-		<button type="button" onClick={() => setCollapsed(value => !value)}
+		<Button type="button" variant="ghost" size="icon-sm" onClick={() => setCollapsed(value => !value)}
 			aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!collapsed}
-			className="sidebar-toggle absolute left-3 top-2 z-[65] flex size-8 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink"
+			className="sidebar-toggle absolute left-3 top-2 z-[65]"
 			hidden={!collapsed}>
 			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
-		</button>
+		</Button>
 		<WindowControls />
 		{(coreFailure || coreInfo) && <div role={coreFailure ? "alert" : "status"}
 			className="fixed left-1/2 top-12 z-[100] max-h-[50vh] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto rounded-xl border border-border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-xl">
@@ -382,11 +383,11 @@ export default function App() {
 		{/* Persistent bottom-left Settings badge: circular badge that stays
 		    mounted in place across sidebar expand/collapse so it never flickers;
 		    collapsed mode shows only Settings at bottom-left. */}
-		<button type="button" onClick={() => setSettings("settings")} aria-label="设置"
-			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 flex size-8 items-center justify-center rounded-full border border-foreground/[0.14] bg-foreground/[0.06] text-ink/85 transition-colors duration-150 hover:bg-foreground/[0.11] hover:text-ink"
+		<Button type="button" variant="outline" size="icon-sm" onClick={() => setSettings("settings")} aria-label="设置"
+			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 rounded-full"
 			hidden={!collapsed}>
 			<Icon name="settings" size={15} />
-		</button>
+		</Button>
 
 		{!collapsed && <button type="button" className="sidebar-scrim" aria-label="收起侧边栏" onClick={() => setCollapsed(true)} />}
 		<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">
@@ -558,5 +559,10 @@ export default function App() {
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
+		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
+			tasks={data.tasks} archivedTasks={data.archivedTasks}
+			automations={data.automations} events={data.events}
+			onSelectTask={openTask} onNavigate={switchView}
+			onGoChat={() => switchView("chat")} onOpenSettings={setSettings} />
 	</div>;
 }
