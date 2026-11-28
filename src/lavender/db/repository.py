@@ -9,7 +9,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
 
@@ -447,6 +447,58 @@ class Repository:
             self._add_in_transaction(run)
             if unanchored_rejection is not None:
                 self._record_mandate_rejection(unanchored_rejection)
+
+    def queue_worker_trigger(self, worker_id: str, *, due_at: datetime | None = None,
+                             source_event_id: int | None = None) -> Run:
+        """Queue a previously authorized occurrence or return its original Run."""
+        if (due_at is None) == (source_event_id is None):
+            raise ValueError("A Worker trigger needs exactly one due time or source receipt")
+        if due_at is not None:
+            if due_at.utcoffset() is None:
+                raise ValueError("Worker trigger due time must be timezone-aware")
+            due_key = due_at.astimezone(UTC).isoformat()
+            kind = "schedule"
+        else:
+            if type(source_event_id) is not int or not 0 < source_event_id <= 2**63 - 1:
+                raise ValueError("Invalid source receipt ID")
+            due_key = None
+            kind = "subscribe"
+
+        self._require_no_transaction("queue_worker_trigger")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            worker = self.connection.execute("SELECT kind, task_id FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            if worker is None:
+                raise KeyError(worker_id)
+            if worker["kind"] != kind:
+                raise ValueError("Trigger does not match Worker kind")
+            if due_key is not None:
+                receipt = self.connection.execute(
+                    "SELECT run_id FROM worker_triggers WHERE worker_id = ? AND due_at = ?", (worker_id, due_key),
+                ).fetchone()
+            else:
+                receipt = self.connection.execute(
+                    "SELECT run_id FROM worker_triggers WHERE worker_id = ? AND source_event_id = ?",
+                    (worker_id, source_event_id),
+                ).fetchone()
+            if receipt is not None:
+                return self.get(Run, receipt["run_id"])
+            if source_event_id is not None and self.connection.execute(
+                "SELECT 1 FROM source_events WHERE id = ? AND stage <> 'dropped'"
+                " AND NOT EXISTS (SELECT 1 FROM source_event_pending WHERE source_event_id = ?)",
+                (source_event_id, source_event_id),
+            ).fetchone() is None:
+                raise ValueError("Worker trigger needs a finalized source receipt")
+            brief = self.current_brief(worker["task_id"])
+            if brief is None:
+                raise ValueError("Worker Task has no Brief")
+            run = self._add_in_transaction(Run(task_id=brief.task_id, brief_id=brief.id))
+            self.connection.execute(
+                "INSERT INTO worker_triggers(worker_id, due_at, source_event_id, run_id) VALUES (?, ?, ?, ?)",
+                (worker_id, due_key, source_event_id, run.id),
+            )
+        self._notify()
+        return run
 
     def record_feedback(self, feedback: Feedback, *, wake_stuck_run_id: str | None = None) -> Feedback:
         conversation_id = self.get(Task, feedback.task_id).conversation_id

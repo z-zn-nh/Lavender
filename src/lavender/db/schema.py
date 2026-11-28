@@ -721,6 +721,20 @@ ALTER TABLE approvals ADD COLUMN consumed_at TEXT CHECK (
 CREATE UNIQUE INDEX approvals_authorization_message ON approvals(authorizing_message_id)
     WHERE authorizing_message_id IS NOT NULL;
 """,
+    """
+-- V5-1c: durable occurrence identity, independent of legacy automation keys.
+CREATE TABLE worker_triggers (
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    due_at TEXT,
+    source_event_id INTEGER REFERENCES source_events(id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+    CHECK ((due_at IS NULL) <> (source_event_id IS NULL))
+);
+CREATE UNIQUE INDEX worker_triggers_schedule ON worker_triggers(worker_id, due_at)
+    WHERE due_at IS NOT NULL;
+CREATE UNIQUE INDEX worker_triggers_subscription ON worker_triggers(worker_id, source_event_id)
+    WHERE source_event_id IS NOT NULL;
+""",
 ]
 
 
@@ -1009,6 +1023,15 @@ confirmation cannot be reused, even after expiry or a direct decision. The old
 approval projection stays unchanged. The authorization methods are not exposed
 through HTTP or Router tools; future callers must establish explicit consent
 for the exact proposal before calling the repository.
+
+Migration 32 adds `worker_triggers`. A scheduled Worker is keyed by its ID and
+nominal due time (canonical UTC), and a subscription Worker by its ID and the
+persisted source receipt ID. The repository records the occurrence, its first
+Run, and the Run creation event in one transaction. Replaying the occurrence
+returns that Run even after it reaches a terminal state; retries do not change
+the occurrence key. Callers must select a matching, authorized trigger before
+queuing. Legacy schedules, automation occurrences, and source receipt keys are
+unchanged. No keys are guessed for historical Runs.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
