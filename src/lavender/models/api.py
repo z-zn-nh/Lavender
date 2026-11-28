@@ -9,6 +9,28 @@ from .rows import (
 from .script import ScheduleSpec
 
 
+class FolderView(Model):
+    id: str
+    root_path: str
+
+
+class FoldersResponse(Model):
+    folders: list[FolderView]
+
+
+class ThreadView(Model):
+    id: str
+    folder_id: str
+    task_id: str
+    adapter: str
+    role: Literal["writer", "reviewer"]
+    generation: int = Field(ge=0)
+
+
+class ThreadsResponse(Model):
+    threads: list[ThreadView]
+
+
 class AttachmentResponse(Model):
     id: str
     conversation_id: str

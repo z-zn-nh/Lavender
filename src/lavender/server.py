@@ -53,7 +53,8 @@ from lavender.models import (
 )
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
-    ExternalInboxItem, ProfileRevertRequest, RssWatchRequest, VersionRestoreRequest,
+    ExternalInboxItem, FoldersResponse, FolderView, ProfileRevertRequest, RssWatchRequest,
+    ThreadsResponse, ThreadView, VersionRestoreRequest,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1488,6 +1489,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         bus = app.state.router.activity.bus
         activities = bus.snapshot(after, limit)
         return {"activities": activities, "last_seq": bus.last_seq}
+
+    @app.get("/folders", response_model=FoldersResponse, responses={403: {"description": "Local user required"}})
+    async def get_folders(request: Request) -> FoldersResponse:
+        """List registered folders in root-path order without accessing their contents."""
+        _require_local_user(request, detail="Only trusted local users can list folders")
+        rows = app.state.repo.connection.execute("SELECT id, root_path FROM folders ORDER BY root_path")
+        return FoldersResponse(folders=[FolderView.model_validate(dict(row)) for row in rows])
+
+    @app.get("/threads", response_model=ThreadsResponse, responses={403: {"description": "Local user required"}})
+    async def get_threads(request: Request) -> ThreadsResponse:
+        """List registered threads by folder ID and thread ID without exposing adapter session state."""
+        _require_local_user(request, detail="Only trusted local users can list threads")
+        rows = app.state.repo.connection.execute(
+            "SELECT id, folder_id, task_id, adapter, role, generation FROM threads ORDER BY folder_id, id"
+        )
+        return ThreadsResponse(threads=[ThreadView.model_validate(dict(row)) for row in rows])
 
     @app.get("/tasks", response_model=TasksResponse)
     async def get_tasks(archived: Annotated[bool, Query()] = False) -> TasksResponse:
