@@ -1,6 +1,7 @@
 """Ordered, transactional SQLite migrations. Never edit an applied migration."""
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -19,6 +20,17 @@ _HAN_RUN = re.compile(_HAN + "{2,}")
 
 def is_han_bigram(text: str) -> bool:
     return _HAN_PAIR.fullmatch(text) is not None
+
+
+def normalize_folder_root(value: str | Path) -> str:
+    """Canonical key for a directory explicitly registered by the local operator."""
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("Folder root must be absolute")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError("Folder root must be a directory")
+    return os.path.normcase(str(resolved))
 
 
 def _archive_han_bigrams(text: str | None) -> str:
@@ -627,6 +639,64 @@ ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'
 ALTER TABLE attachments ADD COLUMN last_touched TEXT;
 UPDATE attachments SET last_touched = created_at WHERE last_touched IS NULL;
 """,
+    """
+-- V5-1a: registries are metadata only; the legacy Tasks remain authoritative.
+CREATE TABLE workers (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('async', 'schedule', 'subscribe')),
+    executor TEXT NOT NULL CHECK (trim(executor) <> ''),
+    status TEXT NOT NULL CHECK (trim(status) <> ''),
+    trigger_ref TEXT CHECK (trigger_ref IS NULL OR trim(trigger_ref) <> ''),
+    budget TEXT NOT NULL CHECK (json_type(budget) = 'object'),
+    output_target TEXT NOT NULL CHECK (trim(output_target) <> ''),
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    CHECK ((kind = 'async') = (trigger_ref IS NULL))
+);
+
+CREATE TABLE folders (
+    id TEXT PRIMARY KEY NOT NULL,
+    root_path TEXT NOT NULL UNIQUE CHECK (trim(root_path) <> '' AND instr(root_path, char(0)) = 0)
+);
+
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY NOT NULL,
+    folder_id TEXT NOT NULL REFERENCES folders(id),
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    adapter TEXT NOT NULL CHECK (trim(adapter) <> ''),
+    session_id TEXT CHECK (session_id IS NULL OR trim(session_id) <> ''),
+    role TEXT NOT NULL CHECK (role IN ('writer', 'reviewer')),
+    checkpoint TEXT CHECK (checkpoint IS NULL OR json_type(checkpoint) = 'object'),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (typeof(generation) = 'integer' AND generation >= 0)
+);
+CREATE INDEX threads_folder ON threads(folder_id);
+
+-- Backfill only explicit background and per-Task script schedules, using the
+-- latest Brief for budget and notification policy. Keep the original Task ID.
+INSERT INTO workers(id, kind, executor, status, trigger_ref, budget, output_target, task_id)
+SELECT task.id, 'async', 'builtin', task.status, NULL, brief.budget, 'chat', task.id
+FROM tasks AS task
+JOIN briefs AS brief ON brief.task_id = task.id AND brief.version = (
+    SELECT max(version) FROM briefs WHERE task_id = task.id
+)
+WHERE task.kind = 'background' AND task.one_shot = 1 AND task.parent_task_id IS NULL
+    AND json_type(brief.context, '$.background') IS 'true'
+    AND json_type(brief.context, '$.worker') IS NULL
+    AND json_type(brief.budget) IS 'object';
+
+INSERT INTO workers(id, kind, executor, status, trigger_ref, budget, output_target, task_id)
+SELECT task.id, 'schedule', 'script', task.status, schedule.task_id, brief.budget,
+       CASE WHEN json_extract(brief.context, '$.notify') = 'never' THEN 'silent' ELSE 'inbox' END,
+       task.id
+FROM tasks AS task
+JOIN schedules AS schedule ON schedule.task_id = task.id
+JOIN briefs AS brief ON brief.task_id = task.id AND brief.version = (
+    SELECT max(version) FROM briefs WHERE task_id = task.id
+)
+WHERE task.kind = 'script' AND task.parent_task_id IS NULL
+    AND json_type(brief.context, '$.script') IS 'object'
+    AND json_extract(brief.context, '$.schedule.kind') IN ('once', 'interval', 'daily', 'weekly')
+    AND json_type(brief.budget) IS 'object';
+""",
 ]
 
 
@@ -892,6 +962,18 @@ and `message.received` snapshots carry durable attachment metadata.
 Migration 29 adds `last_touched` to `attachments` (backfilled from `created_at`)
 so orphan attachment GC tracks last access and client draft lease renewals rather
 than only initial upload creation time.
+
+Migration 30 adds the v5 `workers`, `folders`, and `threads` registries. They do
+not dispatch work or grant access. Backfill is limited to explicit, top-level
+one-shot background Tasks and script Tasks with both a per-Task `schedules` row
+and a recognized schedule in the latest Brief. Backfilled Worker IDs equal their
+Task IDs, and schedule references equal `schedules.task_id`. Budget and Task
+status are snapshots; the old scheduler still owns firing and enablement. A
+script result targets the Inbox unless `notify` is `never`. RSS bindings,
+automations and legacy Pi sessions do not imply Worker or folder registration.
+No folders or threads are inferred. Folder writers must use
+`normalize_folder_root()` before inserting a root; SQLite enforces uniqueness
+of the canonical key. Old rows, IDs, API shapes, and event bytes are unchanged.
 """
     migrations = "".join(
         f"\n## Migration {index}\n\n```sql\n{migration.strip()}\n```\n"
