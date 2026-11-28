@@ -3267,7 +3267,7 @@ export default function Chat({
 				}}
 			>
 				<div ref={contentColumnRef} className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
-					{entries.length === 0 && !optimistic && !busy ? (
+					{entries.length === 0 && leftovers.length === 0 && !optimistic && !busy ? (
 						<div className="flex flex-1 flex-col items-center justify-center pb-12 text-center">
 							<div className="flex w-full max-w-[440px] flex-col items-center px-6 py-6">
 								<span className="text-xs text-muted-foreground">留一点空间，给想做的事</span>
