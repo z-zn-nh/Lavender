@@ -21,6 +21,7 @@ from lavender.models import Attachment, Brief, Message, Run, Task, Ticket
 from lavender.models.common import utcnow
 from lavender.router.workspace import _ws_write, ensure_workspace, read_file as ws_read_file, router_workspace
 from lavender.server import MAX_ATTACHMENT_BYTES, _stream_multipart_attachment, create_app
+from lavender.tasks import worker_runner
 from lavender.tasks.worker_runner import WorkerRunner
 from lavender.worker.loop import Worker
 
@@ -660,7 +661,7 @@ async def test_worker_reads_staged_attachments_readonly_with_relative_paths(tmp_
     repo.close()
 
 
-async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path):
+async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path, repo, monkeypatch):
     repo_dir = tmp_path / "code_repo"
     repo_dir.mkdir()
     subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
@@ -672,7 +673,6 @@ async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path):
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    repo = Repository(tmp_path / "core.db")
 
     att_root = repo.attachments_root(workspace)
     att_id = "att-code-1"
@@ -707,25 +707,39 @@ async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path):
         task, brief, run, source_message_ids=[msg.id], proposed_write_paths=[], require_mandate=True,
     )
 
-    script = tmp_path / "coding_att_worker.py"
-    script.write_text(textwrap.dedent("""\
-        import json, pathlib, sys
-        ticket = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-        mount = ticket["context"]["attachments_mount"]
-        assert mount["read_only"] is True
-        assert not pathlib.Path("attachments").exists(), "git worktree must not have untracked attachments/"
-        content = (pathlib.Path(mount["path"]) / "att-code-1" / "patch.txt").read_text(encoding="utf-8")
-        assert content == "add line 2"
-        pathlib.Path("out.txt").write_text(content, encoding="utf-8")
-        print(json.dumps({"type": "report", "status": "delivered", "summary": "coded", "artifacts": ["out.txt"]}), flush=True)
-    """), encoding="utf-8")
+    run_dir = workspace / ".lavender" / "runs" / run.id
+    staged = run_dir / "attachments"
 
-    runner = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable, str(script)])
+    # Check the worker's inputs at spawn without depending on a second Python startup.
+    async def spawn(*argv, cwd, **options):
+        assert Path(argv[-1]) == run_dir / "ticket.json"
+        ticket = Ticket.model_validate_json(Path(argv[-1]).read_bytes())
+        mount = ticket.context["attachments_mount"]
+        assert mount["read_only"] is True
+        assert mount["task_path"] == "attachments/"
+        assert (cwd / ".git").is_file() and cwd != repo_dir
+        assert not (cwd / "attachments").exists(), "git worktree must not have untracked attachments/"
+        assert not Path(mount["path"]).is_absolute()
+        resolved = (cwd / mount["path"]).resolve()
+        assert resolved == staged.resolve() and not resolved.is_relative_to(cwd.resolve())
+        content = (resolved / att_id / "patch.txt").read_text(encoding="utf-8")
+        assert content == "add line 2"
+        (cwd / "out.txt").write_text(content, encoding="utf-8")
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        stdout.feed_data(b'{"type":"report","status":"delivered","summary":"coded","artifacts":["out.txt"]}\n')
+        stdout.feed_eof()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0, _lavender_reaped=True)
+
+    monkeypatch.setattr(worker_runner, "spawn_process", spawn)
+    runner = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable])
     finished = await asyncio.wait_for(runner.run(run), 20)
-    assert finished.status == "delivered"
-    # Temporary attachments_input inside run_dir is cleaned after run completes
-    assert not (workspace / ".lavender" / "runs" / run.id / "attachments").exists()
-    repo.close()
+    failures = [event.payload["reason"] for event in repo.events() if event.kind == "run.failed"]
+    assert finished.status == "delivered", failures
+    assert not staged.exists()
+    shared = workspace / "tasks" / task.id / "shared" / "out.txt"
+    assert shared.read_text(encoding="utf-8") == "add line 2"
+    assert not (repo_dir / "out.txt").exists()
 
 
 def test_orphan_attachment_gc_on_startup(tmp_path):
