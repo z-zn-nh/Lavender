@@ -225,15 +225,18 @@ def test_inbox_only_attention_and_results_without_memory(tmp_path, monkeypatch):
 
         active, approval, stuck, paused, completed, silent = client.portal.call(seed)
         payload = client.get("/inbox").json()
-        assert set(payload) == {"tasks"}
+        assert set(payload) == {"tasks", "external_events"}
+        assert payload["external_events"] == []
         items = payload["tasks"]
         assert {item["task_id"] for item in items} == {approval.id, stuck.id, paused.id, completed.id}
         assert all(item["needs_user"] for item in items[:-1]) and items[-1]["task_id"] == completed.id
         assert client.get(f"/inbox/{completed.id}").json()["results"][0]["summary"] == "整理好了"
         history = client.get("/inbox?all=1").json()
-        assert set(history) == {"tasks"}
+        assert set(history) == {"tasks", "external_events"}
+        assert history["external_events"] == []
         assert {item["task_id"] for item in history["tasks"]} == {active.id, approval.id, stuck.id, paused.id, completed.id, silent.id}
-        assert set(client.get("/openapi.json").json()["components"]["schemas"]["InboxResponse"]["properties"]) == {"tasks"}
+        properties = client.get("/openapi.json").json()["components"]["schemas"]["InboxResponse"]["properties"]
+        assert set(properties) == {"tasks", "external_events"}
 
 
 async def test_nightly_memory_still_feeds_router_without_announcements(core, repo, tmp_path, monkeypatch):

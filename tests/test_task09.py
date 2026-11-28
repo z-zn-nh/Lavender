@@ -117,7 +117,7 @@ def test_dreaming_and_profile_undo_api_without_inbox_memory(tmp_path, monkeypatc
         changes = [e for e in client.get("/events").json()["events"] if e["kind"] == "memory.profile_changed"]
         older, latest = changes
         assert client.portal.call(app.state.dreamer.profile_revert_event_id) == latest["id"]
-        assert inbox == {"tasks": []}  # Memory stays out of the Inbox.
+        assert inbox == {"tasks": [], "external_events": []}  # Memory stays out of both sections.
         watermark = memory.watermark()
         index = memory.index()
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 409
@@ -132,7 +132,7 @@ def test_dreaming_and_profile_undo_api_without_inbox_memory(tmp_path, monkeypatc
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 200
         assert memory.profile() == ""
         assert client.post("/memory/profile/revert", json={"event_id": older["id"]}).status_code == 409
-        assert client.get("/inbox").json() == {"tasks": []}
+        assert client.get("/inbox").json() == {"tasks": [], "external_events": []}
         assert client.get("/events").json()["events"][-1]["kind"] == "memory.profile_reverted"
 
 
