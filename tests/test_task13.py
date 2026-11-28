@@ -9,8 +9,8 @@ from lavender import constants
 from lavender.model import ChatResponse, FakeModelClient, ToolCall
 from lavender.model.openai_compat import build_messages, build_tools, responses_body, to_response
 from lavender.models import Message, Task
+from lavender.models.common import utcnow
 from lavender.router import Router, ToolContext
-from lavender.router import core as router_core
 from lavender.router.tools import TurnState
 from lavender.tasks import Scheduler
 from lavender.tasks.tools import script_task_tools, worker_task_tools
@@ -21,8 +21,8 @@ from test_llm_worker import call, make_ticket
 from test_responses import http_model, stream
 
 
-def task_router(repo, tmp_path, script):
-    scheduler = Scheduler(repo, tmp_path)
+def task_router(repo, tmp_path, script, *, now=utcnow):
+    scheduler = Scheduler(repo, tmp_path, now=now)
     return Router(repo, FakeModelClient(script), [*script_task_tools(), *worker_task_tools()],
                   tmp_path, scheduler=scheduler)
 
@@ -103,7 +103,7 @@ async def test_only_changed_created_tasks_get_status_lines(repo, tmp_path):
 
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_clock_answer_stays_with_router(repo, tmp_path, monkeypatch, mixed):
-    monkeypatch.setattr(router_core, "utcnow", lambda: datetime(2026, 11, 10, 5, 41, tzinfo=UTC))
+    fixed_now = datetime(2026, 11, 10, 5, 41, tzinfo=UTC)
     monkeypatch.setattr(constants, "DREAM_TIMEZONE", "Asia/Shanghai")
 
     def answer(request):
@@ -118,7 +118,7 @@ async def test_clock_answer_stays_with_router(repo, tmp_path, monkeypatch, mixed
             return call("create_worker_task", goal="Write notes.txt with Lavender 联调 OK and read it back.")
         return ChatResponse(text="2026-11-10 13:41，Asia/Shanghai。" + ("已创建任务。" if mixed else ""))
 
-    router = task_router(repo, tmp_path, [answer, *([answer] if mixed else [])])
+    router = task_router(repo, tmp_path, [answer, *([answer] if mixed else [])], now=lambda: fixed_now)
     try:
         repo.receive_message("chat", "今天几号、现在几点？" + ("再写 notes.txt 并读回。" if mixed else ""))
         await router.run_turn("chat")
@@ -202,20 +202,26 @@ async def test_worker_history_reaches_http_provider(tmp_path, http_model, api):
 
 
 async def test_worker_history_preserves_batch_errors_and_output_limits(tmp_path):
-    (tmp_path / "large.txt").write_text("x" * 5000)
-
-    def inspect(request):
-        assert [x.call.arguments["path"] for x in request.tool_history] == ["missing", "large.txt"]
-        assert "not a file" in request.tool_history[0].result.error
-        assert len(request.tool_history[1].result.value) == constants.TOOL_OUTPUT_LIMIT
-        rendered = build_messages(request)
-        assert "not a file" in rendered[3]["content"]
-        return call("finish", status="stuck", question="Missing required file")
-
+    capped = "x" * constants.TOOL_OUTPUT_LIMIT
+    (tmp_path / "large.txt").write_text(capped + "extra", encoding="utf-8")
+    question = "Missing required file"
     first = ChatResponse(tool_calls=[ToolCall(name="read_file", arguments={"path": p})
                                      for p in ["missing", "large.txt"]])
-    report = await Worker(make_ticket(), tmp_path, FakeModelClient([first, inspect]), lambda e: None).run()
-    assert report.status == "stuck"
+    model = FakeModelClient([first, call("finish", status="stuck", question=question)])
+    report = await Worker(make_ticket(), tmp_path, model, lambda e: None).run()
+    assert report.status == "stuck", report
+    assert report.question == question
+
+    _, followup = model.requests
+    missing, large = followup.tool_history
+    assert [missing.call.arguments["path"], large.call.arguments["path"]] == ["missing", "large.txt"]
+    # W4g rejects missing paths when validating the read boundary, before the file check.
+    error = "path outside working directory: missing"
+    assert missing.result.error == error and missing.result.value is None
+    assert large.result.error is None and large.result.value == capped
+    outputs = [json.loads(msg["content"].split("\n", 1)[1]) for msg in build_messages(followup)
+               if msg["role"] == "tool"]
+    assert outputs == [missing.result.model_dump(mode="json"), large.result.model_dump(mode="json")]
 
 
 async def test_worker_can_correct_a_mismatch_and_continue_past_six_turns(tmp_path):
