@@ -31,6 +31,27 @@ class ThreadsResponse(Model):
     threads: list[ThreadView]
 
 
+class WorkerRunView(Model):
+    id: str
+    status: Literal["pending", "running", "delivered", "stuck", "failed", "cancelled"]
+    created_at: AwareDatetime
+
+
+class WorkerStatusView(Model):
+    id: str
+    kind: Literal["async", "schedule", "subscribe"]
+    executor: str
+    status: str = Field(description="Persisted Worker registration status, separate from Run status.")
+    output_target: str
+    active: bool = Field(description="Has at least one pending or running Run, including an unconfirmed owner.")
+    latest_run: WorkerRunView | None
+
+
+class WorkersResponse(Model):
+    workers: list[WorkerStatusView]
+    active_count: int = Field(ge=0, description="Number of listed Workers with active=true.")
+
+
 class RssPanelItem(Model):
     source_event_id: int
     received_at: AwareDatetime

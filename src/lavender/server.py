@@ -54,7 +54,7 @@ from lavender.models import (
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
     ExternalInboxItem, FoldersResponse, FolderView, ProfileRevertRequest, RssPanelResponse, RssWatchRequest,
-    ThreadsResponse, ThreadView, VersionRestoreRequest,
+    ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1505,6 +1505,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             "SELECT id, folder_id, task_id, adapter, role, generation FROM threads ORDER BY folder_id, id"
         )
         return ThreadsResponse(threads=[ThreadView.model_validate(dict(row)) for row in rows])
+
+    @app.get("/workers", response_model=WorkersResponse, responses={403: {"description": "Local user required"}})
+    async def get_workers(request: Request) -> WorkersResponse:
+        """List registered Workers and count those with pending or running work."""
+        _require_local_user(request, detail="Only trusted local users can list workers")
+        workers = [WorkerStatusView.model_validate(row) for row in app.state.repo.worker_statuses()]
+        return WorkersResponse(workers=workers, active_count=sum(worker.active for worker in workers))
 
     @app.get("/panels/{panel_id}", response_model=RssPanelResponse,
              responses={403: {"description": "Local user required"}, 404: {"description": "Panel not found"}})

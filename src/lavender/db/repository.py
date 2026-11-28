@@ -1623,6 +1623,35 @@ class Repository:
                 "enabled": bool(worker["enabled"] and worker["archived_at"] is None and worker["status"] == "open"),
                 "items": [{**dict(row), "trust": "untrusted"} for row in rows]}
 
+    def worker_statuses(self) -> list[dict]:
+        """Read registration and Run state from one SQLite snapshot."""
+        rows = self.connection.execute("""
+            WITH run_state AS (
+                SELECT runs.task_id, max(runs.rowid) AS latest_rowid,
+                       max(runs.status IN ('pending', 'running')) AS active
+                FROM runs JOIN workers ON workers.task_id = runs.task_id
+                GROUP BY runs.task_id
+            )
+            SELECT workers.id, workers.kind, workers.executor, workers.status, workers.output_target,
+                   coalesce(run_state.active, 0) AS active,
+                   latest.id AS run_id, latest.status AS run_status, latest.created_at AS run_created_at
+            FROM workers LEFT JOIN run_state ON run_state.task_id = workers.task_id
+            LEFT JOIN runs AS latest ON latest.rowid = run_state.latest_rowid
+            ORDER BY workers.id
+        """)
+        workers = []
+        for row in rows:
+            entry = dict(row)
+            run_id = entry.pop("run_id")
+            run_status = entry.pop("run_status")
+            run_created_at = entry.pop("run_created_at")
+            entry["active"] = bool(entry["active"])
+            entry["latest_run"] = (
+                {"id": run_id, "status": run_status, "created_at": run_created_at} if run_id is not None else None
+            )
+            workers.append(entry)
+        return workers
+
     def rss_panel_task_ids(self) -> set[str]:
         return {row[0] for row in self.connection.execute(
             "SELECT task_id FROM workers WHERE kind = 'subscribe' AND executor = 'rss_panel'",
