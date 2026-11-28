@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,9 +18,9 @@ from lavender.events import (
     FlashJudge, PassJudge, SourceEvent, SourceEventRecord, ingest,
     judge_from_env, match, parse_verdict,
 )
-from lavender.events.models import RssBindingRequest, canonical_rss_feed
+from lavender.events.models import MailPollState, RssBindingRequest, canonical_rss_feed
 from lavender.events.sources import parse_feed
-from lavender.events.sources.email import MailboxSource
+from lavender.events.sources.email import MailboxSource, MailProvider
 from lavender.events.sources.rss import MIN_POLL_INTERVAL, default_fetch, poll, rss_thread_key
 from lavender.external_fetch import BODY_LIMIT
 from lavender.model import ChatResponse, FakeModelClient
@@ -1113,9 +1114,22 @@ def test_parse_feed_rejects_non_feed():
         parse_feed("not xml at all <<<")
 
 
-def test_mailbox_source_is_stub():
-    with pytest.raises(NotImplementedError):
-        MailboxSource().poll()
+async def test_disconnected_mailbox_does_not_poll_or_change_cursor(repo):
+    now = W5L_NOW
+    saved = MailPollState(credential_id="old-account", history_id="123", status="baseline",
+                          next_poll_at=now - timedelta(minutes=1))
+    repo.save_mail_poll_state(saved)
+    provider = Mock(spec_set=MailProvider, credential_id=None)
+    source = MailboxSource(provider)
+
+    assert source.status(repo, "disconnected") == {
+        "enabled": False, "status": "disabled", "authorization": "disconnected",
+    }
+    assert not source.due(repo, now)
+    assert await source.poll(repo, now=now) == []
+    assert provider.mock_calls == []
+    assert repo.mail_poll_state() == saved
+    assert repo.source_events() == []
 
 
 @pytest.mark.parametrize("sample, encoding, title, chunked", [
