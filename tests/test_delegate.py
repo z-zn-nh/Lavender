@@ -580,8 +580,6 @@ async def test_children_respect_global_slots(repo, tmp_path, monkeypatch):
         key = ticket["context"]["delegate"]["key"]
         markers = pathlib.Path(os.environ["LAVENDER_DELEGATE_MARKERS"])
         (markers / f"{key}.started").write_text(key, encoding="utf-8")
-        with (markers / "order.log").open("a", encoding="utf-8") as handle:
-            handle.write(key + "\\n")
         release = markers / f"{key}.release"
         deadline = time.monotonic() + 15.0
         while not release.exists():
@@ -630,36 +628,39 @@ async def test_children_respect_global_slots(repo, tmp_path, monkeypatch):
         repo.update_task(lead.id, status="completed")
         # Delegate 4 children while `other` occupies 1 slot -> at most 2 children can run initially (1 + 2 == 3).
         specs = [{"key": f"c{i}", "goal": f"Child {i}"} for i in range(4)]
-        runner.request_delegate(lead.id, specs)
+        children = runner.request_delegate(lead.id, specs)["children"]
+        run_ids = {child["key"]: child["run_id"] for child in children}
+        order = [other_run.id, *(run_ids[key] for key in ("c0", "c1", "c2", "c3"))]
+
+        def started_runs():
+            # Markers confirm readiness; only the core's committed events establish FIFO.
+            return [event.payload["run_id"] for event in repo.events(conversation_id="chat")
+                    if event.kind == "run.started"]
 
         scheduler.tick()
-        # Wait for 3 tasks (other + c0 + c1) to start.
-        await _wait_fs(lambda: len(list(markers.glob("*.started"))) == 3, timeout=10.0)
-        await asyncio.sleep(0.1)
-        started_names = sorted(p.stem.removesuffix(".started") for p in markers.glob("*.started"))
-        assert started_names == ["c0", "c1", "other"]
-        # c2 and c3 MUST still be pending behind the global W4j slot cap of 3.
-        children = sorted(repo.list(Task, parent_task_id=lead.id), key=lambda c: c.step_id or "")
-        assert repo.list(Run, task_id=children[2].id)[-1].status == "pending"
-        assert repo.list(Run, task_id=children[3].id)[-1].status == "pending"
+        await _wait_fs(lambda: all((markers / f"{name}.started").exists() for name in ("other", "c0", "c1")))
+        assert started_runs() == order[:3]
+        assert [repo.get(Run, run_id).status for run_id in order] == ["running"] * 3 + ["pending"] * 2
 
-        # Release other and c0 -> c2 and c3 spawn cleanly without exceeding 3 concurrent slots.
-        (markers / "other.release").write_text("go", encoding="utf-8")
-        (markers / "c0.release").write_text("go", encoding="utf-8")
-        await _wait_fs(lambda: (markers / "c2.started").exists() and (markers / "c3.started").exists(), timeout=10.0)
-        (markers / "c1.release").write_text("go", encoding="utf-8")
-        (markers / "c2.release").write_text("go", encoding="utf-8")
-        (markers / "c3.release").write_text("go", encoding="utf-8")
+        # Release one slot at a time and require exactly one FIFO successor.
+        for released, admitted, expected in [("other", "c2", order[:4]), ("c0", "c3", order)]:
+            (markers / f"{released}.release").touch()
+            await _wait_fs(lambda: (markers / f"{admitted}.started").exists())
+            assert started_runs() == expected
+            assert sum(repo.get(Run, run_id).status == "running" for run_id in order) == 3
+            if admitted == "c2":
+                assert repo.get(Run, run_ids["c3"]).status == "pending"
+
+        for name in ("c1", "c2", "c3"):
+            (markers / f"{name}.release").touch()
         await asyncio.wait_for(scheduler.drain(), 10.0)
+        assert started_runs() == order
+        assert all(repo.get(Run, run_id).status == "delivered" for run_id in order)
+        assert all(repo.get(Task, child["task_id"]).status == "completed" for child in children)
     finally:
         for name in ("other", "c0", "c1", "c2", "c3"):
-            (markers / f"{name}.release").write_text("go", encoding="utf-8")
+            (markers / f"{name}.release").touch()
         await scheduler.close()
-
-    order = (markers / "order.log").read_text(encoding="utf-8").splitlines()
-    assert set(order[:2]) == {"c0", "c1"}
-    assert set(order[2:]) == {"c2", "c3"}
-    assert all(repo.get(Task, c.id).status == "completed" for c in children)
 
 
 async def test_delegate_parent_running_defers_shared_promotion_safely(repo, tmp_path, monkeypatch):
