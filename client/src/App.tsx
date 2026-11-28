@@ -12,7 +12,6 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
-import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
 import UsageGuardNotices from "./UsageGuardNotices";
@@ -50,9 +49,10 @@ export type AppRoute =
 	| { kind: NavTarget }
 	| { kind: "task"; taskId: string };
 const PAGE_TITLES: Record<NavTarget, string> = {
-	library: "Library",
+	library: "空间",
 	automation: "自动化",
 	connectors: "连接器",
+	plugins: "插件",
 };
 
 export default function App() {
@@ -350,13 +350,14 @@ export default function App() {
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 
 	return <div
-		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
+		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""}`}
 		style={{ "--left-w": `${sidebarWidth}px` } as CSSProperties}>
 		{/* Persistent collapse/expand button (TASK-31 / TASK-32 / TASK-35): stays
 		    mounted at left-3 top-2 above sidebar & docked search rail. */}
 		<button type="button" onClick={() => setCollapsed(value => !value)}
 			aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!collapsed}
-			className="sidebar-toggle absolute left-3 top-2 z-[65] flex size-8 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
+			className="sidebar-toggle absolute left-3 top-2 z-[65] flex size-8 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink"
+			hidden={!collapsed}>
 			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
 		</button>
 		<WindowControls />
@@ -367,17 +368,23 @@ export default function App() {
 			<button type="button" className="text-dim underline" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</button>
 		</div>}
 		<Sidebar view={view} collapsed={collapsed}
+			onToggleCollapsed={setCollapsed}
 			width={sidebarWidth} resizing={resizingSidebar}
+			tasks={data.tasks} archivedTasks={data.archivedTasks}
+			automations={data.automations} pendingCards={data.pending}
 			activeTasks={activeTasks} selectedTaskId={selectedTaskId}
+			searchOpen={searchOpen} onOpenSearchChange={setSearchOpen}
 			onGoChat={() => switchView("chat")}
 			onNavigate={switchView} onSelectTask={openTask} onOpenSearch={() => setSearchOpen(true)}
+			onOpenSettings={setSettings}
 			onResizeStart={handleSidebarResizeStart} onResizeReset={handleSidebarResizeReset} />
 
 		{/* Persistent bottom-left Settings badge: circular badge that stays
 		    mounted in place across sidebar expand/collapse so it never flickers;
 		    collapsed mode shows only Settings at bottom-left. */}
 		<button type="button" onClick={() => setSettings("settings")} aria-label="设置"
-			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 flex size-8 items-center justify-center rounded-full border border-foreground/[0.14] bg-foreground/[0.06] text-ink/85 transition-colors duration-150 hover:bg-foreground/[0.11] hover:text-ink">
+			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 flex size-8 items-center justify-center rounded-full border border-foreground/[0.14] bg-foreground/[0.06] text-ink/85 transition-colors duration-150 hover:bg-foreground/[0.11] hover:text-ink"
+			hidden={!collapsed}>
 			<Icon name="settings" size={15} />
 		</button>
 
@@ -476,6 +483,12 @@ export default function App() {
 					onReanchorAutomation={item => void reanchorAutomationRule(item)}
 					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)}
 					onDeterministicRule={editDeterministicRule} />}
+				{view === "plugins" && <section className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
+					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
+						<p className="text-sm font-medium text-foreground">插件</p>
+						<p className="mt-1 text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
+					</div>
+				</section>}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
 					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
 						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />
@@ -545,10 +558,5 @@ export default function App() {
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
-		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
-			tasks={data.tasks} archivedTasks={data.archivedTasks}
-			automations={data.automations} events={data.events}
-			onSelectTask={openTask} onNavigate={switchView}
-			onGoChat={() => switchView("chat")} onOpenSettings={setSettings} />
 	</div>;
 }

@@ -165,6 +165,9 @@ export const THEME_CSS_VAR_KEYS = [
 	"--sidebar-foreground",
 	"--sidebar-accent",
 	"--sidebar-accent-foreground",
+	"--sidebar-hover",
+	"--sidebar-muted",
+	"--sidebar-icon",
 	"--sidebar-border",
 	"--sidebar-ring",
 	"--bubble-agent",
@@ -202,8 +205,12 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		? (relativeLuminance(palette.background) < 0.012
 			? mixHex(palette.background, "#ffffff", 0.04)
 			: mixHex(palette.background, "#000000", 0.14))
-		: mixHex(palette.background, "#000000", 0.03);
-	const sidebarAccent = mixHex(sidebar, palette.text, palette.isDark ? 0.08 : 0.06);
+		: mixHex(palette.background, "#78716c", 0.035);
+	const sidebarForeground = mixHex(sidebar, palette.text, palette.isDark ? 0.58 : 0.66);
+	const sidebarMuted = mixHex(sidebar, palette.text, palette.isDark ? 0.44 : 0.48);
+	const sidebarIcon = mixHex(sidebar, palette.text, palette.isDark ? 0.48 : 0.52);
+	const sidebarHover = mixHex(sidebar, palette.text, palette.isDark ? 0.045 : 0.035);
+	const sidebarAccent = mixHex(sidebar, palette.text, palette.isDark ? 0.085 : 0.07);
 	const bubbleUser = deriveUserBubble(palette, surface);
 
 	const [bgR, bgG, bgB] = parseHex(palette.background);
@@ -230,10 +237,13 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--ring": primary,
 		"--link": primary,
 		"--sidebar": sidebar,
-		"--sidebar-foreground": palette.text,
+		"--sidebar-foreground": sidebarForeground,
 		"--sidebar-accent": sidebarAccent,
 		"--sidebar-accent-foreground": palette.text,
-		"--sidebar-border": palette.rule,
+		"--sidebar-hover": sidebarHover,
+		"--sidebar-muted": sidebarMuted,
+		"--sidebar-icon": sidebarIcon,
+		"--sidebar-border": `rgb(${txtR} ${txtG} ${txtB} / 8%)`,
 		"--sidebar-ring": primary,
 		"--bubble-agent": surface,
 		"--bubble-user": bubbleUser,

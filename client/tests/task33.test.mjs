@@ -84,21 +84,17 @@ const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
 
-test("connectors returns to sidebar bottom next to Settings while nav keeps Library and 自动化 only (TASK-33 #1 / TASK-35)", () => {
-	const navMatch = /<nav[\s\S]*?<\/nav>/.exec(sidebar);
-	assert.ok(navMatch, "Sidebar renders <nav>");
-	assert.match(navMatch[0], /label="Library"/);
-	assert.match(navMatch[0], /label="自动化"/);
-	assert.doesNotMatch(navMatch[0], /连接器/);
-
-	assert.match(sidebar, /<div className="mt-auto flex h-8 shrink-0 items-center gap-1\.5">[\s\S]*?<span className="size-8 shrink-0"[\s\S]*?onClick=\{\(\) => onNavigate\("connectors"\)\}[\s\S]*?flex-1[\s\S]*?<span[^>]*>连接器<\/span>/);
+test("connectors returns to sidebar bottom next to Settings while nav keeps v5 entries (TASK-33 #1 / TASK-35)", () => {
+	assert.match(sidebar, /onNavigate\("plugins"\)/);
+	assert.match(sidebar, /onNavigate\("library"\)/);
+	assert.match(sidebar, /<SidebarFooter>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onNavigate\("connectors"\)[\s\S]*?<span[^>]*>连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 });
 
 const workspaceModel = read("../src/workspaceModel.ts");
 
-test("sidebar shows active Task list under TASK-37 while collapsed state moves balls to TaskBallMenu", () => {
-	assert.match(sidebar, /aria-label="Task"/);
+test("sidebar shows Threads list while collapsed state moves balls to TaskBallMenu", () => {
+	assert.match(sidebar, /aria-label="Threads"/);
 	assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
 	assert.match(app, /<TaskBallMenu/);
 });

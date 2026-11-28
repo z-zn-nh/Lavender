@@ -11,6 +11,9 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
+	--font-sans: var(--font-sans);
+	--font-mono: var(--font-mono);
+	--radius-xs: var(--radius-xs);
 	--radius-sm: calc(var(--radius) - 4px);
 	--radius-md: calc(var(--radius) - 2px);
 	--radius-lg: var(--radius);
@@ -42,6 +45,9 @@
 	--color-sidebar-foreground: var(--sidebar-foreground);
 	--color-sidebar-accent: var(--sidebar-accent);
 	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-hover: var(--sidebar-hover);
+	--color-sidebar-muted: var(--sidebar-muted);
+	--color-sidebar-icon: var(--sidebar-icon);
 	--color-sidebar-border: var(--sidebar-border);
 	--color-sidebar-ring: var(--sidebar-ring);
 	--color-bubble-agent: var(--bubble-agent);
@@ -54,6 +60,8 @@
 	--color-bot: var(--bot);
 	--color-ink: var(--ink);
 	--color-dim: var(--dim);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
 }
 
 /* Monochrome White (light) default palette */
@@ -61,7 +69,11 @@
 :root[data-theme="light"],
 :root[data-theme="white"] {
 	color-scheme: light;
+	--font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI",
+		"PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+	--font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 	--radius: 0.625rem;
+	--radius-xs: 5px;
 
 	--background: #ffffff;
 	--foreground: #09090b;
@@ -85,12 +97,17 @@
 	--input: #d4d4d8;
 	--ring: #18181b;
 	--link: #18181b;
-	--sidebar: #fafafa;
-	--sidebar-foreground: #09090b;
-	--sidebar-accent: #f4f4f5;
+	--sidebar: #f5f5f4;
+	--sidebar-foreground: #52525b;
+	--sidebar-primary: #8f744f;
+	--sidebar-primary-foreground: #faf9f7;
+	--sidebar-accent: rgba(24, 24, 27, 0.08);
 	--sidebar-accent-foreground: #18181b;
-	--sidebar-border: #e4e4e7;
-	--sidebar-ring: #18181b;
+	--sidebar-hover: rgba(24, 24, 27, 0.045);
+	--sidebar-muted: #8c8c94;
+	--sidebar-icon: #8c8c94;
+	--sidebar-border: rgba(24, 24, 27, 0.075);
+	--sidebar-ring: #8f744f;
 	--bubble-agent: #f1f1f2;
 	--bubble-user: color-mix(in srgb, var(--foreground) 7%, var(--background));
 	--inline-code: #f4f4f5;
@@ -147,6 +164,13 @@
 	--ring-width: 1px;
 	--ring-gap: 3px;
 	--badge-size: 16px;
+	--sidebar-row-h: 30px;
+	--sidebar-thread-h: 44px;
+	--sidebar-item-gap: 2px;
+	--sidebar-section-gap: 20px;
+	--sidebar-folder-gap: 14px;
+	--sidebar-icon-size: 16px;
+	--sidebar-icon-xs: 12px;
 }
 
 /* Monochrome Black (dark) palette */
@@ -178,12 +202,17 @@
 	--input: rgba(255, 255, 255, 0.16);
 	--ring: #d4d4d8;
 	--link: #fafafa;
-	--sidebar: #111113;
-	--sidebar-foreground: #fafafa;
-	--sidebar-accent: rgba(255, 255, 255, 0.06);
-	--sidebar-accent-foreground: #fafafa;
-	--sidebar-border: rgba(255, 255, 255, 0.08);
-	--sidebar-ring: #d4d4d8;
+	--sidebar: #212227;
+	--sidebar-foreground: #9a9ca4;
+	--sidebar-primary: #a68c67;
+	--sidebar-primary-foreground: #1a1815;
+	--sidebar-accent: #313237;
+	--sidebar-accent-foreground: #f3f4f6;
+	--sidebar-hover: rgba(255, 255, 255, 0.045);
+	--sidebar-muted: #787b86;
+	--sidebar-icon: #828590;
+	--sidebar-border: #2b2e33;
+	--sidebar-ring: #a68c67;
 	--bubble-agent: rgba(30, 31, 36, 0.94);
 	--bubble-user: color-mix(in srgb, var(--foreground) 10%, var(--background));
 	--inline-code: rgba(255, 255, 255, 0.08);
@@ -244,10 +273,9 @@
 	body {
 		@apply bg-background text-foreground antialiased;
 		margin: 0;
-		font-family:
-			"Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text",
-			"PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+		font-family: var(--font-sans);
 		font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+		font-synthesis-weight: none;
 		font-size: 14px;
 		line-height: 1.6;
 		overflow: hidden;

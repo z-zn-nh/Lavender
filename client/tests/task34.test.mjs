@@ -11,12 +11,13 @@ const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 const taskBallMenu = read("../src/TaskBallMenu.tsx");
 
-test("Sidebar renders compact active Task section only when expanded alongside search, Library/自动化 and full-width 连接器 (TASK-37 / UI polish)", () => {
-	assert.match(sidebar, /\{!collapsed && activeTasks\.length > 0 && <section aria-label="Task"/);
+test("Sidebar renders v5 nav entries, Threads section, and bottom Settings + 连接器 (TASK-37 / UI polish)", () => {
+	assert.match(sidebar, /aria-label="Threads"/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 	assert.match(sidebar, /aria-label="搜索"/);
-	assert.match(sidebar, /label="Library"/);
-	assert.match(sidebar, /label="自动化"/);
+	assert.match(sidebar, /<span>插件<\/span>/);
+	assert.match(sidebar, /<span>空间<\/span>/);
+	assert.match(sidebar, /All projects/);
 	assert.match(app, /aria-label="设置"/);
 	assert.match(sidebar, /<span[^>]*>连接器<\/span>/);
 });

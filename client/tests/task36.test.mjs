@@ -39,11 +39,11 @@ test("RightPanel removes multi-task list mode and displays only current Task run
 	assert.match(rightPanel, /data-task-progress=\{currentTask\.id\}/);
 });
 
-test("Sidebar keeps zero flex-1 empty spacer blocks and hides Task section when activeTasks is empty or collapsed (TASK-36 #4 / TASK-37)", () => {
-	assert.match(sidebar, /\{!collapsed && activeTasks\.length > 0 && <section aria-label="Task"/);
+test("Sidebar renders v5 Threads group and footer without legacy placeholder copy (TASK-36 #4 / TASK-37)", () => {
+	assert.match(sidebar, /<SidebarGroup aria-label="Threads">/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 	assert.doesNotMatch(sidebar, /flex-1"\s+aria-hidden="true"|min-h-0 flex-1/, "Sidebar keeps no empty spacer placeholder between nav and bottom controls");
-	assert.match(sidebar, /<nav className="mt-2\.5 flex shrink-0 flex-col gap-0\.5" aria-label="导航">[\s\S]*?<\/nav>[\s\S]*?\{!collapsed && activeTasks\.length > 0[\s\S]*?<\/section>\}[\s\S]*?\{\/\* Bottom row/);
+	assert.match(sidebar, /<SidebarContent>[\s\S]*?<SidebarGroup aria-label="Threads">[\s\S]*?<\/SidebarContent>\s*<SidebarFooter>/);
 });
 
 test("top-bar Task balls and dropdown render only when collapsed and activeTasks.length > 0 (TASK-37)", () => {

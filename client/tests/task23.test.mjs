@@ -24,10 +24,10 @@ test("the collapse toggle persists in App without remounting (TASK-31)", () => {
 });
 
 test("the sidebar shows clean nav rows plus active Task list when expanded, without Inbox or 订阅 (TASK-37)", () => {
-  assert.match(sidebar, /label="Library"/, "the Library nav row is bound to the view");
-  assert.match(sidebar, /label="自动化"/, "the 自动化 nav row is bound to the view");
-  assert.match(sidebar, /onNavigate/, "nav rows switch the main-area view");
-  assert.match(sidebar, /aria-label="Task"/, "TASK-37 restores compact Task list inside expanded Sidebar");
+  assert.match(sidebar, /<span>插件<\/span>/, "the 插件 entry is rendered");
+  assert.match(sidebar, /<span>空间<\/span>/, "the 空间 (Library) nav row is bound to the view");
+  assert.match(sidebar, /onNavigate\("library"\)/, "空间 nav row switches to library view");
+  assert.match(sidebar, /aria-label="Threads"/, "v5 sidebar renders Threads section");
   assert.doesNotMatch(sidebar, /还没有 Task/, "empty Task state still omits placeholder copy");
   assert.doesNotMatch(sidebar, /订阅/, "the 订阅 section is gone");
   assert.doesNotMatch(sidebar, /InboxButton/, "the Inbox button is gone");
