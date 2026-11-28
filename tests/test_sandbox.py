@@ -379,6 +379,78 @@ def test_native_workspace_label_preserves_dacl(native_windows, tmp_path):
     (workspace / "core-write").write_text("core still has access")
 
 
+async def test_pi_draft_preparation_labels_modify_only_directory(native_windows, tmp_path):
+    from lavender.tasks.processes import SANDBOX_EXIT_CODE, kill_process_tree
+    from lavender.tasks.sandbox import FILE_READ_ATTRIBUTES, READY, WRITE_OWNER, WindowsAPI, c, w
+    from lavender.worker.pi_rpc import _sandbox_options
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    # Only this disposable parent is configured: descendants inherit Modify without WRITE_OWNER.
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    subprocess.run([str(icacls), str(tasks), "/inheritance:r", "/grant:r", "*S-1-5-11:(OI)(CI)(M)"],
+                   check=True, capture_output=True, timeout=10)
+    raw, prepared = (tasks / name for name in ("raw-draft", "prepared-draft"))
+    raw.mkdir()
+    prepared.mkdir()
+    outside = tasks / "outside.txt"
+    outside.write_text("untouched", encoding="utf-8")
+    api = WindowsAPI()
+    unchanged = {path: file_dacl(api, path) for path in (tasks, raw, outside)}
+    inherited = file_dacl(api, prepared)
+    assert inherited == unchanged[raw]
+
+    def write_owner_error(path):
+        handle = api.kernel.CreateFileW(str(path), WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                                        7, None, 3, 0x02200000, None)
+        if handle == w.HANDLE(-1).value:
+            return c.get_last_error()
+        api.kernel.CloseHandle(handle)
+        return 0
+
+    source = f"""\
+import os
+from pathlib import Path
+Path('inside.txt').write_text('ok', encoding='utf-8')
+Path(os.environ['TEMP'], 'inside.txt').write_text('temp ok', encoding='utf-8')
+try:
+    Path({str(outside)!r}).write_text('escaped', encoding='utf-8')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('outside write allowed')
+"""
+
+    async def launch(workspace, **options):
+        process = await spawn_process(sys.executable, "-c", source, cwd=workspace,
+                                      stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                      stderr=asyncio.subprocess.PIPE, **options)
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), 15)
+            return process.returncode, out, err
+        finally:
+            await kill_process_tree(process)
+
+    # The caller lacks WRITE_OWNER before the child ever runs with Low IL.
+    assert write_owner_error(raw) == write_owner_error(prepared) == 5
+    code, out, err = await launch(raw, sandbox_workspace=raw, sandbox_tasks_root=tasks)
+    assert code == SANDBOX_EXIT_CODE and READY.encode() not in out, err
+    assert b"open sandbox component (no reparse) raw-draft: [WinError 5]" in err
+    assert not (raw / "inside.txt").exists()
+
+    options = _sandbox_options(prepared, {"LAVENDER_EXTERNAL_SANDBOX": "1", "LAVENDER_TASKS_ROOT": str(tasks)})
+    assert write_owner_error(prepared) == 0
+    prepared_dacl = file_dacl(api, prepared)
+    assert prepared_dacl != inherited
+    code, out, err = await launch(prepared, **options)
+    assert code == 0 and READY.encode() in out, err
+    assert (prepared / "inside.txt").read_text(encoding="utf-8") == "ok"
+    assert (prepared / ".lavender-cli-tmp" / "inside.txt").read_text(encoding="utf-8") == "temp ok"
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert {path: file_dacl(api, path) for path in unchanged} == unchanged
+    assert file_dacl(api, prepared) == prepared_dacl
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows filesystem security")
 @pytest.mark.parametrize("kind", ["junction", "hardlink"])
 def test_workspace_alias_rejected_before_acl_edits(tmp_path, kind):
