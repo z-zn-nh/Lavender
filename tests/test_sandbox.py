@@ -677,8 +677,8 @@ async def test_native_sandbox_kills_descendants(native_windows, tmp_path, monkey
     if mode in {"cancel", "breakaway"}:
         source += "time.sleep(30)\n"
     else:
-        # Close the descendant's pipe via a protocol error after the CLI exits.
-        source += "print('x'*70000,flush=True)\n"
+        # Let the test capture the live descendant before triggering Job cleanup.
+        source += "while not pathlib.Path('parent.exit').exists(): time.sleep(.02)\nprint('x'*70000,flush=True)\n"
     processes = []
     original_spawn = external.spawn_process
 
@@ -706,21 +706,26 @@ async def test_native_sandbox_kills_descendants(native_windows, tmp_path, monkey
         kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
         kernel.IsProcessInJob.argtypes, kernel.IsProcessInJob.restype = [w.HANDLE, w.HANDLE, c.c_void_p], w.BOOL
         kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [w.HANDLE], w.BOOL
-        handle = kernel.OpenProcess(0x1000, False, int((tmp_path / "child.pid").read_text()))
+        kernel.WaitForSingleObject.argtypes, kernel.WaitForSingleObject.restype = [w.HANDLE, w.DWORD], w.DWORD
+        handle = kernel.OpenProcess(0x101000, False, int((tmp_path / "child.pid").read_text()))  # QUERY | SYNCHRONIZE
         assert handle, c.WinError(c.get_last_error())
         try:
             member = w.BOOL()
             assert kernel.IsProcessInJob(handle, processes[0]._lavender_job.handle, c.byref(member))
             assert member.value, "descendant escaped Lavender's owning Job"
+            assert kernel.WaitForSingleObject(handle, 0) == 258, "descendant must be alive before cleanup"
+            if mode in {"cancel", "breakaway"}:
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+            else:
+                (tmp_path / "parent.exit").touch()
+                with pytest.raises(ValueError, match="CLI stdout line exceeds"):
+                    await asyncio.wait_for(running, 10)
+            await wait_for_process_exit(kernel, handle)
+            assert kernel.WaitForSingleObject(handle, 0) == 0, "descendant did not exit"
         finally:
             kernel.CloseHandle(handle)
-        if mode in {"cancel", "breakaway"}:
-            running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
-        else:
-            with pytest.raises(ValueError):
-                await asyncio.wait_for(running, 10)
         size = heartbeat.stat().st_size
         await asyncio.sleep(.2)
         assert heartbeat.stat().st_size == size
