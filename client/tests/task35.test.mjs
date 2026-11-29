@@ -91,13 +91,29 @@ test("unified Task status capsule stays inside --chat-header-h and never overlap
 	const headerPt = parseTailwindPx(headerClass.split(/\s+/).find(t => /^pt-/.test(t)) ?? "", "pt");
 	const avatarH = parseTailwindPx(avatarSpacerClass.split(/\s+/).find(t => /^h-/.test(t)) ?? "", "h");
 	const capsuleTokens = capsuleClass.split(/\s+/);
-	const capsuleMt = parseTailwindPx(capsuleTokens.find(t => /^mt-/.test(t)) ?? "", "mt");
-	const capsulePy = parseTailwindPx(capsuleTokens.find(t => /^py-/.test(t)) ?? "", "py");
-	const capsuleFontMatch = /^text-\[([\d.]+)px\]$/.exec(capsuleTokens.find(t => /^text-\[[\d.]+px\]$/.test(t)) ?? "");
+	const stripVariant = (token) => token.replace(/^(?:[a-z0-9\[\]-]+:)*!?/, "");
+	const capsuleBaseTokens = capsuleTokens.map(stripVariant);
+	const capsuleMt = parseTailwindPx(capsuleBaseTokens.find(t => /^mt-/.test(t)) ?? "", "mt");
+	const capsulePy = parseTailwindPx(capsuleBaseTokens.find(t => /^py-/.test(t)) ?? "", "py");
+	const capsuleFontMatch = /^text-\[([\d.]+)px\]$/.exec(capsuleBaseTokens.find(t => /^text-\[[\d.]+px\]$/.test(t)) ?? "");
 	assert.ok(headerPt !== null && avatarH !== null && capsuleMt !== null && capsulePy !== null && capsuleFontMatch);
 
-	const capsuleLineBoxPx = Number(capsuleFontMatch[1]) * 1.6 + capsulePy * 2 + (capsuleTokens.includes("border") ? 2 : 0);
-	const capsuleExplicitHeights = capsuleTokens
+	const capsuleFontPx = Number(capsuleFontMatch[1]);
+	const LEADING_RATIO = { none: 1, tight: 1.25, snug: 1.375, normal: 1.5, relaxed: 1.625, loose: 2 };
+	let maxLineHeightPx = capsuleFontPx * 1.6;
+	for (const token of capsuleBaseTokens) {
+		const lead = /^leading-(.+)$/.exec(token);
+		if (!lead) continue;
+		if (lead[1] in LEADING_RATIO) {
+			maxLineHeightPx = Math.max(maxLineHeightPx, capsuleFontPx * LEADING_RATIO[lead[1]]);
+		} else {
+			const px = parseTailwindPx(token, "leading");
+			assert.ok(px !== null, `unsupported leading-* class on .chat-status-capsule: ${token}`);
+			maxLineHeightPx = Math.max(maxLineHeightPx, px);
+		}
+	}
+
+	const capsuleExplicitHeights = capsuleBaseTokens
 		.filter(t => /^(?:min-)?h-/.test(t))
 		.map(t => {
 			const px = parseTailwindPx(t, "(?:min-)?h");
@@ -106,13 +122,19 @@ test("unified Task status capsule stays inside --chat-header-h and never overlap
 		});
 	for (const rule of css.matchAll(/\.chat-status-capsule\s*\{([^}]*)\}/g)) {
 		assert.doesNotMatch(rule[1], /flex-wrap:\s*wrap\b/);
-		for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;]+);/g)) {
+		for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;}\r\n]+)/g)) {
 			capsuleExplicitHeights.push(length(hMatch[1]));
 		}
+		for (const lhMatch of rule[1].matchAll(/line-height:\s*([^;}\r\n]+)/g)) {
+			const raw = lhMatch[1].trim();
+			const lhPx = /^\d+(?:\.\d+)?$/.test(raw) ? capsuleFontPx * Number(raw) : length(raw);
+			maxLineHeightPx = Math.max(maxLineHeightPx, lhPx);
+		}
 	}
-	assert.ok(!capsuleTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line");
+	assert.ok(!capsuleBaseTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line");
 	assert.match(capsuleInner, /\bmin-w-0\b[^\n]*\btruncate\b/);
 
+	const capsuleLineBoxPx = maxLineHeightPx + capsulePy * 2 + (capsuleBaseTokens.includes("border") ? 2 : 0);
 	const capsuleBottom = headerPt + avatarH + capsuleMt + Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights);
 	assert.ok(capsuleBottom <= headerH, `capsule bottom (${capsuleBottom}px) must fit within --chat-header-h (${headerH}px)`);
 	assert.ok(capsuleBottom <= contentTop, `capsule bottom (${capsuleBottom}px) must sit above --chat-content-top (${contentTop}px)`);

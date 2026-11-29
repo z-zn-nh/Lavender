@@ -18,19 +18,40 @@ test("expanded SidebarFooter shows Settings + Connectors while collapsed shows p
 });
 
 test("sidebar Thread items are larger with stacked title above status, truncation guards, and real map calls", () => {
-	const threadsGroupMatch = /<SidebarGroup aria-label="Threads">[\s\S]*?\n\t\t\t\t<\/SidebarGroup>\s*<\/SidebarContent>/.exec(sidebar);
+	const threadsGroupMatch = /<SidebarGroup aria-label="Threads">[\s\S]*?<\/SidebarGroupContent>\s*<\/SidebarGroup>\s*<\/SidebarContent>/.exec(sidebar);
 	assert.ok(threadsGroupMatch, "Sidebar renders Threads SidebarGroup");
 	const threadsGroup = threadsGroupMatch[0];
-	assert.match(threadsGroup, /projectScope === "all" \? \([\s\S]*?<SidebarMenu>\s*\{sortedTasks\.map\(renderThreadItem\)\}\s*<\/SidebarMenu>/);
-	assert.match(threadsGroup, /\)\s*:\s*\(\s*<SidebarMenu>[\s\S]*?sortedTasks\.map\(renderThreadItem\)[\s\S]*?<\/SidebarMenu>\s*\)/);
+	assert.match(
+		threadsGroup,
+		/projectScope === "all" \? \([\s\S]*?sortedTasks\.length > 0 \? \([\s\S]*?<SidebarMenu>\s*\{sortedTasks\.map\(renderThreadItem\)\}\s*<\/SidebarMenu>[\s\S]*?\) : \([\s\S]*?<span>暂无线程<\/span>[\s\S]*?\)/,
+	);
+	assert.match(
+		threadsGroup,
+		/\)\s*:\s*\(\s*<SidebarMenu>\s*\{sortedTasks\.length === 0 \? \([\s\S]*?<span>暂无线程<\/span>[\s\S]*?\) : \(\s*sortedTasks\.map\(renderThreadItem\)\s*\)\}\s*<\/SidebarMenu>\s*\)/,
+	);
 	assert.equal(threadsGroup.match(/sortedTasks\.map\(renderThreadItem\)/g)?.length, 2);
 
-	const renderItemMatch = /const renderThreadItem = \(item: TaskView\) => \{[\s\S]*?\n\t\};/.exec(sidebar);
+	const renderItemMatch = /const renderThreadItem = \(item: TaskView\) => \{[\s\S]*?<\/SidebarMenuItem>\s*\);\s*\};/.exec(sidebar);
 	assert.ok(renderItemMatch, "Sidebar defines renderThreadItem");
 	const renderItem = renderItemMatch[0];
 	assert.match(renderItem, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?isActive=\{isActive\}[\s\S]*?onClick=\{\(\) => \{\s*onSelectTask\(item\.task\.id\);/);
 	assert.match(renderItem, /<ThreadStatusIcon status=\{item\.task\.status\} \/>/);
-	assert.match(renderItem, /<ItemContent className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?<ItemHeader className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?<ItemTitle className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\s*\{item\.task\.goal\}\s*<\/ItemTitle>[\s\S]*?tabular-nums[^>]*>\s*\{timeText\}[\s\S]*?<\/ItemHeader>[\s\S]*?<ItemDescription className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\{metaText\}<\/span>[\s\S]*?<\/ItemDescription>[\s\S]*?<\/ItemContent>/);
+	const hasAllClasses = (classAttr, expected) => {
+		const tokens = new Set(classAttr.trim().split(/\s+/).filter(Boolean));
+		return expected.every(cls => tokens.has(cls));
+	};
+	const layoutMatch = /<ItemContent className="([^"]*)">[\s\S]*?<ItemHeader className="([^"]*)">[\s\S]*?<ItemTitle className="([^"]*)">\s*\{item\.task\.goal\}\s*<\/ItemTitle>[\s\S]*?className="([^"]*)">\s*\{timeText\}[\s\S]*?<\/ItemHeader>[\s\S]*?<ItemDescription className="([^"]*)">[\s\S]*?<span className="([^"]*)">\{metaText\}<\/span>[\s\S]*?<\/ItemDescription>[\s\S]*?<\/ItemContent>/.exec(renderItem);
+	assert.ok(layoutMatch, "renderThreadItem must keep stacked ItemHeader/ItemDescription layout");
+	assert.ok(hasAllClasses(layoutMatch[1], ["min-w-0"]));
+	assert.ok(hasAllClasses(layoutMatch[2], ["min-w-0"]));
+	assert.ok(hasAllClasses(layoutMatch[3], ["min-w-0", "truncate"]));
+	assert.ok(hasAllClasses(layoutMatch[4], ["tabular-nums"]));
+	assert.ok(hasAllClasses(layoutMatch[5], ["min-w-0"]));
+	assert.ok(hasAllClasses(layoutMatch[6], ["min-w-0", "truncate"]));
+
+	const sidebarMount = /<Sidebar\b[\s\S]*?\/>/.exec(app);
+	assert.ok(sidebarMount, "App.tsx must mount <Sidebar />");
+	assert.match(sidebarMount[0], /\bonSelectTask=\{openTask\}/);
 });
 
 test("RightPanel TaskProgressPanel uses simplified rounded cards without divider hairlines", () => {

@@ -56,11 +56,11 @@ test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/
 	assert.match(taskBallMenu, /task-ball-trigger flex size-6/);
 
 	// Animated left-docked Search drawer (CAD prototype) wired to sidebar, top bar and Ctrl/Cmd+K
-	const searchMount = /<SearchDialog\b[\s\S]*?\/>/.exec(app);
-	assert.ok(searchMount, "App.tsx must mount <SearchDialog />");
-	assert.match(searchMount[0], /\bopen=\{searchOpen\}/);
-	assert.match(searchMount[0], /\bcollapsed=\{collapsed\}/);
-	assert.match(searchMount[0], /\bonOpenChange=\{setSearchOpen\}/);
+	const searchMount = /(?:^|[\r\n>])[ \t]*(?:\{\s*searchOpen\s*&&\s*)?(<SearchDialog\b[\s\S]*?\/>)/.exec(app);
+	assert.ok(searchMount, "App.tsx must mount <SearchDialog /> when searchOpen is true (not under a negated/falsy guard)");
+	assert.match(searchMount[1], /\bopen=\{searchOpen\}/);
+	assert.match(searchMount[1], /\bcollapsed=\{collapsed\}/);
+	assert.match(searchMount[1], /\bonOpenChange=\{setSearchOpen\}/);
 	assert.match(app, /key\.toLowerCase\(\) === "k"/);
 	assert.match(searchDialog, /search-drawer/);
 	assert.match(searchDialog, /search-pill/);

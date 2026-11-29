@@ -46,7 +46,35 @@ test("every chat flex/grid edge can shrink below its content", () => {
   for (const variant of variants) {
     assert.match(variant, /minmax\(0,1fr\)/, `inner grid track must stay shrinkable: ${variant}`);
   }
-  const rightPanelAside = /export default function RightPanel[\s\S]*?return <aside\b[\s\S]*?className=(?:"([^"]*)"|\{`([^`]*)`\})/.exec(panel);
+  const fnStart = panel.indexOf("export default function RightPanel");
+  assert.ok(fnStart >= 0, "RightPanel must export default function RightPanel");
+  const returnMatch = /\breturn\s*\(?\s*<aside\b/.exec(panel.slice(fnStart));
+  assert.ok(returnMatch, "RightPanel must return a root <aside>");
+  const tagStart = fnStart + returnMatch.index + returnMatch[0].lastIndexOf("<aside");
+  let asideTag = "";
+  let braceDepth = 0;
+  let quote = null;
+  for (let i = tagStart; i < panel.length; i += 1) {
+    const ch = panel[i];
+    if (quote) {
+      if (ch === "\\" && quote !== "`") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === "\"" || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === ">" && braceDepth === 0) {
+      asideTag = panel.slice(tagStart, i + 1);
+      break;
+    }
+  }
+  assert.ok(asideTag, "RightPanel root <aside> opening tag must close cleanly");
+  const rightPanelAside = /\bclassName\s*=\s*(?:"([^"]*)"|\{\s*`([^`]*)`\s*\})/.exec(asideTag);
   assert.ok(rightPanelAside, "RightPanel root <aside> must declare className");
   const rawClasses = rightPanelAside[1] ?? rightPanelAside[2];
   let unconditional = "";

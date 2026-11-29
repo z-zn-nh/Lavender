@@ -75,20 +75,35 @@ const avatarH = avatarHToken ? parseTailwindPx(avatarHToken, "h") : null;
 assert.ok(avatarH !== null, `avatar spacer must declare explicit px/spacing h-* class: ${avatarSpacerClass}`);
 
 const capsuleTokens = capsuleClass.split(/\s+/);
-const capsuleMtToken = capsuleTokens.find(t => /^mt-/.test(t));
+const stripVariant = (token) => token.replace(/^(?:[a-z0-9\[\]-]+:)*!?/, "");
+const capsuleBaseTokens = capsuleTokens.map(stripVariant);
+const capsuleMtToken = capsuleBaseTokens.find(t => /^mt-/.test(t));
 const capsuleMt = capsuleMtToken ? parseTailwindPx(capsuleMtToken, "mt") : null;
 assert.ok(capsuleMt !== null, `.chat-status-capsule must declare explicit mt-* class: ${capsuleClass}`);
 
-const capsulePyToken = capsuleTokens.find(t => /^py-/.test(t));
+const capsulePyToken = capsuleBaseTokens.find(t => /^py-/.test(t));
 const capsulePy = capsulePyToken ? parseTailwindPx(capsulePyToken, "py") : null;
 assert.ok(capsulePy !== null, `.chat-status-capsule must declare explicit py-* class: ${capsuleClass}`);
 
-const capsuleTextToken = capsuleTokens.find(t => /^text-\[[\d.]+px\]$/.test(t));
+const capsuleTextToken = capsuleBaseTokens.find(t => /^text-\[[\d.]+px\]$/.test(t));
 assert.ok(capsuleTextToken, `.chat-status-capsule must declare explicit px font-size: ${capsuleClass}`);
 const capsuleFontPx = Number(/^text-\[([\d.]+)px\]$/.exec(capsuleTextToken)[1]);
-const capsuleLineBoxPx = capsuleFontPx * 1.6 + capsulePy * 2 + (capsuleTokens.includes("border") ? 2 : 0);
 
-const capsuleHeightTokens = capsuleTokens.filter(t => /^(?:min-)?h-/.test(t));
+const LEADING_RATIO = { none: 1, tight: 1.25, snug: 1.375, normal: 1.5, relaxed: 1.625, loose: 2 };
+let maxLineHeightPx = capsuleFontPx * 1.6;
+for (const token of capsuleBaseTokens) {
+	const lead = /^leading-(.+)$/.exec(token);
+	if (!lead) continue;
+	if (lead[1] in LEADING_RATIO) {
+		maxLineHeightPx = Math.max(maxLineHeightPx, capsuleFontPx * LEADING_RATIO[lead[1]]);
+	} else {
+		const px = parseTailwindPx(token, "leading");
+		assert.ok(px !== null, `unsupported leading-* class on .chat-status-capsule: ${token}`);
+		maxLineHeightPx = Math.max(maxLineHeightPx, px);
+	}
+}
+
+const capsuleHeightTokens = capsuleBaseTokens.filter(t => /^(?:min-)?h-/.test(t));
 assert.ok(capsuleHeightTokens.some(t => /^min-h-/.test(t)), `.chat-status-capsule must declare min-h-*: ${capsuleClass}`);
 const capsuleExplicitHeights = capsuleHeightTokens.map(t => {
 	const px = parseTailwindPx(t, "(?:min-)?h");
@@ -96,14 +111,21 @@ const capsuleExplicitHeights = capsuleHeightTokens.map(t => {
 	return px;
 });
 
-// Check index.css for any .chat-status-capsule height/min-height/wrap overrides.
+// Check index.css for any .chat-status-capsule height/min-height/line-height/wrap overrides (semicolon optional).
 for (const rule of css.matchAll(/\.chat-status-capsule\s*\{([^}]*)\}/g)) {
 	assert.doesNotMatch(rule[1], /flex-wrap:\s*wrap\b/, ".chat-status-capsule CSS must stay single-line");
-	for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;]+);/g)) {
+	for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;}\r\n]+)/g)) {
 		capsuleExplicitHeights.push(length(hMatch[1]));
 	}
+	for (const lhMatch of rule[1].matchAll(/line-height:\s*([^;}\r\n]+)/g)) {
+		const raw = lhMatch[1].trim();
+		const lhPx = /^\d+(?:\.\d+)?$/.test(raw) ? capsuleFontPx * Number(raw) : length(raw);
+		maxLineHeightPx = Math.max(maxLineHeightPx, lhPx);
+	}
 }
+assert.ok(!capsuleBaseTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line without flex-wrap");
 
+const capsuleLineBoxPx = maxLineHeightPx + capsulePy * 2 + (capsuleBaseTokens.includes("border") ? 2 : 0);
 const capsuleHeightBound = Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights);
 const AVATAR = [headerPt, headerPt + avatarH];
 const capsuleTop = headerPt + avatarH + capsuleMt;

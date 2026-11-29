@@ -153,7 +153,7 @@ test("the core notice is text-only and mounted once above all views and settings
 
   function extractZIndices(fragment) {
     const values = [];
-    for (const match of fragment.matchAll(/(?:^|[\s"'`])z-(\d+|\[[^\]]+\]|auto)(?=$|[\s"'`])/g)) {
+    for (const match of fragment.matchAll(/(?:^|[\s"'`])(?:[a-z0-9\[\]-]+:)*!?z-(\d+|\[[^\]]+\]|auto)(?=$|[\s"'`])/g)) {
       const raw = match[1];
       if (raw === "auto") {
         values.push(Infinity);
@@ -162,7 +162,38 @@ test("the core notice is text-only and mounted once above all views and settings
       const bracket = /^\[(\d+)\]$/.exec(raw);
       values.push(bracket ? Number(bracket[1]) : /^\d+$/.test(raw) ? Number(raw) : NaN);
     }
+    if (/\bzIndex\b/.test(fragment)) {
+      values.push(Infinity);
+    }
     return values;
+  }
+
+  function extractOpeningTag(src, tagName) {
+    const start = src.indexOf(`<${tagName}`);
+    if (start < 0) return null;
+    let i = start + tagName.length + 1;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < src.length) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\" && quote !== "`") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === "\"" || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === ">" && braceDepth === 0) {
+        return src.slice(start, i + 1);
+      }
+      i += 1;
+    }
+    return null;
   }
 
   const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/.exec(app);
@@ -171,20 +202,28 @@ test("the core notice is text-only and mounted once above all views and settings
   assert.deepEqual(bannerZValues, [80]);
   const bannerZ = bannerZValues[0];
 
-  const overlayFn = /function DialogOverlay\b[\s\S]*?\r?\n\}\r?\n/.exec(dialog);
-  const contentFn = /function DialogContent\b[\s\S]*?\r?\n\}\r?\n/.exec(dialog);
-  assert.ok(overlayFn && contentFn, "dialog.tsx must define DialogOverlay and DialogContent");
-  const overlayZ = extractZIndices(overlayFn[0]);
-  const contentZ = extractZIndices(contentFn[0]);
+  const overlayTag = extractOpeningTag(dialog, "DialogPrimitive.Overlay");
+  const contentTag = extractOpeningTag(dialog, "DialogPrimitive.Content");
+  assert.ok(overlayTag && contentTag, "dialog.tsx must render DialogPrimitive.Overlay and DialogPrimitive.Content");
+  const overlayZ = extractZIndices(overlayTag);
+  const contentZ = extractZIndices(contentTag);
   assert.ok(overlayZ.length > 0 && overlayZ.every(z => Number.isFinite(z) && z < bannerZ),
     `DialogOverlay z-index (${overlayZ.join(", ")}) must stay below banner z-${bannerZ}`);
   assert.ok(contentZ.length > 0 && contentZ.every(z => Number.isFinite(z) && z < bannerZ),
     `DialogContent z-index (${contentZ.join(", ")}) must stay below banner z-${bannerZ}`);
 
   for (const [name, src] of [["InboxDialog.tsx", inboxDialog], ["SettingsDialog.tsx", settingsDialog]]) {
-    for (const tag of src.matchAll(/<Dialog(?:Content|Overlay)\b(?:[^>"']|"[^"]*"|'[^']*'|\{[^}]*\})*>/g)) {
-      const overrides = extractZIndices(tag[0]);
-      assert.equal(overrides.length, 0, `${name} must not pass custom z-index overrides to DialogContent/DialogOverlay: ${tag[0]}`);
+    for (const tagName of ["DialogContent", "DialogOverlay"]) {
+      let cursor = 0;
+      while (true) {
+        const next = src.indexOf(`<${tagName}`, cursor);
+        if (next < 0) break;
+        const tag = extractOpeningTag(src.slice(next), tagName);
+        assert.ok(tag, `${name} contains unclosed <${tagName}>`);
+        const overrides = extractZIndices(tag);
+        assert.equal(overrides.length, 0, `${name} must not pass custom z-index/zIndex overrides to ${tagName}: ${tag}`);
+        cursor = next + tag.length;
+      }
     }
   }
 

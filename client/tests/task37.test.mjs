@@ -13,36 +13,55 @@ test("expanded sidebar renders full two-line Thread rows below nav across both s
 	assert.match(sidebar, /const sortedTasks = useMemo\(\s*\(\) => \[\.\.\.tasks\]\.sort\(\(a, b\) => Date\.parse\(b\.task\.created_at\) - Date\.parse\(a\.task\.created_at\)\),\s*\[tasks\],\s*\);/);
 	assert.doesNotMatch(sidebar, /sortedTasks[\s\S]*?(?:MAX_SIDEBAR_TASKS|\.slice\()/);
 
-	const threadsGroupMatch = /<SidebarGroup aria-label="Threads">[\s\S]*?\n\t\t\t\t<\/SidebarGroup>\s*<\/SidebarContent>/.exec(sidebar);
+	const threadsGroupMatch = /<SidebarGroup aria-label="Threads">[\s\S]*?<\/SidebarGroupContent>\s*<\/SidebarGroup>\s*<\/SidebarContent>/.exec(sidebar);
 	assert.ok(threadsGroupMatch, "Sidebar renders Threads SidebarGroup");
 	const threadsGroup = threadsGroupMatch[0];
 	assert.doesNotMatch(threadsGroup, /还没有 Task/);
 
-	// Both projectScope branches ("all" and "none") must invoke sortedTasks.map(renderThreadItem), never null/dead templates.
-	assert.match(threadsGroup, /projectScope === "all" \? \([\s\S]*?<SidebarMenu>\s*\{sortedTasks\.map\(renderThreadItem\)\}\s*<\/SidebarMenu>/);
-	assert.match(threadsGroup, /\)\s*:\s*\(\s*<SidebarMenu>[\s\S]*?sortedTasks\.map\(renderThreadItem\)[\s\S]*?<\/SidebarMenu>\s*\)/);
+	// Both projectScope branches ("all" and "none") must keep empty/non-empty polarity and render sortedTasks.map(renderThreadItem).
+	assert.match(
+		threadsGroup,
+		/projectScope === "all" \? \([\s\S]*?sortedTasks\.length > 0 \? \([\s\S]*?<SidebarMenu>\s*\{sortedTasks\.map\(renderThreadItem\)\}\s*<\/SidebarMenu>[\s\S]*?\) : \([\s\S]*?<span>暂无线程<\/span>[\s\S]*?\)/,
+	);
+	assert.match(
+		threadsGroup,
+		/\)\s*:\s*\(\s*<SidebarMenu>\s*\{sortedTasks\.length === 0 \? \([\s\S]*?<span>暂无线程<\/span>[\s\S]*?\) : \(\s*sortedTasks\.map\(renderThreadItem\)\s*\)\}\s*<\/SidebarMenu>\s*\)/,
+	);
 	assert.equal(threadsGroup.match(/sortedTasks\.map\(renderThreadItem\)/g)?.length, 2);
 	assert.equal(threadsGroup.match(/<span>暂无线程<\/span>/g)?.length, 2);
 
-	// Nav-row style inside renderThreadItem: click handler, ThreadStatusIcon, ItemContent with min-w-0/truncate guards.
-	const renderItemMatch = /const renderThreadItem = \(item: TaskView\) => \{[\s\S]*?\n\t\};/.exec(sidebar);
+	// Nav-row style inside renderThreadItem: click handler, ThreadStatusIcon, ItemContent with whole-class min-w-0/truncate guards.
+	const renderItemMatch = /const renderThreadItem = \(item: TaskView\) => \{[\s\S]*?<\/SidebarMenuItem>\s*\);\s*\};/.exec(sidebar);
 	assert.ok(renderItemMatch, "Sidebar defines renderThreadItem");
 	const renderItem = renderItemMatch[0];
 	assert.match(renderItem, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?isActive=\{isActive\}[\s\S]*?onClick=\{\(\) => \{\s*onSelectTask\(item\.task\.id\);/);
 	assert.match(renderItem, /<ThreadStatusIcon status=\{item\.task\.status\} \/>/);
-	assert.match(renderItem, /<ItemContent className="(?=[^"]*\bmin-w-0\b)[^"]*">/);
-	assert.match(renderItem, /<ItemHeader className="(?=[^"]*\bmin-w-0\b)[^"]*">/);
-	assert.match(renderItem, /<ItemTitle className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\s*\{item\.task\.goal\}\s*<\/ItemTitle>/);
-	assert.match(renderItem, /className="[^"]*\btabular-nums\b[^"]*">\s*\{timeText\}/);
-	assert.match(renderItem, /<ItemDescription className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\{metaText\}<\/span>/);
+	const hasAllClasses = (classAttr, expected) => {
+		const tokens = new Set(classAttr.trim().split(/\s+/).filter(Boolean));
+		return expected.every(cls => tokens.has(cls));
+	};
+	const itemContentCls = /<ItemContent className="([^"]*)">/.exec(renderItem)?.[1] ?? "";
+	const itemHeaderCls = /<ItemHeader className="([^"]*)">/.exec(renderItem)?.[1] ?? "";
+	const itemTitleCls = /<ItemTitle className="([^"]*)">\s*\{item\.task\.goal\}\s*<\/ItemTitle>/.exec(renderItem)?.[1] ?? "";
+	const itemDescCls = /<ItemDescription className="([^"]*)">/.exec(renderItem)?.[1] ?? "";
+	const metaSpanCls = /<span className="([^"]*)">\{metaText\}<\/span>/.exec(renderItem)?.[1] ?? "";
+	assert.ok(hasAllClasses(itemContentCls, ["min-w-0"]), `ItemContent must include whole class min-w-0: ${itemContentCls}`);
+	assert.ok(hasAllClasses(itemHeaderCls, ["min-w-0"]), `ItemHeader must include whole class min-w-0: ${itemHeaderCls}`);
+	assert.ok(hasAllClasses(itemTitleCls, ["min-w-0", "truncate"]), `ItemTitle must include min-w-0 and truncate: ${itemTitleCls}`);
+	assert.match(renderItem, /className="[^"]*(?:^|\s)tabular-nums(?=$|\s)[^"]*">\s*\{timeText\}/);
+	assert.ok(hasAllClasses(itemDescCls, ["min-w-0"]), `ItemDescription must include whole class min-w-0: ${itemDescCls}`);
+	assert.ok(hasAllClasses(metaSpanCls, ["min-w-0", "truncate"]), `metaText span must include min-w-0 and truncate: ${metaSpanCls}`);
 
 	// Selected highlight uses view === "task" && selectedTaskId === item.task.id.
 	assert.match(renderItem, /const isActive = view === "task" && selectedTaskId === item\.task\.id;/);
 
-	// App passes tasks, activeTasks, selectedTaskId and onSelectTask={openTask}.
-	assert.match(app, /tasks=\{data\.tasks\}/);
-	assert.match(app, /activeTasks=\{activeTasks\} selectedTaskId=\{selectedTaskId\}/);
-	assert.match(app, /onSelectTask=\{openTask\}/);
+	// App passes tasks, activeTasks, selectedTaskId and onSelectTask={openTask} directly onto <Sidebar />.
+	const sidebarMount = /<Sidebar\b[\s\S]*?\/>/.exec(app);
+	assert.ok(sidebarMount, "App.tsx must mount <Sidebar />");
+	assert.match(sidebarMount[0], /\btasks=\{data\.tasks\}/);
+	assert.match(sidebarMount[0], /\bactiveTasks=\{activeTasks\}/);
+	assert.match(sidebarMount[0], /\bselectedTaskId=\{selectedTaskId\}/);
+	assert.match(sidebarMount[0], /\bonSelectTask=\{openTask\}/);
 });
 
 test("top-bar TaskBallMenu is shown only when collapsed with active tasks and uses ~150ms fade transition (TASK-37 #2 & #3)", () => {
