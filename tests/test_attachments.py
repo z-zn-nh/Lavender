@@ -733,7 +733,8 @@ async def test_coding_worktree_stages_attachments_outside_git_tree(tmp_path, rep
 
     monkeypatch.setattr(worker_runner, "spawn_process", spawn)
     runner = WorkerRunner(repo, workspace=workspace, worker_argv=[sys.executable])
-    finished = await asyncio.wait_for(runner.run(run), 20)
+    # Outer hang guard covering real git worktree creation and file I/O (not a perf assertion).
+    finished = await asyncio.wait_for(runner.run(run), 60)
     failures = [event.payload["reason"] for event in repo.events() if event.kind == "run.failed"]
     assert finished.status == "delivered", failures
     assert not staged.exists()
