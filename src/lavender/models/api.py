@@ -9,6 +9,10 @@ from .rows import (
 from .script import ScheduleSpec
 
 
+class FolderRegistrationRequest(Model):
+    root_path: str = Field(min_length=1, max_length=32767)
+
+
 class FolderView(Model):
     id: str
     root_path: str

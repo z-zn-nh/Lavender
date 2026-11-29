@@ -1623,6 +1623,33 @@ class Repository:
                 "enabled": bool(worker["enabled"] and worker["archived_at"] is None and worker["status"] == "open"),
                 "items": [{**dict(row), "trust": "untrusted"} for row in rows]}
 
+    def registered_folder(self, folder_id: str) -> dict:
+        row = self.connection.execute("SELECT id, root_path FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        if row is None:
+            raise KeyError(folder_id)
+        return dict(row)
+
+    def register_folder(self, root_path: str) -> dict:
+        """Persist a root already validated by the local registration boundary."""
+        self._require_no_transaction("register_folder")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.connection.execute(
+                "INSERT INTO folders(id, root_path) VALUES (?, ?) ON CONFLICT(root_path) DO NOTHING",
+                (new_id(), root_path),
+            )
+            row = self.connection.execute("SELECT id, root_path FROM folders WHERE root_path = ?", (root_path,))
+            return dict(row.fetchone())
+
+    def remove_folder(self, folder_id: str) -> None:
+        self._require_no_transaction("remove_folder")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.registered_folder(folder_id)
+            if self.connection.execute("SELECT 1 FROM threads WHERE folder_id = ? LIMIT 1", (folder_id,)).fetchone():
+                raise ValueError("Folder still has registered threads")
+            self.connection.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+
     def worker_statuses(self) -> list[dict]:
         """Read registration and Run state from one SQLite snapshot."""
         rows = self.connection.execute("""

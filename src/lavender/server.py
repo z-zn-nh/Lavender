@@ -38,6 +38,7 @@ from lavender.events.sources.gmail_oauth import GmailOAuth, OAuthUnavailable
 from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
+from lavender.folder_registry import validate_folder_root
 from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
@@ -53,8 +54,9 @@ from lavender.models import (
 )
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
-    ExternalInboxItem, FoldersResponse, FolderView, ProfileRevertRequest, RssPanelResponse, RssWatchRequest,
-    ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
+    ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, ProfileRevertRequest,
+    RssPanelResponse, RssWatchRequest, ThreadsResponse, ThreadView, VersionRestoreRequest,
+    WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1496,6 +1498,36 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         _require_local_user(request, detail="Only trusted local users can list folders")
         rows = app.state.repo.connection.execute("SELECT id, root_path FROM folders ORDER BY root_path")
         return FoldersResponse(folders=[FolderView.model_validate(dict(row)) for row in rows])
+
+    @app.post("/folders", response_model=FolderView, responses={403: {"description": "Local user required"}})
+    async def register_folder(body: FolderRegistrationRequest, request: Request) -> FolderView:
+        """Register an existing local directory, returning the same ID for the same root."""
+        _require_local_user(request, detail="Only trusted local users can register folders")
+        router = app.state.router
+        try:
+            root = validate_folder_root(
+                body.root_path, workspace=Path(workspace), db_path=Path(db_path), memory=router.memory.root,
+                router_workspace=router.router_workspace, policy=load_policy(workspace, create=False),
+            )
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=422, detail="Folder root is not an accessible directory") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return FolderView.model_validate(app.state.repo.register_folder(root))
+
+    @app.delete("/folders/{folder_id}", status_code=204,
+                responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"},
+                           409: {"description": "Folder still has threads"}})
+    async def remove_folder(folder_id: str, request: Request) -> Response:
+        """Remove the registration only; never delete files or cascade to threads."""
+        _require_local_user(request, detail="Only trusted local users can remove folders")
+        try:
+            app.state.repo.remove_folder(folder_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Folder not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return Response(status_code=204)
 
     @app.get("/threads", response_model=ThreadsResponse, responses={403: {"description": "Local user required"}})
     async def get_threads(request: Request) -> ThreadsResponse:

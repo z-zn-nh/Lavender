@@ -60,7 +60,7 @@ def test_lists_stable_public_metadata_without_writes(registry, tmp_path):
         response = client.get(path, headers={"Origin": "http://tauri.localhost"})
         assert response.status_code == 200
         assert response.json() == payload
-        assert client.post(path, json={}).status_code == 405
+    assert client.post("/threads", json={}).status_code == 405
     assert client.portal.call(snapshot) == before
 
 
@@ -83,7 +83,7 @@ def test_openapi_describes_read_only_registry_lists(registry):
     for path, response, field, view in [("/folders", "FoldersResponse", "folders", "FolderView"),
                                          ("/threads", "ThreadsResponse", "threads", "ThreadView")]:
         methods = spec["paths"][path]
-        assert set(methods) == {"get"}
+        assert set(methods) == ({"get", "post"} if path == "/folders" else {"get"})
         responses = methods["get"]["responses"]
         assert "403" in responses
         assert responses["200"]["content"]["application/json"]["schema"]["$ref"] == f"#/components/schemas/{response}"
