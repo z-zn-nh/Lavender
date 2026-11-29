@@ -38,6 +38,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export type Trust = "user_typed" | "core" | "untrusted";
 export type ActionTier = "spend" | "delete" | "send" | "write_outside_workspace";
+export type ApprovalActionTier =
+  | ActionTier
+  | "outbound"
+  | "push"
+  | "replace_running_binary";
 export type TaskKind = "script" | "single_step" | "multi_step" | "background";
 export type TaskStatus = "open" | "running" | "waiting_user" | "completed" | "failed" | "cancelled";
 export type RunStatus = "pending" | "running" | "delivered" | "stuck" | "failed" | "cancelled";
@@ -169,7 +174,7 @@ export interface Approval {
   conversation_id: string;
   tool_name: string;
   arguments: Record<string, unknown>;
-  action_tiers: ActionTier[];
+  action_tiers: ApprovalActionTier[];
   message_ids: string[];
   handle_id: string | null;
   task_id?: string | null;
@@ -260,7 +265,7 @@ export interface ThreadApprovalView {
   role: ThreadRole;
   generation: number;
   tool_name: string;
-  action_tiers: ActionTier[];
+  action_tiers: ApprovalActionTier[];
   arguments: Record<string, unknown>;
   status: "pending" | "approved" | "denied";
   user_only: boolean;
@@ -1084,8 +1089,8 @@ export function websocketUrl(after: number, activityAfter = 0): string {
 }
 
 export function postConversationApproval(conversationId: string, approvalId: string,
-                                         action: "approve" | "reject"): Promise<Approval> {
-  return request<Approval>(`/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}/actions`, {
+                                         action: "approve" | "reject"): Promise<Approval | ThreadApprovalView> {
+  return request<Approval | ThreadApprovalView>(`/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}/actions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ action }),

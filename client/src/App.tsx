@@ -9,7 +9,7 @@ import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import InboxDialog from "./InboxDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Bell, Check, Inbox, Moon, Sun, X } from "lucide-react";
+import { Bell, Check, Inbox, Lock, Moon, Sun, X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -17,15 +17,16 @@ import type { PanelContent } from "./RightPanel";
 import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
+import ThreadView from "./ThreadView";
 import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon, TaskBall } from "./ui";
-import { getThreadEvents, patchAutomation, reanchorAutomation } from "./api";
-import type { AutomationItem, LavenderEvent } from "./api";
+import { patchAutomation, reanchorAutomation } from "./api";
+import type { Approval, AutomationItem } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
-import { folderDisplayName, threadMetaLabel, threadStatusKind } from "./v5WorkspaceModel";
+import { buildAskRouterApprovalDraft, folderDisplayName } from "./v5WorkspaceModel";
 import type { PendingApprovalItem } from "./v5WorkspaceModel";
 import {
 	SIDEBAR_WIDTH_KEY,
@@ -76,7 +77,6 @@ export default function App() {
 	const [inboxOpen, setInboxOpen] = useState(false);
 	const [workersOpen, setWorkersOpen] = useState(false);
 	const [approvalsOpen, setApprovalsOpen] = useState(false);
-	const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
 	const [docPath, setDocPath] = useState<string | null>(null);
@@ -89,8 +89,6 @@ export default function App() {
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 	const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
 	const [selectedPanelId, setSelectedPanelId] = useState<string | null>(null);
-	const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
-	const [threadEventsLoading, setThreadEventsLoading] = useState(false);
 	const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
 		readSidebarWidth(undefined, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
 	const [resizingSidebar, setResizingSidebar] = useState(false);
@@ -229,23 +227,6 @@ export default function App() {
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [switchView]);
 
-	useEffect(() => {
-		if (view !== "thread" || !selectedThreadId) return;
-		let alive = true;
-		setThreadEventsLoading(true);
-		void getThreadEvents(selectedThreadId)
-			.then(res => {
-				if (alive) setThreadEvents(res.events);
-			})
-			.catch(() => {
-				if (alive) setThreadEvents([]);
-			})
-			.finally(() => {
-				if (alive) setThreadEventsLoading(false);
-			});
-		return () => { alive = false; };
-	}, [selectedThreadId, view]);
-
 	const running = data.tasks.find(item => !["cancelled", "completed", "waiting_user", "failed"].includes(item.task.status)
 		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending")));
 	const thinking = sending || data.conversation.thinking;
@@ -345,16 +326,20 @@ export default function App() {
 		switchView("chat");
 	}
 
+	function handleAskAboutApproval(
+		approval: Approval,
+		context: { folderName?: string | null; threadGoal?: string | null },
+	) {
+		startPrompt(buildAskRouterApprovalDraft(approval, context));
+	}
+
 	async function handleQuickApproval(item: PendingApprovalItem, action: "approve" | "reject") {
-		if (busyApprovalId !== null) return;
-		setBusyApprovalId(item.approval.id);
+		if (data.busyApprovalIds[item.approval.id]) return;
 		setActionError(null);
 		try {
 			await data.decide(item.approval, action, { surface: "topbar" });
 		} catch (exc) {
 			setActionError(errorText(exc));
-		} finally {
-			setBusyApprovalId(null);
 		}
 	}
 
@@ -457,6 +442,9 @@ export default function App() {
 			width={sidebarWidth} resizing={resizingSidebar}
 			folders={data.folders} threads={data.threads}
 			panels={data.panels} pendingApprovals={data.pendingApprovals}
+			pendingApprovalTotal={data.pendingApprovalGap.totalCount}
+			resourceErrors={data.resourceErrors}
+			onRetryResource={() => void data.refresh()}
 			workersCount={data.activeWorkerCount}
 			selectedThreadId={selectedThreadId} selectedPanelId={selectedPanelId}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
@@ -556,29 +544,72 @@ export default function App() {
 						<DropdownMenuTrigger asChild>
 							<button
 								type="button"
-								aria-label={`待确认 (${data.pendingApprovals.length})`}
-								data-pending-approvals={data.pendingApprovals.length}
+								aria-label={`待确认 (${data.pendingApprovalGap.totalCount})`}
+								data-pending-approvals={data.pendingApprovalGap.totalCount}
 								className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium tabular-nums transition-colors ${
-									data.pendingApprovals.length > 0
+									data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads)
 										? "border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[var(--status-attention-soft)] text-[var(--status-attention)] hover:brightness-95"
 										: "border-border bg-background/75 text-dim hover:bg-foreground/[0.06] hover:text-ink"
 								}`}
 							>
 								<Bell className="size-3.5 shrink-0" strokeWidth={1.75} />
-								<span>待确认 ({data.pendingApprovals.length})</span>
+								<span>待确认 ({data.pendingApprovalGap.totalCount})</span>
 							</button>
 						</DropdownMenuTrigger>
-						<DropdownMenuContent align="end" className="w-[340px] max-w-[calc(100%-24px)] p-2.5">
+						<DropdownMenuContent align="end" className="w-[360px] max-w-[calc(100%-24px)] p-2.5">
 							<div className="mb-2 flex items-center justify-between px-1">
 								<span className="text-xs font-semibold text-foreground">
-									待确认审批 ({data.pendingApprovals.length})
+									待确认审批 ({data.pendingApprovalGap.totalCount})
 								</span>
-								<span className="text-[11px] text-muted-foreground">点击直接处理或回主聊</span>
+								<span className="text-[11px] text-muted-foreground">点击直接处理或问 R</span>
 							</div>
-							{data.pendingApprovals.length === 0 ? (
-								<div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
-									暂无待确认事项
+							{(data.resourceErrors.threads || data.pendingApprovalGap.unresolvedThreads.length > 0) && (
+								<div
+									role="status"
+									className="mb-2 flex flex-col gap-1.5 rounded-lg border border-border bg-[var(--status-attention-soft)] px-2.5 py-2 text-[11.5px] text-foreground"
+								>
+									<div className="flex items-center justify-between gap-2">
+										<span className="min-w-0 flex-1 font-medium">
+											{data.resourceErrors.threads
+												? `线程列表同步失败：${data.resourceErrors.threads.message}`
+												: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
+										</span>
+										<button
+											type="button"
+											onClick={() => void data.refresh()}
+											className="shrink-0 font-medium underline underline-offset-2"
+										>
+											重试
+										</button>
+									</div>
+									{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
+										<div className="flex flex-wrap gap-1.5">
+											{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
+												<button
+													key={thread.id}
+													type="button"
+													onClick={() => {
+														setApprovalsOpen(false);
+														openThread(thread.id);
+													}}
+													className="inline-flex max-w-full items-center gap-1 rounded bg-background/80 px-2 py-0.5 text-[11px] text-foreground underline-offset-2 hover:underline"
+												>
+													<span className="truncate">{thread.goal}</span>
+													<span className="shrink-0 text-muted-foreground">
+														({missingCount} · {reason === "error" ? "失败" : "同步中"})
+													</span>
+												</button>
+											))}
+										</div>
+									)}
 								</div>
+							)}
+							{data.pendingApprovals.length === 0 ? (
+								data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads ? (
+									<div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
+										暂无待确认事项
+									</div>
+								) : null
 							) : (
 								<div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-0.5">
 									{data.pendingApprovals.map((item) => {
@@ -587,7 +618,7 @@ export default function App() {
 										const sourceLabel = item.folderName && item.threadGoal
 											? `${item.folderName} · ${item.threadGoal}`
 											: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
-										const isBusy = busyApprovalId === item.approval.id;
+										const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
 										return (
 											<div
 												key={item.approval.id}
@@ -597,9 +628,20 @@ export default function App() {
 													<span className="min-w-0 truncate font-medium text-foreground">
 														{sourceLabel}
 													</span>
-													<span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
-														{item.approval.tool_name}
-													</span>
+													<div className="flex shrink-0 items-center gap-1">
+														{item.approval.user_only && (
+															<span
+																aria-label="仅限本人亲手确认"
+																className="inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground"
+															>
+																<Lock className="size-2.5" strokeWidth={1.75} />
+																<span>本人</span>
+															</span>
+														)}
+														<span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+															{item.approval.tool_name}
+														</span>
+													</div>
 												</div>
 												<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">
 													{summary}
@@ -608,7 +650,7 @@ export default function App() {
 													<Button
 														type="button"
 														size="sm"
-														disabled={busyApprovalId !== null}
+														disabled={isBusy}
 														onClick={() => void handleQuickApproval(item, "approve")}
 														className="h-6 gap-1 px-2 text-[11px]"
 													>
@@ -619,7 +661,7 @@ export default function App() {
 														type="button"
 														variant="outline"
 														size="sm"
-														disabled={busyApprovalId !== null}
+														disabled={isBusy}
 														onClick={() => void handleQuickApproval(item, "reject")}
 														className="h-6 gap-1 px-2 text-[11px]"
 													>
@@ -632,11 +674,14 @@ export default function App() {
 														size="sm"
 														onClick={() => {
 															setApprovalsOpen(false);
-															startPrompt(`请帮我评估这条待确认审批（${item.approval.tool_name} · ${item.approval.id}）：${summary}`);
+															handleAskAboutApproval(item.approval, {
+																folderName: item.folderName,
+																threadGoal: item.threadGoal,
+															});
 														}}
 														className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
 													>
-														去主聊讨论
+														问 R
 													</Button>
 													{item.threadId && (
 														<Button
@@ -718,6 +763,30 @@ export default function App() {
 				</button>
 			</div>}
 
+			{actionError && (
+				<div
+					className={`pointer-events-none absolute inset-x-0 z-[70] flex justify-center px-4 ${
+						view === "chat"
+							? (data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]")
+							: "top-[calc(var(--titlebar-h)+0.25rem)]"
+					}`}
+				>
+					<div
+						role="alert"
+						className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md"
+					>
+						<span className="min-w-0 truncate">{actionError}</span>
+						<button
+							type="button"
+							onClick={() => setActionError(null)}
+							className="shrink-0 text-dim underline underline-offset-2 hover:text-ink"
+						>
+							关闭
+						</button>
+					</div>
+				</div>
+			)}
+
 			<div className={`grid h-full min-h-0 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
 				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
 					archivedTasks={data.archivedTasks} automations={data.automations}
@@ -729,105 +798,38 @@ export default function App() {
 					<PanelView
 						panelId={selectedPanelId}
 						cachedPanel={selectedPanel}
+						listError={data.resourceErrors.panels}
+						onRetryList={() => void data.refresh()}
 						onAskRouter={startPrompt}
 					/>
 				)}
-				{view === "thread" && selectedThreadId && (() => {
-					const statusKind = selectedThread ? threadStatusKind(selectedThread) : "idle";
-					const metaLabel = selectedThread ? threadMetaLabel(selectedThread) : "Pi · 写";
-					const recentEvents = threadEvents.slice(-12);
-					return (
-						<section aria-label="线程基础视图" className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
-							<div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
-								<div className="rounded-[12px] border border-border bg-card p-5">
-									<div className="flex flex-wrap items-start justify-between gap-3">
-										<div className="min-w-0 flex-1">
-											<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-												{selectedThreadFolderName && (
-													<span className="rounded bg-secondary px-2 py-0.5 text-secondary-foreground">
-														{selectedThreadFolderName}
-													</span>
-												)}
-												<span className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
-													{metaLabel}
-												</span>
-												<span
-													className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-													style={{
-														backgroundColor:
-															statusKind === "running"
-																? "var(--status-running-soft)"
-																: statusKind === "waiting"
-																	? "var(--status-attention-soft)"
-																	: statusKind === "error"
-																		? "var(--status-error-soft)"
-																		: "var(--sidebar-hover)",
-														color:
-															statusKind === "running"
-																? "var(--status-running)"
-																: statusKind === "waiting"
-																	? "var(--status-attention)"
-																	: statusKind === "error"
-																		? "var(--status-error)"
-																		: "var(--sidebar-muted)",
-													}}
-												>
-													{selectedThread?.status ?? "open"}
-												</span>
-											</div>
-											<h2 className="mt-2.5 text-base font-semibold text-foreground">
-												{selectedThread?.goal ?? selectedThreadId}
-											</h2>
-											{selectedThreadDetail?.root_path && (
-												<p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-													{selectedThreadDetail.root_path}
-												</p>
-											)}
-										</div>
-										<div className="flex shrink-0 items-center gap-2">
-											<Button
-												type="button"
-												variant="outline"
-												size="sm"
-												onClick={() => startPrompt(`关于线程「${selectedThread?.goal ?? selectedThreadId}」（${selectedThreadId}）：`)}
-											>
-												在主聊与 R 讨论
-											</Button>
-										</div>
-									</div>
-									<p className="mt-4 rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-										当前处于 V5-4b 基础线程入口：可查看线程元信息、待审状态与事件流水；完整对话输入、Steer 能力提示与吸顶审批卡将在下一步 V5-4c 接入。
-									</p>
-								</div>
-
-								<div className="rounded-[12px] border border-border bg-card p-4">
-									<div className="mb-3 flex items-center justify-between">
-										<h3 className="text-xs font-semibold text-foreground">近期线程事件</h3>
-										<span className="text-[11px] text-muted-foreground tabular-nums">
-											{threadEventsLoading ? "加载中…" : `${recentEvents.length} 条`}
-										</span>
-									</div>
-									{recentEvents.length === 0 ? (
-										<p className="py-4 text-center text-xs text-muted-foreground">
-											{threadEventsLoading ? "正在读取线程事件…" : "暂无线程事件记录"}
-										</p>
-									) : (
-										<ul className="flex flex-col gap-1.5">
-											{recentEvents.map((ev) => (
-												<li key={ev.id} className="flex items-center justify-between gap-3 rounded-md bg-muted/35 px-2.5 py-1.5 text-xs">
-													<span className="min-w-0 truncate font-mono text-foreground">{ev.kind}</span>
-													<time dateTime={ev.created_at} className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-														{new Date(ev.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-													</time>
-												</li>
-											))}
-										</ul>
-									)}
-								</div>
-							</div>
-						</section>
-					);
-				})()}
+				{view === "thread" && selectedThreadId && (
+					<ThreadView
+						threadId={selectedThreadId}
+						threadSummary={selectedThreadSummary}
+						detail={selectedThreadDetail}
+						folders={data.folders}
+						events={data.events}
+						decisions={data.decisions}
+						busyApprovalIds={data.busyApprovalIds}
+						approvalReceipts={data.approvalReceipts}
+						detailError={
+							data.failedThreadDetailIds.has(selectedThreadId)
+								? (data.resourceErrors.threads ?? {
+									message: "线程详情同步失败，请点击重试。",
+									status: null,
+									restrictedLocal: false,
+								})
+								: null
+						}
+						onLoadDetail={data.loadThreadDetail}
+						onDecide={data.decide}
+						onPromptThread={data.promptThread}
+						onCancelThread={data.cancelThread}
+						onAskRouter={startPrompt}
+						onAskAboutApproval={handleAskAboutApproval}
+					/>
+				)}
 				{view === "plugins" && <section className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
 					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
 						<p className="text-sm font-medium text-foreground">插件</p>
@@ -873,19 +875,22 @@ export default function App() {
 							</>}
 						</div>
 					</header>
-					{(showChatConnectionStatus || actionError) && <div className={`pointer-events-none absolute inset-x-0 z-50 ${data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"}`}>
+					{showChatConnectionStatus && <div className={`pointer-events-none absolute inset-x-0 z-50 ${data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"}`}>
 						<div className="chat-column flex flex-col items-center gap-2">
-							{showChatConnectionStatus && <span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
+							<span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
 								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
 								{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-							</span>}
-							{actionError && <span role="alert" className="pointer-events-auto max-w-full truncate rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md">{actionError}</span>}
+							</span>
 						</div>
 					</div>}
-					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits} tasks={data.tasks} thinking={thinking} draftRequest={draftRequest}
-						decisions={data.decisions}
+					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits}
+						tasks={data.tasks} folders={data.folders} threads={data.threads}
+						thinking={thinking} draftRequest={draftRequest}
+						decisions={data.decisions} busyApprovalIds={data.busyApprovalIds}
+						approvalReceipts={data.approvalReceipts}
 						onDecide={data.decide} onDraftConsumed={() => setDraftRequest(null)}
-						onSelectTask={openTask}
+						onSelectTask={openTask} onOpenThread={openThread}
+						onAskAboutApproval={handleAskAboutApproval}
 						onOpenArtifact={openArtifact} onSending={setSending} onEvent={data.ingest} />
 				</section>}
 				{panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
@@ -904,6 +909,7 @@ export default function App() {
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<WorkersDialog open={workersOpen} onOpenChange={setWorkersOpen}
 			workers={data.workers} activeCount={data.activeWorkerCount}
+			loadError={data.resourceErrors.workers} onRetry={() => void data.refresh()}
 			onPauseWorker={data.pauseWorker} onResumeWorker={data.resumeWorker} />
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}

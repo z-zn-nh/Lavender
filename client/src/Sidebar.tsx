@@ -36,6 +36,7 @@ import {
 	threadStatusKind,
 } from "./v5WorkspaceModel";
 import type { PendingApprovalItem } from "./v5WorkspaceModel";
+import type { ResourceErrors } from "./useWorkspace";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -137,6 +138,9 @@ interface SidebarInnerProps {
 	threads: ThreadView[];
 	panels: RssPanelResponse[];
 	pendingApprovals: PendingApprovalItem[];
+	pendingApprovalTotal?: number;
+	resourceErrors?: ResourceErrors;
+	onRetryResource?: () => void;
 	workersCount: number;
 	selectedThreadId: string | null;
 	selectedPanelId: string | null;
@@ -164,6 +168,9 @@ function SidebarInner({
 	threads,
 	panels,
 	pendingApprovals,
+	pendingApprovalTotal,
+	resourceErrors,
+	onRetryResource,
 	workersCount,
 	selectedThreadId,
 	selectedPanelId,
@@ -209,8 +216,11 @@ function SidebarInner({
 		[folders, threads],
 	);
 
-	const pendingCount = pendingApprovals.length;
+	const pendingCount = pendingApprovalTotal ?? pendingApprovals.length;
 	const inMainChat = view === "chat";
+	const foldersOrThreadsError = resourceErrors?.folders ?? resourceErrors?.threads ?? null;
+	const panelsError = resourceErrors?.panels ?? null;
+	const workersError = resourceErrors?.workers ?? null;
 
 	function openRegisterDialog() {
 		setRegisterError(null);
@@ -421,25 +431,67 @@ function SidebarInner({
 
 				{activeTab === "threads" ? (
 					<div aria-label="文件夹与线程" className="flex flex-col gap-[var(--sidebar-folder-gap)]">
-						{groups.length === 0 ? (
-							<div className="rounded-[9px] border border-dashed border-[var(--sidebar-divider)] px-3 py-5 text-center">
-								<p className="text-[12.5px] font-medium text-sidebar-foreground">
-									还没有登记文件夹
-								</p>
-								<p className="mt-1 text-[11.5px] leading-relaxed text-sidebar-muted">
-									登记本地代码仓库或工作目录后，可在其下创建线程。
-								</p>
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									onClick={openRegisterDialog}
-									className="mt-3 h-7 gap-1.5 rounded-[7px] px-2.5 text-xs"
-								>
-									<FolderPlus className="size-[15px]" strokeWidth={1.75} />
-									<span>登记文件夹</span>
-								</Button>
+						{foldersOrThreadsError && (
+							<div
+								role="alert"
+								className="flex items-center justify-between gap-2 rounded-[7px] border border-border bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-error)]"
+							>
+								<span className="min-w-0 flex-1 break-words">
+									{foldersOrThreadsError.restrictedLocal ? "仅本地可访问文件夹/线程（403）" : "工作区同步失败"}
+									：{foldersOrThreadsError.message}
+								</span>
+								{onRetryResource && (
+									<button
+										type="button"
+										onClick={() => onRetryResource()}
+										className="shrink-0 underline underline-offset-2"
+									>
+										重试
+									</button>
+								)}
 							</div>
+						)}
+						{groups.length === 0 ? (
+							foldersOrThreadsError ? (
+								<div className="rounded-[9px] border border-dashed border-border px-3 py-5 text-center">
+									<p className="text-[12.5px] font-medium text-sidebar-foreground">
+										{foldersOrThreadsError.restrictedLocal ? "当前访问受限（403）" : "文件夹与线程加载失败"}
+									</p>
+									<p className="mt-1 text-[11.5px] leading-relaxed text-sidebar-muted">
+										{foldersOrThreadsError.message}
+									</p>
+									{onRetryResource && (
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											onClick={() => onRetryResource()}
+											className="mt-3 h-7 gap-1.5 rounded-[7px] px-2.5 text-xs"
+										>
+											<span>重试</span>
+										</Button>
+									)}
+								</div>
+							) : (
+								<div className="rounded-[9px] border border-dashed border-[var(--sidebar-divider)] px-3 py-5 text-center">
+									<p className="text-[12.5px] font-medium text-sidebar-foreground">
+										还没有登记文件夹
+									</p>
+									<p className="mt-1 text-[11.5px] leading-relaxed text-sidebar-muted">
+										登记本地代码仓库或工作目录后，可在其下创建线程。
+									</p>
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										onClick={openRegisterDialog}
+										className="mt-3 h-7 gap-1.5 rounded-[7px] px-2.5 text-xs"
+									>
+										<FolderPlus className="size-[15px]" strokeWidth={1.75} />
+										<span>登记文件夹</span>
+									</Button>
+								</div>
+							)
 						) : (
 							groups.map((group) => {
 								const expanded = folderOpenOverrides[group.folder.id] ?? group.defaultExpanded;
@@ -590,8 +642,29 @@ function SidebarInner({
 							<div className="px-2 pb-1 text-[11.5px] font-medium text-sidebar-muted">
 								面板
 							</div>
+							{panelsError && (
+								<div
+									role="alert"
+									className="mb-1 flex items-center justify-between gap-2 rounded-[7px] border border-border bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-error)]"
+								>
+									<span className="min-w-0 flex-1 break-words">
+										{panelsError.restrictedLocal ? "仅本地可访问面板（403）" : "面板加载失败"}
+									</span>
+									{onRetryResource && (
+										<button
+											type="button"
+											onClick={() => onRetryResource()}
+											className="shrink-0 underline underline-offset-2"
+										>
+											重试
+										</button>
+									)}
+								</div>
+							)}
 							{panels.length === 0 ? (
-								<p className="px-2 py-1.5 text-[12px] text-sidebar-muted">暂无面板</p>
+								<p className="px-2 py-1.5 text-[12px] text-sidebar-muted">
+									{panelsError ? "面板列表同步失败，请重试" : "暂无面板"}
+								</p>
 							) : (
 								panels.map((panel) => {
 									const isActive = view === "panel" && selectedPanelId === panel.id;
@@ -768,6 +841,7 @@ function SidebarInner({
 
 					<button
 						type="button"
+						aria-label={workersError ? `后台 Worker 同步失败：${workersError.message}` : `后台 · ${workersCount}`}
 						onClick={() => {
 							onOpenWorkers?.();
 							closeMobileDrawer();
@@ -778,10 +852,17 @@ function SidebarInner({
 							aria-hidden="true"
 							className="size-[5px] shrink-0 rounded-full"
 							style={{
-								backgroundColor: workersCount > 0 ? "var(--status-running)" : "var(--status-idle)",
+								backgroundColor: workersError
+									? "var(--status-error)"
+									: workersCount > 0
+										? "var(--status-running)"
+										: "var(--status-idle)",
 							}}
 						/>
 						<span>后台 · {workersCount}</span>
+						{workersError && (
+							<span className="text-[var(--status-error)]" aria-hidden="true">!</span>
+						)}
 					</button>
 				</div>
 			</SidebarFooter>
@@ -938,6 +1019,9 @@ export default function Sidebar({
 	threads = [],
 	panels = [],
 	pendingApprovals = [],
+	pendingApprovalTotal,
+	resourceErrors,
+	onRetryResource,
 	workersCount = 0,
 	selectedThreadId = null,
 	selectedPanelId = null,
@@ -963,6 +1047,9 @@ export default function Sidebar({
 	threads?: ThreadView[];
 	panels?: RssPanelResponse[];
 	pendingApprovals?: PendingApprovalItem[];
+	pendingApprovalTotal?: number;
+	resourceErrors?: ResourceErrors;
+	onRetryResource?: () => void;
 	workersCount?: number;
 	selectedThreadId?: string | null;
 	selectedPanelId?: string | null;
@@ -1012,6 +1099,9 @@ export default function Sidebar({
 						threads={threads}
 						panels={panels}
 						pendingApprovals={pendingApprovals}
+						pendingApprovalTotal={pendingApprovalTotal}
+						resourceErrors={resourceErrors}
+						onRetryResource={onRetryResource}
 						workersCount={workersCount}
 						selectedThreadId={selectedThreadId}
 						selectedPanelId={selectedPanelId}

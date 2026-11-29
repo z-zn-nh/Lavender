@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pause, Play } from "lucide-react";
 import type { WorkerKind, WorkerStatusView } from "./api";
+import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import { Button } from "@/components/ui/button";
 import {
@@ -51,6 +52,8 @@ export default function WorkersDialog({
   onOpenChange,
   workers,
   activeCount,
+  loadError = null,
+  onRetry,
   onPauseWorker,
   onResumeWorker,
 }: {
@@ -58,6 +61,8 @@ export default function WorkersDialog({
   onOpenChange: (open: boolean) => void;
   workers: WorkerStatusView[];
   activeCount: number;
+  loadError?: ResourceErrorInfo | null;
+  onRetry?: () => void;
   onPauseWorker: (workerId: string) => Promise<WorkerStatusView>;
   onResumeWorker: (workerId: string) => Promise<WorkerStatusView>;
 }) {
@@ -101,6 +106,28 @@ export default function WorkersDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {loadError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded-md border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
+          >
+            <span className="min-w-0 flex-1 break-words">
+              {loadError.restrictedLocal ? "仅本地受信任访问可查看后台 Worker：" : "后台 Worker 列表同步失败："}
+              {loadError.message}
+              {workers.length > 0 ? "（当前展示上次缓存数据）" : ""}
+            </span>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={() => onRetry()}
+                className="shrink-0 underline underline-offset-2"
+              >
+                重试
+              </button>
+            )}
+          </div>
+        )}
+
         {actionError && (
           <p role="alert" className="rounded-md bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]">
             {actionError}
@@ -109,7 +136,9 @@ export default function WorkersDialog({
 
         {workers.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-            暂无后台 Worker
+            {loadError
+              ? (loadError.restrictedLocal ? "当前访问受限，无法读取后台 Worker（403）" : "后台 Worker 加载失败，请重试")
+              : "暂无后台 Worker"}
           </div>
         ) : (
           <div className="flex flex-col gap-2">

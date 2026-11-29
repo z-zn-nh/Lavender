@@ -1,0 +1,679 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
+import {
+  AlertCircle,
+  ArrowUp,
+  FolderGit2,
+  MessageSquareShare,
+  RefreshCw,
+  ShieldX,
+  Square,
+} from "lucide-react";
+import type {
+  Approval,
+  FolderView,
+  LavenderEvent,
+  ThreadApprovalView,
+  ThreadCancelResponse,
+  ThreadDetail,
+  ThreadPromptResponse,
+  ThreadView as ThreadViewType,
+} from "./api";
+import { getThreadEvents } from "./api";
+import ThreadApprovalCard from "./ThreadApprovalCard";
+import type { ResourceErrorInfo } from "./useWorkspace";
+import { errorText } from "./workspaceModel";
+import {
+  folderDisplayName,
+  formatThreadEventSummary,
+  mergeApprovalRecord,
+  threadMetaLabel,
+  threadStatusKind,
+  threadSteerCapabilityHint,
+} from "./v5WorkspaceModel";
+import type { ApprovalSurface } from "./v5WorkspaceModel";
+import { Button } from "@/components/ui/button";
+
+const THREAD_STATUS_LABELS: Record<string, string> = {
+  open: "排队中",
+  running: "运行中",
+  waiting_user: "待确认",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+function formatTime(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+export default function ThreadView({
+  threadId,
+  threadSummary,
+  detail,
+  folders,
+  events,
+  decisions,
+  busyApprovalIds,
+  approvalReceipts,
+  detailError = null,
+  onLoadDetail,
+  onDecide,
+  onPromptThread,
+  onCancelThread,
+  onAskRouter,
+  onAskAboutApproval,
+}: {
+  threadId: string;
+  threadSummary: ThreadViewType | null;
+  detail: ThreadDetail | null;
+  folders: FolderView[];
+  events: LavenderEvent[];
+  decisions: Record<string, string>;
+  busyApprovalIds: Record<string, boolean>;
+  approvalReceipts: Record<string, Approval | ThreadApprovalView>;
+  detailError?: ResourceErrorInfo | null;
+  onLoadDetail: (threadId: string) => Promise<ThreadDetail | null>;
+  onDecide: (
+    approval: Approval,
+    action: "approve" | "reject",
+    options?: { surface?: ApprovalSurface },
+  ) => Promise<void>;
+  onPromptThread: (threadId: string, text: string) => Promise<ThreadPromptResponse>;
+  onCancelThread: (threadId: string, cancelWholeThread?: boolean) => Promise<ThreadCancelResponse>;
+  onAskRouter: (draftText: string) => void;
+  onAskAboutApproval: (
+    approval: Approval,
+    context: { folderName?: string | null; threadGoal?: string | null },
+  ) => void;
+}) {
+  const thread = detail ?? threadSummary;
+  const matchedFolder = useMemo(
+    () => (thread ? folders.find(f => f.id === thread.folder_id) ?? null : null),
+    [folders, thread],
+  );
+  const rootPath = detail?.root_path ?? matchedFolder?.root_path ?? null;
+  const folderName = rootPath ? folderDisplayName(rootPath) || rootPath : null;
+
+  const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const eventsSeqRef = useRef(0);
+  const wsSyncTimerRef = useRef<number | null>(null);
+
+  const [promptDraft, setPromptDraft] = useState("");
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptFeedback, setPromptFeedback] = useState<string | null>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  const [cancelBusy, setCancelBusy] = useState<"run" | "thread" | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const stickySeenIdsRef = useRef<Set<string>>(new Set());
+  const isComposingRef = useRef(false);
+
+  useEffect(() => {
+    stickySeenIdsRef.current = new Set();
+    setThreadEvents([]);
+    setEventsError(null);
+    setPromptFeedback(null);
+    setPromptError(null);
+    setActionError(null);
+  }, [threadId]);
+
+  const fetchEvents = useCallback(async () => {
+    const seq = ++eventsSeqRef.current;
+    setEventsLoading(true);
+    setEventsError(null);
+    try {
+      const res = await getThreadEvents(threadId, 0, 500);
+      if (eventsSeqRef.current !== seq) return;
+      setThreadEvents(res.events);
+    } catch (exc) {
+      if (eventsSeqRef.current !== seq) return;
+      setEventsError(errorText(exc));
+    } finally {
+      if (eventsSeqRef.current === seq) {
+        setEventsLoading(false);
+      }
+    }
+  }, [threadId]);
+
+  useEffect(() => {
+    void onLoadDetail(threadId).catch(() => {});
+    void fetchEvents();
+  }, [fetchEvents, onLoadDetail, threadId]);
+
+  // React to live WS events that could belong to this thread.
+  const latestRelevantWsId = useMemo(() => {
+    const knownRunIds = new Set<string>();
+    if (thread?.latest_run?.id) knownRunIds.add(thread.latest_run.id);
+    for (const ev of threadEvents) {
+      if (typeof ev.payload.run_id === "string") knownRunIds.add(ev.payload.run_id);
+      if (ev.kind === "runs.created" && typeof ev.payload.id === "string") {
+        knownRunIds.add(ev.payload.id);
+      }
+    }
+    let maxId = 0;
+    for (const ev of events) {
+      const p = ev.payload;
+      const matchesThread =
+        p.thread_id === threadId
+        || (thread?.task_id && p.task_id === thread.task_id)
+        || (thread?.task_id && (ev.kind === "tasks.created" || ev.kind === "task.updated") && p.id === thread.task_id)
+        || (typeof p.run_id === "string" && knownRunIds.has(p.run_id));
+      const isApprovalOrThreadKind = /^(approvals?\.|thread\.|threads\.|pi\.|run\.|runs\.|worker\.report|feedback\.created|result\.created)/.test(
+        ev.kind,
+      );
+      if ((matchesThread || isApprovalOrThreadKind) && ev.id > maxId) {
+        maxId = ev.id;
+      }
+    }
+    return maxId;
+  }, [events, thread?.latest_run?.id, thread?.task_id, threadEvents, threadId]);
+
+  const lastHandledWsIdRef = useRef(0);
+  useEffect(() => {
+    lastHandledWsIdRef.current = 0;
+  }, [threadId]);
+
+  useEffect(() => {
+    if (latestRelevantWsId <= lastHandledWsIdRef.current) return;
+    lastHandledWsIdRef.current = latestRelevantWsId;
+    if (wsSyncTimerRef.current !== null) {
+      window.clearTimeout(wsSyncTimerRef.current);
+    }
+    wsSyncTimerRef.current = window.setTimeout(() => {
+      wsSyncTimerRef.current = null;
+      void fetchEvents();
+      void onLoadDetail(threadId).catch(() => {});
+    }, 150);
+  }, [fetchEvents, latestRelevantWsId, onLoadDetail, threadId]);
+
+  useEffect(() => {
+    return () => {
+      if (wsSyncTimerRef.current !== null) {
+        window.clearTimeout(wsSyncTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Merge all known approvals for this thread (detail, timeline events, receipt cache, optimistic decisions).
+  const threadApprovals = useMemo(() => {
+    const byId = new Map<string, Approval>();
+    if (detail) {
+      for (const raw of detail.approvals) {
+        const merged = mergeApprovalRecord(byId.get(raw.id), raw, detail);
+        if (merged) byId.set(merged.id, merged);
+      }
+    }
+    for (const ev of [...threadEvents, ...events]) {
+      if (!["approvals.created", "approval.reassigned", "approval.decided"].includes(ev.kind)) {
+        continue;
+      }
+      const p = ev.payload;
+      const matches =
+        p.thread_id === threadId
+        || (thread?.task_id && p.task_id === thread.task_id)
+        || (typeof p.id === "string" && byId.has(p.id))
+        || (typeof p.approval_id === "string" && byId.has(p.approval_id));
+      if (!matches) continue;
+      const approvalId =
+        typeof p.id === "string"
+          ? p.id
+          : typeof p.approval_id === "string"
+            ? p.approval_id
+            : "";
+      if (!approvalId) continue;
+      const merged = mergeApprovalRecord(byId.get(approvalId), p, thread ?? undefined);
+      if (merged) byId.set(merged.id, merged);
+    }
+    for (const receipt of Object.values(approvalReceipts)) {
+      const matches =
+        receipt.thread_id === threadId
+        || (thread?.task_id && receipt.task_id === thread.task_id)
+        || byId.has(receipt.id);
+      if (!matches) continue;
+      const merged = mergeApprovalRecord(byId.get(receipt.id), receipt, thread ?? undefined);
+      if (merged) byId.set(merged.id, merged);
+    }
+    return [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [approvalReceipts, detail, events, thread, threadEvents, threadId]);
+
+  // Sticky approvals include: all pending approvals, any seen pending during this visit,
+  // any approval present in approvalReceipts, plus the latest decided approval from current generation.
+  const stickyApprovals = useMemo(() => {
+    const currentGen = thread?.generation;
+    let latestDecidedId: string | null = null;
+    for (const item of threadApprovals) {
+      const effectiveStatus = decisions[item.id] ?? item.status;
+      if (effectiveStatus === "pending") {
+        stickySeenIdsRef.current.add(item.id);
+      } else if (
+        latestDecidedId === null
+        && (currentGen === undefined || item.generation === undefined || item.generation === currentGen)
+      ) {
+        latestDecidedId = item.id;
+      }
+    }
+    return threadApprovals.filter((item) => {
+      const effectiveStatus = decisions[item.id] ?? item.status;
+      if (effectiveStatus === "pending") return true;
+      if (stickySeenIdsRef.current.has(item.id)) return true;
+      if (approvalReceipts[item.id]) return true;
+      if (latestDecidedId === item.id) return true;
+      return false;
+    });
+  }, [approvalReceipts, decisions, thread?.generation, threadApprovals]);
+
+  const statusKind = thread ? threadStatusKind(thread) : "idle";
+  const metaLabel = thread ? threadMetaLabel(thread) : "Pi · 写";
+  const statusLabel = thread ? (THREAD_STATUS_LABELS[thread.status] ?? thread.status) : "读取中";
+  const steerHint = threadSteerCapabilityHint(detail ?? (thread ? { ...thread, root_path: rootPath ?? "", has_session: false, capabilities: null, approvals: [] } : null));
+  const isCancelled = thread?.status === "cancelled";
+  const isBusyRun = Boolean(
+    thread
+    && (thread.active
+      || thread.status === "running"
+      || thread.latest_run?.status === "running"
+      || thread.latest_run?.status === "pending"),
+  );
+
+  async function submitPrompt(event?: FormEvent) {
+    event?.preventDefault();
+    const trimmed = promptDraft.trim();
+    if (!trimmed || promptBusy || isCancelled) return;
+    setPromptBusy(true);
+    setPromptError(null);
+    setPromptFeedback(null);
+    try {
+      const res = await onPromptThread(threadId, trimmed);
+      setPromptDraft("");
+      setPromptFeedback(
+        res.mode === "queued_steer"
+          ? "已提交追问（queued_steer），将在当前轮次合适时机衔接。"
+          : "已排队下一轮执行（queued_run）。",
+      );
+      void fetchEvents();
+    } catch (exc) {
+      setPromptError(errorText(exc));
+    } finally {
+      setPromptBusy(false);
+    }
+  }
+
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (isComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void submitPrompt();
+    }
+  }
+
+  async function handleStopRun() {
+    if (cancelBusy || !isBusyRun) return;
+    setCancelBusy("run");
+    setActionError(null);
+    try {
+      const res = await onCancelThread(threadId, false);
+      setPromptFeedback(res.cancelled ? "已请求停止本轮执行。" : "当前没有正在运行的轮次。");
+      void fetchEvents();
+    } catch (exc) {
+      setActionError(errorText(exc));
+    } finally {
+      setCancelBusy(null);
+    }
+  }
+
+  async function handleCancelThread() {
+    if (cancelBusy || isCancelled) return;
+    if (!window.confirm("确定取消整个线程吗？取消后未执行的审批将失效，且无法继续发送指令。")) {
+      return;
+    }
+    setCancelBusy("thread");
+    setActionError(null);
+    try {
+      await onCancelThread(threadId, true);
+      setPromptFeedback("线程已取消。");
+      void fetchEvents();
+    } catch (exc) {
+      setActionError(errorText(exc));
+    } finally {
+      setCancelBusy(null);
+    }
+  }
+
+  return (
+    <section
+      aria-label="线程视图"
+      className="view-enter flex min-h-0 min-w-0 flex-1 flex-col pt-[var(--titlebar-h)]"
+    >
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-3">
+        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
+          <div className="rounded-[12px] border border-border bg-card p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  {folderName && (
+                    <span className="inline-flex items-center gap-1 rounded bg-secondary px-2 py-0.5 text-secondary-foreground">
+                      <FolderGit2 className="size-3" strokeWidth={1.75} />
+                      <span>{folderName}</span>
+                    </span>
+                  )}
+                  <span className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+                    {metaLabel}
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      backgroundColor:
+                        statusKind === "running"
+                          ? "var(--status-running-soft)"
+                          : statusKind === "waiting"
+                            ? "var(--status-attention-soft)"
+                            : statusKind === "error"
+                              ? "var(--status-error-soft)"
+                              : "var(--sidebar-hover)",
+                      color:
+                        statusKind === "running"
+                          ? "var(--status-running)"
+                          : statusKind === "waiting"
+                            ? "var(--status-attention)"
+                            : statusKind === "error"
+                              ? "var(--status-error)"
+                              : "var(--sidebar-muted)",
+                    }}
+                  >
+                    {statusLabel}
+                  </span>
+                  {thread && (
+                    <span className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                      Gen {thread.generation}
+                    </span>
+                  )}
+                  {detail && (
+                    <span className="text-[11px] text-muted-foreground">
+                      {detail.has_session ? "会话已建立" : "尚未建立会话"}
+                    </span>
+                  )}
+                </div>
+
+                <h2 className="mt-2.5 text-base font-semibold text-foreground">
+                  {thread?.goal ?? threadId}
+                </h2>
+                {rootPath && (
+                  <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                    {rootPath}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    void onLoadDetail(threadId).catch(() => {});
+                    void fetchEvents();
+                  }}
+                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <RefreshCw className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                  <span>刷新</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    onAskRouter(
+                      `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
+                    )
+                  }
+                  className="h-8 gap-1.5 px-2.5 text-xs"
+                >
+                  <MessageSquareShare className="size-3.5" strokeWidth={1.75} />
+                  <span>在主聊与 R 讨论</span>
+                </Button>
+                {isBusyRun && !isCancelled && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={cancelBusy !== null}
+                    onClick={() => void handleStopRun()}
+                    className="h-8 gap-1 px-2.5 text-xs"
+                  >
+                    <Square className="size-3" strokeWidth={1.75} />
+                    <span>{cancelBusy === "run" ? "停止中…" : "停止本轮"}</span>
+                  </Button>
+                )}
+                {thread && !isCancelled && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={cancelBusy !== null}
+                    onClick={() => void handleCancelThread()}
+                    className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:bg-[var(--status-error-soft)] hover:text-[var(--status-error)]"
+                  >
+                    <ShieldX className="size-3.5" strokeWidth={1.75} />
+                    <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {detailError && (
+              <div
+                role="alert"
+                className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
+              >
+                <span className="min-w-0 truncate">{detailError.message}</span>
+                <button
+                  type="button"
+                  onClick={() => void onLoadDetail(threadId).catch(() => {})}
+                  className="shrink-0 underline underline-offset-2"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+
+            {actionError && (
+              <p
+                role="alert"
+                className="mt-3 rounded-lg bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
+              >
+                {actionError}
+              </p>
+            )}
+          </div>
+
+          {stickyApprovals.length > 0 && (
+            <div
+              aria-label="线程待批与回执"
+              className="sticky top-0 z-20 -mx-1 flex flex-col gap-2 rounded-xl bg-background/92 px-1 py-1.5 backdrop-blur-md"
+            >
+              {stickyApprovals.map((approval) => (
+                <ThreadApprovalCard
+                  key={approval.id}
+                  approval={approval}
+                  surface="thread"
+                  folderName={folderName}
+                  threadGoal={thread?.goal ?? null}
+                  threadCancelled={isCancelled}
+                  busy={Boolean(busyApprovalIds[approval.id])}
+                  receipt={approvalReceipts[approval.id] ?? null}
+                  optimisticDecision={decisions[approval.id] ?? null}
+                  onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
+                  onAskRouter={onAskAboutApproval}
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="rounded-[12px] border border-border bg-card p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-foreground">线程事件流水</h3>
+              <span className="text-[11px] text-muted-foreground tabular-nums">
+                {eventsLoading ? "同步中…" : `${threadEvents.length} 条`}
+              </span>
+            </div>
+
+            {eventsError && (
+              <div
+                role="alert"
+                className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
+              >
+                <span className="min-w-0 truncate">{eventsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchEvents()}
+                  className="shrink-0 underline underline-offset-2"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+
+            {threadEvents.length === 0 ? (
+              <p className="py-6 text-center text-xs text-muted-foreground">
+                {eventsLoading ? "正在读取线程事件…" : eventsError ? "无法读取线程事件" : "暂无线程事件记录"}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {threadEvents.map((ev) => {
+                  const display = formatThreadEventSummary(ev);
+                  const dotColor =
+                    display.tone === "running"
+                      ? "var(--status-running)"
+                      : display.tone === "attention"
+                        ? "var(--status-attention)"
+                        : display.tone === "error"
+                          ? "var(--status-error)"
+                          : display.tone === "success"
+                            ? "var(--status-running)"
+                            : "var(--status-idle)";
+                  return (
+                    <li
+                      key={ev.id}
+                      className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className="mt-1.5 size-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: dotColor }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-foreground">{display.title}</span>
+                            <span className="font-mono text-[10.5px] text-muted-foreground">
+                              {ev.kind}
+                            </span>
+                            {ev.trust === "untrusted" && (
+                              <span className="rounded bg-[var(--status-attention-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-attention)]">
+                                untrusted
+                              </span>
+                            )}
+                          </div>
+                          {display.detail && (
+                            <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
+                              {display.detail}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <time
+                        dateTime={ev.created_at}
+                        className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
+                      >
+                        {formatTime(ev.created_at)}
+                      </time>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="shrink-0 border-t border-border bg-background px-6 py-3">
+        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+          {steerHint.hintText && !isCancelled && (
+            <div
+              role="status"
+              className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground"
+            >
+              <AlertCircle className="size-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{steerHint.hintText}</span>
+            </div>
+          )}
+          {isCancelled && (
+            <p role="status" className="text-[11.5px] text-muted-foreground">
+              线程已取消，无法继续发送指令。
+            </p>
+          )}
+          {promptFeedback && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {promptFeedback}
+            </p>
+          )}
+          {promptError && (
+            <p role="alert" className="text-xs text-[var(--status-error)]">
+              {promptError}
+            </p>
+          )}
+
+          <form
+            onSubmit={(event) => void submitPrompt(event)}
+            className="flex items-end gap-2 rounded-2xl border border-input bg-card px-3.5 py-2 focus-within:border-ring"
+          >
+            <textarea
+              rows={2}
+              value={promptDraft}
+              disabled={promptBusy || isCancelled}
+              onChange={(event) => setPromptDraft(event.currentTarget.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={
+                isCancelled
+                  ? "线程已取消"
+                  : steerHint.queueOnly && steerHint.busy
+                    ? "输入下一轮要处理的指令（当前轮结束后执行）…"
+                    : "直接向该线程发送指令或反馈…（Enter 发送，Shift+Enter 换行）"
+              }
+              aria-label="向线程发送指令"
+              className="max-h-40 min-h-[38px] flex-1 resize-none bg-transparent py-1 text-sm leading-5 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
+            />
+            <Button
+              type="submit"
+              size="sm"
+              disabled={promptBusy || isCancelled || !promptDraft.trim()}
+              className="h-8 shrink-0 gap-1 rounded-full px-3 text-xs"
+            >
+              <ArrowUp className="size-3.5" strokeWidth={2} />
+              <span>{promptBusy ? "发送中…" : steerHint.submitLabel}</span>
+            </Button>
+          </form>
+        </div>
+      </div>
+    </section>
+  );
+}

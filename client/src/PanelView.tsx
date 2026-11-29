@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Newspaper, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 import type { RssPanelResponse } from "./api";
-import { getPanel } from "./api";
+import { ApiError, getPanel } from "./api";
+import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import { Button } from "@/components/ui/button";
 
@@ -19,56 +20,56 @@ function formatItemTime(iso: string): string {
 export default function PanelView({
   panelId,
   cachedPanel,
+  listError = null,
+  onRetryList,
   onAskRouter,
 }: {
   panelId: string;
   cachedPanel: RssPanelResponse | null;
+  listError?: ResourceErrorInfo | null;
+  onRetryList?: () => void;
   onAskRouter: (draftText: string) => void;
 }) {
   const [panel, setPanel] = useState<RssPanelResponse | null>(cachedPanel);
   const [loading, setLoading] = useState(!cachedPanel);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<ResourceErrorInfo | null>(null);
+  const fetchSeqRef = useRef(0);
 
   useEffect(() => {
     setPanel(cachedPanel);
   }, [cachedPanel, panelId]);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(prev => prev && !cachedPanel);
-    setLoadError(null);
-    void getPanel(panelId)
-      .then((fresh) => {
-        if (active) {
-          setPanel(fresh);
-          setLoading(false);
-        }
-      })
-      .catch((exc) => {
-        if (active) {
-          setLoadError(errorText(exc));
-          setLoading(false);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [cachedPanel, panelId]);
-
-  async function refreshPanel() {
+  const loadPanel = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const fresh = await getPanel(panelId);
+      if (fetchSeqRef.current !== seq) return;
       setPanel(fresh);
     } catch (exc) {
-      setLoadError(errorText(exc));
+      if (fetchSeqRef.current !== seq) return;
+      const status = exc instanceof ApiError ? exc.status : null;
+      setLoadError({
+        status,
+        restrictedLocal: status === 403,
+        message: status === 403
+          ? "仅本地受信任访问可读取面板内容（HTTP 403）。"
+          : errorText(exc),
+      });
     } finally {
-      setLoading(false);
+      if (fetchSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }
+  }, [panelId]);
+
+  useEffect(() => {
+    void loadPanel();
+  }, [loadPanel]);
 
   const items = panel?.items ?? [];
+  const activeError = loadError ?? listError;
 
   return (
     <section
@@ -108,7 +109,7 @@ export default function PanelView({
               variant="ghost"
               size="sm"
               disabled={loading}
-              onClick={() => void refreshPanel()}
+              onClick={() => void loadPanel()}
               className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
             >
               <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
@@ -128,22 +129,41 @@ export default function PanelView({
           </div>
         </div>
 
-        {loadError && (
+        {activeError && (
           <div
             role="alert"
-            className="rounded-lg border border-border bg-[var(--status-error-soft)] px-4 py-2.5 text-xs text-[var(--status-error)]"
+            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-4 py-2.5 text-xs text-[var(--status-error)]"
           >
-            {loadError}
+            <span className="min-w-0 flex-1 break-words">
+              {activeError.message}
+              {items.length > 0 ? "（当前展示上次缓存内容）" : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void loadPanel();
+                onRetryList?.();
+              }}
+              className="shrink-0 underline underline-offset-2"
+            >
+              重试
+            </button>
           </div>
         )}
 
         {items.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border px-6 py-12 text-center">
             <p className="text-sm font-medium text-foreground">
-              {loading ? "正在加载面板内容…" : "暂无面板条目"}
+              {loading
+                ? "正在加载面板内容…"
+                : activeError
+                  ? (activeError.restrictedLocal ? "当前访问受限，无法读取面板（403）" : "面板内容加载失败")
+                  : "暂无面板条目"}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              后台 Worker 同步并提交新内容后，只读条目会显示在这里。
+              {activeError
+                ? "请确认本地服务连接正常后点击重试。"
+                : "后台 Worker 同步并提交新内容后，只读条目会显示在这里。"}
             </p>
           </div>
         ) : (

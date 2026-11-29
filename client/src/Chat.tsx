@@ -23,10 +23,13 @@ import type {
 	Approval,
 	ChatHandleView,
 	CooldownAction,
+	FolderView,
 	HandlePromotionButtonState,
 	LavenderEvent,
 	ProviderWait,
 	TaskView,
+	ThreadApprovalView,
+	ThreadView,
 } from "./api";
 import {
 	attachmentUrl,
@@ -49,6 +52,13 @@ import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDu
 import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
+import ThreadApprovalCard from "./ThreadApprovalCard";
+import {
+	findMatchingThread,
+	folderDisplayName,
+	mergeApprovalRecord,
+} from "./v5WorkspaceModel";
+import type { ApprovalSurface } from "./v5WorkspaceModel";
 import {
 	ATTACHMENT_TOUCH_INTERVAL_MS,
 	canSendComposerPayload,
@@ -626,19 +636,50 @@ function chatApprovals(events: LavenderEvent[]): { approvals: Approval[]; decide
 	const decided: Record<string, string> = {};
 	for (const event of events) {
 		if (event.conversation_id !== "default") continue;
-		if ((event.kind === "approvals.created" || event.kind === "approval.reassigned")
-			&& typeof event.payload.id === "string") {
-			const approval = event.payload as unknown as Approval;
-			approvals.set(approval.id, approval);
+		const payload = event.payload;
+		if (
+			(event.kind === "approvals.created"
+				|| event.kind === "approval.reassigned"
+				|| event.kind === "approval.decided")
+			&& (typeof payload.id === "string" || typeof payload.approval_id === "string")
+		) {
+			const approvalId = typeof payload.id === "string" ? payload.id : String(payload.approval_id);
+			const merged = mergeApprovalRecord(approvals.get(approvalId), payload);
+			if (merged) {
+				approvals.set(merged.id, merged);
+				if (merged.status === "approved" || merged.status === "denied") {
+					decided[merged.id] = merged.status;
+				}
+			} else if (event.kind === "approval.decided") {
+				const st = text(payload.status);
+				if (st) decided[approvalId] = st;
+			}
 		}
-		if (event.kind === "approval.decided" && typeof event.payload.id === "string") {
-			decided[event.payload.id] = text(event.payload.status);
-		}
-		if (event.kind === "approvals.router_approved" && typeof event.payload.approval_id === "string") {
-			decided[event.payload.approval_id] = "router_approved";
+		if (event.kind === "approvals.router_approved" && typeof payload.approval_id === "string") {
+			if (!decided[payload.approval_id]) {
+				decided[payload.approval_id] = "router_approved";
+			}
 		}
 	}
 	return { approvals: [...approvals.values()], decided };
+}
+
+function enrichChatApprovals(
+	base: { approvals: Approval[]; decided: Record<string, string> },
+	threads: readonly ThreadView[],
+	approvalReceipts: Record<string, Approval | ThreadApprovalView>,
+): { approvals: Approval[]; decided: Record<string, string> } {
+	const decided: Record<string, string> = { ...base.decided };
+	const approvals = base.approvals.map((item) => {
+		const matched = findMatchingThread(item, threads);
+		const receipt = approvalReceipts[item.id];
+		const merged = mergeApprovalRecord(item, receipt ?? item, matched) ?? item;
+		if (merged.status === "approved" || merged.status === "denied") {
+			decided[merged.id] = merged.status;
+		}
+		return merged;
+	});
+	return { approvals, decided };
 }
 
 function ActionStepItemView({
@@ -1487,16 +1528,19 @@ function ChatBubbleRow({
 	);
 }
 
-export function ActionApprovalCard({ approval, decision, onDecide }: {
+export function ActionApprovalCard({ approval, decision, busy: externalBusy = false, onDecide }: {
 	approval: Approval;
 	decision: string | null;
+	busy?: boolean;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const diff = parseDiff(String(approval.arguments.diff ?? ""));
+	const effectiveBusy = busy || externalBusy;
 
 	async function decide(action: "approve" | "reject") {
+		if (effectiveBusy) return;
 		setBusy(true); setError(null);
 		try { await onDecide(approval, action); }
 		catch (exc) { setError(errorText(exc)); }
@@ -1524,8 +1568,8 @@ export function ActionApprovalCard({ approval, decision, onDecide }: {
 			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-dim">{line.text || " "}</div>)}
 		</pre>}
 		<div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-			<Button size="sm" disabled={busy} onClick={() => void decide("approve")}>{busy ? "处理中…" : "同意"}</Button>
-			<Button size="sm" variant="ghost" disabled={busy} onClick={() => void decide("reject")}>拒绝</Button>
+			<Button size="sm" disabled={effectiveBusy} onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
+			<Button size="sm" variant="ghost" disabled={effectiveBusy} onClick={() => void decide("reject")}>拒绝</Button>
 		</div>
 		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
 	</div>;
@@ -1669,6 +1713,10 @@ const MessageList = memo(function MessageList({
 	leftovers,
 	decided,
 	decisions,
+	folders = [],
+	threads = [],
+	busyApprovalIds = {},
+	approvalReceipts = {},
 	submittedCards,
 	highlightedId,
 	visibleTimestamps,
@@ -1685,6 +1733,8 @@ const MessageList = memo(function MessageList({
 	onOpenImagePreview,
 	onCardSubmit,
 	onSelectTask,
+	onOpenThread,
+	onAskAboutApproval,
 	onDecide,
 	onOpenArtifact,
 }: {
@@ -1693,6 +1743,10 @@ const MessageList = memo(function MessageList({
 	leftovers: Approval[];
 	decided: Record<string, string>;
 	decisions: Record<string, string>;
+	folders?: FolderView[];
+	threads?: ThreadView[];
+	busyApprovalIds?: Record<string, boolean>;
+	approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
 	submittedCards: Record<string, CardSubmission>;
 	highlightedId: string | null;
 	visibleTimestamps: Record<string, boolean>;
@@ -1709,17 +1763,54 @@ const MessageList = memo(function MessageList({
 	onOpenImagePreview: (images: ChatAttachment[], index: number) => void;
 	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => Promise<boolean>;
 	onSelectTask?: (taskId: string) => void;
-	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	onOpenThread?: (threadId: string) => void;
+	onAskAboutApproval?: (
+		approval: Approval,
+		context: { folderName?: string | null; threadGoal?: string | null },
+	) => void;
+	onDecide: (approval: Approval, action: "approve" | "reject", options?: { surface?: ApprovalSurface }) => Promise<void>;
 	onOpenArtifact: (path: string) => void;
 }) {
 	const decisionFor = (approval: Approval): string | null =>
 		decisions[approval.id] ?? decided[approval.id] ?? null;
 
 	function renderApproval(approval: Approval) {
+		const matchedThread = findMatchingThread(approval, threads);
+		if (approval.thread_id || matchedThread) {
+			const folderId = approval.folder_id ?? matchedThread?.folder_id ?? null;
+			const folder = folderId ? folders.find(item => item.id === folderId) : undefined;
+			const folderName = folder ? (folderDisplayName(folder.root_path) || folder.root_path) : null;
+			const threadGoal = matchedThread?.goal ?? null;
+			const threadCancelled = matchedThread?.status === "cancelled";
+			return (
+				<ThreadApprovalCard
+					key={approval.id}
+					approval={approval}
+					surface="chat"
+					folderName={folderName}
+					threadGoal={threadGoal}
+					threadCancelled={threadCancelled}
+					busy={Boolean(busyApprovalIds[approval.id])}
+					receipt={approvalReceipts[approval.id] ?? null}
+					optimisticDecision={decisionFor(approval)}
+					onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
+					onAskRouter={onAskAboutApproval}
+					onOpenThread={onOpenThread}
+				/>
+			);
+		}
 		if (approval.tool_name === "propose_soul_edit" && (approval.task_id ?? null) === null) {
 			return <SoulEditCard key={approval.id} approval={approval} decision={decisionFor(approval)} onDecide={onDecide} />;
 		}
-		return <ActionApprovalCard key={approval.id} approval={approval} decision={decisionFor(approval)} onDecide={onDecide} />;
+		return (
+			<ActionApprovalCard
+				key={approval.id}
+				approval={approval}
+				decision={decisionFor(approval)}
+				busy={Boolean(busyApprovalIds[approval.id])}
+				onDecide={onDecide}
+			/>
+		);
 	}
 
 	const segments = useMemo<RenderSegment[]>(() => {
@@ -2019,11 +2110,17 @@ export default function Chat({
 	activities,
 	providerWaits,
 	tasks = [],
+	folders = [],
+	threads = [],
 	thinking,
 	draftRequest,
 	decisions,
+	busyApprovalIds = {},
+	approvalReceipts = {},
 	onDecide,
 	onSelectTask,
+	onOpenThread,
+	onAskAboutApproval,
 	onOpenArtifact,
 	onSending,
 	onEvent,
@@ -2033,11 +2130,20 @@ export default function Chat({
 	activities: ActivityItem[];
 	providerWaits: ProviderWait[];
 	tasks?: TaskView[];
+	folders?: FolderView[];
+	threads?: ThreadView[];
 	thinking: boolean;
 	draftRequest: DraftRequest | null;
 	decisions: Record<string, string>;
-	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
+	busyApprovalIds?: Record<string, boolean>;
+	approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
+	onDecide: (approval: Approval, action: "approve" | "reject", options?: { surface?: ApprovalSurface }) => Promise<void>;
 	onSelectTask?: (taskId: string) => void;
+	onOpenThread?: (threadId: string) => void;
+	onAskAboutApproval?: (
+		approval: Approval,
+		context: { folderName?: string | null; threadGoal?: string | null },
+	) => void;
 	onOpenArtifact: (path: string) => void;
 	onSending: (sending: boolean) => void;
 	onEvent: (event: LavenderEvent) => void;
@@ -2084,7 +2190,10 @@ export default function Chat({
 		return map;
 	}, [entries]);
 
-	const chatApprovalState = useMemo(() => chatApprovals(events), [events]);
+	const chatApprovalState = useMemo(
+		() => enrichChatApprovals(chatApprovals(events), threads, approvalReceipts),
+		[approvalReceipts, events, threads],
+	);
 	const promotableHandles = useMemo(() => chatHandles(events), [events]);
 	const [interactedHandles, setInteractedHandles] = useState<Record<string, boolean>>({});
 	const visibleHandles = useMemo(
@@ -3302,6 +3411,10 @@ export default function Chat({
 								leftovers={leftovers}
 								decided={chatApprovalState.decided}
 								decisions={decisions}
+								folders={folders}
+								threads={threads}
+								busyApprovalIds={busyApprovalIds}
+								approvalReceipts={approvalReceipts}
 								submittedCards={submittedCards}
 								highlightedId={highlightedId}
 								visibleTimestamps={visibleTimestamps}
@@ -3318,6 +3431,8 @@ export default function Chat({
 								onOpenImagePreview={handleOpenImagePreview}
 								onCardSubmit={handleCardSubmit}
 								onSelectTask={onSelectTask}
+								onOpenThread={onOpenThread}
+								onAskAboutApproval={onAskAboutApproval}
 								onDecide={onDecide}
 								onOpenArtifact={onOpenArtifact}
 							/>
