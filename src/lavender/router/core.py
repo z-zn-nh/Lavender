@@ -45,7 +45,10 @@ from .tools import (
 from .watchdog import Observation, TurnAborted, TurnWatchdog, fingerprint, supervise_service
 from .workspace import WebTool, router_workspace as default_router_workspace, safe_workspace_path
 
-INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped", "automation.queued", "automation.waiting"}
+INBOX_ONLY_EVENTS = {
+    "worker.progress", "worker.usage", "worker.side_effect", "worker.report",
+    "schedule.skipped", "automation.queued", "automation.waiting",
+}
 WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
@@ -138,6 +141,7 @@ class Router:
     def _epoch_events(self, conversation_id: str) -> list[Event]:
         # Keep thread internals out of main chat, but relay the explicit cross-chat events.
         thread_tasks = self.repo.thread_task_ids()
+        thread_runs = self.repo.thread_run_ids()
         visible = []
         for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id):
             payload = event.payload
@@ -151,6 +155,7 @@ class Router:
             elif event.kind != "thread.turn_summary" and (
                 event.kind in INBOX_ONLY_EVENTS or event.kind == "thread.summary_reviewed"
                 or self._is_thread_task(payload.get("task_id"), thread_tasks)
+                or self._is_thread_task(payload.get("run_id"), thread_runs)
                 or (event.kind in {"tasks.created", "task.updated"} and self._is_thread_task(payload.get("id"), thread_tasks))
                 or (event.kind.startswith("handle.") and isinstance(payload.get("arguments"), dict)
                     and self._is_thread_task(payload["arguments"].get("task_id"), thread_tasks))

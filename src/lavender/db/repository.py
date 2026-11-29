@@ -1936,6 +1936,11 @@ class Repository:
     def thread_task_ids(self) -> set[str]:
         return {row[0] for row in self.connection.execute("SELECT task_id FROM threads")}
 
+    def thread_run_ids(self) -> set[str]:
+        return {row[0] for row in self.connection.execute(
+            "SELECT runs.id FROM runs JOIN threads ON threads.task_id = runs.task_id"
+        )}
+
     def queue_thread_prompt(self, task_id: str, text: str) -> Run:
         from lavender.redaction import redact
         from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed

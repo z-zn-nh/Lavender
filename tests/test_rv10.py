@@ -110,4 +110,5 @@ async def test_cli_credentials_absent_from_reasons_summaries_logs_and_events(rep
     persisted += "".join(path.read_text(encoding="utf-8") for path in logs.glob("*.txt"))
     assert "fixture-private" not in persisted
     log_report = json.loads((logs / "stdout.txt").read_text(encoding="utf-8").splitlines()[-1])
-    assert log_report == report
+    assert {key: value for key, value in report.items() if key not in {"task_id", "run_id"}} == log_report
+    assert report["task_id"] == task.id and report["run_id"] == run.id

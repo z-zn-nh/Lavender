@@ -374,3 +374,81 @@ async def test_activity_only_emits_for_legacy_tasks(core, repo, tmp_path):
     repo.update_task(task.id, status="completed")
     router._sync_task_activities()
     assert [record["kind"] for record in router.activity.bus.snapshot()] == ["activity.started", "activity.finished"]
+
+
+async def test_read_process_thread_events_do_not_leak_into_router_epoch(core, repo, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from lavender.redaction import redact_summary
+
+    assert redact_summary("abcdef", limit=0) == "…"
+    assert redact_summary("abcdef", limit=1) == "…"
+
+    async def feed_process(runner, run, lines):
+        stdout = asyncio.StreamReader()
+        for item in lines:
+            stdout.feed_data((json.dumps(item) + "\n").encode("utf-8"))
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        proc = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+        task = repo.get(Task, run.task_id)
+        brief = repo.get(Brief, run.brief_id)
+        return await runner._read_process(proc, run, task, brief, 5.0, None, 30.0)
+
+    router = core([])
+    runner = WorkerRunner(repo, tmp_path / "workspace")
+
+    # 1) Thread run emits usage, side effect, and StuckReport(need="approval") with private body.
+    _, approval_run = thread_run(repo, tmp_path, directory="approval-thread")
+    start(repo, approval_run)
+    repo.record_thread_session(approval_run.id, "thread-sess-1", fresh=True)
+    stuck_outcome = await feed_process(runner, approval_run, [
+        {"type": "usage", "usage": {"input_tokens": 11, "output_tokens": 7}},
+        {"type": "side_effect", "action": "write", "resource_key": "README.md",
+         "details": {"body": "private-effect-secret"}},
+        {"type": "report", "status": "stuck", "need": "approval",
+         "question": "RAW_UNCLIPPED_QUESTION_SHOULD_NOT_LEAK",
+         "tool_name": "read_file",
+         "arguments": {"path": "README.md", "content": "SECRET_RAW_APPROVAL_BODY"}},
+    ])
+    assert isinstance(stuck_outcome.report, StuckReport)
+    repo.finish_run(approval_run.id, "stuck", thread_approval=stuck_outcome.report)
+
+    # 2) Second thread run emits usage, side effect, and DeliveredReport with long summary.
+    _, delivered_run = thread_run(repo, tmp_path, directory="delivered-thread")
+    start(repo, delivered_run)
+    long_tail = "TAIL_" + ("x" * 240)
+    delivered_outcome = await feed_process(runner, delivered_run, [
+        {"type": "usage", "usage": {"input_tokens": 5, "output_tokens": 3}},
+        {"type": "side_effect", "action": "edit", "resource_key": "notes.md",
+         "details": {"diff": "private-delivered-diff"}},
+        {"type": "report", "status": "delivered",
+         "summary": f"RAW_DELIVERED_PREFIX {long_tail}"},
+    ])
+    assert isinstance(delivered_outcome.report, DeliveredReport)
+    runner._deliver(delivered_run, repo.get(Task, delivered_run.task_id), delivered_outcome.report)
+
+    # Raw wire events must be persisted with task_id and run_id attribution.
+    for kind in ("worker.usage", "worker.side_effect", "worker.report"):
+        raw = ledger(repo, kind)
+        assert len(raw) == 2
+        assert {(e.payload.get("task_id"), e.payload.get("run_id")) for e in raw} == {
+            (approval_run.task_id, approval_run.id),
+            (delivered_run.task_id, delivered_run.id),
+        }
+    assert len(ledger(repo, "side_effects.created")) == 2
+
+    # None of those internal thread events may enter Router._epoch_events or build_messages.
+    request = router._request(CHAT, "act", [])
+    visible_kinds = {event.kind for event in request.events}
+    assert visible_kinds.isdisjoint({"worker.usage", "worker.side_effect", "side_effects.created", "worker.report"})
+    assert {"approvals.created", "thread.turn_summary"} <= visible_kinds
+
+    rendered = "\n".join(msg["content"] for msg in build_messages(request))
+    for leaked in ("SECRET_RAW_APPROVAL_BODY", "RAW_UNCLIPPED_QUESTION_SHOULD_NOT_LEAK",
+                   "private-effect-secret", "private-delivered-diff", long_tail):
+        assert leaked not in rendered
+    assert "path=README.md" in rendered
+    assert "RAW_DELIVERED_PREFIX" in rendered
+

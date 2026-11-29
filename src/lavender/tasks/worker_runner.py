@@ -2245,7 +2245,9 @@ class WorkerRunner(ScriptRunner):
                         self.repo.append_event(task.conversation_id, "worker.usage", {
                             "usage": delta.model_dump(mode="json"),
                             "total": usage.model_dump(mode="json"),
-                            **({"request_id": event.request_id, "task_id": task.id, "run_id": run.id}
+                            "task_id": task.id,
+                            "run_id": run.id,
+                            **({"request_id": event.request_id}
                                if model_session is not None and event.request_id is not None else {}),
                         }, "untrusted")
                     if control is not None and control.stop_deadline is not None:
@@ -2291,6 +2293,7 @@ class WorkerRunner(ScriptRunner):
                     ))
                     self.repo.append_event(task.conversation_id, "worker.side_effect", {
                         **event.model_dump(mode="json"), "side_effect_id": effect.id,
+                        "task_id": task.id, "run_id": run.id,
                     }, "untrusted")
                 elif isinstance(event, DelegateEvent):
                     if control is None:
@@ -2307,8 +2310,9 @@ class WorkerRunner(ScriptRunner):
                     if meter is not None and isinstance(report, FailedReport) and report.provider_failure:
                         failure = report.provider_failure
                         meter.failed(failure.reason, failure.reset_at)
-                    self.repo.append_event(task.conversation_id, "worker.report",
-                                           event.model_dump(mode="json"), "untrusted")
+                    self.repo.append_event(task.conversation_id, "worker.report", {
+                        **event.model_dump(mode="json"), "task_id": task.id, "run_id": run.id,
+                    }, "untrusted")
         except asyncio.CancelledError:
             if stderr_task is not None:
                 stderr_task.cancel()

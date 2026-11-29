@@ -35,6 +35,7 @@ def redact(text: str) -> str:
 
 def redact_summary(text: str, limit: int = 200) -> str:
     """Compact a ledger or prompt preview without truncating credentials before scrubbing them."""
+    limit = max(1, limit)
     clean = " ".join(redact(text).split())
     return clean if len(clean) <= limit else clean[:limit - 1].rstrip() + "…"
 
