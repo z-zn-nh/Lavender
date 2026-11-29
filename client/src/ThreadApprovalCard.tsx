@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Lock,
   MessageSquareQuote,
+  RefreshCw,
   ShieldAlert,
   X,
 } from "lucide-react";
@@ -26,6 +27,7 @@ export interface ThreadApprovalCardProps {
   threadGoal?: string | null;
   threadCancelled?: boolean;
   busy?: boolean;
+  reconcileFailed?: boolean;
   receipt?: Approval | ThreadApprovalView | null;
   optimisticDecision?: string | null;
   onDecide: (
@@ -33,6 +35,7 @@ export interface ThreadApprovalCardProps {
     action: "approve" | "reject",
     surface: "thread" | "chat",
   ) => Promise<void>;
+  onRefreshState?: (approval: Approval) => Promise<void> | void;
   onAskRouter?: (
     approval: Approval,
     context: { folderName?: string | null; threadGoal?: string | null },
@@ -68,13 +71,16 @@ export default function ThreadApprovalCard({
   threadGoal = null,
   threadCancelled = false,
   busy = false,
+  reconcileFailed = false,
   receipt = null,
   optimisticDecision = null,
   onDecide,
+  onRefreshState,
   onAskRouter,
   onOpenThread,
 }: ThreadApprovalCardProps) {
   const [localError, setLocalError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
 
   const mergedBase = mergeApprovalRecord(
@@ -96,12 +102,25 @@ export default function ThreadApprovalCard({
   const diff = parseDiff(String(effective.arguments?.diff ?? ""));
 
   async function handleAction(action: "approve" | "reject") {
-    if (busy || threadCancelled || isTerminal) return;
+    if (busy || reconcileFailed || threadCancelled || isTerminal) return;
     setLocalError(null);
     try {
       await onDecide(effective, action, surface);
     } catch (exc) {
       setLocalError(errorText(exc));
+    }
+  }
+
+  async function handleRefreshState() {
+    if (!onRefreshState || refreshing) return;
+    setRefreshing(true);
+    setLocalError(null);
+    try {
+      await onRefreshState(effective);
+    } catch (exc) {
+      setLocalError(errorText(exc));
+    } finally {
+      setRefreshing(false);
     }
   }
 
@@ -249,53 +268,74 @@ export default function ThreadApprovalCard({
           线程已取消 · 审批已失效
         </p>
       ) : (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <Button
-            type="button"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleAction("approve")}
-            className="h-7 gap-1 px-2.5 text-xs"
-          >
-            <Check className="size-3.5" strokeWidth={2} />
-            <span>{busy ? "处理中…" : "批准"}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleAction("reject")}
-            className="h-7 gap-1 px-2.5 text-xs"
-          >
-            <X className="size-3.5" strokeWidth={2} />
-            <span>拒绝</span>
-          </Button>
-          {onAskRouter && (
+        <>
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
-              variant="ghost"
               size="sm"
-              onClick={() => onAskRouter(effective, { folderName, threadGoal })}
-              className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy || reconcileFailed}
+              onClick={() => void handleAction("approve")}
+              className="h-7 gap-1 px-2.5 text-xs"
             >
-              <MessageSquareQuote className="size-3.5" strokeWidth={1.75} />
-              <span>问 R</span>
+              <Check className="size-3.5" strokeWidth={2} />
+              <span>{busy ? "处理中…" : "批准"}</span>
             </Button>
-          )}
-          {surface === "chat" && effective.thread_id && onOpenThread && (
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
-              onClick={() => onOpenThread(effective.thread_id!)}
-              className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy || reconcileFailed}
+              onClick={() => void handleAction("reject")}
+              className="h-7 gap-1 px-2.5 text-xs"
             >
-              <ExternalLink className="size-3.5" strokeWidth={1.75} />
-              <span>打开线程</span>
+              <X className="size-3.5" strokeWidth={2} />
+              <span>拒绝</span>
             </Button>
+            {onAskRouter && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => onAskRouter(effective, { folderName, threadGoal })}
+                className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <MessageSquareQuote className="size-3.5" strokeWidth={1.75} />
+                <span>问 R</span>
+              </Button>
+            )}
+            {surface === "chat" && effective.thread_id && onOpenThread && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => onOpenThread(effective.thread_id!)}
+                className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <ExternalLink className="size-3.5" strokeWidth={1.75} />
+                <span>打开线程</span>
+              </Button>
+            )}
+          </div>
+          {reconcileFailed && (
+            <div
+              role="alert"
+              className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-2.5 py-1.5 text-xs text-[var(--status-error)]"
+            >
+              <span>状态同步失败，请刷新确认</span>
+              {onRefreshState && (
+                <button
+                  type="button"
+                  disabled={refreshing}
+                  onClick={() => void handleRefreshState()}
+                  className="inline-flex shrink-0 items-center gap-1 font-medium underline underline-offset-2 disabled:opacity-60"
+                >
+                  <RefreshCw className={`size-3 ${refreshing ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                  <span>{refreshing ? "刷新中…" : "刷新状态"}</span>
+                </button>
+              )}
+            </div>
           )}
-        </div>
+        </>
       )}
 
       {localError && (

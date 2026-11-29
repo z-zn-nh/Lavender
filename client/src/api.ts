@@ -251,7 +251,7 @@ export interface ThreadCancelResponse {
 
 export interface ThreadCapabilities {
   supports_resume: boolean;
-  supports_steer: "queue_only";
+  supports_steer: "queue_only" | "realtime";
   supports_usage: boolean;
   supports_pre_tool_hook: boolean;
 }
@@ -1131,8 +1131,16 @@ export function getThread(threadId: string): Promise<ThreadDetail> {
   return request<ThreadDetail>(`/threads/${encodeURIComponent(threadId)}`);
 }
 
-export function getThreadEvents(threadId: string, after = 0, limit = 500): Promise<EventsResponse> {
-  return request<EventsResponse>(`/threads/${encodeURIComponent(threadId)}/events?after=${after}&limit=${limit}`);
+export function getThreadEvents(
+  threadId: string,
+  after = 0,
+  limit = 500,
+  signal?: AbortSignal,
+): Promise<EventsResponse> {
+  return request<EventsResponse>(
+    `/threads/${encodeURIComponent(threadId)}/events?after=${after}&limit=${limit}`,
+    signal ? { signal } : undefined,
+  );
 }
 
 export function getThreadApprovals(threadId: string): Promise<ThreadApprovalsResponse> {

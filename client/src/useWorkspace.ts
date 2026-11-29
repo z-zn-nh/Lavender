@@ -53,8 +53,9 @@ import { createDemoFixture, isTaskDemoEnabled, setTaskDemoEnabled } from "./demo
 import { buildCards, conversationState, errorText } from "./workspaceModel";
 import type { AttentionCard } from "./workspaceModel";
 import {
-  collectPendingApprovals,
+  buildApprovalState,
   computePendingApprovalGap,
+  isApprovalThreadCancelled,
   resolveApprovalTarget,
 } from "./v5WorkspaceModel";
 import type { ApprovalSurface } from "./v5WorkspaceModel";
@@ -122,8 +123,10 @@ export function useWorkspace() {
   const [folders, setFolders] = useState<FolderView[]>([]);
   const [threads, setThreads] = useState<ThreadView[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
+  const [threadsSnapshotEventId, setThreadsSnapshotEventId] = useState(0);
   const [threadDetails, setThreadDetails] = useState<Record<string, ThreadDetail>>({});
   const [failedThreadDetailIds, setFailedThreadDetailIds] = useState<Set<string>>(() => new Set());
+  const [reconcileFailedApprovalIds, setReconcileFailedApprovalIds] = useState<Set<string>>(() => new Set());
   const [workers, setWorkers] = useState<WorkerStatusView[]>([]);
   const [activeWorkerCount, setActiveWorkerCount] = useState(0);
   const [panels, setPanels] = useState<RssPanelResponse[]>([]);
@@ -160,7 +163,41 @@ export function useWorkspace() {
   threadsRef.current = threads;
   const threadsLoadedRef = useRef(threadsLoaded);
   threadsLoadedRef.current = threadsLoaded;
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
+  const extraDetailsRef = useRef(extraDetails);
+  extraDetailsRef.current = extraDetails;
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
+  const maxSeenEventIdRef = useRef(0);
+  for (const ev of events) {
+    if (ev.id > maxSeenEventIdRef.current) {
+      maxSeenEventIdRef.current = ev.id;
+    }
+  }
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+  const decisionsRef = useRef(decisions);
+  decisionsRef.current = decisions;
+  const approvalReceiptsRef = useRef(approvalReceipts);
+  approvalReceiptsRef.current = approvalReceipts;
   const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+
+  const clearReconcileFailures = useCallback((ids: Iterable<string>) => {
+    const idList = [...ids].filter(Boolean);
+    if (idList.length === 0) return;
+    setReconcileFailedApprovalIds(current => {
+      if (current.size === 0) return current;
+      let changed = false;
+      const next = new Set(current);
+      for (const id of idList) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, []);
 
   const applyApprovalReceipt = useCallback(
     (receipt: Approval | ThreadApprovalView, fallbackThreadId?: string | null) => {
@@ -171,9 +208,10 @@ export function useWorkspace() {
       setApprovalReceipts(current => ({ ...current, [normalized.id]: normalized }));
       if (normalized.status === "approved" || normalized.status === "denied") {
         setDecisions(current => ({ ...current, [normalized.id]: normalized.status }));
+        clearReconcileFailures([normalized.id]);
       }
     },
-    [],
+    [clearReconcileFailures],
   );
 
   const loadTaskDetail = useCallback(async (taskId: string) => {
@@ -181,8 +219,19 @@ export function useWorkspace() {
     trackedTaskIds.current.add(taskId);
     const detail = await getInboxDetail(taskId);
     setExtraDetails(current => ({ ...current, [taskId]: detail }));
+    const resolvedIds: string[] = [];
+    for (const apr of detail.approvals) {
+      if (apr.status === "approved" || apr.status === "denied") {
+        setApprovalReceipts(current => ({ ...current, [apr.id]: apr }));
+        setDecisions(current => ({ ...current, [apr.id]: apr.status }));
+        resolvedIds.push(apr.id);
+      } else if (detail.task.status === "cancelled") {
+        resolvedIds.push(apr.id);
+      }
+    }
+    clearReconcileFailures(resolvedIds);
     return detail;
-  }, []);
+  }, [clearReconcileFailures]);
 
   const loadThreadDetail = useCallback(async (threadId: string) => {
     if (!threadId) return null;
@@ -199,12 +248,17 @@ export function useWorkspace() {
         next.delete(threadId);
         return next;
       });
+      const resolvedIds: string[] = [];
       for (const apr of detail.approvals) {
         if (apr.status === "approved" || apr.status === "denied") {
           setApprovalReceipts(current => ({ ...current, [apr.id]: apr }));
           setDecisions(current => ({ ...current, [apr.id]: apr.status }));
+          resolvedIds.push(apr.id);
+        } else if (detail.status === "cancelled") {
+          resolvedIds.push(apr.id);
         }
       }
+      clearReconcileFailures(resolvedIds);
       return detail;
     } catch (exc) {
       if (threadDetailSeqRef.current[threadId] === seq) {
@@ -217,55 +271,157 @@ export function useWorkspace() {
       }
       throw exc;
     }
-  }, []);
+  }, [clearReconcileFailures]);
 
   const refresh = useCallback(async () => {
     const request = ++generation.current;
     try {
       const [
-        nextTasks,
-        nextArchived,
-        nextAutomations,
-        nextInbox,
+        tasksResult,
+        archivedResult,
+        automationsResult,
+        inboxResult,
         foldersResult,
         threadsResult,
         workersResult,
         panelsResult,
-      ] = await Promise.all([
+      ] = await Promise.allSettled([
         getTasks(false),
         getTasks(true),
         getAutomations(false),
         getInbox(),
-        getFolders().then(
-          value => ({ ok: true as const, value }),
-          reason => ({ ok: false as const, reason }),
-        ),
-        getThreads().then(
-          value => ({ ok: true as const, value }),
-          reason => ({ ok: false as const, reason }),
-        ),
-        getWorkers().then(
-          value => ({ ok: true as const, value }),
-          reason => ({ ok: false as const, reason }),
-        ),
-        getPanels().then(
-          value => ({ ok: true as const, value }),
-          reason => ({ ok: false as const, reason }),
-        ),
+        getFolders(),
+        getThreads(),
+        getWorkers(),
+        getPanels(),
       ]);
       if (request !== generation.current) return;
 
-      const inboxIds = new Set(nextInbox.tasks.map(item => item.task_id));
-      const extraIds = [...trackedTaskIds.current].filter(id => !inboxIds.has(id));
-      const nextThreads = threadsResult.ok ? threadsResult.value : null;
-      const validThreadIds = nextThreads ? new Set(nextThreads.threads.map(t => t.id)) : null;
+      if (tasksResult.status === "fulfilled") {
+        setTasks(tasksResult.value.tasks);
+      }
+      if (archivedResult.status === "fulfilled") {
+        setArchivedTasks(archivedResult.value.tasks);
+      }
+      if (automationsResult.status === "fulfilled") {
+        setAutomations(automationsResult.value.automations);
+      }
+      if (inboxResult.status === "fulfilled") {
+        setInbox(inboxResult.value);
+      }
+      if (foldersResult.status === "fulfilled") {
+        setFolders(foldersResult.value.folders);
+      }
 
+      const nextThreads = threadsResult.status === "fulfilled" ? threadsResult.value : null;
+      if (nextThreads) {
+        const snapshotId = Math.max(
+          maxSeenEventIdRef.current,
+          ...eventsRef.current.map(ev => ev.id),
+          0,
+        );
+        setThreads(nextThreads.threads);
+        setThreadsLoaded(true);
+        setThreadsSnapshotEventId(snapshotId);
+      }
+      if (workersResult.status === "fulfilled") {
+        setWorkers(workersResult.value.workers);
+        setActiveWorkerCount(workersResult.value.active_count);
+      }
+      if (panelsResult.status === "fulfilled") {
+        setPanels(panelsResult.value.panels);
+      }
+
+      setResourceErrors({
+        folders: foldersResult.status === "fulfilled" ? null : classifyResourceError(foldersResult.reason),
+        threads: threadsResult.status === "fulfilled" ? null : classifyResourceError(threadsResult.reason),
+        workers: workersResult.status === "fulfilled" ? null : classifyResourceError(workersResult.reason),
+        panels: panelsResult.status === "fulfilled" ? null : classifyResourceError(panelsResult.reason),
+      });
+
+      const legacyErrors = [tasksResult, archivedResult, automationsResult, inboxResult]
+        .filter((res): res is PromiseRejectedResult => res.status === "rejected")
+        .map(res => errorText(res.reason));
+      setError(legacyErrors.length > 0 ? legacyErrors.join("；") : null);
+      setLoading(false);
+
+      // Push detail fetches asynchronously after committing top-level lists/errors so
+      // a slow or hanging detail request never blocks list updates or resourceErrors.
+      const nextInboxTasks = inboxResult.status === "fulfilled" ? inboxResult.value.tasks : [];
+      const inboxIds = new Set(nextInboxTasks.map(item => item.task_id));
+      const extraIds = [...trackedTaskIds.current].filter(id => !inboxIds.has(id));
+
+      if (inboxResult.status === "fulfilled" || extraIds.length > 0) {
+        void (async () => {
+          const [nextDetailResults, fetchedExtras] = await Promise.all([
+            inboxResult.status === "fulfilled"
+              ? Promise.allSettled(nextInboxTasks.map(item => getInboxDetail(item.task_id)))
+              : Promise.resolve([]),
+            extraIds.length > 0
+              ? Promise.allSettled(extraIds.map(id => getInboxDetail(id)))
+              : Promise.resolve([]),
+          ]);
+          if (request !== generation.current) return;
+
+          if (inboxResult.status === "fulfilled") {
+            setDetails(currentDetails => {
+              const prevByTaskId = new Map(currentDetails.map(d => [d.task.id, d]));
+              const next: InboxDetail[] = [];
+              nextInboxTasks.forEach((item, index) => {
+                const res = nextDetailResults[index];
+                if (res?.status === "fulfilled") {
+                  next.push(res.value);
+                } else {
+                  const fallback = prevByTaskId.get(item.task_id);
+                  if (fallback) next.push(fallback);
+                }
+              });
+              return next;
+            });
+          }
+
+          if (fetchedExtras.some(res => res.status === "fulfilled")) {
+            setExtraDetails(current => {
+              const next = { ...current };
+              for (const res of fetchedExtras) {
+                if (res.status === "fulfilled") next[res.value.task.id] = res.value;
+              }
+              return next;
+            });
+          }
+        })();
+      }
+
+      const validThreadIds = nextThreads ? new Set(nextThreads.threads.map(t => t.id)) : null;
       if (validThreadIds) {
         for (const id of [...trackedThreadIds.current]) {
           if (!validThreadIds.has(id)) {
             trackedThreadIds.current.delete(id);
           }
         }
+        setThreadDetails(current => {
+          let changed = false;
+          const next: Record<string, ThreadDetail> = {};
+          for (const [id, item] of Object.entries(current)) {
+            if (!validThreadIds.has(id)) {
+              changed = true;
+              continue;
+            }
+            next[id] = item;
+          }
+          return changed ? next : current;
+        });
+        setFailedThreadDetailIds(current => {
+          let changed = false;
+          const next = new Set(current);
+          for (const id of [...next]) {
+            if (!validThreadIds.has(id)) {
+              next.delete(id);
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
       }
 
       const cachedDetailsSnapshot = threadDetailsRef.current;
@@ -290,135 +446,59 @@ export function useWorkspace() {
         }
       }
 
-      const threadFetchIds = [...threadIdsToFetch];
-      const threadSeqs = new Map<string, number>();
-      for (const id of threadFetchIds) {
+      for (const id of threadIdsToFetch) {
         const nextSeq = (threadDetailSeqRef.current[id] ?? 0) + 1;
         threadDetailSeqRef.current[id] = nextSeq;
-        threadSeqs.set(id, nextSeq);
-      }
-
-      const [nextDetailResults, fetchedExtras, fetchedThreadResults] = await Promise.all([
-        Promise.allSettled(nextInbox.tasks.map(item => getInboxDetail(item.task_id))),
-        Promise.allSettled(extraIds.map(id => getInboxDetail(id))),
-        Promise.allSettled(threadFetchIds.map(id => getThread(id))),
-      ]);
-      if (request !== generation.current) return;
-
-      setTasks(nextTasks.tasks);
-      setArchivedTasks(nextArchived.tasks);
-      setAutomations(nextAutomations.automations);
-      setInbox(nextInbox);
-      setDetails(currentDetails => {
-        const prevByTaskId = new Map(currentDetails.map(d => [d.task.id, d]));
-        const next: InboxDetail[] = [];
-        nextInbox.tasks.forEach((item, index) => {
-          const res = nextDetailResults[index];
-          if (res?.status === "fulfilled") {
-            next.push(res.value);
-          } else {
-            const fallback = prevByTaskId.get(item.task_id);
-            if (fallback) next.push(fallback);
-          }
-        });
-        return next;
-      });
-
-      if (foldersResult.ok) setFolders(foldersResult.value.folders);
-      if (nextThreads) {
-        setThreads(nextThreads.threads);
-        setThreadsLoaded(true);
-      }
-      if (workersResult.ok) {
-        setWorkers(workersResult.value.workers);
-        setActiveWorkerCount(workersResult.value.active_count);
-      }
-      if (panelsResult.ok) setPanels(panelsResult.value.panels);
-
-      setResourceErrors({
-        folders: foldersResult.ok ? null : classifyResourceError(foldersResult.reason),
-        threads: threadsResult.ok ? null : classifyResourceError(threadsResult.reason),
-        workers: workersResult.ok ? null : classifyResourceError(workersResult.reason),
-        panels: panelsResult.ok ? null : classifyResourceError(panelsResult.reason),
-      });
-
-      if (fetchedExtras.some(res => res.status === "fulfilled")) {
-        setExtraDetails(current => {
-          const next = { ...current };
-          for (const res of fetchedExtras) {
-            if (res.status === "fulfilled") next[res.value.task.id] = res.value;
-          }
-          return next;
-        });
-      }
-
-      const succeededThreadDetails: ThreadDetail[] = [];
-      const failedThreadIdsThisRound = new Set<string>();
-      const succeededThreadIdsThisRound = new Set<string>();
-      threadFetchIds.forEach((id, idx) => {
-        if (threadDetailSeqRef.current[id] !== threadSeqs.get(id)) return;
-        const res = fetchedThreadResults[idx];
-        if (res?.status === "fulfilled") {
-          succeededThreadDetails.push(res.value);
-          succeededThreadIdsThisRound.add(id);
-        } else if (res?.status === "rejected") {
-          failedThreadIdsThisRound.add(id);
-        }
-      });
-
-      setThreadDetails(current => {
-        let changed = false;
-        const next: Record<string, ThreadDetail> = {};
-        for (const [id, item] of Object.entries(current)) {
-          if (validThreadIds && !validThreadIds.has(id)) {
-            changed = true;
-            continue;
-          }
-          if (staleZeroPendingIds.has(id) && failedThreadIdsThisRound.has(id)) {
-            // Re-fetch failed after /threads reported pending_approvals === 0:
-            // drop stale pending items so expired cache never resurrects old approvals.
-            changed = true;
-            continue;
-          }
-          next[id] = item;
-        }
-        for (const fresh of succeededThreadDetails) {
-          next[fresh.id] = fresh;
-          changed = true;
-        }
-        return changed ? next : current;
-      });
-
-      if (succeededThreadIdsThisRound.size > 0 || failedThreadIdsThisRound.size > 0 || validThreadIds) {
-        setFailedThreadDetailIds(current => {
-          const next = new Set(current);
-          if (validThreadIds) {
-            for (const id of [...next]) {
-              if (!validThreadIds.has(id)) next.delete(id);
+        void getThread(id).then(
+          fresh => {
+            if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
+            setThreadDetails(current => ({ ...current, [id]: fresh }));
+            setFailedThreadDetailIds(current => {
+              if (!current.has(id)) return current;
+              const next = new Set(current);
+              next.delete(id);
+              return next;
+            });
+            const resolvedIds: string[] = [];
+            for (const apr of fresh.approvals) {
+              if (apr.status === "approved" || apr.status === "denied") {
+                setApprovalReceipts(current => ({ ...current, [apr.id]: apr }));
+                setDecisions(current => ({ ...current, [apr.id]: apr.status }));
+                resolvedIds.push(apr.id);
+              } else if (fresh.status === "cancelled") {
+                resolvedIds.push(apr.id);
+              }
             }
-          }
-          for (const id of succeededThreadIdsThisRound) next.delete(id);
-          for (const id of failedThreadIdsThisRound) next.add(id);
-          return next;
-        });
+            clearReconcileFailures(resolvedIds);
+          },
+          () => {
+            if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
+            if (staleZeroPendingIds.has(id)) {
+              // Re-fetch failed after /threads reported pending_approvals === 0:
+              // drop stale pending items so expired cache never resurrects old approvals.
+              setThreadDetails(current => {
+                if (!current[id]) return current;
+                const next = { ...current };
+                delete next[id];
+                return next;
+              });
+            }
+            setFailedThreadDetailIds(current => {
+              if (current.has(id)) return current;
+              const next = new Set(current);
+              next.add(id);
+              return next;
+            });
+          },
+        );
       }
-
-      for (const td of succeededThreadDetails) {
-        for (const apr of td.approvals) {
-          if (apr.status === "approved" || apr.status === "denied") {
-            setApprovalReceipts(current => ({ ...current, [apr.id]: apr }));
-            setDecisions(current => ({ ...current, [apr.id]: apr.status }));
-          }
-        }
-      }
-
-      setError(null);
     } catch (exc) {
-      if (request === generation.current) setError(errorText(exc));
-    } finally {
-      if (request === generation.current) setLoading(false);
+      if (request === generation.current) {
+        setError(errorText(exc));
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [clearReconcileFailures]);
 
   useEffect(() => {
     // The UI is held in memory, so every mount needs history, not only a saved cursor.
@@ -437,6 +517,9 @@ export function useWorkspace() {
     };
     stream.on(event => {
       if (disposed) return;
+      if (event.id > maxSeenEventIdRef.current) {
+        maxSeenEventIdRef.current = event.id;
+      }
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (/^approvals?\./.test(event.kind)) feed.refresh();
       if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
@@ -476,6 +559,9 @@ export function useWorkspace() {
   }, [refresh]);
 
   const ingest = useCallback((event: LavenderEvent) => {
+    if (event.id > maxSeenEventIdRef.current) {
+      maxSeenEventIdRef.current = event.id;
+    }
     setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
   }, []);
   const visibleTasks = useMemo(
@@ -504,19 +590,34 @@ export function useWorkspace() {
   const cards = useMemo(() => buildCards(visibleEvents, visibleTasks, visibleDetails, read, decisions), [visibleEvents, visibleTasks, visibleDetails, read, decisions]);
   const pending = useMemo(() => cards.filter(card => !card.read), [cards]);
   const threadDetailValues = useMemo(() => Object.values(threadDetails), [threadDetails]);
-  const pendingApprovals = useMemo(
+  const approvalState = useMemo(
     () =>
-      collectPendingApprovals(
-        visibleEvents,
+      buildApprovalState({
+        events: visibleEvents,
         threads,
-        visibleDetails,
+        details: visibleDetails,
         decisions,
         folders,
-        threadDetailValues,
+        threadDetails: threadDetailValues,
         approvalReceipts,
-      ),
-    [approvalReceipts, decisions, folders, threadDetailValues, threads, visibleDetails, visibleEvents],
+        threadsLoaded,
+        threadsSnapshotEventId,
+      }),
+    [
+      approvalReceipts,
+      decisions,
+      folders,
+      threadDetailValues,
+      threads,
+      threadsLoaded,
+      threadsSnapshotEventId,
+      visibleDetails,
+      visibleEvents,
+    ],
   );
+  const pendingApprovals = approvalState.pending;
+  const cancelledThreadIds = approvalState.cancelledThreadIds;
+  const cancelledTaskIds = approvalState.cancelledTaskIds;
   const pendingApprovalGap = useMemo(
     () =>
       computePendingApprovalGap(
@@ -525,8 +626,18 @@ export function useWorkspace() {
         pendingApprovals,
         failedThreadDetailIds,
         resourceErrors.threads?.message ?? null,
+        cancelledThreadIds,
+        cancelledTaskIds,
       ),
-    [failedThreadDetailIds, pendingApprovals, resourceErrors.threads?.message, threadDetails, threads],
+    [
+      cancelledTaskIds,
+      cancelledThreadIds,
+      failedThreadDetailIds,
+      pendingApprovals,
+      resourceErrors.threads?.message,
+      threadDetails,
+      threads,
+    ],
   );
   const pendingApprovalList = useMemo(() => pendingApprovals.map(item => item.approval), [pendingApprovals]);
   useEffect(() => attentionFeed.current?.setPending(pendingApprovalList), [pendingApprovalList]);
@@ -577,10 +688,16 @@ export function useWorkspace() {
       if (!knownThreadsLoaded && approval.task_id && !approval.thread_id) {
         try {
           const fresh = await getThreads();
+          const snapshotId = Math.max(
+            maxSeenEventIdRef.current,
+            ...eventsRef.current.map(ev => ev.id),
+            0,
+          );
           knownThreads = fresh.threads;
           knownThreadsLoaded = true;
           setThreads(fresh.threads);
           setThreadsLoaded(true);
+          setThreadsSnapshotEventId(snapshotId);
           setResourceErrors(current => ({ ...current, threads: null }));
         } catch (exc) {
           setResourceErrors(current => ({ ...current, threads: classifyResourceError(exc) }));
@@ -601,6 +718,38 @@ export function useWorkspace() {
       const relatedThreadId =
         target.kind === "thread" ? target.threadId : approval.thread_id ?? matchedThread?.id ?? null;
 
+      // Pre-POST terminal cancellation guard across all authoritative sources.
+      const combinedDetailsMap = new Map<string, InboxDetail>();
+      for (const item of detailsRef.current) combinedDetailsMap.set(item.task.id, item);
+      for (const [id, item] of Object.entries(extraDetailsRef.current)) {
+        if (!combinedDetailsMap.has(id)) combinedDetailsMap.set(id, item);
+      }
+      const liveState = buildApprovalState({
+        events: eventsRef.current,
+        threads: knownThreads,
+        details: [...combinedDetailsMap.values()],
+        decisions: decisionsRef.current,
+        folders: foldersRef.current,
+        threadDetails: Object.values(threadDetailsRef.current),
+        approvalReceipts: approvalReceiptsRef.current,
+        threadsLoaded: knownThreadsLoaded,
+      });
+      const cancelledByDetail = Boolean(
+        relatedThreadId && threadDetailsRef.current[relatedThreadId]?.status === "cancelled",
+      );
+      const cancelledByTaskList = Boolean(
+        approval.task_id
+        && (liveState.taskStatuses.get(approval.task_id) === "cancelled"
+          || tasksRef.current.find(t => t.task.id === approval.task_id)?.task.status === "cancelled"),
+      );
+      if (
+        cancelledByDetail
+        || cancelledByTaskList
+        || isApprovalThreadCancelled(approval, liveState.cancelledThreadIds, liveState.cancelledTaskIds, knownThreads)
+      ) {
+        throw new Error("线程已取消，无法再提交审批");
+      }
+
       try {
         if (target.kind === "thread") {
           const receipt = await postThreadApproval(target.threadId, target.approvalId, action);
@@ -620,13 +769,18 @@ export function useWorkspace() {
           applyApprovalReceipt(receipt, relatedThreadId);
         }
 
+        clearReconcileFailures([approval.id]);
         attentionFeed.current?.refresh();
         await syncAfterMutation(relatedThreadId ? () => loadThreadDetail(relatedThreadId) : undefined);
       } catch (exc) {
         if (exc instanceof ApiError && exc.status === 409) {
           let reconciledReceipt: Approval | ThreadApprovalView | null = null;
+          let reconciledCancelled = false;
           if (relatedThreadId) {
             const detail = await loadThreadDetail(relatedThreadId).catch(() => null);
+            if (detail?.status === "cancelled") {
+              reconciledCancelled = true;
+            }
             const found = detail?.approvals.find(item => item.id === approval.id);
             if (found && (found.status === "approved" || found.status === "denied")) {
               reconciledReceipt = found;
@@ -634,6 +788,9 @@ export function useWorkspace() {
             }
           } else if (approval.task_id) {
             const detail = await loadTaskDetail(approval.task_id).catch(() => null);
+            if (detail?.task.status === "cancelled") {
+              reconciledCancelled = true;
+            }
             const found = detail?.approvals.find(item => item.id === approval.id);
             if (found && (found.status === "approved" || found.status === "denied")) {
               reconciledReceipt = found;
@@ -642,9 +799,12 @@ export function useWorkspace() {
           }
           attentionFeed.current?.refresh();
           await syncAfterMutation();
-          if (reconciledReceipt) {
-            throw new ApiError(409, "该审批已在其他位置处理，已同步最新回执。");
+          if (reconciledReceipt || reconciledCancelled) {
+            clearReconcileFailures([approval.id]);
+            throw new ApiError(409, reconciledCancelled ? "线程已取消，已同步最新状态。" : "该审批已在其他位置处理，已同步最新回执。");
           }
+          setReconcileFailedApprovalIds(current => new Set(current).add(approval.id));
+          throw new ApiError(409, "状态同步失败，请刷新确认");
         }
         throw exc;
       }
@@ -657,7 +817,38 @@ export function useWorkspace() {
         return next;
       });
     }
-  }, [applyApprovalReceipt, loadTaskDetail, loadThreadDetail, syncAfterMutation]);
+  }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, syncAfterMutation]);
+
+  const reconcileApproval = useCallback(async (approval: Approval) => {
+    if (approval.id.startsWith("demo-")) {
+      clearReconcileFailures([approval.id]);
+      return;
+    }
+    const matchedThread = approval.thread_id
+      ? threadsRef.current.find(t => t.id === approval.thread_id)
+      : approval.task_id
+        ? threadsRef.current.find(t => t.task_id === approval.task_id)
+        : undefined;
+    const relatedThreadId = approval.thread_id ?? matchedThread?.id ?? null;
+
+    if (relatedThreadId) {
+      const detail = await loadThreadDetail(relatedThreadId);
+      const found = detail?.approvals.find(item => item.id === approval.id);
+      if (detail && (found || detail.status === "cancelled")) {
+        clearReconcileFailures([approval.id]);
+      }
+    } else if (approval.task_id) {
+      const detail = await loadTaskDetail(approval.task_id);
+      const found = detail?.approvals.find(item => item.id === approval.id);
+      if (detail && (found || detail.task.status === "cancelled")) {
+        clearReconcileFailures([approval.id]);
+      }
+    } else {
+      await refresh();
+      clearReconcileFailures([approval.id]);
+    }
+    await syncAfterMutation();
+  }, [clearReconcileFailures, loadTaskDetail, loadThreadDetail, refresh, syncAfterMutation]);
 
   const act = useCallback(async (taskId: string, request: InboxActionRequest) => {
     if (taskId.startsWith("demo-")) {
@@ -776,6 +967,8 @@ export function useWorkspace() {
     pendingApprovals,
     pendingApprovalGap,
     approvalAttention,
+    cancelledThreadIds,
+    cancelledTaskIds,
     conversation,
     loading,
     connected,
@@ -784,12 +977,14 @@ export function useWorkspace() {
     decisions,
     approvalReceipts,
     busyApprovalIds,
+    reconcileFailedApprovalIds,
     demoEnabled,
     setDemoEnabled,
     refresh,
     ingest,
     markRead,
     decide,
+    reconcileApproval,
     act,
     loadTaskDetail,
     loadThreadDetail,

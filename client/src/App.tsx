@@ -26,8 +26,8 @@ import { patchAutomation, reanchorAutomation } from "./api";
 import type { Approval, AutomationItem } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
-import { buildAskRouterApprovalDraft, folderDisplayName } from "./v5WorkspaceModel";
-import type { PendingApprovalItem } from "./v5WorkspaceModel";
+import { buildApprovalQuoteContext, folderDisplayName } from "./v5WorkspaceModel";
+import type { ApprovalQuoteContext, PendingApprovalItem } from "./v5WorkspaceModel";
 import {
 	SIDEBAR_WIDTH_KEY,
 	applyColorTheme,
@@ -79,6 +79,7 @@ export default function App() {
 	const [approvalsOpen, setApprovalsOpen] = useState(false);
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
+	const [approvalQuote, setApprovalQuote] = useState<ApprovalQuoteContext | null>(null);
 	const [docPath, setDocPath] = useState<string | null>(null);
 	const [panelMaximized, setPanelMaximized] = useState(false);
 	const [background, setBackground] = useState<string | null>(null);
@@ -330,11 +331,12 @@ export default function App() {
 		approval: Approval,
 		context: { folderName?: string | null; threadGoal?: string | null },
 	) {
-		startPrompt(buildAskRouterApprovalDraft(approval, context));
+		setApprovalQuote(buildApprovalQuoteContext(approval, context));
+		switchView("chat");
 	}
 
 	async function handleQuickApproval(item: PendingApprovalItem, action: "approve" | "reject") {
-		if (data.busyApprovalIds[item.approval.id]) return;
+		if (data.busyApprovalIds[item.approval.id] || data.reconcileFailedApprovalIds.has(item.approval.id)) return;
 		setActionError(null);
 		try {
 			await data.decide(item.approval, action, { surface: "topbar" });
@@ -619,6 +621,7 @@ export default function App() {
 											? `${item.folderName} · ${item.threadGoal}`
 											: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
 										const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
+										const isReconcileFailed = data.reconcileFailedApprovalIds.has(item.approval.id);
 										return (
 											<div
 												key={item.approval.id}
@@ -650,7 +653,7 @@ export default function App() {
 													<Button
 														type="button"
 														size="sm"
-														disabled={isBusy}
+														disabled={isBusy || isReconcileFailed}
 														onClick={() => void handleQuickApproval(item, "approve")}
 														className="h-6 gap-1 px-2 text-[11px]"
 													>
@@ -661,7 +664,7 @@ export default function App() {
 														type="button"
 														variant="outline"
 														size="sm"
-														disabled={isBusy}
+														disabled={isBusy || isReconcileFailed}
 														onClick={() => void handleQuickApproval(item, "reject")}
 														className="h-6 gap-1 px-2 text-[11px]"
 													>
@@ -698,6 +701,21 @@ export default function App() {
 														</Button>
 													)}
 												</div>
+												{isReconcileFailed && (
+													<div
+														role="alert"
+														className="mt-1.5 flex items-center justify-between gap-2 rounded bg-[var(--status-error-soft)] px-2 py-1 text-[11px] text-[var(--status-error)]"
+													>
+														<span>状态同步失败，请刷新确认</span>
+														<button
+															type="button"
+															onClick={() => void data.reconcileApproval(item.approval)}
+															className="shrink-0 font-medium underline underline-offset-2"
+														>
+															刷新状态
+														</button>
+													</div>
+												)}
 											</div>
 										);
 									})}
@@ -763,12 +781,27 @@ export default function App() {
 				</button>
 			</div>}
 
+			{showChatConnectionStatus && (
+				<div
+					className={`pointer-events-none absolute inset-x-0 z-[68] flex justify-center px-4 ${
+						view === "chat"
+							? (data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]")
+							: "top-[calc(var(--titlebar-h)+0.25rem)]"
+					}`}
+				>
+					<span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
+						<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+						{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+					</span>
+				</div>
+			)}
+
 			{actionError && (
 				<div
 					className={`pointer-events-none absolute inset-x-0 z-[70] flex justify-center px-4 ${
 						view === "chat"
-							? (data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]")
-							: "top-[calc(var(--titlebar-h)+0.25rem)]"
+							? (data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]")
+							: (data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--titlebar-h)+2.25rem)]" : "top-[calc(var(--titlebar-h)+0.25rem)]")
 					}`}
 				>
 					<div
@@ -805,14 +838,19 @@ export default function App() {
 				)}
 				{view === "thread" && selectedThreadId && (
 					<ThreadView
+						key={selectedThreadId}
 						threadId={selectedThreadId}
 						threadSummary={selectedThreadSummary}
 						detail={selectedThreadDetail}
 						folders={data.folders}
 						events={data.events}
+						connected={data.connected}
 						decisions={data.decisions}
 						busyApprovalIds={data.busyApprovalIds}
+						reconcileFailedApprovalIds={data.reconcileFailedApprovalIds}
 						approvalReceipts={data.approvalReceipts}
+						cancelledThreadIds={data.cancelledThreadIds}
+						cancelledTaskIds={data.cancelledTaskIds}
 						detailError={
 							data.failedThreadDetailIds.has(selectedThreadId)
 								? (data.resourceErrors.threads ?? {
@@ -824,6 +862,7 @@ export default function App() {
 						}
 						onLoadDetail={data.loadThreadDetail}
 						onDecide={data.decide}
+						onRefreshApprovalState={data.reconcileApproval}
 						onPromptThread={data.promptThread}
 						onCancelThread={data.cancelThread}
 						onAskRouter={startPrompt}
@@ -844,7 +883,13 @@ export default function App() {
 						onDecide={data.decide} onOpenArtifact={openArtifact}
 						onSendInstruction={data.sendTaskInstruction} />
 				</div>}
-				{view === "chat" && <section className="conversation view-enter bg-background relative isolate flex min-h-0 min-w-0 flex-col" aria-label="聊天">
+				<section
+					className="conversation view-enter bg-background relative isolate flex min-h-0 min-w-0 flex-col"
+					hidden={view !== "chat"}
+					aria-hidden={view !== "chat" || undefined}
+					style={view === "chat" ? undefined : { display: "none" }}
+					aria-label="聊天"
+				>
 					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
 						style={{ background: chatVeil }} />
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
@@ -875,24 +920,35 @@ export default function App() {
 							</>}
 						</div>
 					</header>
-					{showChatConnectionStatus && <div className={`pointer-events-none absolute inset-x-0 z-50 ${data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"}`}>
-						<div className="chat-column flex flex-col items-center gap-2">
-							<span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
-								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-								{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-							</span>
-						</div>
-					</div>}
-					<Chat events={data.events} activities={data.activities} providerWaits={data.providerWaits}
-						tasks={data.tasks} folders={data.folders} threads={data.threads}
-						thinking={thinking} draftRequest={draftRequest}
-						decisions={data.decisions} busyApprovalIds={data.busyApprovalIds}
+					<Chat
+						visible={view === "chat"}
+						events={data.events}
+						activities={data.activities}
+						providerWaits={data.providerWaits}
+						tasks={data.tasks}
+						folders={data.folders}
+						threads={data.threads}
+						thinking={thinking}
+						draftRequest={draftRequest}
+						approvalQuote={approvalQuote}
+						decisions={data.decisions}
+						busyApprovalIds={data.busyApprovalIds}
+						reconcileFailedApprovalIds={data.reconcileFailedApprovalIds}
 						approvalReceipts={data.approvalReceipts}
-						onDecide={data.decide} onDraftConsumed={() => setDraftRequest(null)}
-						onSelectTask={openTask} onOpenThread={openThread}
+						cancelledThreadIds={data.cancelledThreadIds}
+						cancelledTaskIds={data.cancelledTaskIds}
+						onDecide={data.decide}
+						onRefreshApprovalState={data.reconcileApproval}
+						onDraftConsumed={() => setDraftRequest(null)}
+						onApprovalQuoteChange={setApprovalQuote}
+						onSelectTask={openTask}
+						onOpenThread={openThread}
 						onAskAboutApproval={handleAskAboutApproval}
-						onOpenArtifact={openArtifact} onSending={setSending} onEvent={data.ingest} />
-				</section>}
+						onOpenArtifact={openArtifact}
+						onSending={setSending}
+						onEvent={data.ingest}
+					/>
+				</section>
 				{panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
 					liveEvents={data.events} decisions={data.decisions}
 					headerRightReserve={rightPanelHeaderReserve}

@@ -24,15 +24,20 @@ import ThreadApprovalCard from "./ThreadApprovalCard";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
+  fetchThreadEventsPaginated,
   folderDisplayName,
   formatThreadEventSummary,
+  isThreadCancelled,
   mergeApprovalRecord,
+  mergeThreadEvents,
   threadMetaLabel,
   threadStatusKind,
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
 import type { ApprovalSurface } from "./v5WorkspaceModel";
 import { Button } from "@/components/ui/button";
+
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 
 const THREAD_STATUS_LABELS: Record<string, string> = {
   open: "排队中",
@@ -63,6 +68,11 @@ export default function ThreadView({
   busyApprovalIds,
   approvalReceipts,
   detailError = null,
+  connected = true,
+  cancelledThreadIds = EMPTY_ID_SET,
+  cancelledTaskIds = EMPTY_ID_SET,
+  reconcileFailedApprovalIds = EMPTY_ID_SET,
+  onRefreshApprovalState,
   onLoadDetail,
   onDecide,
   onPromptThread,
@@ -79,6 +89,11 @@ export default function ThreadView({
   busyApprovalIds: Record<string, boolean>;
   approvalReceipts: Record<string, Approval | ThreadApprovalView>;
   detailError?: ResourceErrorInfo | null;
+  connected?: boolean;
+  cancelledThreadIds?: ReadonlySet<string>;
+  cancelledTaskIds?: ReadonlySet<string>;
+  reconcileFailedApprovalIds?: ReadonlySet<string>;
+  onRefreshApprovalState?: (approval: Approval) => Promise<void> | void;
   onLoadDetail: (threadId: string) => Promise<ThreadDetail | null>;
   onDecide: (
     approval: Approval,
@@ -105,7 +120,13 @@ export default function ThreadView({
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const eventsSeqRef = useRef(0);
+  const eventsAbortRef = useRef<AbortController | null>(null);
+  const lastEventIdRef = useRef(0);
   const wsSyncTimerRef = useRef<number | null>(null);
+  const aliveRef = useRef(true);
+  const activeThreadIdRef = useRef(threadId);
+  activeThreadIdRef.current = threadId;
+  const prevConnectedRef = useRef(connected);
 
   const [promptDraft, setPromptDraft] = useState("");
   const [promptBusy, setPromptBusy] = useState(false);
@@ -119,27 +140,94 @@ export default function ThreadView({
   const isComposingRef = useRef(false);
 
   useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      eventsAbortRef.current?.abort();
+      eventsAbortRef.current = null;
+      if (wsSyncTimerRef.current !== null) {
+        window.clearTimeout(wsSyncTimerRef.current);
+        wsSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    eventsAbortRef.current?.abort();
+    eventsAbortRef.current = null;
+    if (wsSyncTimerRef.current !== null) {
+      window.clearTimeout(wsSyncTimerRef.current);
+      wsSyncTimerRef.current = null;
+    }
+    activeThreadIdRef.current = threadId;
+    lastEventIdRef.current = 0;
     stickySeenIdsRef.current = new Set();
     setThreadEvents([]);
     setEventsError(null);
+    setPromptBusy(false);
+    setCancelBusy(null);
     setPromptFeedback(null);
     setPromptError(null);
     setActionError(null);
   }, [threadId]);
 
-  const fetchEvents = useCallback(async () => {
+  const fetchEvents = useCallback(async (mode: "full" | "incremental" = "full") => {
+    const requestThreadId = threadId;
     const seq = ++eventsSeqRef.current;
+    eventsAbortRef.current?.abort();
+    const controller = new AbortController();
+    eventsAbortRef.current = controller;
+
+    const startAfter = mode === "incremental" && lastEventIdRef.current > 0
+      ? lastEventIdRef.current
+      : 0;
+
     setEventsLoading(true);
     setEventsError(null);
     try {
-      const res = await getThreadEvents(threadId, 0, 500);
-      if (eventsSeqRef.current !== seq) return;
-      setThreadEvents(res.events);
+      const res = await fetchThreadEventsPaginated(
+        (after, limit) => getThreadEvents(requestThreadId, after, limit, controller.signal),
+        startAfter,
+        {
+          pageSize: 500,
+          shouldContinue: () =>
+            aliveRef.current
+            && activeThreadIdRef.current === requestThreadId
+            && eventsSeqRef.current === seq
+            && !controller.signal.aborted,
+        },
+      );
+      if (
+        !aliveRef.current
+        || activeThreadIdRef.current !== requestThreadId
+        || eventsSeqRef.current !== seq
+        || controller.signal.aborted
+      ) {
+        return;
+      }
+      if (res.lastEventId > lastEventIdRef.current) {
+        lastEventIdRef.current = res.lastEventId;
+      }
+      setThreadEvents(current =>
+        startAfter > 0 ? mergeThreadEvents(current, res.events) : res.events,
+      );
     } catch (exc) {
-      if (eventsSeqRef.current !== seq) return;
+      if (
+        !aliveRef.current
+        || activeThreadIdRef.current !== requestThreadId
+        || eventsSeqRef.current !== seq
+        || controller.signal.aborted
+        || (exc instanceof DOMException && exc.name === "AbortError")
+      ) {
+        return;
+      }
       setEventsError(errorText(exc));
     } finally {
-      if (eventsSeqRef.current === seq) {
+      if (
+        aliveRef.current
+        && activeThreadIdRef.current === requestThreadId
+        && eventsSeqRef.current === seq
+      ) {
         setEventsLoading(false);
       }
     }
@@ -147,8 +235,18 @@ export default function ThreadView({
 
   useEffect(() => {
     void onLoadDetail(threadId).catch(() => {});
-    void fetchEvents();
+    void fetchEvents("full");
   }, [fetchEvents, onLoadDetail, threadId]);
+
+  // Reconcile missed events when WS connection drops and reconnects.
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = connected;
+    if (!wasConnected && connected) {
+      void fetchEvents("incremental");
+      void onLoadDetail(threadId).catch(() => {});
+    }
+  }, [connected, fetchEvents, onLoadDetail, threadId]);
 
   // React to live WS events that could belong to this thread.
   const latestRelevantWsId = useMemo(() => {
@@ -191,18 +289,10 @@ export default function ThreadView({
     }
     wsSyncTimerRef.current = window.setTimeout(() => {
       wsSyncTimerRef.current = null;
-      void fetchEvents();
+      void fetchEvents("incremental");
       void onLoadDetail(threadId).catch(() => {});
     }, 150);
   }, [fetchEvents, latestRelevantWsId, onLoadDetail, threadId]);
-
-  useEffect(() => {
-    return () => {
-      if (wsSyncTimerRef.current !== null) {
-        window.clearTimeout(wsSyncTimerRef.current);
-      }
-    };
-  }, []);
 
   // Merge all known approvals for this thread (detail, timeline events, receipt cache, optimistic decisions).
   const threadApprovals = useMemo(() => {
@@ -272,39 +362,85 @@ export default function ThreadView({
     });
   }, [approvalReceipts, decisions, thread?.generation, threadApprovals]);
 
-  const statusKind = thread ? threadStatusKind(thread) : "idle";
-  const metaLabel = thread ? threadMetaLabel(thread) : "Pi · 写";
-  const statusLabel = thread ? (THREAD_STATUS_LABELS[thread.status] ?? thread.status) : "读取中";
-  const steerHint = threadSteerCapabilityHint(detail ?? (thread ? { ...thread, root_path: rootPath ?? "", has_session: false, capabilities: null, approvals: [] } : null));
-  const isCancelled = thread?.status === "cancelled";
+  const cancelledByEvents = useMemo(() => {
+    const knownTaskId = thread?.task_id ?? null;
+    for (const ev of [...threadEvents, ...events]) {
+      const p = ev.payload;
+      if (
+        ev.kind === "thread.cancelled"
+        && (p.thread_id === threadId || p.id === threadId)
+      ) {
+        return true;
+      }
+      if (
+        (ev.kind === "threads.updated" || ev.kind === "threads.created")
+        && (p.id === threadId || p.thread_id === threadId)
+        && p.status === "cancelled"
+      ) {
+        return true;
+      }
+      if (
+        (ev.kind === "task.cancelled" || ev.kind === "task.updated")
+        && (p.thread_id === threadId
+          || (knownTaskId && (p.id === knownTaskId || p.task_id === knownTaskId)))
+        && (ev.kind === "task.cancelled" || p.status === "cancelled")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [events, thread?.task_id, threadEvents, threadId]);
+
+  const isCancelled = Boolean(
+    threadSummary?.status === "cancelled"
+    || detail?.status === "cancelled"
+    || isThreadCancelled(threadId, thread?.task_id, cancelledThreadIds, cancelledTaskIds)
+    || cancelledByEvents,
+  );
+
+  const effectiveThreadForStatus = thread
+    ? (isCancelled && thread.status !== "cancelled" ? { ...thread, status: "cancelled" as const, active: false } : thread)
+    : null;
+  const statusKind = effectiveThreadForStatus ? threadStatusKind(effectiveThreadForStatus) : "idle";
+  const metaLabel = effectiveThreadForStatus ? threadMetaLabel(effectiveThreadForStatus) : "Pi · 写";
+  const statusLabel = effectiveThreadForStatus ? (THREAD_STATUS_LABELS[effectiveThreadForStatus.status] ?? effectiveThreadForStatus.status) : "读取中";
+  const steerHint = threadSteerCapabilityHint(
+    detail ?? (effectiveThreadForStatus ? { ...effectiveThreadForStatus, root_path: rootPath ?? "", has_session: false, capabilities: null, approvals: [] } : null),
+  );
   const isBusyRun = Boolean(
-    thread
-    && (thread.active
-      || thread.status === "running"
-      || thread.latest_run?.status === "running"
-      || thread.latest_run?.status === "pending"),
+    !isCancelled
+    && effectiveThreadForStatus
+    && (effectiveThreadForStatus.active
+      || effectiveThreadForStatus.status === "running"
+      || effectiveThreadForStatus.latest_run?.status === "running"
+      || effectiveThreadForStatus.latest_run?.status === "pending"),
   );
 
   async function submitPrompt(event?: FormEvent) {
     event?.preventDefault();
+    const requestThreadId = threadId;
     const trimmed = promptDraft.trim();
     if (!trimmed || promptBusy || isCancelled) return;
     setPromptBusy(true);
     setPromptError(null);
     setPromptFeedback(null);
     try {
-      const res = await onPromptThread(threadId, trimmed);
+      const res = await onPromptThread(requestThreadId, trimmed);
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptDraft("");
       setPromptFeedback(
         res.mode === "queued_steer"
           ? "已提交追问（queued_steer），将在当前轮次合适时机衔接。"
           : "已排队下一轮执行（queued_run）。",
       );
-      void fetchEvents();
+      void fetchEvents("incremental");
     } catch (exc) {
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptError(errorText(exc));
     } finally {
-      setPromptBusy(false);
+      if (aliveRef.current && activeThreadIdRef.current === requestThreadId) {
+        setPromptBusy(false);
+      }
     }
   }
 
@@ -319,21 +455,27 @@ export default function ThreadView({
   }
 
   async function handleStopRun() {
+    const requestThreadId = threadId;
     if (cancelBusy || !isBusyRun) return;
     setCancelBusy("run");
     setActionError(null);
     try {
-      const res = await onCancelThread(threadId, false);
+      const res = await onCancelThread(requestThreadId, false);
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptFeedback(res.cancelled ? "已请求停止本轮执行。" : "当前没有正在运行的轮次。");
-      void fetchEvents();
+      void fetchEvents("incremental");
     } catch (exc) {
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setActionError(errorText(exc));
     } finally {
-      setCancelBusy(null);
+      if (aliveRef.current && activeThreadIdRef.current === requestThreadId) {
+        setCancelBusy(null);
+      }
     }
   }
 
   async function handleCancelThread() {
+    const requestThreadId = threadId;
     if (cancelBusy || isCancelled) return;
     if (!window.confirm("确定取消整个线程吗？取消后未执行的审批将失效，且无法继续发送指令。")) {
       return;
@@ -341,13 +483,17 @@ export default function ThreadView({
     setCancelBusy("thread");
     setActionError(null);
     try {
-      await onCancelThread(threadId, true);
+      await onCancelThread(requestThreadId, true);
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptFeedback("线程已取消。");
-      void fetchEvents();
+      void fetchEvents("incremental");
     } catch (exc) {
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setActionError(errorText(exc));
     } finally {
-      setCancelBusy(null);
+      if (aliveRef.current && activeThreadIdRef.current === requestThreadId) {
+        setCancelBusy(null);
+      }
     }
   }
 
@@ -423,7 +569,7 @@ export default function ThreadView({
                   size="sm"
                   onClick={() => {
                     void onLoadDetail(threadId).catch(() => {});
-                    void fetchEvents();
+                    void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
                   }}
                   className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
@@ -513,9 +659,11 @@ export default function ThreadView({
                   threadGoal={thread?.goal ?? null}
                   threadCancelled={isCancelled}
                   busy={Boolean(busyApprovalIds[approval.id])}
+                  reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
                   receipt={approvalReceipts[approval.id] ?? null}
                   optimisticDecision={decisions[approval.id] ?? null}
                   onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
+                  onRefreshState={onRefreshApprovalState}
                   onAskRouter={onAskAboutApproval}
                 />
               ))}
@@ -538,7 +686,7 @@ export default function ThreadView({
                 <span className="min-w-0 truncate">{eventsError}</span>
                 <button
                   type="button"
-                  onClick={() => void fetchEvents()}
+                  onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")}
                   className="shrink-0 underline underline-offset-2"
                 >
                   重试

@@ -54,11 +54,14 @@ import { OutputBlock, toolLucideIcon } from "./activityView";
 import { ApprovalBody } from "./Attention";
 import ThreadApprovalCard from "./ThreadApprovalCard";
 import {
+	DEFAULT_ASK_ROUTER_APPROVAL_QUESTION,
 	findMatchingThread,
 	folderDisplayName,
+	formatQuotedApprovalMessage,
+	isApprovalThreadCancelled,
 	mergeApprovalRecord,
 } from "./v5WorkspaceModel";
-import type { ApprovalSurface } from "./v5WorkspaceModel";
+import type { ApprovalQuoteContext, ApprovalSurface } from "./v5WorkspaceModel";
 import {
 	ATTACHMENT_TOUCH_INTERVAL_MS,
 	canSendComposerPayload,
@@ -1528,10 +1531,11 @@ function ChatBubbleRow({
 	);
 }
 
-export function ActionApprovalCard({ approval, decision, busy: externalBusy = false, onDecide }: {
+export function ActionApprovalCard({ approval, decision, busy: externalBusy = false, cancelled = false, onDecide }: {
 	approval: Approval;
 	decision: string | null;
 	busy?: boolean;
+	cancelled?: boolean;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const [busy, setBusy] = useState(false);
@@ -1540,7 +1544,7 @@ export function ActionApprovalCard({ approval, decision, busy: externalBusy = fa
 	const effectiveBusy = busy || externalBusy;
 
 	async function decide(action: "approve" | "reject") {
-		if (effectiveBusy) return;
+		if (effectiveBusy || cancelled) return;
 		setBusy(true); setError(null);
 		try { await onDecide(approval, action); }
 		catch (exc) { setError(errorText(exc)); }
@@ -1555,6 +1559,10 @@ export function ActionApprovalCard({ approval, decision, busy: externalBusy = fa
 				: decision === "approved" ? (cooldownSwitch || delivery ? "已同意" : "已同意 · 继续执行")
 					: delivery ? "已拒绝 · 未落盘" : "已拒绝 · 已取消这一步"}
 		</p>;
+	}
+
+	if (cancelled) {
+		return <p className="mt-2 text-xs text-dim" role="status">已取消 · 审批已失效</p>;
 	}
 
 	return <div className="mt-2 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground" data-approval-card="action">
@@ -1707,6 +1715,8 @@ type RenderSegment =
 			replies: ChatEntry[];
 		};
 
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+
 const MessageList = memo(function MessageList({
 	entries,
 	approvalByEntry,
@@ -1715,6 +1725,9 @@ const MessageList = memo(function MessageList({
 	decisions,
 	folders = [],
 	threads = [],
+	cancelledThreadIds = EMPTY_ID_SET,
+	cancelledTaskIds = EMPTY_ID_SET,
+	reconcileFailedApprovalIds = EMPTY_ID_SET,
 	busyApprovalIds = {},
 	approvalReceipts = {},
 	submittedCards,
@@ -1735,6 +1748,7 @@ const MessageList = memo(function MessageList({
 	onSelectTask,
 	onOpenThread,
 	onAskAboutApproval,
+	onRefreshApprovalState,
 	onDecide,
 	onOpenArtifact,
 }: {
@@ -1745,6 +1759,9 @@ const MessageList = memo(function MessageList({
 	decisions: Record<string, string>;
 	folders?: FolderView[];
 	threads?: ThreadView[];
+	cancelledThreadIds?: ReadonlySet<string>;
+	cancelledTaskIds?: ReadonlySet<string>;
+	reconcileFailedApprovalIds?: ReadonlySet<string>;
 	busyApprovalIds?: Record<string, boolean>;
 	approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
 	submittedCards: Record<string, CardSubmission>;
@@ -1768,6 +1785,7 @@ const MessageList = memo(function MessageList({
 		approval: Approval,
 		context: { folderName?: string | null; threadGoal?: string | null },
 	) => void;
+	onRefreshApprovalState?: (approval: Approval) => Promise<void> | void;
 	onDecide: (approval: Approval, action: "approve" | "reject", options?: { surface?: ApprovalSurface }) => Promise<void>;
 	onOpenArtifact: (path: string) => void;
 }) {
@@ -1776,12 +1794,17 @@ const MessageList = memo(function MessageList({
 
 	function renderApproval(approval: Approval) {
 		const matchedThread = findMatchingThread(approval, threads);
+		const threadCancelled = isApprovalThreadCancelled(
+			approval,
+			cancelledThreadIds,
+			cancelledTaskIds,
+			threads,
+		);
 		if (approval.thread_id || matchedThread) {
 			const folderId = approval.folder_id ?? matchedThread?.folder_id ?? null;
 			const folder = folderId ? folders.find(item => item.id === folderId) : undefined;
 			const folderName = folder ? (folderDisplayName(folder.root_path) || folder.root_path) : null;
 			const threadGoal = matchedThread?.goal ?? null;
-			const threadCancelled = matchedThread?.status === "cancelled";
 			return (
 				<ThreadApprovalCard
 					key={approval.id}
@@ -1791,9 +1814,11 @@ const MessageList = memo(function MessageList({
 					threadGoal={threadGoal}
 					threadCancelled={threadCancelled}
 					busy={Boolean(busyApprovalIds[approval.id])}
+					reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
 					receipt={approvalReceipts[approval.id] ?? null}
 					optimisticDecision={decisionFor(approval)}
 					onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
+					onRefreshState={onRefreshApprovalState}
 					onAskRouter={onAskAboutApproval}
 					onOpenThread={onOpenThread}
 				/>
@@ -1808,6 +1833,7 @@ const MessageList = memo(function MessageList({
 				approval={approval}
 				decision={decisionFor(approval)}
 				busy={Boolean(busyApprovalIds[approval.id])}
+				cancelled={threadCancelled}
 				onDecide={onDecide}
 			/>
 		);
@@ -2112,15 +2138,22 @@ export default function Chat({
 	tasks = [],
 	folders = [],
 	threads = [],
+	visible = true,
 	thinking,
 	draftRequest,
+	approvalQuote = null,
 	decisions,
+	cancelledThreadIds = EMPTY_ID_SET,
+	cancelledTaskIds = EMPTY_ID_SET,
+	reconcileFailedApprovalIds = EMPTY_ID_SET,
 	busyApprovalIds = {},
 	approvalReceipts = {},
 	onDecide,
+	onRefreshApprovalState,
 	onSelectTask,
 	onOpenThread,
 	onAskAboutApproval,
+	onApprovalQuoteChange,
 	onOpenArtifact,
 	onSending,
 	onEvent,
@@ -2132,18 +2165,25 @@ export default function Chat({
 	tasks?: TaskView[];
 	folders?: FolderView[];
 	threads?: ThreadView[];
+	visible?: boolean;
 	thinking: boolean;
 	draftRequest: DraftRequest | null;
+	approvalQuote?: ApprovalQuoteContext | null;
 	decisions: Record<string, string>;
+	cancelledThreadIds?: ReadonlySet<string>;
+	cancelledTaskIds?: ReadonlySet<string>;
+	reconcileFailedApprovalIds?: ReadonlySet<string>;
 	busyApprovalIds?: Record<string, boolean>;
 	approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
 	onDecide: (approval: Approval, action: "approve" | "reject", options?: { surface?: ApprovalSurface }) => Promise<void>;
+	onRefreshApprovalState?: (approval: Approval) => Promise<void> | void;
 	onSelectTask?: (taskId: string) => void;
 	onOpenThread?: (threadId: string) => void;
 	onAskAboutApproval?: (
 		approval: Approval,
 		context: { folderName?: string | null; threadGoal?: string | null },
 	) => void;
+	onApprovalQuoteChange?: (next: ApprovalQuoteContext | null) => void;
 	onOpenArtifact: (path: string) => void;
 	onSending: (sending: boolean) => void;
 	onEvent: (event: LavenderEvent) => void;
@@ -2263,6 +2303,7 @@ export default function Chat({
 	const dragDepthRef = useRef(0);
 	const submittingCardsRef = useRef<Set<string>>(new Set());
 	const appliedDraftKey = useRef<number | null>(null);
+	const appliedApprovalQuoteKey = useRef<number | null>(null);
 	const messageNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
 	const highlightTimerRef = useRef<number | null>(null);
 	const draftAttachmentsRef = useRef<DraftAttachmentItem[]>(draftAttachments);
@@ -2562,6 +2603,11 @@ export default function Chat({
 	}, []);
 
 	useEffect(() => {
+		if (!visible) {
+			dragDepthRef.current = 0;
+			setIsDraggingOver(false);
+			return;
+		}
 		if (typeof document === "undefined") return;
 		const hasFiles = (event: DragEvent) => Boolean(event.dataTransfer?.types?.includes("Files"));
 
@@ -2611,10 +2657,10 @@ export default function Chat({
 			document.removeEventListener("drop", onDrop);
 			dragDepthRef.current = 0;
 		};
-	}, [addAttachmentFiles]);
+	}, [addAttachmentFiles, visible]);
 
 	useEffect(() => {
-		if (typeof document === "undefined") return;
+		if (!visible || typeof document === "undefined") return;
 		const onDocumentPaste = (event: globalThis.ClipboardEvent) => {
 			const active = document.activeElement;
 			if (active && composerFormRef.current?.contains(active)) return;
@@ -2633,7 +2679,7 @@ export default function Chat({
 		};
 		document.addEventListener("paste", onDocumentPaste);
 		return () => document.removeEventListener("paste", onDocumentPaste);
-	}, [addAttachmentFiles]);
+	}, [addAttachmentFiles, visible]);
 
 	const clearSmoothScroll = useCallback(() => {
 		smoothScrollingRef.current = false;
@@ -2711,6 +2757,15 @@ export default function Chat({
 		applyDraftTemplate(draftRequest.text);
 		onDraftConsumed?.();
 	}, [draftRequest, onDraftConsumed]);
+
+	useEffect(() => {
+		if (!approvalQuote || !visible) return;
+		if (approvalQuote.key === appliedApprovalQuoteKey.current) return;
+		appliedApprovalQuoteKey.current = approvalQuote.key;
+		requestAnimationFrame(() => {
+			inputRef.current?.focus({ preventScroll: true });
+		});
+	}, [approvalQuote, visible]);
 
 	useLayoutEffect(() => {
 		const log = logRef.current;
@@ -3070,7 +3125,7 @@ export default function Chat({
 
 	async function send() {
 		const check = canSendComposerPayload({
-			text: draft,
+			text: draft.trim() ? draft : (approvalQuote ? DEFAULT_ASK_ROUTER_APPROVAL_QUESTION : draft),
 			attachments: draftAttachments,
 			sending: sending || sendLock.current,
 		});
@@ -3082,6 +3137,7 @@ export default function Chat({
 		}
 		const prevDraft = draft;
 		const prevReply = pendingReply;
+		const prevApprovalQuote = approvalQuote;
 		const prevAttachments = draftAttachments;
 		const doneAttachments: ChatAttachment[] = prevAttachments.map(
 			({ id, serverId, filename, mediaType, size, url, sha256, createdAt }) => ({
@@ -3095,12 +3151,15 @@ export default function Chat({
 			}),
 		);
 		const trimmed = prevDraft.trim();
+		const outgoingText = prevApprovalQuote
+			? formatQuotedApprovalMessage(prevApprovalQuote, prevDraft)
+			: trimmed;
 		const replyMeta: LocalReplyMeta | undefined =
 			prevReply || doneAttachments.length > 0
 				? {
 						replyTo: prevReply ?? undefined,
 						attachments: doneAttachments.length > 0 ? doneAttachments : undefined,
-						displayText: doneAttachments.length > 0 ? trimmed : undefined,
+						displayText: doneAttachments.length > 0 ? outgoingText : undefined,
 					}
 				: undefined;
 
@@ -3108,13 +3167,19 @@ export default function Chat({
 		setCaretPos(null);
 		setDismissedMentionAt(null);
 		setPendingReply(null);
+		if (prevApprovalQuote) {
+			onApprovalQuoteChange?.(null);
+		}
 		clearDraftAttachments(false);
 
-		const ok = await sendText(trimmed, replyMeta, false);
+		const ok = await sendText(outgoingText, replyMeta, false);
 		if (!ok) {
 			setDraft(prevDraft);
 			if (prevReply) {
 				setPendingReply(prevReply);
+			}
+			if (prevApprovalQuote) {
+				onApprovalQuoteChange?.(prevApprovalQuote);
 			}
 			if (prevAttachments.length > 0) {
 				setDraftAttachments(prevAttachments);
@@ -3284,7 +3349,7 @@ export default function Chat({
 	const busy = thinking || sending;
 	const hasLiveRunning = busy || currentTurnActivities.some(item => item.status === "running");
 	const composerSendCheck = canSendComposerPayload({
-		text: draft,
+		text: draft.trim() ? draft : (approvalQuote ? DEFAULT_ASK_ROUTER_APPROVAL_QUESTION : draft),
 		attachments: draftAttachments,
 		sending,
 	});
@@ -3413,6 +3478,9 @@ export default function Chat({
 								decisions={decisions}
 								folders={folders}
 								threads={threads}
+								cancelledThreadIds={cancelledThreadIds}
+								cancelledTaskIds={cancelledTaskIds}
+								reconcileFailedApprovalIds={reconcileFailedApprovalIds}
 								busyApprovalIds={busyApprovalIds}
 								approvalReceipts={approvalReceipts}
 								submittedCards={submittedCards}
@@ -3433,6 +3501,7 @@ export default function Chat({
 								onSelectTask={onSelectTask}
 								onOpenThread={onOpenThread}
 								onAskAboutApproval={onAskAboutApproval}
+								onRefreshApprovalState={onRefreshApprovalState}
 								onDecide={onDecide}
 								onOpenArtifact={onOpenArtifact}
 							/>
@@ -3494,6 +3563,39 @@ export default function Chat({
 					{error && (
 						<div className="rounded-xl border border-border bg-secondary px-3 py-2 text-xs text-foreground" role="alert">
 							{error}
+						</div>
+					)}
+
+					{approvalQuote && (
+						<div
+							data-slot="approval-quote-preview"
+							className="flex w-full min-w-0 items-start gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--status-attention)_35%,var(--border))] bg-secondary/75 px-3.5 py-2 backdrop-blur-xl"
+						>
+							<div className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+								<div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+									<span>引用待确认审批 · {approvalQuote.sourceLabel}</span>
+									<span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[10.5px] text-foreground">
+										{approvalQuote.approval.tool_name}
+									</span>
+									{approvalQuote.approval.user_only && (
+										<span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground">
+											仅限本人确认
+										</span>
+									)}
+								</div>
+								<span className="line-clamp-2 text-xs leading-snug text-foreground/85">
+									{approvalQuote.toolSummary}
+								</span>
+							</div>
+							<Button
+								type="button"
+								variant="ghost"
+								size="icon-xs"
+								onClick={() => onApprovalQuoteChange?.(null)}
+								aria-label="取消引用审批"
+							>
+								<X />
+							</Button>
 						</div>
 					)}
 
