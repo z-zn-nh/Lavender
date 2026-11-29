@@ -62,6 +62,16 @@
 	--color-dim: var(--dim);
 	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
 	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-divider: var(--sidebar-divider);
+	--color-sidebar-folder: var(--sidebar-folder);
+	--color-sidebar-item: var(--sidebar-item);
+	--color-status-running: var(--status-running);
+	--color-status-running-soft: var(--status-running-soft);
+	--color-status-attention: var(--status-attention);
+	--color-status-attention-soft: var(--status-attention-soft);
+	--color-status-error: var(--status-error);
+	--color-status-error-soft: var(--status-error-soft);
+	--color-status-idle: var(--status-idle);
 }
 
 /* Monochrome White (light) default palette */
@@ -97,17 +107,39 @@
 	--input: #d4d4d8;
 	--ring: #18181b;
 	--link: #18181b;
-	--sidebar: #f5f5f4;
-	--sidebar-foreground: #52525b;
+	--sidebar: #f7f7f5;
+	--sidebar-foreground: #18181b;
+	--sidebar-folder: #3f3f46;
+	--sidebar-item: #3f3f46;
 	--sidebar-primary: #8f744f;
 	--sidebar-primary-foreground: #faf9f7;
-	--sidebar-accent: rgba(24, 24, 27, 0.08);
+	--sidebar-accent: rgba(24, 24, 27, 0.075);
 	--sidebar-accent-foreground: #18181b;
+	--sidebar-active: rgba(24, 24, 27, 0.075);
+	--sidebar-active-border: rgba(24, 24, 27, 0.06);
 	--sidebar-hover: rgba(24, 24, 27, 0.045);
-	--sidebar-muted: #8c8c94;
-	--sidebar-icon: #8c8c94;
-	--sidebar-border: rgba(24, 24, 27, 0.075);
+	--sidebar-muted: #71717a;
+	--sidebar-icon: #71717a;
+	--sidebar-border: rgba(24, 24, 27, 0.08);
+	--sidebar-divider: rgba(24, 24, 27, 0.06);
+	--sidebar-tree-guide: rgba(24, 24, 27, 0.08);
+	--sidebar-tree-guide-hover: rgba(24, 24, 27, 0.16);
 	--sidebar-ring: #8f744f;
+	--switcher-track: rgba(24, 24, 27, 0.055);
+	--switcher-thumb: #ffffff;
+	--switcher-thumb-shadow:
+		0 1px 2px rgba(0, 0, 0, 0.06),
+		0 0 0 0.5px rgba(0, 0, 0, 0.06);
+
+	/* Unified Semantic Status Palette */
+	--status-running: #0d9488;
+	--status-running-soft: rgba(13, 148, 136, 0.14);
+	--status-attention: #d97706;
+	--status-attention-soft: rgba(217, 119, 6, 0.14);
+	--status-error: #dc2626;
+	--status-error-soft: rgba(220, 38, 38, 0.12);
+	--status-idle: rgba(24, 24, 27, 0.22);
+
 	--bubble-agent: #f1f1f2;
 	--bubble-user: color-mix(in srgb, var(--foreground) 7%, var(--background));
 	--inline-code: #f4f4f5;
@@ -153,7 +185,7 @@
 		0 8px 24px color-mix(in srgb, var(--foreground) 6%, transparent);
 
 	/* Shared layout geometry tokens */
-	--left-w: 240px;
+	--left-w: 256px;
 	--titlebar-h: 40px;
 	--titlebar-x: 12px;
 	--inbox-card-w: 260px;
@@ -168,23 +200,23 @@
 	--sidebar-thread-h: 44px;
 	--sidebar-item-gap: 2px;
 	--sidebar-section-gap: 20px;
-	--sidebar-folder-gap: 14px;
-	--sidebar-icon-size: 16px;
+	--sidebar-folder-gap: 12px;
+	--sidebar-icon-size: 15px;
 	--sidebar-icon-xs: 12px;
 }
 
-/* Monochrome Black (dark) palette */
+/* Monochrome Black (dark) palette — Deep Recessed Sidebar */
 .dark,
 :root[data-theme="dark"],
 :root[data-theme="black"] {
 	color-scheme: dark;
 	--radius: 0.625rem;
 
-	--background: #0b0b0c;
+	--background: #151517;
 	--foreground: #fafafa;
-	--card: #16161a;
+	--card: #1b1c20;
 	--card-foreground: #fafafa;
-	--popover: #18181c;
+	--popover: #1c1d22;
 	--popover-foreground: #fafafa;
 	--primary: #fafafa;
 	--primary-foreground: #09090b;
@@ -198,21 +230,43 @@
 	--warning: oklch(0.828 0.189 84.429);
 	--warning-foreground: oklch(0.205 0 0);
 	--success: oklch(0.696 0.17 162.48);
-	--border: rgba(255, 255, 255, 0.1);
-	--input: rgba(255, 255, 255, 0.16);
+	--border: rgba(255, 255, 255, 0.09);
+	--input: rgba(255, 255, 255, 0.15);
 	--ring: #d4d4d8;
 	--link: #fafafa;
-	--sidebar: #212227;
-	--sidebar-foreground: #9a9ca4;
+	--sidebar: #0f0f11;
+	--sidebar-foreground: #f4f4f5;
+	--sidebar-folder: #a1a1aa;
+	--sidebar-item: #c4c4cc;
 	--sidebar-primary: #a68c67;
 	--sidebar-primary-foreground: #1a1815;
-	--sidebar-accent: #313237;
-	--sidebar-accent-foreground: #f3f4f6;
-	--sidebar-hover: rgba(255, 255, 255, 0.045);
-	--sidebar-muted: #787b86;
-	--sidebar-icon: #828590;
-	--sidebar-border: #2b2e33;
+	--sidebar-accent: rgba(255, 255, 255, 0.09);
+	--sidebar-accent-foreground: #f4f4f5;
+	--sidebar-active: rgba(255, 255, 255, 0.09);
+	--sidebar-active-border: rgba(255, 255, 255, 0.08);
+	--sidebar-hover: rgba(255, 255, 255, 0.05);
+	--sidebar-muted: #71717a;
+	--sidebar-icon: #8a8a93;
+	--sidebar-border: rgba(255, 255, 255, 0.07);
+	--sidebar-divider: rgba(255, 255, 255, 0.06);
+	--sidebar-tree-guide: rgba(255, 255, 255, 0.07);
+	--sidebar-tree-guide-hover: rgba(255, 255, 255, 0.16);
 	--sidebar-ring: #a68c67;
+	--switcher-track: rgba(255, 255, 255, 0.055);
+	--switcher-thumb: #222226;
+	--switcher-thumb-shadow:
+		inset 0 1px 0 rgba(255, 255, 255, 0.08),
+		0 1px 2px rgba(0, 0, 0, 0.35);
+
+	/* Unified Semantic Status Palette */
+	--status-running: #2dd4bf;
+	--status-running-soft: rgba(45, 212, 191, 0.16);
+	--status-attention: #f59e0b;
+	--status-attention-soft: rgba(245, 158, 11, 0.16);
+	--status-error: #f87171;
+	--status-error-soft: rgba(248, 113, 113, 0.16);
+	--status-idle: rgba(255, 255, 255, 0.20);
+
 	--bubble-agent: rgba(30, 31, 36, 0.94);
 	--bubble-user: color-mix(in srgb, var(--foreground) 10%, var(--background));
 	--inline-code: rgba(255, 255, 255, 0.08);
@@ -224,7 +278,7 @@
 	--dim: #b4b4bc;
 
 	--surface-subtle: rgb(255 255 255 / 4%);
-	--surface-card: #16161a;
+	--surface-card: #1b1c20;
 	--surface-code: rgb(0 0 0 / 50%);
 	--surface-code-deep: rgb(0 0 0 / 60%);
 	--surface-media: rgb(0 0 0 / 40%);
@@ -236,8 +290,8 @@
 	--composer-border: rgba(255, 255, 255, 0.12);
 	--composer-focus-border: rgba(255, 255, 255, 0.24);
 	--composer-focus-ring: rgba(255, 255, 255, 0.08);
-	--veil-solid: #0b0b0c;
-	--veil-transparent: rgb(11 11 12 / 0%);
+	--veil-solid: #151517;
+	--veil-transparent: rgb(21 21 23 / 0%);
 	--capsule-bg: rgba(22, 22, 26, 0.82);
 	--capsule-border: rgba(255, 255, 255, 0.12);
 	--capsule-shadow: 0 6px 20px rgb(0 0 0 / 35%);
@@ -257,6 +311,19 @@
 		inset 0 1px 0 color-mix(in srgb, var(--foreground) 20%, transparent),
 		0 1px 2px rgb(0 0 0 / 62%),
 		0 10px 26px -4px rgb(0 0 0 / 72%);
+}
+
+/* Preserve Lotion color theme sidebar hierarchy cleanly */
+:root[data-color-theme]:not([data-color-theme="default"]) {
+	--sidebar-folder: var(--sidebar-foreground);
+	--sidebar-item: var(--sidebar-foreground);
+	--sidebar-active: var(--sidebar-accent);
+	--sidebar-active-border: color-mix(in srgb, var(--sidebar-accent-foreground) 8%, transparent);
+	--sidebar-divider: var(--sidebar-border);
+	--sidebar-tree-guide: color-mix(in srgb, var(--sidebar-foreground) 12%, transparent);
+	--sidebar-tree-guide-hover: color-mix(in srgb, var(--sidebar-foreground) 24%, transparent);
+	--switcher-track: var(--sidebar-hover);
+	--switcher-thumb: var(--card);
 }
 
 @layer base {

@@ -19,7 +19,7 @@ const markdown = read("../src/markdown.ts");
 
 test("the app grid and the sidebar share one width token", () => {
   // One declaration owns the width ...
-  assert.match(css, /--left-w:\s*240px\s*;/, "index.css must declare the shared --left-w");
+  assert.match(css, /--left-w:\s*256px\s*;/, "index.css must declare the shared --left-w");
   // ... the app grid subtracts exactly that token from the chat track ...
   assert.match(css, /\.app\s*\{[^}]*grid-template-columns:\s*var\(--left-w\)\s+minmax\(0,\s*1fr\)/,
     "the app grid must reserve var(--left-w) and let the chat track shrink");

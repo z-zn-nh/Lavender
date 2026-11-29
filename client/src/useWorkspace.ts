@@ -1,6 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Approval, AttentionResponse, AutomationItem, Feedback, InboxActionRequest, InboxDetail, InboxResponse, LavenderEvent, ProviderWait, TaskView } from "./api";
-import { API_BASE, getAttention, getAutomations, getInbox, getInboxDetail, getTasks, postConversationApproval, postInboxAction } from "./api";
+import type {
+  Approval,
+  AttentionResponse,
+  AutomationItem,
+  Feedback,
+  FolderView,
+  InboxActionRequest,
+  InboxDetail,
+  InboxResponse,
+  LavenderEvent,
+  ProviderWait,
+  RssPanelResponse,
+  TaskView,
+  ThreadCreateRequest,
+  ThreadDetail,
+  ThreadView,
+  WorkerStatusView,
+} from "./api";
+import {
+  API_BASE,
+  createThread as apiCreateThread,
+  getAttention,
+  getAutomations,
+  getFolders,
+  getInbox,
+  getInboxDetail,
+  getPanels,
+  getTasks,
+  getThread,
+  getThreads,
+  getWorkers,
+  pauseWorker as apiPauseWorker,
+  postConversationApproval,
+  postInboxAction,
+  postThreadApproval,
+  registerFolder as apiRegisterFolder,
+  removeFolder as apiRemoveFolder,
+  resumeWorker as apiResumeWorker,
+} from "./api";
 import { approvalIndicator, watchAttention } from "./approvalAttention";
 import { probeCore, watchCoreHeartbeat } from "./coreHeartbeat";
 import { EventStream } from "./events";
@@ -9,6 +46,8 @@ import type { ActivityItem } from "./activity";
 import { createDemoFixture, isTaskDemoEnabled, setTaskDemoEnabled } from "./demoTasks";
 import { buildCards, conversationState, errorText } from "./workspaceModel";
 import type { AttentionCard } from "./workspaceModel";
+import { collectPendingApprovals, resolveApprovalTarget } from "./v5WorkspaceModel";
+import type { ApprovalSurface } from "./v5WorkspaceModel";
 
 const READ_KEY = `lavender.reviewed:${API_BASE}`;
 function readReviewed(): Set<string> {
@@ -28,6 +67,12 @@ export function useWorkspace() {
   const [inbox, setInbox] = useState<InboxResponse>({ tasks: [] });
   const [details, setDetails] = useState<InboxDetail[]>([]);
   const [extraDetails, setExtraDetails] = useState<Record<string, InboxDetail>>({});
+  const [folders, setFolders] = useState<FolderView[]>([]);
+  const [threads, setThreads] = useState<ThreadView[]>([]);
+  const [threadDetails, setThreadDetails] = useState<Record<string, ThreadDetail>>({});
+  const [workers, setWorkers] = useState<WorkerStatusView[]>([]);
+  const [activeWorkerCount, setActiveWorkerCount] = useState(0);
+  const [panels, setPanels] = useState<RssPanelResponse[]>([]);
   const [read, setRead] = useState(readReviewed);
   const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [demoCancelled, setDemoCancelled] = useState<Set<string>>(() => new Set());
@@ -50,6 +95,7 @@ export function useWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
   const trackedTaskIds = useRef<Set<string>>(new Set());
+  const trackedThreadIds = useRef<Set<string>>(new Set());
 
   const loadTaskDetail = useCallback(async (taskId: string) => {
     if (!taskId || taskId.startsWith("demo-")) return null;
@@ -59,32 +105,78 @@ export function useWorkspace() {
     return detail;
   }, []);
 
+  const loadThreadDetail = useCallback(async (threadId: string) => {
+    if (!threadId) return null;
+    trackedThreadIds.current.add(threadId);
+    const detail = await getThread(threadId);
+    setThreadDetails(current => ({ ...current, [threadId]: detail }));
+    return detail;
+  }, []);
+
   const refresh = useCallback(async () => {
     const request = ++generation.current;
     try {
-      const [nextTasks, nextArchived, nextAutomations, inbox] = await Promise.all([
+      const [
+        nextTasks,
+        nextArchived,
+        nextAutomations,
+        nextInbox,
+        nextFolders,
+        nextThreads,
+        nextWorkers,
+        nextPanels,
+      ] = await Promise.all([
         getTasks(false),
         getTasks(true),
         getAutomations(false),
         getInbox(),
+        getFolders().catch(() => null),
+        getThreads().catch(() => null),
+        getWorkers().catch(() => null),
+        getPanels().catch(() => null),
       ]);
-      const inboxIds = new Set(inbox.tasks.map(item => item.task_id));
+      const inboxIds = new Set(nextInbox.tasks.map(item => item.task_id));
       const extraIds = [...trackedTaskIds.current].filter(id => !inboxIds.has(id));
-      const [nextDetails, fetchedExtras] = await Promise.all([
-        Promise.all(inbox.tasks.map(item => getInboxDetail(item.task_id))),
+      const threadIdsToFetch = new Set<string>();
+      if (nextThreads) {
+        for (const item of nextThreads.threads) {
+          if (item.pending_approvals > 0 || trackedThreadIds.current.has(item.id)) {
+            threadIdsToFetch.add(item.id);
+          }
+        }
+      }
+      const [nextDetails, fetchedExtras, fetchedThreadDetails] = await Promise.all([
+        Promise.all(nextInbox.tasks.map(item => getInboxDetail(item.task_id))),
         Promise.all(extraIds.map(id => getInboxDetail(id).catch(() => null))),
+        Promise.all([...threadIdsToFetch].map(id => getThread(id).catch(() => null))),
       ]);
       if (request !== generation.current) return;
       setTasks(nextTasks.tasks);
       setArchivedTasks(nextArchived.tasks);
       setAutomations(nextAutomations.automations);
-      setInbox(inbox);
+      setInbox(nextInbox);
       setDetails(nextDetails);
+      if (nextFolders) setFolders(nextFolders.folders);
+      if (nextThreads) setThreads(nextThreads.threads);
+      if (nextWorkers) {
+        setWorkers(nextWorkers.workers);
+        setActiveWorkerCount(nextWorkers.active_count);
+      }
+      if (nextPanels) setPanels(nextPanels.panels);
       if (fetchedExtras.some(Boolean)) {
         setExtraDetails(current => {
           const next = { ...current };
           for (const item of fetchedExtras) {
             if (item) next[item.task.id] = item;
+          }
+          return next;
+        });
+      }
+      if (fetchedThreadDetails.some(Boolean)) {
+        setThreadDetails(current => {
+          const next = { ...current };
+          for (const item of fetchedThreadDetails) {
+            if (item) next[item.id] = item;
           }
           return next;
         });
@@ -116,7 +208,7 @@ export function useWorkspace() {
       if (disposed) return;
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (/^approvals?\./.test(event.kind)) feed.refresh();
-      if (/^(task|run|result|approval|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_)/.test(event.kind)) scheduleRefresh();
+      if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
       if (disposed) return;
@@ -180,9 +272,13 @@ export function useWorkspace() {
   }, [demo, demoCancelled, demoFeedback, details, extraDetails]);
   const cards = useMemo(() => buildCards(visibleEvents, visibleTasks, visibleDetails, read, decisions), [visibleEvents, visibleTasks, visibleDetails, read, decisions]);
   const pending = useMemo(() => cards.filter(card => !card.read), [cards]);
-  const pendingApprovals = useMemo(() => pending.flatMap(card => card.approval ? [card.approval] : []), [pending]);
-  useEffect(() => attentionFeed.current?.setPending(pendingApprovals), [pendingApprovals]);
-  const approvalAttention = useMemo(() => approvalIndicator(pendingApprovals, attention), [pendingApprovals, attention]);
+  const pendingApprovals = useMemo(
+    () => collectPendingApprovals(visibleEvents, threads, visibleDetails, decisions, folders, Object.values(threadDetails)),
+    [decisions, folders, threadDetails, threads, visibleDetails, visibleEvents],
+  );
+  const pendingApprovalList = useMemo(() => pendingApprovals.map(item => item.approval), [pendingApprovals]);
+  useEffect(() => attentionFeed.current?.setPending(pendingApprovalList), [pendingApprovalList]);
+  const approvalAttention = useMemo(() => approvalIndicator(pendingApprovalList, attention), [pendingApprovalList, attention]);
   const conversation = useMemo(() => conversationState(visibleEvents), [visibleEvents]);
   const markRead = useCallback((card: AttentionCard) => {
     if (card.kind !== "result" && card.kind !== "error" && !(card.kind === "connection" && !card.taskId)) return;
@@ -193,17 +289,27 @@ export function useWorkspace() {
     });
   }, []);
 
-  const decide = useCallback(async (approval: Approval, action: "approve" | "reject") => {
+  const decide = useCallback(async (
+    approval: Approval,
+    action: "approve" | "reject",
+    options?: { surface?: ApprovalSurface },
+  ) => {
     if (approval.id.startsWith("demo-")) {
       setDecisions(current => ({ ...current, [approval.id]: action === "approve" ? "approved" : "denied" }));
       return;
     }
-    if (approval.task_id) await postInboxAction(approval.task_id, { action, approval_id: approval.id });
-    else await postConversationApproval(approval.conversation_id, approval.id, action);
+    const target = resolveApprovalTarget(approval, threads, options?.surface ?? "chat");
+    if (target.kind === "thread") {
+      await postThreadApproval(target.threadId, target.approvalId, action);
+    } else if (target.kind === "inbox") {
+      await postInboxAction(target.taskId, { action, approval_id: target.approvalId });
+    } else {
+      await postConversationApproval(target.conversationId, target.approvalId, action);
+    }
     setDecisions(current => ({ ...current, [approval.id]: action === "approve" ? "approved" : "denied" }));
     attentionFeed.current?.refresh();
     await refresh();
-  }, [refresh]);
+  }, [refresh, threads]);
 
   const act = useCallback(async (taskId: string, request: InboxActionRequest) => {
     if (taskId.startsWith("demo-")) {
@@ -245,6 +351,78 @@ export function useWorkspace() {
     await Promise.all([refresh(), loadTaskDetail(taskId)]);
   }, [loadTaskDetail, refresh, visibleTasks]);
 
-  return { events: visibleEvents, activities, providerWaits, tasks: visibleTasks, archivedTasks, automations, details: visibleDetails, cards, pending, approvalAttention, conversation, loading, connected, coreUnresponsive, error,
-    decisions, demoEnabled, setDemoEnabled, refresh, ingest, markRead, decide, act, loadTaskDetail, sendTaskInstruction, inbox };
+  const registerFolder = useCallback(async (rootPath: string) => {
+    const folder = await apiRegisterFolder(rootPath);
+    await refresh();
+    return folder;
+  }, [refresh]);
+
+  const removeFolder = useCallback(async (folderId: string) => {
+    await apiRemoveFolder(folderId);
+    await refresh();
+  }, [refresh]);
+
+  const createThread = useCallback(async (payload: ThreadCreateRequest) => {
+    const detail = await apiCreateThread(payload);
+    trackedThreadIds.current.add(detail.id);
+    setThreadDetails(current => ({ ...current, [detail.id]: detail }));
+    await refresh();
+    return detail;
+  }, [refresh]);
+
+  const pauseWorker = useCallback(async (workerId: string) => {
+    const updated = await apiPauseWorker(workerId);
+    setWorkers(current => current.map(item => (item.id === updated.id ? updated : item)));
+    await refresh();
+    return updated;
+  }, [refresh]);
+
+  const resumeWorker = useCallback(async (workerId: string) => {
+    const updated = await apiResumeWorker(workerId);
+    setWorkers(current => current.map(item => (item.id === updated.id ? updated : item)));
+    await refresh();
+    return updated;
+  }, [refresh]);
+
+  return {
+    events: visibleEvents,
+    activities,
+    providerWaits,
+    tasks: visibleTasks,
+    archivedTasks,
+    automations,
+    details: visibleDetails,
+    folders,
+    threads,
+    threadDetails,
+    workers,
+    activeWorkerCount,
+    panels,
+    cards,
+    pending,
+    pendingApprovals,
+    approvalAttention,
+    conversation,
+    loading,
+    connected,
+    coreUnresponsive,
+    error,
+    decisions,
+    demoEnabled,
+    setDemoEnabled,
+    refresh,
+    ingest,
+    markRead,
+    decide,
+    act,
+    loadTaskDetail,
+    loadThreadDetail,
+    sendTaskInstruction,
+    registerFolder,
+    removeFolder,
+    createThread,
+    pauseWorker,
+    resumeWorker,
+    inbox,
+  };
 }

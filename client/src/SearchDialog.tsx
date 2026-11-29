@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { AutomationItem, LavenderEvent, TaskView } from "./api";
+import type { AutomationItem, FolderView, LavenderEvent, TaskView, ThreadView } from "./api";
 import { taskBallColor } from "./demoTasks";
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import { Icon, TaskBall } from "./ui";
+import { folderDisplayName, threadMetaLabel } from "./v5WorkspaceModel";
 import { elapsedText, record, taskStatusLabels, text } from "./workspaceModel";
 
-type SearchGroup = "任务" | "聊天" | "自动化" | "导航";
+type SearchGroup = "线程" | "任务" | "聊天" | "自动化" | "导航";
 
 interface SearchResult {
 	id: string;
@@ -71,10 +72,13 @@ export default function SearchDialog({
 	open,
 	collapsed,
 	onOpenChange,
+	folders = [],
+	threads = [],
 	tasks,
 	archivedTasks,
 	automations,
 	events,
+	onSelectThread,
 	onSelectTask,
 	onNavigate,
 	onGoChat,
@@ -83,10 +87,13 @@ export default function SearchDialog({
 	open: boolean;
 	collapsed: boolean;
 	onOpenChange: (open: boolean) => void;
+	folders?: FolderView[];
+	threads?: ThreadView[];
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
 	automations: AutomationItem[];
 	events: LavenderEvent[];
+	onSelectThread?: (threadId: string) => void;
 	onSelectTask: (taskId: string) => void;
 	onNavigate: (view: NavTarget) => void;
 	onGoChat: () => void;
@@ -132,8 +139,20 @@ export default function SearchDialog({
 
 	const todayKey = useMemo(() => toLocalDateKey(new Date().toISOString()), []);
 
+	const folderNameMap = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const folder of folders) {
+			map.set(folder.id, folderDisplayName(folder.root_path) || folder.root_path);
+		}
+		return map;
+	}, [folders]);
+
 	const activityDays = useMemo(() => {
 		const days = new Set<string>();
+		for (const thread of threads) {
+			const c = toLocalDateKey(thread.created_at);
+			if (c) days.add(c);
+		}
 		for (const item of [...tasks, ...archivedTasks]) {
 			const c = toLocalDateKey(item.task.created_at);
 			if (c) days.add(c);
@@ -148,7 +167,7 @@ export default function SearchDialog({
 			if (d) days.add(d);
 		}
 		return days;
-	}, [archivedTasks, automations, events, tasks]);
+	}, [archivedTasks, automations, events, tasks, threads]);
 
 	const calendarCells = useMemo(
 		() => buildCalendarCells(monthCursor.year, monthCursor.month),
@@ -162,11 +181,41 @@ export default function SearchDialog({
 		const list: SearchResult[] = [];
 		const close = () => onOpenChange(false);
 
-		// 1. Tasks (active first, then archived, filtered by keyword and/or selected date)
+		// 0. Registered v5 threads
+		const threadTaskIds = new Set<string>();
+		let threadCount = 0;
+		for (const thread of threads) {
+			threadTaskIds.add(thread.task_id);
+			if (selectedDate) {
+				const created = toLocalDateKey(thread.created_at);
+				if (created !== selectedDate) continue;
+			}
+			const folderName = folderNameMap.get(thread.folder_id) ?? "";
+			const meta = threadMetaLabel(thread);
+			const statusLabel = taskStatusLabels[thread.status] ?? thread.status;
+			const hay = `${thread.goal} ${folderName} ${meta} ${statusLabel}`.toLowerCase();
+			if (q && !hay.includes(q)) continue;
+			threadCount += 1;
+			list.push({
+				id: `thread:${thread.id}`,
+				group: "线程",
+				title: thread.goal,
+				subtitle: folderName ? `${folderName} · ${meta}` : meta,
+				trailing: elapsedText(thread.created_at),
+				icon: "file",
+				onSelect: () => {
+					close();
+					onSelectThread?.(thread.id);
+				},
+			});
+			if (!q && !selectedDate && threadCount >= 6) break;
+		}
+
+		// 1. Legacy Tasks (active first, then archived, filtered by keyword and/or selected date)
 		const seenTasks = new Set<string>();
 		const allTasks = [...tasks, ...archivedTasks];
 		for (const item of allTasks) {
-			if (seenTasks.has(item.task.id)) continue;
+			if (seenTasks.has(item.task.id) || threadTaskIds.has(item.task.id)) continue;
 			seenTasks.add(item.task.id);
 			if (selectedDate) {
 				const created = toLocalDateKey(item.task.created_at);
@@ -251,7 +300,6 @@ export default function SearchDialog({
 		const navItems: Array<{ id: string; title: string; subtitle: string; keywords: string; icon: SearchResult["icon"]; action: () => void }> = [
 			{ id: "nav:chat", title: "回到聊天", subtitle: "Lavender 对话主视图", keywords: "聊天 chat lavender 对话", icon: "chat", action: onGoChat },
 			{ id: "nav:library", title: "打开 Library", subtitle: "已归档任务与资料", keywords: "library 空间 库 归档 文档", icon: "file", action: () => onNavigate("library") },
-			{ id: "nav:plugins", title: "打开插件", subtitle: "扩展与工具插件（即将上线）", keywords: "插件 plugins 扩展", icon: "sparkle", action: () => onNavigate("plugins") },
 			{ id: "nav:automation", title: "打开自动化", subtitle: "定时与事件触发任务", keywords: "自动化 automation 定时", icon: "clock", action: () => onNavigate("automation") },
 			{ id: "nav:connectors", title: "打开连接器", subtitle: "外部服务与账号", keywords: "连接器 connectors 服务", icon: "plug", action: () => onNavigate("connectors") },
 			{ id: "nav:settings", title: "打开设置", subtitle: "外观与服务状态", keywords: "设置 settings 外观 亮色 暗色 演示", icon: "settings", action: () => onOpenSettings("settings") },
@@ -274,7 +322,7 @@ export default function SearchDialog({
 		}
 
 		return list;
-	}, [archivedTasks, automations, events, onGoChat, onNavigate, onOpenChange, onOpenSettings, onSelectTask, q, selectedDate, tasks]);
+	}, [archivedTasks, automations, events, folderNameMap, onGoChat, onNavigate, onOpenChange, onOpenSettings, onSelectTask, onSelectThread, q, selectedDate, tasks, threads]);
 
 	useEffect(() => {
 		setActiveIndex(current => (results.length === 0 ? 0 : Math.min(current, results.length - 1)));

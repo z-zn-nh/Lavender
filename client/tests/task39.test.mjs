@@ -29,10 +29,10 @@ test("Task progress card floats below titlebar without top-edge collision or 任
 	assert.match(css, /\.right-panel-enter\[data-floating-task\]\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?top:\s*56px;[\s\S]*?right:\s*12px;/);
 });
 
-test("Sidebar thread list uses airy spacing + quiet header and keeps Connectors in SidebarFooter (TASK-39 #3 & #5 / fix39)", () => {
-	assert.match(sidebar, /<SidebarGroup aria-label="Threads">[\s\S]*?<SidebarGroupLabel>[\s\S]*?<span className="mr-auto">Threads<\/span>/);
-	assert.match(sidebar, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?<ItemTitle[^>]*text-\[14px\]/);
-	assert.match(sidebar, /<SidebarFooter>[\s\S]*?<SidebarMenuAction[\s\S]*?aria-label="连接器"[\s\S]*?连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
+test("Sidebar v5 folder-thread tree uses quiet header/rows and keeps Settings + Workers in SidebarFooter (TASK-39 #3 & #5 / V5-4b)", () => {
+	assert.match(sidebar, /aria-label="文件夹与线程"/);
+	assert.match(sidebar, /h-\[30px\] w-full min-w-0 items-center gap-2/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?<span>后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
 });
 
 test("TaskDetail anchors initial brief assignment at top, places C/W left and R/User right (TASK-39 #4)", () => {
@@ -45,9 +45,9 @@ test("TaskDetail anchors initial brief assignment at top, places C/W left and R/
 	assert.match(css, /@container task-detail \(inline-size < 1200px\)/);
 });
 
-test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/collapse, and Search UI animates (Round 3)", () => {
-	// Right-aligned elapsed time on thread rows + status-only subtitle
-	assert.match(sidebar, /<ItemHeader[^>]*>[\s\S]*?tabular-nums[^>]*>\s*\{timeText\}/);
+test("Sidebar places thread time in tooltip, top-bar aligns ball gap with search/collapse, and Search UI animates (Round 3 / V5-4b)", () => {
+	// Thread tooltip shows meta, status, and tabular-nums created_at time
+	assert.match(sidebar, /tabular-nums[^>]*>\s*\{meta\} · \{statusLabel\} · \{formatThreadTime\(thread\.created_at\)\}/);
 	assert.match(sidebar, /onClick=\{\(\) => onOpenSearch\?\.\(\)\}/);
 
 	// Collapsed Search adds mr-1.5 so first TaskBall matches 20px icon-to-icon spacing with toggle <-> search
@@ -111,9 +111,9 @@ test("Solid theme chat background (fix37), circular Settings badge, and seamless
 	assert.match(chat, /USER_BUBBLE_SURFACE/);
 	assert.match(chat, /ASSISTANT_BUBBLE_SURFACE/);
 
-	// Circular bottom-left Settings badge when collapsed + SidebarFooter Connectors action
-	assert.match(app, /sidebar-settings-toggle[^\"]*rounded-full/);
-	assert.match(sidebar, /<SidebarFooter>[\s\S]*?aria-label="连接器"/);
+	// Circular bottom-left Settings badge when collapsed + SidebarFooter Workers trigger
+	assert.match(app, /sidebar-settings-toggle[^"]*rounded-full/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenWorkers\?\.\(\)/);
 
 	// Seamless full-height Search rail without floating card box-shadow or nested card shadows
 	assert.match(app, /sidebar-toggle[\s\S]*?z-\[65\]/);

@@ -3,11 +3,13 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import Chat from "./Chat";
 import type { DraftRequest } from "./Chat";
 import PageView from "./PageView";
+import PanelView from "./PanelView";
 import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./Sidebar";
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import InboxDialog from "./InboxDialog";
-import { Inbox, Moon, Sun } from "lucide-react";
+import WorkersDialog from "./WorkersDialog";
+import { Bell, Check, Inbox, Moon, Sun, X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -19,13 +21,16 @@ import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon, TaskBall } from "./ui";
-import { patchAutomation, reanchorAutomation } from "./api";
-import type { AutomationItem } from "./api";
+import { getThreadEvents, patchAutomation, reanchorAutomation } from "./api";
+import type { AutomationItem, LavenderEvent } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
+import { folderDisplayName, threadMetaLabel, threadStatusKind } from "./v5WorkspaceModel";
+import type { PendingApprovalItem } from "./v5WorkspaceModel";
 import {
 	SIDEBAR_WIDTH_KEY,
 	applyColorTheme,
+	approvalPreview,
 	clampSidebarWidth,
 	errorText,
 	readColorTheme,
@@ -38,19 +43,26 @@ import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
 import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
 import { Button } from "@/components/ui/button";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 // Chat-top veil. Opaque window background across `--chat-header-h`,
 // then fades to transparent over `--chat-fade-h`.
 const chatVeil = "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--chat-header-h), var(--veil-transparent) var(--chat-content-top))";
 
 const ACTIVE = new Set(["open", "running", "waiting_user"]);
-type SidebarView = "chat" | NavTarget | "task";
+type SidebarView = "chat" | NavTarget | "task" | "thread" | "panel";
 export type AppRoute =
 	| { kind: "chat" }
 	| { kind: NavTarget }
-	| { kind: "task"; taskId: string };
+	| { kind: "task"; taskId: string }
+	| { kind: "thread"; threadId: string }
+	| { kind: "panel"; panelId: string };
 const PAGE_TITLES: Record<NavTarget, string> = {
-	library: "空间",
+	library: "空间与历史",
 	automation: "自动化",
 	connectors: "连接器",
 	plugins: "插件",
@@ -62,6 +74,9 @@ export default function App() {
 	const [mailCardId, setMailCardId] = useState<string | null>(null);
 	const [settings, setSettings] = useState<SettingsPage | null>(null);
 	const [inboxOpen, setInboxOpen] = useState(false);
+	const [workersOpen, setWorkersOpen] = useState(false);
+	const [approvalsOpen, setApprovalsOpen] = useState(false);
+	const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
 	const [docPath, setDocPath] = useState<string | null>(null);
@@ -72,6 +87,10 @@ export default function App() {
 	const [stopping, setStopping] = useState(false);
 	const [view, setView] = useState<SidebarView>("chat");
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+	const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+	const [selectedPanelId, setSelectedPanelId] = useState<string | null>(null);
+	const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
+	const [threadEventsLoading, setThreadEventsLoading] = useState(false);
 	const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
 		readSidebarWidth(undefined, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
 	const [resizingSidebar, setResizingSidebar] = useState(false);
@@ -201,11 +220,31 @@ export default function App() {
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
 				event.preventDefault();
 				setSearchOpen(value => !value);
+			} else if ((event.ctrlKey || event.metaKey) && event.key === "0") {
+				event.preventDefault();
+				switchView("chat");
 			}
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, []);
+	}, [switchView]);
+
+	useEffect(() => {
+		if (view !== "thread" || !selectedThreadId) return;
+		let alive = true;
+		setThreadEventsLoading(true);
+		void getThreadEvents(selectedThreadId)
+			.then(res => {
+				if (alive) setThreadEvents(res.events);
+			})
+			.catch(() => {
+				if (alive) setThreadEvents([]);
+			})
+			.finally(() => {
+				if (alive) setThreadEventsLoading(false);
+			});
+		return () => { alive = false; };
+	}, [selectedThreadId, view]);
 
 	const running = data.tasks.find(item => !["cancelled", "completed", "waiting_user", "failed"].includes(item.task.status)
 		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending")));
@@ -250,10 +289,33 @@ export default function App() {
 		[data.details, selectedTaskId],
 	);
 	const selectedTask = selectedTaskDetail?.task ?? selectedTaskView?.task ?? null;
+	const selectedThreadSummary = useMemo(
+		() => (selectedThreadId ? data.threads.find(item => item.id === selectedThreadId) ?? null : null),
+		[data.threads, selectedThreadId],
+	);
+	const selectedThreadDetail = selectedThreadId ? data.threadDetails[selectedThreadId] ?? null : null;
+	const selectedThread = selectedThreadDetail ?? selectedThreadSummary;
+	const selectedThreadFolder = useMemo(() => {
+		if (!selectedThread) return null;
+		return data.folders.find(item => item.id === selectedThread.folder_id) ?? null;
+	}, [data.folders, selectedThread]);
+	const selectedThreadFolderName = selectedThreadDetail?.root_path
+		? folderDisplayName(selectedThreadDetail.root_path)
+		: selectedThreadFolder
+			? folderDisplayName(selectedThreadFolder.root_path)
+			: null;
+	const selectedPanel = useMemo(
+		() => (selectedPanelId ? data.panels.find(item => item.id === selectedPanelId) ?? null : null),
+		[data.panels, selectedPanelId],
+	);
 	const usagePauses = useMemo(() => activeUsagePauses(data.events), [data.events]);
 	const route: AppRoute = view === "task" && selectedTaskId
 		? { kind: "task", taskId: selectedTaskId }
-		: { kind: view === "task" ? "chat" : view };
+		: view === "thread" && selectedThreadId
+			? { kind: "thread", threadId: selectedThreadId }
+			: view === "panel" && selectedPanelId
+				? { kind: "panel", panelId: selectedPanelId }
+				: { kind: view === "task" || view === "thread" || view === "panel" ? "chat" : view };
 
 	const mailCard = mailCardId ? data.cards.find(card => card.id === mailCardId) ?? null : null;
 	const panelContent: PanelContent | null = docPath ? { kind: "document", path: docPath }
@@ -266,12 +328,34 @@ export default function App() {
 		switchView("task");
 		void data.loadTaskDetail(taskId);
 	}
+	function openThread(threadId: string) {
+		setSelectedThreadId(threadId);
+		switchView("thread");
+		void data.loadThreadDetail(threadId);
+	}
+	function openPanel(panelId: string) {
+		setSelectedPanelId(panelId);
+		switchView("panel");
+	}
 	const openArtifact = useCallback((path: string) => { setDocPath(path); setPanelMaximized(false); }, []);
 	function closePanel() { setDocPath(null); setMailCardId(null); setBrowserClosed(true); setPanelMaximized(false); }
 
 	function startPrompt(template: string) {
 		setDraftRequest({ key: Date.now(), text: template });
 		switchView("chat");
+	}
+
+	async function handleQuickApproval(item: PendingApprovalItem, action: "approve" | "reject") {
+		if (busyApprovalId !== null) return;
+		setBusyApprovalId(item.approval.id);
+		setActionError(null);
+		try {
+			await data.decide(item.approval, action, { surface: "topbar" });
+		} catch (exc) {
+			setActionError(errorText(exc));
+		} finally {
+			setBusyApprovalId(null);
+		}
 	}
 
 	function handleCreateFromTopBar() {
@@ -371,13 +455,23 @@ export default function App() {
 		<Sidebar view={view} collapsed={collapsed}
 			onToggleCollapsed={setCollapsed}
 			width={sidebarWidth} resizing={resizingSidebar}
+			folders={data.folders} threads={data.threads}
+			panels={data.panels} pendingApprovals={data.pendingApprovals}
+			workersCount={data.activeWorkerCount}
+			selectedThreadId={selectedThreadId} selectedPanelId={selectedPanelId}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
 			automations={data.automations} pendingCards={data.pending}
 			activeTasks={activeTasks} selectedTaskId={selectedTaskId}
 			searchOpen={searchOpen} onOpenSearchChange={setSearchOpen}
 			onGoChat={() => switchView("chat")}
-			onNavigate={switchView} onSelectTask={openTask} onOpenSearch={() => setSearchOpen(true)}
+			onNavigate={switchView} onSelectTask={openTask}
+			onSelectThread={openThread} onSelectPanel={openPanel}
+			onOpenSearch={() => setSearchOpen(true)}
 			onOpenSettings={setSettings}
+			onOpenWorkers={() => setWorkersOpen(true)}
+			onRegisterFolder={data.registerFolder}
+			onRemoveFolder={data.removeFolder}
+			onCreateThread={data.createThread}
 			onResizeStart={handleSidebarResizeStart} onResizeReset={handleSidebarResizeReset} />
 
 		{/* Persistent bottom-left Settings badge: circular badge that stays
@@ -406,50 +500,197 @@ export default function App() {
 						<Inbox size={16} aria-hidden="true" />
 					</button>
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
-						className="task-title-enter flex min-w-0 max-w-[260px] shrink items-center gap-2">
+						className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-2">
+						<button type="button" onClick={() => switchView("chat")}
+							className="shrink-0 text-[13px] text-dim transition-colors hover:text-ink">
+							Lavender
+						</button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
 						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={18} />
 						<h1 className="pageview-title truncate text-[15px] font-semibold leading-none text-ink">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-warning">用量暂停</span>}
 					</div>}
-					{view !== "chat" && view !== "task" && <h1 className="pageview-title shrink-0 text-[15px] font-semibold leading-none text-ink">
-						{PAGE_TITLES[view]}
-					</h1>}
+					{view === "thread" && <div className="task-title-enter flex min-w-0 max-w-[460px] shrink items-center gap-1.5">
+						<button type="button" onClick={() => switchView("chat")}
+							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+							Lavender
+						</button>
+						{selectedThreadFolderName && <>
+							<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
+							<span className="max-w-[140px] shrink truncate text-[13px] text-dim">{selectedThreadFolderName}</span>
+						</>}
+						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
+						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
+							{selectedThread?.goal ?? "线程"}
+						</h1>
+					</div>}
+					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
+						<button type="button" onClick={() => switchView("chat")}
+							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+							Lavender
+						</button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
+						<span className="shrink-0 text-[13px] text-dim">产出</span>
+						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
+						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
+							{selectedPanel ? `RSS · ${selectedPanel.id}` : selectedPanelId ?? "面板"}
+						</h1>
+					</div>}
+					{view !== "chat" && view !== "task" && view !== "thread" && view !== "panel" && <div className="flex min-w-0 shrink items-center gap-1.5">
+						<button type="button" onClick={() => switchView("chat")}
+							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+							Lavender
+						</button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
+						<h1 className="pageview-title shrink-0 text-[15px] font-semibold leading-none text-ink">
+							{PAGE_TITLES[view]}
+						</h1>
+					</div>}
 					{renderTopBalls && <div className={`transition-opacity duration-150 ease-out ${topBallsVisible ? "task-balls-fade-in opacity-100" : "pointer-events-none opacity-0"}`}>
 						<TaskBallMenu activeTasks={activeTasks} details={data.details} events={data.events} onSelectTask={openTask} />
 					</div>}
 				</div>
 				<div className="pointer-events-auto h-full min-w-3 flex-1" data-tauri-drag-region={desktop || undefined} aria-hidden="true" />
-				{view === "chat" && (() => {
-					const nextMode: ThemeMode = theme === "dark" ? "light" : "dark";
-					const canToggleVariant = themeSupportsMode(colorTheme, nextMode);
-					const isDefaultColor = colorTheme === DEFAULT_COLOR_THEME_ID;
-					const lightLabel = isDefaultColor ? "纯白" : "亮色";
-					const darkLabel = isDefaultColor ? "纯黑" : "暗色";
-					return (
-					<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
-						<Button
-							type="button"
-							variant="ghost"
-							size="sm"
-							disabled={!canToggleVariant}
-							onClick={() => handleThemeChange(theme === "dark" ? "light" : "dark")}
-							aria-label={!canToggleVariant ? `当前配色仅支持${theme === "dark" ? "暗色" : "亮色"}` : theme === "dark" ? `切换到${lightLabel}主题` : `切换到${darkLabel}主题`}
-						>
-							{theme === "dark" ? (
-								<>
-									<Sun />
-									<span className="hidden sm:inline">{lightLabel}</span>
-								</>
+				<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+					<DropdownMenu open={approvalsOpen} onOpenChange={setApprovalsOpen}>
+						<DropdownMenuTrigger asChild>
+							<button
+								type="button"
+								aria-label={`待确认 (${data.pendingApprovals.length})`}
+								data-pending-approvals={data.pendingApprovals.length}
+								className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium tabular-nums transition-colors ${
+									data.pendingApprovals.length > 0
+										? "border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[var(--status-attention-soft)] text-[var(--status-attention)] hover:brightness-95"
+										: "border-border bg-background/75 text-dim hover:bg-foreground/[0.06] hover:text-ink"
+								}`}
+							>
+								<Bell className="size-3.5 shrink-0" strokeWidth={1.75} />
+								<span>待确认 ({data.pendingApprovals.length})</span>
+							</button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent align="end" className="w-[340px] max-w-[calc(100%-24px)] p-2.5">
+							<div className="mb-2 flex items-center justify-between px-1">
+								<span className="text-xs font-semibold text-foreground">
+									待确认审批 ({data.pendingApprovals.length})
+								</span>
+								<span className="text-[11px] text-muted-foreground">点击直接处理或回主聊</span>
+							</div>
+							{data.pendingApprovals.length === 0 ? (
+								<div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
+									暂无待确认事项
+								</div>
 							) : (
-								<>
-									<Moon />
-									<span className="hidden sm:inline">{darkLabel}</span>
-								</>
+								<div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-0.5">
+									{data.pendingApprovals.map((item) => {
+										const preview = approvalPreview(item.approval);
+										const summary = preview.subject || preview.recipient || preview.draft || preview.description || item.approval.tool_name;
+										const sourceLabel = item.folderName && item.threadGoal
+											? `${item.folderName} · ${item.threadGoal}`
+											: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
+										const isBusy = busyApprovalId === item.approval.id;
+										return (
+											<div
+												key={item.approval.id}
+												className="rounded-lg border border-border bg-card p-2.5 text-xs"
+											>
+												<div className="flex items-center justify-between gap-2">
+													<span className="min-w-0 truncate font-medium text-foreground">
+														{sourceLabel}
+													</span>
+													<span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+														{item.approval.tool_name}
+													</span>
+												</div>
+												<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">
+													{summary}
+												</p>
+												<div className="mt-2 flex flex-wrap items-center gap-1.5">
+													<Button
+														type="button"
+														size="sm"
+														disabled={busyApprovalId !== null}
+														onClick={() => void handleQuickApproval(item, "approve")}
+														className="h-6 gap-1 px-2 text-[11px]"
+													>
+														<Check className="size-3" strokeWidth={2} />
+														<span>{isBusy ? "提交中…" : "批准"}</span>
+													</Button>
+													<Button
+														type="button"
+														variant="outline"
+														size="sm"
+														disabled={busyApprovalId !== null}
+														onClick={() => void handleQuickApproval(item, "reject")}
+														className="h-6 gap-1 px-2 text-[11px]"
+													>
+														<X className="size-3" strokeWidth={2} />
+														<span>拒绝</span>
+													</Button>
+													<Button
+														type="button"
+														variant="ghost"
+														size="sm"
+														onClick={() => {
+															setApprovalsOpen(false);
+															startPrompt(`请帮我评估这条待确认审批（${item.approval.tool_name} · ${item.approval.id}）：${summary}`);
+														}}
+														className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+													>
+														去主聊讨论
+													</Button>
+													{item.threadId && (
+														<Button
+															type="button"
+															variant="ghost"
+															size="sm"
+															onClick={() => {
+																setApprovalsOpen(false);
+																openThread(item.threadId!);
+															}}
+															className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+														>
+															打开线程
+														</Button>
+													)}
+												</div>
+											</div>
+										);
+									})}
+								</div>
 							)}
-						</Button>
-					</div>
-					);
-				})()}
+						</DropdownMenuContent>
+					</DropdownMenu>
+
+					{view === "chat" && (() => {
+						const nextMode: ThemeMode = theme === "dark" ? "light" : "dark";
+						const canToggleVariant = themeSupportsMode(colorTheme, nextMode);
+						const isDefaultColor = colorTheme === DEFAULT_COLOR_THEME_ID;
+						const lightLabel = isDefaultColor ? "纯白" : "亮色";
+						const darkLabel = isDefaultColor ? "纯黑" : "暗色";
+						return (
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								disabled={!canToggleVariant}
+								onClick={() => handleThemeChange(theme === "dark" ? "light" : "dark")}
+								aria-label={!canToggleVariant ? `当前配色仅支持${theme === "dark" ? "暗色" : "亮色"}` : theme === "dark" ? `切换到${lightLabel}主题` : `切换到${darkLabel}主题`}
+							>
+								{theme === "dark" ? (
+									<>
+										<Sun />
+										<span className="hidden sm:inline">{lightLabel}</span>
+									</>
+								) : (
+									<>
+										<Moon />
+										<span className="hidden sm:inline">{darkLabel}</span>
+									</>
+								)}
+							</Button>
+						);
+					})()}
+				</div>
 			</div>
 
 			{/* Single persistent Router avatar (TASK-31 / TASK-32): glides smoothly
@@ -484,6 +725,109 @@ export default function App() {
 					onReanchorAutomation={item => void reanchorAutomationRule(item)}
 					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)}
 					onDeterministicRule={editDeterministicRule} />}
+				{view === "panel" && selectedPanelId && (
+					<PanelView
+						panelId={selectedPanelId}
+						cachedPanel={selectedPanel}
+						onAskRouter={startPrompt}
+					/>
+				)}
+				{view === "thread" && selectedThreadId && (() => {
+					const statusKind = selectedThread ? threadStatusKind(selectedThread) : "idle";
+					const metaLabel = selectedThread ? threadMetaLabel(selectedThread) : "Pi · 写";
+					const recentEvents = threadEvents.slice(-12);
+					return (
+						<section aria-label="线程基础视图" className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
+							<div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
+								<div className="rounded-[12px] border border-border bg-card p-5">
+									<div className="flex flex-wrap items-start justify-between gap-3">
+										<div className="min-w-0 flex-1">
+											<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+												{selectedThreadFolderName && (
+													<span className="rounded bg-secondary px-2 py-0.5 text-secondary-foreground">
+														{selectedThreadFolderName}
+													</span>
+												)}
+												<span className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+													{metaLabel}
+												</span>
+												<span
+													className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+													style={{
+														backgroundColor:
+															statusKind === "running"
+																? "var(--status-running-soft)"
+																: statusKind === "waiting"
+																	? "var(--status-attention-soft)"
+																	: statusKind === "error"
+																		? "var(--status-error-soft)"
+																		: "var(--sidebar-hover)",
+														color:
+															statusKind === "running"
+																? "var(--status-running)"
+																: statusKind === "waiting"
+																	? "var(--status-attention)"
+																	: statusKind === "error"
+																		? "var(--status-error)"
+																		: "var(--sidebar-muted)",
+													}}
+												>
+													{selectedThread?.status ?? "open"}
+												</span>
+											</div>
+											<h2 className="mt-2.5 text-base font-semibold text-foreground">
+												{selectedThread?.goal ?? selectedThreadId}
+											</h2>
+											{selectedThreadDetail?.root_path && (
+												<p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+													{selectedThreadDetail.root_path}
+												</p>
+											)}
+										</div>
+										<div className="flex shrink-0 items-center gap-2">
+											<Button
+												type="button"
+												variant="outline"
+												size="sm"
+												onClick={() => startPrompt(`关于线程「${selectedThread?.goal ?? selectedThreadId}」（${selectedThreadId}）：`)}
+											>
+												在主聊与 R 讨论
+											</Button>
+										</div>
+									</div>
+									<p className="mt-4 rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+										当前处于 V5-4b 基础线程入口：可查看线程元信息、待审状态与事件流水；完整对话输入、Steer 能力提示与吸顶审批卡将在下一步 V5-4c 接入。
+									</p>
+								</div>
+
+								<div className="rounded-[12px] border border-border bg-card p-4">
+									<div className="mb-3 flex items-center justify-between">
+										<h3 className="text-xs font-semibold text-foreground">近期线程事件</h3>
+										<span className="text-[11px] text-muted-foreground tabular-nums">
+											{threadEventsLoading ? "加载中…" : `${recentEvents.length} 条`}
+										</span>
+									</div>
+									{recentEvents.length === 0 ? (
+										<p className="py-4 text-center text-xs text-muted-foreground">
+											{threadEventsLoading ? "正在读取线程事件…" : "暂无线程事件记录"}
+										</p>
+									) : (
+										<ul className="flex flex-col gap-1.5">
+											{recentEvents.map((ev) => (
+												<li key={ev.id} className="flex items-center justify-between gap-3 rounded-md bg-muted/35 px-2.5 py-1.5 text-xs">
+													<span className="min-w-0 truncate font-mono text-foreground">{ev.kind}</span>
+													<time dateTime={ev.created_at} className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+														{new Date(ev.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+													</time>
+												</li>
+											))}
+										</ul>
+									)}
+								</div>
+							</div>
+						</section>
+					);
+				})()}
 				{view === "plugins" && <section className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
 					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
 						<p className="text-sm font-medium text-foreground">插件</p>
@@ -558,10 +902,15 @@ export default function App() {
 		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={data.refresh}
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
+		<WorkersDialog open={workersOpen} onOpenChange={setWorkersOpen}
+			workers={data.workers} activeCount={data.activeWorkerCount}
+			onPauseWorker={data.pauseWorker} onResumeWorker={data.resumeWorker} />
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
+			folders={data.folders} threads={data.threads}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
 			automations={data.automations} events={data.events}
+			onSelectThread={openThread}
 			onSelectTask={openTask} onNavigate={switchView}
 			onGoChat={() => switchView("chat")} onOpenSettings={setSettings} />
 	</div>;

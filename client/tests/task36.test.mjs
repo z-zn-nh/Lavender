@@ -39,11 +39,12 @@ test("RightPanel removes multi-task list mode and displays only current Task run
 	assert.match(rightPanel, /data-task-progress=\{currentTask\.id\}/);
 });
 
-test("Sidebar renders v5 Threads group and footer without legacy placeholder copy (TASK-36 #4 / TASK-37)", () => {
-	assert.match(sidebar, /<SidebarGroup aria-label="Threads">/);
+test("Sidebar renders v5 folder-thread tree and footer without legacy placeholder copy (TASK-36 #4 / V5-4b)", () => {
+	assert.match(sidebar, /aria-label="文件夹与线程"/);
+	assert.match(sidebar, /aria-label="R 的产出"/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 	assert.doesNotMatch(sidebar, /flex-1"\s+aria-hidden="true"|min-h-0 flex-1/, "Sidebar keeps no empty spacer placeholder between nav and bottom controls");
-	assert.match(sidebar, /<SidebarContent>[\s\S]*?<SidebarGroup aria-label="Threads">[\s\S]*?<\/SidebarContent>\s*<SidebarFooter>/);
+	assert.match(sidebar, /<SidebarContent[\s\S]*?aria-label="文件夹与线程"[\s\S]*?<\/SidebarContent>\s*<SidebarFooter/);
 });
 
 test("top-bar Task balls and dropdown render only when collapsed and activeTasks.length > 0 (TASK-37)", () => {

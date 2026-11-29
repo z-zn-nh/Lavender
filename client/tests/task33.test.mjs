@@ -84,17 +84,19 @@ const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
 
-test("connectors returns to sidebar bottom next to Settings while nav keeps v5 entries (TASK-33 #1 / TASK-35)", () => {
-	assert.match(sidebar, /onNavigate\("plugins"\)/);
+test("v5 sidebar keeps workspace entries in Outputs tab and Settings + Workers in footer (TASK-33 #1 / V5-4b)", () => {
 	assert.match(sidebar, /onNavigate\("library"\)/);
-	assert.match(sidebar, /<SidebarFooter>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onNavigate\("connectors"\)[\s\S]*?<span[^>]*>连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /onNavigate\("automation"\)/);
+	assert.match(sidebar, /onNavigate\("connectors"\)/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<span>后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 });
 
 const workspaceModel = read("../src/workspaceModel.ts");
 
-test("sidebar shows Threads list while collapsed state moves balls to TaskBallMenu", () => {
-	assert.match(sidebar, /aria-label="Threads"/);
+test("sidebar shows v5 folder-thread tree while collapsed state moves balls to TaskBallMenu", () => {
+	assert.match(sidebar, /aria-label="文件夹与线程"/);
+	assert.match(sidebar, /aria-label="R 的产出"/);
 	assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
 	assert.match(app, /<TaskBallMenu/);
 });
@@ -103,10 +105,10 @@ test("Chat composer raises bottom margin to 20px above bottom window edge (TASK-
 	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
 });
 
-test("sidebar width is draggable within 200-300px, resets to 240px on double click and persists in localStorage (TASK-33 #4 / TASK-37)", () => {
-	assert.match(sidebar, /export const SIDEBAR_DEFAULT_WIDTH = 240;/);
-	assert.match(sidebar, /export const SIDEBAR_MIN_WIDTH = 200;/);
-	assert.match(sidebar, /export const SIDEBAR_MAX_WIDTH = 300;/);
+test("sidebar width is draggable within 220-320px, resets to 256px on double click and persists in localStorage (TASK-33 #4 / V5-4b)", () => {
+	assert.match(sidebar, /export const SIDEBAR_DEFAULT_WIDTH = 256;/);
+	assert.match(sidebar, /export const SIDEBAR_MIN_WIDTH = 220;/);
+	assert.match(sidebar, /export const SIDEBAR_MAX_WIDTH = 320;/);
 	assert.match(sidebar, /role="separator"[\s\S]*?cursor-col-resize/);
 	assert.match(sidebar, /onDoubleClick=\{onResizeReset\}/);
 

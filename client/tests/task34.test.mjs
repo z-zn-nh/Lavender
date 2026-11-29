@@ -11,15 +11,16 @@ const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 const taskBallMenu = read("../src/TaskBallMenu.tsx");
 
-test("Sidebar renders v5 nav entries, Threads section, and bottom Settings + 连接器 (TASK-37 / UI polish)", () => {
-	assert.match(sidebar, /aria-label="Threads"/);
+test("Sidebar renders v5 folder-thread tree, Outputs view, and bottom Settings + Workers pill (V5-4b)", () => {
+	assert.match(sidebar, /aria-label="文件夹与线程"/);
+	assert.match(sidebar, /aria-label="R 的产出"/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 	assert.match(sidebar, /aria-label="搜索"/);
-	assert.match(sidebar, /<span>插件<\/span>/);
-	assert.match(sidebar, /<span>空间<\/span>/);
-	assert.match(sidebar, /All projects/);
-	assert.match(app, /aria-label="设置"/);
+	assert.match(sidebar, /aria-label="新建"/);
+	assert.match(sidebar, /成果与历史任务/);
 	assert.match(sidebar, /<span[^>]*>连接器<\/span>/);
+	assert.match(sidebar, /<span>后台 · \{workersCount\}<\/span>/);
+	assert.match(app, /aria-label="设置"/);
 });
 
 test("Task balls appear in shared top bar only when collapsed; clicking a ball toggles dropdown while row click opens Task (TASK-37)", () => {

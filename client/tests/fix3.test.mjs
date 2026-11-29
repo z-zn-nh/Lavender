@@ -30,10 +30,10 @@ test("window controls and the top-left icons share the same titlebar row", () =>
   assert.doesNotMatch(controls, /right-1\.5 top-1\b/, "the old top-1 offset is gone");
   assert.match(app, /inset-x-0 top-0 z-\[60\] flex h-10 items-center/,
     "the main top bar shares the top 40px titlebar row");
-  assert.match(sidebar, /flex h-8 shrink-0 items-center justify-between/,
-    "the sidebar top row must align with the top-2 h-8 row");
+  assert.match(sidebar, /flex h-11 shrink-0 items-center justify-between/,
+    "the sidebar top brand row uses v5 44px geometry");
   assert.doesNotMatch(sidebar, /h-11 shrink-0 items-center justify-end gap-1 pt-1\.5/,
-    "the sidebar must not use the old 44px + pt-1.5 row");
+    "the sidebar must not use the old pt-1.5 spacing");
 });
 
 test("the top bar has expand/search plus TaskBallMenu dropdown (TASK-34)", () => {

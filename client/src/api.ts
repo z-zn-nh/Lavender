@@ -174,6 +174,151 @@ export interface Approval {
   handle_id: string | null;
   task_id?: string | null;
   status: "pending" | "approved" | "denied";
+  thread_id?: string | null;
+  folder_id?: string | null;
+  role?: ThreadRole | null;
+  generation?: number;
+  user_only?: boolean;
+  decided_by?: "user" | "router_on_behalf" | null;
+  authorizing_message_id?: string | null;
+  authorizing_quote?: string | null;
+  consumed_at?: string | null;
+  proposal_id?: string | null;
+  decided_at?: string | null;
+  resume_run_id?: string | null;
+}
+
+export interface FolderView {
+  id: string;
+  root_path: string;
+}
+
+export interface FoldersResponse {
+  folders: FolderView[];
+}
+
+export type WorkerRunStatus = RunStatus;
+
+export interface WorkerRunView {
+  id: string;
+  status: WorkerRunStatus;
+  created_at: string;
+}
+
+export type ThreadRole = "writer" | "reviewer";
+
+export interface ThreadView {
+  id: string;
+  folder_id: string;
+  task_id: string;
+  adapter: string;
+  role: ThreadRole;
+  generation: number;
+  goal: string;
+  status: string;
+  active: boolean;
+  pending_approvals: number;
+  created_at: string;
+  latest_run: WorkerRunView | null;
+}
+
+export interface ThreadsResponse {
+  threads: ThreadView[];
+}
+
+export interface ThreadCreateRequest {
+  folder_id: string;
+  goal: string;
+  adapter?: "pi_rpc";
+  role?: ThreadRole;
+  conversation_id?: string;
+}
+
+export interface ThreadPromptResponse {
+  mode: "queued_run" | "queued_steer";
+  run_id: string;
+}
+
+export interface ThreadCancelResponse {
+  cancelled: boolean;
+  cancel_thread: boolean;
+}
+
+export interface ThreadCapabilities {
+  supports_resume: boolean;
+  supports_steer: "queue_only";
+  supports_usage: boolean;
+  supports_pre_tool_hook: boolean;
+}
+
+export interface ThreadApprovalView {
+  id: string;
+  conversation_id: string;
+  task_id: string;
+  thread_id: string;
+  folder_id: string;
+  role: ThreadRole;
+  generation: number;
+  tool_name: string;
+  action_tiers: ActionTier[];
+  arguments: Record<string, unknown>;
+  status: "pending" | "approved" | "denied";
+  user_only: boolean;
+  decided_by: "user" | "router_on_behalf" | null;
+  authorizing_message_id?: string | null;
+  authorizing_quote?: string | null;
+  consumed_at?: string | null;
+  proposal_id?: string | null;
+  created_at: string;
+  decided_at: string | null;
+  resume_run_id: string | null;
+}
+
+export interface ThreadApprovalsResponse {
+  approvals: ThreadApprovalView[];
+}
+
+export interface ThreadDetail extends ThreadView {
+  root_path: string;
+  has_session: boolean;
+  capabilities: ThreadCapabilities | null;
+  approvals: ThreadApprovalView[];
+}
+
+export type WorkerKind = "async" | "schedule" | "subscribe";
+
+export interface WorkerStatusView {
+  id: string;
+  kind: WorkerKind;
+  executor: string;
+  status: string;
+  output_target: string;
+  active: boolean;
+  latest_run: WorkerRunView | null;
+}
+
+export interface WorkersResponse {
+  workers: WorkerStatusView[];
+  active_count: number;
+}
+
+export interface RssPanelItem {
+  source_event_id: number;
+  received_at: string;
+  title: string;
+  trust: "untrusted";
+}
+
+export interface RssPanelResponse {
+  id: string;
+  worker_id: string;
+  kind: "rss";
+  enabled: boolean;
+  items: RssPanelItem[];
+}
+
+export interface PanelsResponse {
+  panels: RssPanelResponse[];
 }
 
 export interface AttentionApproval {
@@ -945,4 +1090,101 @@ export function postConversationApproval(conversationId: string, approvalId: str
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ action }),
   });
+}
+
+export function getFolders(): Promise<FoldersResponse> {
+  return request<FoldersResponse>("/folders");
+}
+
+export function registerFolder(rootPath: string): Promise<FolderView> {
+  return request<FolderView>("/folders", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ root_path: rootPath }),
+  });
+}
+
+export function removeFolder(folderId: string): Promise<void> {
+  return request<void>(`/folders/${encodeURIComponent(folderId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getThreads(): Promise<ThreadsResponse> {
+  return request<ThreadsResponse>("/threads");
+}
+
+export function createThread(payload: ThreadCreateRequest): Promise<ThreadDetail> {
+  return request<ThreadDetail>("/threads", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getThread(threadId: string): Promise<ThreadDetail> {
+  return request<ThreadDetail>(`/threads/${encodeURIComponent(threadId)}`);
+}
+
+export function getThreadEvents(threadId: string, after = 0, limit = 500): Promise<EventsResponse> {
+  return request<EventsResponse>(`/threads/${encodeURIComponent(threadId)}/events?after=${after}&limit=${limit}`);
+}
+
+export function getThreadApprovals(threadId: string): Promise<ThreadApprovalsResponse> {
+  return request<ThreadApprovalsResponse>(`/threads/${encodeURIComponent(threadId)}/approvals`);
+}
+
+export function postThreadApproval(
+  threadId: string,
+  approvalId: string,
+  action: "approve" | "reject",
+): Promise<ThreadApprovalView> {
+  return request<ThreadApprovalView>(
+    `/threads/${encodeURIComponent(threadId)}/approvals/${encodeURIComponent(approvalId)}/actions`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action }),
+    },
+  );
+}
+
+export function promptThread(threadId: string, text: string): Promise<ThreadPromptResponse> {
+  return request<ThreadPromptResponse>(`/threads/${encodeURIComponent(threadId)}/prompt`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+}
+
+export function cancelThread(threadId: string, cancelWholeThread = false): Promise<ThreadCancelResponse> {
+  return request<ThreadCancelResponse>(`/threads/${encodeURIComponent(threadId)}/cancel`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cancel_thread: cancelWholeThread }),
+  });
+}
+
+export function getWorkers(): Promise<WorkersResponse> {
+  return request<WorkersResponse>("/workers");
+}
+
+export function pauseWorker(workerId: string): Promise<WorkerStatusView> {
+  return request<WorkerStatusView>(`/workers/${encodeURIComponent(workerId)}/pause`, {
+    method: "POST",
+  });
+}
+
+export function resumeWorker(workerId: string): Promise<WorkerStatusView> {
+  return request<WorkerStatusView>(`/workers/${encodeURIComponent(workerId)}/resume`, {
+    method: "POST",
+  });
+}
+
+export function getPanels(): Promise<PanelsResponse> {
+  return request<PanelsResponse>("/panels");
+}
+
+export function getPanel(panelId: string): Promise<RssPanelResponse> {
+  return request<RssPanelResponse>(`/panels/${encodeURIComponent(panelId)}`);
 }
