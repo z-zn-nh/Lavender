@@ -56,14 +56,10 @@ const headerH = length(declaration("chat-header-h"));
 const fadeH = length(declaration("chat-fade-h"));
 const contentTop = length(declaration("chat-content-top"));
 
-// Geometry of the header content, measured in the real window (Edge/WebView2 at
-// the window size of the TASK-18e screenshot): avatar 12..84, "Lavender" 88..
-// 105.5, status line 107.5..123.5.
-const AVATAR = [12, 84];
-const NAME = [88, 105.5];
-// The status line's line box ends at ~123.5px, i.e. a few px past the 120px
-// header box; only that descender band sits inside the fade.
-const STATUS_BOTTOM = 123.5;
+// Geometry of the unified header content in App.tsx (`pt-[14px]`, `h-[44px]` avatar,
+// `mt-1.5` + `min-h-[30px]` status capsule): avatar 14..58, capsule 64..94.
+const AVATAR = [14, 58];
+const CAPSULE = [64, 94];
 
 const veilSource = /const chatVeil = "([^"]+)";/.exec(app);
 assert.ok(veilSource, "App.tsx must define the chatVeil gradient");
@@ -97,16 +93,17 @@ function veilAlpha(y) {
 test("veil is opaque black behind the whole avatar and name", () => {
 	assert.match(direction, /^to bottom$/, "the veil must fade downward");
 	assert.equal(veilStops[0].at, 0, "the veil must start at the top of the header");
+	assert.match(app, /flex h-\[var\(--chat-header-h\)\] flex-col items-center pt-\[14px\]/);
+	assert.match(app, /<div className="h-\[44px\] w-\[44px\] shrink-0"/);
+	assert.match(app, /className="chat-status-capsule [^"]*mt-1\.5 [^"]*min-h-\[30px\]/);
+	assert.ok(CAPSULE[1] <= headerH, `header content bottom (${CAPSULE[1]}px) must sit within --chat-header-h (${headerH}px)`);
 	// Opaque for at least the full header band: nothing may show through.
 	for (let y = 0; y <= headerH; y += 1) {
 		assert.equal(veilAlpha(y), 1, `veil must be opaque at y=${y}`);
 	}
-	for (const y of [...AVATAR, ...NAME]) {
+	for (const y of [...AVATAR, ...CAPSULE]) {
 		assert.equal(veilAlpha(y), 1, `veil must be opaque behind the header content at y=${y}`);
 	}
-	// The status line's line box overflows the 120px header box by a few px; that
-	// sliver may sit at the very top of the fade, but must stay imperceptible.
-	assert.ok(veilAlpha(STATUS_BOTTOM) >= 0.85, `status band must stay near-opaque (got ${veilAlpha(STATUS_BOTTOM)})`);
 });
 
 test("veil fades out below the header, before the first message", () => {
@@ -121,8 +118,8 @@ test("veil fades out below the header, before the first message", () => {
 		"the fade must not finish above the top of the message list");
 });
 
-test("message list padding puts the first message below the 120px header", () => {
-	assert.equal(headerH, 120, "the fixed header band is 120px");
+test("message list padding puts the first message below the 102px header", () => {
+	assert.equal(headerH, 102, "the fixed header band is 102px");
 	assert.ok(contentTop >= headerH, `first message top (${contentTop}) must not sit inside the header (${headerH})`);
 	// The padding must be the shared token on the scrollable content, and the
 	// stale header-height padding must be gone.

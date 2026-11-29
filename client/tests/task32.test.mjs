@@ -15,21 +15,21 @@ const demo = read("../src/demoTasks.ts");
 const routerCore = read("../../src/lavender/router/core.py");
 const routerText = read("../../src/lavender/router/text.py");
 
-test("compact outer spacing and 32px gapless sidebar nav rows (TASK-32 #1 / TASK-35)", () => {
+test("compact outer spacing and shadcn sidebar nav rows (TASK-32 #1 / TASK-35 / fix39)", () => {
 	assert.match(app, /sidebar-toggle absolute left-3 top-2/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(controls, /right-3 top-2 z-\[70\] flex h-8 items-center/);
-	assert.match(sidebar, /bg-sidebar px-3 pb-2 pt-2/);
-	assert.match(sidebar, /sidebar-nav flex h-8 items-center/);
-	assert.match(sidebar, /<nav className="mt-2\.5 flex shrink-0 flex-col gap-0\.5"/);
-	assert.match(chat, /<div className="shrink-0 min-w-0 pb-5 pt-2">/);
+	assert.match(sidebar, /bg-sidebar/);
+	assert.match(sidebar, /<SidebarHeader>[\s\S]*?flex h-8 shrink-0 items-center justify-between/);
+	assert.match(sidebar, /<SidebarContent>[\s\S]*?<SidebarMenu>[\s\S]*?<SidebarMenuButton[\s\S]*?size="sm"/);
+	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
 });
 
 test("page title sits inside top bar row both expanded and collapsed (TASK-32 #2 / TASK-34)", () => {
 	assert.match(app, /PAGE_TITLES:\s*Record<NavTarget,\s*string>/);
 	assert.match(app, /z-\[60\] flex h-10 items-center[\s\S]*?<h1 className="pageview-title/);
 	assert.doesNotMatch(pageView, /<header\b|<h1\b/, "PageView no longer renders a duplicate body header");
-	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+4px\)\]/);
+	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+8px\)\]/);
 });
 
 test("空间 and 自动化 stay in sidebar nav while connectors stays at bottom alongside Settings (TASK-33 #1 / TASK-34 #3)", () => {
@@ -47,10 +47,10 @@ test("空间 and 自动化 stay in sidebar nav while connectors stays at bottom 
 });
 
 test("chat avatar clears top edge without touching ceiling and top-right avatar centers with controls (TASK-32 #4)", () => {
-	assert.match(app, /view === "chat"\s*\?\s*\{\s*left:\s*chatCenterLeft,\s*top:\s*18,\s*width:\s*48,\s*height:\s*48\s*\}/);
+	assert.match(app, /view === "chat"\s*\?\s*\{\s*left:\s*chatCenterLeft,\s*top:\s*14,\s*width:\s*44,\s*height:\s*44\s*\}/);
 	assert.match(app, /:\s*\{\s*left:\s*`calc\(100% - \$\{cornerRight\} - 28px\)`,\s*top:\s*10,\s*width:\s*28,\s*height:\s*28\s*\}/);
-	// 48px avatar sits higher at top: 18 (outer halo starts below window ceiling at ~4.6px) while top-right 28px avatar stays aligned with WindowControls.
-	assert.match(app, /size=\{48\}/);
+	// 44px avatar sits at top: 14 (>=14px halo clearance from window top) while top-right 28px avatar stays aligned with WindowControls.
+	assert.match(app, /size=\{44\}/);
 });
 
 test("SettingsDialog exposes a frontend-only 演示 Task 动画 switch alongside URL/localStorage triggers (TASK-32 #6)", () => {

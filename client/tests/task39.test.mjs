@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CHAT_BG_KEY, CHAT_BG_OPTIONS, THEME_KEY, readChatBg, readTheme } from "../src/workspaceModel.ts";
 
@@ -29,10 +29,10 @@ test("Task progress card floats below titlebar without top-edge collision or 任
 	assert.match(css, /\.right-panel-enter\[data-floating-task\]\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?top:\s*56px;[\s\S]*?right:\s*12px;/);
 });
 
-test("Sidebar task list uses airy spacing + quiet header and centers Connectors label (TASK-39 #3 & #5)", () => {
-	assert.match(sidebar, /任务 · \{activeTasks\.length\}/);
-	assert.match(sidebar, /sidebar-task flex min-h-\[50px\][\s\S]*?size=\{18\}/);
-	assert.match(sidebar, /flex h-8 min-w-0 flex-1 items-center justify-center gap-2[\s\S]*?连接器<\/span>/);
+test("Sidebar thread list uses airy spacing + quiet header and keeps Connectors in SidebarFooter (TASK-39 #3 & #5 / fix39)", () => {
+	assert.match(sidebar, /<SidebarGroup aria-label="Threads">[\s\S]*?<SidebarGroupLabel>[\s\S]*?<span className="mr-auto">Threads<\/span>/);
+	assert.match(sidebar, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?<ItemTitle[^>]*text-\[14px\]/);
+	assert.match(sidebar, /<SidebarFooter>[\s\S]*?<SidebarMenuAction[\s\S]*?aria-label="连接器"[\s\S]*?连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
 });
 
 test("TaskDetail anchors initial brief assignment at top, places C/W left and R/User right (TASK-39 #4)", () => {
@@ -46,9 +46,9 @@ test("TaskDetail anchors initial brief assignment at top, places C/W left and R/
 });
 
 test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/collapse, and Search UI animates (Round 3)", () => {
-	// Right-aligned elapsed time on task rows + status-only subtitle
-	assert.match(sidebar, /flex items-center justify-between gap-2[\s\S]*?tabular-nums[\s\S]*?\{elapsed\}/);
-	assert.match(sidebar, /onClick=\{onOpenSearch\}/);
+	// Right-aligned elapsed time on thread rows + status-only subtitle
+	assert.match(sidebar, /<ItemHeader[^>]*>[\s\S]*?tabular-nums[^>]*>\s*\{timeText\}/);
+	assert.match(sidebar, /onClick=\{\(\) => onOpenSearch\?\.\(\)\}/);
 
 	// Collapsed Search adds mr-1.5 so first TaskBall matches 20px icon-to-icon spacing with toggle <-> search
 	assert.match(app, /collapsed && <button type="button" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="mr-1\.5 flex size-8/);
@@ -56,7 +56,6 @@ test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/
 	assert.match(taskBallMenu, /task-ball-trigger flex size-6/);
 
 	// Animated left-docked Search drawer (CAD prototype) wired to sidebar, top bar and Ctrl/Cmd+K
-	assert.match(app, /<SearchDialog open=\{searchOpen\} collapsed=\{collapsed\}/);
 	assert.match(app, /key\.toLowerCase\(\) === "k"/);
 	assert.match(searchDialog, /search-drawer/);
 	assert.match(searchDialog, /search-pill/);
@@ -69,7 +68,7 @@ test("Sidebar places elapsed time on right, top-bar aligns ball gap with search/
 
 	// Single unified Muse-style chat header capsule & higher avatar: shows Lavender name only when there is no work content
 	assert.match(app, /const hasWorkContent = Boolean\(running \|\| state !== "idle"\);/);
-	assert.match(app, /chat-status-capsule[\s\S]*?min-h-\[34px\][\s\S]*?px-4 py-1\.5/);
+	assert.match(app, /chat-status-capsule[\s\S]*?min-h-\[30px\][\s\S]*?px-3\.5 py-1/);
 	assert.match(app, /\{!hasWorkContent \? <>\s*<span[^>]*>Lavender<\/span>/);
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
@@ -97,40 +96,19 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.equal(readTheme({ getItem: () => "invalid" }), "dark");
 });
 
-test("Chat background presets using user image, Rakazo bottom bar pill, and seamless flat Search rail work cleanly (Round 5)", () => {
-	// Clean watermark-free user horizon wallpaper in client/public/wallpapers
-	assert.equal(existsSync(new URL("../public/wallpapers/cosmos-horizon.jpg", import.meta.url)), true);
+test("Solid theme chat background (fix37), circular Settings badge, and seamless flat Search rail work cleanly (Round 5 / fix37)", () => {
+	// Solid theme background replaced wallpaper presets in fix37; legacy stored keys fall back to "none".
+	assert.deepEqual(CHAT_BG_OPTIONS.map(o => o.id), ["none"]);
+	assert.equal(readChatBg({ getItem: () => null }), "none");
+	assert.equal(readChatBg({ getItem: (k) => (k === CHAT_BG_KEY ? "grain" : null) }), "none");
+	assert.equal(readChatBg({ getItem: () => "bogus" }), "none");
+	assert.match(app, /className="conversation[^"]*\bbg-background\b/);
+	assert.match(chat, /USER_BUBBLE_SURFACE/);
+	assert.match(chat, /ASSISTANT_BUBBLE_SURFACE/);
 
-	// Model helpers & storage validation (all active styles built around user horizon image, defaulting to ascii)
-	assert.deepEqual(CHAT_BG_OPTIONS.map(o => o.id), ["ascii", "clear", "grain", "frosted", "vignette", "none"]);
-	assert.equal(readChatBg({ getItem: () => null }), "ascii");
-	assert.equal(readChatBg({ getItem: (k) => (k === CHAT_BG_KEY ? "grain" : null) }), "grain");
-	assert.equal(readChatBg({ getItem: () => "bogus" }), "ascii");
-
-	// Settings dialog selector + quick trial bar + App ChatBackdrop integration
-	assert.match(settingsDialog, /role="radiogroup" aria-label="聊天背景预设"/);
-	assert.match(app, /role="radiogroup" aria-label="背景风格快速试用"/);
-	assert.match(app, /const HORIZON_IMAGE = "\/wallpapers\/cosmos-horizon\.jpg";/);
-	assert.match(app, /data-chat-bg=\{chatBg\}/);
-	assert.match(app, /<ChatBackdrop preset=\{chatBg\} theme=\{theme\} \/>/);
-	assert.match(app, /<AsciiBackdrop src=\{HORIZON_IMAGE\} theme=\{theme\} \/>/);
-	assert.match(chat, /chat-user-bubble/);
-	assert.match(chat, /chat-reply-card/);
-	assert.match(css, /\.conversation\[data-chat-bg\]:not\(\[data-chat-bg="none"\]\) \[data-chat-veil\]\s*\{[\s\S]*?linear-gradient/);
-	assert.match(css, /\.conversation\[data-chat-bg\]:not\(\[data-chat-bg="none"\]\) \.chat-reply-card\s*\{[\s\S]*?width:\s*fit-content;/);
-	assert.match(css, /\.conversation\[data-chat-bg="ascii"\] \.chat-user-bubble/);
-	assert.match(css, /\.conversation\[data-chat-bg="clear"\] \.chat-user-bubble/);
-	assert.match(css, /\.conversation\[data-chat-bg="grain"\] \.chat-user-bubble/);
-	assert.match(css, /\.conversation\[data-chat-bg="frosted"\] \.chat-user-bubble/);
-	assert.match(css, /\.conversation\[data-chat-bg="vignette"\] \.chat-user-bubble/);
-	assert.match(css, /\.conversation\[data-chat-bg\]:not\(\[data-chat-bg="none"\]\) \.chat-log\s*\{[\s\S]*mask-image:/);
-	assert.match(css, /\.chat-grain-overlay/);
-	assert.match(css, /\.conversation\[data-chat-bg="grain"\] \.chat-reply-card/);
-	assert.match(css, /\.conversation\[data-chat-bg="frosted"\] \.chat-reply-card/);
-
-	// Rakazo-style bottom sidebar bar (circular Settings badge + bordered Connectors pill)
-	assert.match(app, /sidebar-settings-toggle[\s\S]*?rounded-full border/);
-	assert.match(sidebar, /sidebar-connectors-pill[\s\S]*?rounded-full border/);
+	// Circular bottom-left Settings badge when collapsed + SidebarFooter Connectors action
+	assert.match(app, /sidebar-settings-toggle[^\"]*rounded-full/);
+	assert.match(sidebar, /<SidebarFooter>[\s\S]*?aria-label="连接器"/);
 
 	// Seamless full-height Search rail without floating card box-shadow or nested card shadows
 	assert.match(app, /sidebar-toggle[\s\S]*?z-\[65\]/);

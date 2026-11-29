@@ -27,7 +27,6 @@ test("single-row grid layout and main row-start-1 pin content to top edge withou
 test("no border-r or border-l divider classes remain across layout and page components (TASK-35 #4 & #6)", () => {
 	for (const [name, src] of [
 		["App.tsx", app],
-		["RightPanel.tsx", rightPanel],
 		["Sidebar.tsx", sidebar],
 		["Chat.tsx", chat],
 		["TaskDetail.tsx", taskDetail],
@@ -36,6 +35,10 @@ test("no border-r or border-l divider classes remain across layout and page comp
 	]) {
 		assert.doesNotMatch(src, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, `${name} must not render border-r or border-l dividers`);
 	}
+	// RightPanel only adds a left divider when mounted as a split (!isTask) panel; floating task cards have none.
+	assert.match(rightPanel, /\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/);
+	const panelWithoutSplitDivider = rightPanel.replace(/\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/, "");
+	assert.doesNotMatch(panelWithoutSplitDivider, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, "RightPanel must not render floating or extra border-r/border-l dividers");
 });
 
 test("collapsed top-left icons align on titlebar row and persistent bottom-left Settings clears chat without Connectors (TASK-35 #1 & #2)", () => {
@@ -49,13 +52,15 @@ test("collapsed top-left icons align on titlebar row and persistent bottom-left 
 	assert.match(css, /\.app\.sidebar-collapsed \.chat-log,\s*\.app\.sidebar-collapsed \.chat-log \+ div\s*\{[^}]*padding-left:\s*clamp\(0px,\s*calc\(920px - 100%\),\s*48px\);/);
 });
 
-test("floating Task status capsule stays above --chat-content-top and never overlaps chat bubbles (TASK-35 #5)", () => {
+test("unified Task status capsule stays inside --chat-header-h and never overlaps chat bubbles (TASK-35 #5 / Round 3)", () => {
 	const fadeMatch = /--chat-fade-h:\s*(\d+)px;/.exec(css);
 	const headerMatch = /--chat-header-h:\s*(\d+)px;/.exec(css);
 	assert.ok(fadeMatch && headerMatch);
 	const headerH = Number(headerMatch[1]);
-	const contentTop = headerH + Number(fadeMatch[1]);
-	assert.ok(contentTop >= headerH + 40, `message list start (${contentTop}px) must leave >= 40px below ${headerH}px header for the Task capsule`);
-	assert.match(app, /<div className="pointer-events-none absolute inset-x-0 top-\[var\(--chat-header-h\)\] z-50">/);
-	assert.match(app, /chat-status-capsule[\s\S]*?foregroundTask\.task\.goal/);
+	const fadeH = Number(fadeMatch[1]);
+	const contentTop = headerH + fadeH;
+	assert.ok(fadeH > 0 && contentTop > headerH, `message list start (${contentTop}px) must sit below ${headerH}px header`);
+	assert.ok(headerH >= 94, `header height (${headerH}px) must contain 14px pad + 44px avatar + 6px gap + 30px capsule (94px)`);
+	assert.match(app, /<header className="[^"]*h-\[var\(--chat-header-h\)\][^"]*pt-\[14px\]">[\s\S]*?chat-status-capsule[\s\S]*?foregroundTask\.task\.goal[\s\S]*?<\/header>/);
+	assert.match(app, /data\.coreUnresponsive \? "top-\[calc\(var\(--chat-header-h\)\+2rem\)\]" : "top-\[var\(--chat-header-h\)\]"/);
 });

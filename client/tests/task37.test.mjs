@@ -9,28 +9,24 @@ const css = read("../src/index.css");
 const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 
-test("expanded sidebar renders two-line Task rows below nav without boxes/dividers, and omits section when empty (TASK-37 #1)", () => {
+test("expanded sidebar renders two-line Thread rows below nav without legacy placeholder copy (TASK-37 #1 / fix39)", () => {
 	assert.match(sidebar, /export const MAX_SIDEBAR_TASKS = 6;/);
-	assert.match(sidebar, /<nav className="mt-2\.5 flex shrink-0 flex-col gap-0\.5" aria-label="导航">[\s\S]*?<\/nav>[\s\S]*?\{!collapsed && activeTasks\.length > 0 && <section aria-label="Task"/);
+	assert.match(sidebar, /<SidebarGroup aria-label="Threads">/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 
-	// Nav-row style: TaskBall + stacked title (with right elapsed time) and status line, no card border/shadow.
-	assert.match(sidebar, /className=\{`sidebar-task flex min-h-\[50px\] shrink-0 items-center gap-2\.5 rounded-\[10px\] px-2\.5 py-2 text-left/);
-	assert.match(sidebar, /<TaskBall working=\{status === "running"\} color=\{taskBallColor\(item\.task\.id\)\} size=\{18\} index=\{index\} \/>/);
-	assert.match(sidebar, /<span className=\{`min-w-0 flex-1 truncate text-\[13px\] font-medium leading-\[1\.35\] \$\{selected \? "text-ink" : "text-ink\/90"\}`\}>\{item\.task\.goal\}<\/span>/);
-	assert.match(sidebar, /\{elapsed && <span className="shrink-0 text-\[11px\] tabular-nums leading-\[1\.35\] text-dim\/75">\{elapsed\}<\/span>\}/);
-	assert.match(sidebar, /\{statusText\}<\/span>/);
+	// Nav-row style: ThreadStatusIcon + ItemContent (ItemHeader title + tabular-nums timeText, ItemDescription metaText + pending approvals).
+	assert.match(sidebar, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?isActive=\{isActive\}/);
+	assert.match(sidebar, /<ThreadStatusIcon status=\{item\.task\.status\} \/>/);
+	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{item\.task\.goal\}\s*<\/ItemTitle>/);
+	assert.match(sidebar, /className="[^"]*\btabular-nums\b[^"]*">\s*\{timeText\}/);
+	assert.match(sidebar, /<ItemDescription[\s\S]*?\{metaText\}/);
 
 	// Selected highlight uses view === "task" && selectedTaskId === item.task.id.
-	assert.match(sidebar, /const selected = view === "task" && selectedTaskId === item\.task\.id;/);
-	assert.match(sidebar, /selected \? "bg-foreground\/\[0\.08\] text-ink" : "text-dim hover:bg-foreground\/\[0\.05\] hover:text-ink"/);
+	assert.match(sidebar, /const isActive = view === "task" && selectedTaskId === item\.task\.id;/);
+	assert.match(sidebar, /<span>暂无线程<\/span>/);
 
-	// Cap at 6 rows with inline "还有 N 个" expansion.
-	assert.match(sidebar, /const visibleTasks = showAllTasks \? activeTasks : activeTasks\.slice\(0, MAX_SIDEBAR_TASKS\);/);
-	assert.match(sidebar, /\{hiddenTaskCount > 0 && <button type="button" onClick=\{\(\) => setShowAllTasks\(true\)\}/);
-	assert.match(sidebar, /还有 \{hiddenTaskCount\} 个/);
-
-	// App passes activeTasks, selectedTaskId and onSelectTask={openTask}.
+	// App passes tasks, activeTasks, selectedTaskId and onSelectTask={openTask}.
+	assert.match(app, /tasks=\{data\.tasks\}/);
 	assert.match(app, /activeTasks=\{activeTasks\} selectedTaskId=\{selectedTaskId\}/);
 	assert.match(app, /onSelectTask=\{openTask\}/);
 });

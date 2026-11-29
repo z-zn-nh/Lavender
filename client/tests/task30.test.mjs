@@ -27,7 +27,8 @@ test("SettingsDialog removes Separator dividers and Inbox copy (TASK-30)", () =>
 });
 
 test("Composer is a single-line full-radius pill without bottom shortcut line (TASK-30 / TASK-31)", () => {
-	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*22px\s*;/);
+	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*9999px\s*;/);
+	assert.match(css, /\.composer\[data-multiline="true"\]\s*\{[^}]*border-radius:\s*24px\s*;/);
 	assert.match(chat, /rows=\{1\}/);
 	assert.doesNotMatch(chat, /Shift\+Enter 换行<\/span>/);
 });

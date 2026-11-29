@@ -46,7 +46,7 @@ test("every chat flex/grid edge can shrink below its content", () => {
   for (const variant of variants) {
     assert.match(variant, /minmax\(0,1fr\)/, `inner grid track must stay shrinkable: ${variant}`);
   }
-  assert.match(panel, /className="[^"]*\bflex min-h-0 min-w-0 flex-col/, "the right panel must allow shrinking");
+  assert.match(panel, /className=(?:"[^"]*|\{`[^`]*)\bflex min-h-0 min-w-0 flex-col/, "the right panel must allow shrinking");
 });
 
 test("nothing sizes itself off the viewport width", () => {

@@ -42,20 +42,20 @@ test("the top bar has expand/search plus TaskBallMenu dropdown (TASK-34)", () =>
   assert.match(taskBallMenu, /topTasks = activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\)/, "at most four running-Task balls");
   assert.match(taskBallMenu, /MAX_TOP_TASK_BALLS = 4/);
   assert.match(app, /<TaskBallMenu[\s\S]*?onSelectTask=\{openTask\}/, "selecting a task row opens its detail page");
-  // The Inbox UI and state are gone from App; settings stays bottom-left.
-  assert.doesNotMatch(app, /InboxButton|InboxCards|inboxOpen|toggleInbox/, "the Inbox is gone from App");
+  // Legacy inline Inbox UI is gone from App (W5aa uses a dedicated InboxDialog for screening); settings stays bottom-left.
+  assert.doesNotMatch(app, /InboxButton|InboxCards|toggleInbox/, "the legacy Inbox is gone from App");
   assert.match(app, /aria-label="设置"/);
 });
 
 test("App renders no Inbox; approvals live in the chat, TaskDetail and Router badge", () => {
-  assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the Inbox");
-  assert.doesNotMatch(app, /InboxCards|InboxPanel/, "App mounts no Inbox UI");
+  assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the legacy Inbox");
+  assert.doesNotMatch(app, /InboxCards|InboxPanel/, "App mounts no legacy Inbox panel UI");
   assert.match(app, /function openTask\(taskId: string\)/);
   assert.match(app, /switchView\("task"\);/);
-  // The Router avatar badge counts only pending approval cards and uses a single persistent Avatar.
-  assert.match(app, /approvalCount = data\.pending\.filter\(card => card\.kind === "approval"\)\.length/);
-  assert.match(app, /<Avatar state=\{state\} size=\{26\} badge=\{approvalCount\} \/>/);
-  assert.match(app, /<Avatar state=\{state\} size=\{48\} badge=\{approvalCount\} \/>/);
+  // The Router avatar badge counts only overdue/pending approval attention and uses a single persistent Avatar.
+  assert.match(app, /const \{ count: approvalCount, waiting: approvalDot \} = data\.approvalAttention;/);
+  assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
+  assert.match(app, /<Avatar state=\{state\} size=\{44\} badge=\{approvalCount\} \/>/);
   assert.doesNotMatch(app, /badge=\{data\.pending\.length\}/);
 });
 

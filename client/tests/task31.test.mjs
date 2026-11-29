@@ -80,14 +80,14 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 });
 
 test("chat header stacks big avatar above Lavender pill, Router avatar uses FLIP, and connectors is a page (TASK-31 / TASK-32)", () => {
-	assert.match(app, /flex-col items-center pt-\[18px\]/);
+	assert.match(app, /flex-col items-center pt-\[14px\]/);
 	assert.match(app, /Lavender<\/span>/);
 	assert.match(app, /useLayoutEffect\(/);
 	assert.match(app, /prevAvatarRect\.current/);
-	assert.match(sidebar, /<div className="mt-auto flex h-8 shrink-0 items-center gap-1\.5">/);
+	assert.match(sidebar, /<SidebarFooter>[\s\S]*?<span>设置<\/span>[\s\S]*?连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(pageView, /export type PageKind = "library" \| "automation" \| "connectors";/);
-	assert.match(pageView, /className="flex justify-center px-4 pb-2 pt-\[calc\(var\(--titlebar-h\)\+4px\)\]"/);
+	assert.match(pageView, /className="[^"]*\bjustify-center\b[^"]*pt-\[calc\(var\(--titlebar-h\)\+8px\)\]"/);
 	assert.doesNotMatch(settings, /"connectors"/, "connectors moved out of SettingsDialog into PageView");
 });
 

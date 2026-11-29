@@ -147,7 +147,9 @@ test("heartbeat explicitly probes the local core with no cached response", async
 test("the core notice is text-only and mounted once above all views and settings", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const hook = readFileSync(new URL("../src/useWorkspace.ts", import.meta.url), "utf8");
-  assert.match(app, /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`pointer-events-none [^`]*z-\[80\][^`]*`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*\{settings && <SettingsDialog/);
+  const dialog = readFileSync(new URL("../src/components/ui/dialog.tsx", import.meta.url), "utf8");
+  assert.match(app, /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`pointer-events-none [^`]*z-\[80\][^`]*`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/);
+  assert.match(dialog, /\bz-50\b/);
   assert.equal(app.match(/核心无响应，请重启/g)?.length, 1);
   assert.match(app, /const showChatConnectionStatus = !data\.coreUnresponsive && \(data\.error \|\| !data\.connected\)/);
   assert.match(hook, /heartbeat\.setConnected\(value\)/);
