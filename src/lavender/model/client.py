@@ -43,7 +43,7 @@ class ToolExchange(Model):
 
 
 class ChatRequest(Model):
-    phase: Literal["classify", "act", "summarize", "dream", "flash"]
+    phase: Literal["classify", "act", "summarize", "dream", "flash", "review_threads"]
     role: Literal["router", "worker"] = "router"
     conversation_id: str
     # Trusted attribution supplied by core callers, never inferred from prompt text.

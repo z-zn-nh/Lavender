@@ -2511,6 +2511,8 @@ class WorkerRunner(ScriptRunner):
                 summary = summary[:RESULT_SUMMARY_LIMIT - len(note) - 1] + "\n" + note
                 result = result.model_copy(update={"summary": summary})
                 finish_options["workspace_delivery"] = (result, result_payload(), approvals)
+            if thread is not None:
+                finish_options["thread_result"] = (result, result_payload())
             finished = self.repo.finish_run(run.id, "delivered", **finish_options)
         except ValueError:
             if promotion is not None:
@@ -2532,12 +2534,10 @@ class WorkerRunner(ScriptRunner):
             _emit_shared_promoted(
                 self.repo, task, finished, promotion.promoted, promotion.hashes, promotion.events,
             )
-        if not paths:
+        if not paths and thread is None:
             self.repo.record_result(result, "result.created", result_payload(), "untrusted")
-            # Thread status is committed with the Pi checkpoint and any follow-up Run.
-            if thread is None or finish_options.get("pi_checkpoint") is None:
-                recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
-                self.repo.update_task(task.id, status="open" if recurring else "completed")
+            recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
+            self.repo.update_task(task.id, status="open" if recurring else "completed")
         self._notify_delegate_parent(
             task,
             finished,
@@ -2624,7 +2624,7 @@ class WorkerRunner(ScriptRunner):
             if outline_retry is not None and will_retry:
                 failed = self.repo.finish_run(run.id, "failed", outline_retry=(outline_retry, reason))
             else:
-                failed = self.repo.finish_run(run.id, "failed")
+                failed = self.repo.finish_run(run.id, "failed", failure_reason=reason)
         except ValueError:
             failed = self.repo.get(Run, run.id)
             if outline_retry is not None and will_retry:
@@ -2706,15 +2706,14 @@ class WorkerRunner(ScriptRunner):
                 return stored
             if not owner_gone or not stored.snapshot_ref:
                 thread_owner_lost = not owner_gone and self.repo.thread_for_task(task.id) is not None
+                if not owner_gone:
+                    reason += "; Pi process ownership unconfirmed"
                 try:
-                    if thread_owner_lost:
-                        failed = self.repo.finish_run(run.id, "failed", pi_owner_lost=True)
-                    else:
-                        failed = self.repo.finish_run(run.id, "failed")
+                    failed = self.repo.finish_run(run.id, "failed", pi_owner_lost=thread_owner_lost,
+                                                  failure_reason=reason)
                 except ValueError:
                     return self.repo.get(Run, run.id)
                 if not owner_gone:
-                    reason += "; Pi process ownership unconfirmed"
                     if not thread_owner_lost:
                         self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
                             "task_id": task.id, "run_id": run.id,

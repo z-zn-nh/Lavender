@@ -25,7 +25,7 @@ from lavender.automations import AUTOMATION_APPROVAL
 from lavender.models import Approval, Event, Handle, Message, Result, Run, Task
 from lavender.models.common import utcnow
 from lavender.persona import EDIT_TOOL, SoulStore
-from lavender.redaction import redact
+from lavender.redaction import redact, redact_summary
 from lavender.tasks import Scheduler
 from lavender.tasks.cooldown_actions import apply_cooldown_switch
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL, apply_outsourcing_approval, resume_outline
@@ -36,7 +36,7 @@ from lavender.tasks.workspace_delivery import WorkspaceDelivery
 from .activity import Activity, ActivityStream, short_result, summarize
 from .handles import HandleManager
 from .plugins import LOAD_PLUGIN, PluginRegistry, RouterPlugin, load_plugin_tool
-from .security import SecurityGuard
+from .security import SecurityGuard, user_only
 from .text import chat_text, format_router_error, plain_reply
 from .tools import (
     ApprovalRequired, PermissionRevoked, SecurityDenied, Tool, ToolContext,
@@ -49,6 +49,15 @@ INBOX_ONLY_EVENTS = {"worker.progress", "schedule.skipped", "automation.queued",
 WATCHDOG_NOTICE = "这轮操作已停止，已经执行的操作不会撤销。我不会自动重试；请告诉我下一步怎么做。"
 TASK_ACTIVITY_KINDS = {"background", "single_step", "multi_step"}
 TASK_ACTIVITY_TERMINAL = {"completed", "failed", "cancelled", "waiting_user"}
+APPROVAL_CONTEXT_EVENTS = {
+    "approvals.created", "approval.decided", "approval.authorization_proposed",
+    "approval.authorization_bound", "approval.authorization_consumed",
+}
+# The repository holds the full receipts; the model gets only routing/decision fields.
+APPROVAL_CONTEXT_FIELDS = {
+    "id", "approval_id", "thread_id", "tool_name", "action_tiers", "status", "decision", "decided_by", "user_only",
+    "authorizing_message_id", "reply_event_id", "proposal_id", "resume_run_id", "expires_at",
+}
 
 # Only a prefilter: the normal classify phase still decides intent and scope.
 _POSSIBLE_REVOKE = re.compile(
@@ -126,14 +135,59 @@ class Router:
                     worker_runner.handles = value.handles
                 worker_runner.workspace_delivery = self.workspace_delivery
 
-    def _epoch_events(self, conversation_id: str) -> list:
-        # Denials are security audit, not completed effects or reusable tool context.
+    def _epoch_events(self, conversation_id: str) -> list[Event]:
+        # Keep thread internals out of main chat, but relay the explicit cross-chat events.
         thread_tasks = self.repo.thread_task_ids()
-        return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
-                if event.kind not in INBOX_ONLY_EVENTS
-                and event.payload.get("task_id") not in thread_tasks
-                and not (event.kind in {"tasks.created", "task.updated"} and event.payload.get("id") in thread_tasks)
-                and not (event.kind == "security.action" and event.payload.get("decision") == "deny")]
+        visible = []
+        for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id):
+            payload = event.payload
+            if event.kind in APPROVAL_CONTEXT_EVENTS:
+                fields = {key: value for key, value in payload.items() if key in APPROVAL_CONTEXT_FIELDS}
+                if "tool_name" in fields:
+                    fields["tool_name"] = self._untrusted(fields["tool_name"], 80)
+                if event.kind == "approvals.created":
+                    fields["parameter_summary"] = self._approval_args_summary(payload.get("arguments"))
+                event = event.model_copy(update={"payload": fields})
+            elif event.kind != "thread.turn_summary" and (
+                event.kind in INBOX_ONLY_EVENTS or event.kind == "thread.summary_reviewed"
+                or self._is_thread_task(payload.get("task_id"), thread_tasks)
+                or (event.kind in {"tasks.created", "task.updated"} and self._is_thread_task(payload.get("id"), thread_tasks))
+                or (event.kind.startswith("handle.") and isinstance(payload.get("arguments"), dict)
+                    and self._is_thread_task(payload["arguments"].get("task_id"), thread_tasks))
+                or (event.kind == "security.action" and payload.get("decision") == "deny")
+            ):
+                continue
+            if event.kind in {"tasks.created", "task.updated", "results.created", "result.created",
+                              "background.completed", "background.failed", "handle.queued", "handle.running"}:
+                payload = dict(event.payload)
+                for key in ("goal", "summary", "reason"):
+                    if isinstance(payload.get(key), str):
+                        payload[key] = self._untrusted(payload[key])
+                if event.kind == "result.created":
+                    for key in ("result", "card"):
+                        item = payload.get(key)
+                        if isinstance(item, dict) and isinstance(item.get("summary"), str):
+                            payload[key] = {**item, "summary": self._untrusted(item["summary"])}
+                if event.kind in {"handle.queued", "handle.running"}:
+                    payload.pop("arguments", None)  # Active-handle previews live in the background block.
+                event = event.model_copy(update={"payload": payload})
+            visible.append(event)
+        return visible
+
+    @staticmethod
+    def _is_thread_task(task_id, thread_tasks: set[str]) -> bool:
+        return isinstance(task_id, str) and task_id in thread_tasks
+
+    @staticmethod
+    def _untrusted(value, limit: int = 200) -> str:
+        return "[untrusted] " + redact_summary(value if isinstance(value, str) else "", limit)
+
+    @classmethod
+    def _approval_args_summary(cls, arguments) -> str:
+        # Preview only operation/path fields. Never include bodies, argv, session IDs or credentials.
+        fields = (f"{key}={arguments[key]}" for key in ("path", "source_path", "target_path", "action", "operation")
+                  if isinstance(arguments, dict) and isinstance(arguments.get(key), str))
+        return cls._untrusted(" | ".join(fields) or "(no displayable parameters)")
 
     def _memory_context(self, conversation_id: str) -> dict:
         return {
@@ -164,10 +218,7 @@ class Router:
 
     @staticmethod
     def _compact_card_text(value: str, limit: int) -> str:
-        clean = " ".join(redact(value).split())
-        if len(clean) <= limit:
-            return clean
-        return clean[:max(0, limit - 1)].rstrip() + "…"
+        return redact_summary(value, limit)
 
     def _fact_cards(self, conversation_id: str, hot_dossiers: list[Task]) -> list[dict[str, str]]:
         """Read-only projection of hot dossiers (no internal IDs, no Mandate/wake side effects)."""
@@ -195,6 +246,58 @@ class Router:
                 "latest_result": latest_result,
             })
         return cards
+
+    def _v5_summary(self, conversation_id: str, tasks: list[Task], hot_ids: set[str], handles: list[Handle]) -> dict:
+        approvals = self.repo.list(Approval, conversation_id=conversation_id, status="pending")
+        auth_states = self.repo.pending_authorization_states(conversation_id, approvals)
+        pending_tasks = {approval.task_id for approval in approvals}
+        registered = self.repo.conversation_threads(conversation_id)
+        threads_by_task = {row["task_id"]: row["id"] for row in registered}
+        threads = []
+        for row in registered:
+            state = row["status"]
+            if state not in {"cancelled", "completed"}:
+                state = ({"pending": "queued", "running": "running", "failed": "failed"}.get(row["run_status"])
+                         or ("waiting_approval" if row["task_id"] in pending_tasks else
+                             "waiting_user" if state == "waiting_user" else "idle" if state == "open" else state))
+            threads.append({
+                "thread_id": row["id"], "folder_id": row["folder_id"],
+                "folder_name": self._untrusted(Path(row["root_path"]).name),
+                "folder_path": self._untrusted(row["root_path"], 260),
+                "adapter": self._untrusted(row["adapter"], 80), "role": row["role"],
+                "status": state, "latest_summary": self._untrusted(row["latest_summary"]),
+            })
+        workers = {row["task_id"]: row for row in self.repo.worker_statuses(conversation_id)}
+        background = []
+        for task in tasks:
+            worker = workers.get(task.id)
+            if worker is None and task.id not in hot_ids and task.status not in {"open", "running", "waiting_user"}:
+                continue
+            results = self.repo.list(Result, task_id=task.id)
+            item = {"type": "task", "task_id": task.id, "kind": task.kind, "status": task.status,
+                    "goal": self._untrusted(task.goal),
+                    "latest_summary": self._untrusted(results[-1].summary if results else "")}
+            if worker is not None:
+                item.update(type="worker", worker_id=worker["id"], kind=worker["kind"], status=worker["status"],
+                            executor=self._untrusted(worker["executor"], 80), active=worker["active"])
+            background.append(item)
+        for handle in handles:
+            if handle.status in {"queued", "running"}:
+                background.append({"type": "handle", "handle_id": handle.id,
+                                   "tool_name": self._untrusted(handle.tool_name, 80), "status": handle.status,
+                                   "goal": self._untrusted(handle.arguments.get("goal"))})
+        return {
+            "threads": threads,
+            "background_activity": background,
+            "pending_approvals": [{
+                "approval_id": approval.id, "thread_id": threads_by_task.get(approval.task_id),
+                "tool_name": self._untrusted(approval.tool_name, 80), "action_tiers": approval.action_tiers,
+                "user_only": (user_only(approval) if approval.task_id in threads_by_task else
+                              user_only(approval, workspace=self.router_workspace, policy=self.security.policy)),
+                "parameter_summary": self._approval_args_summary(approval.arguments),
+                "authorization_state": auth_states.get(approval.id, "none"),
+            } for approval in approvals],
+        }
 
     def _stage_message_attachments(self, messages: list[Message]) -> list[Message]:
         att_root = self.repo.attachments_root(self.workspace)
@@ -259,14 +362,21 @@ class Router:
         non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
         hot_ids = {task.id for task in hot_dossiers}
         thread_tasks = self.repo.thread_task_ids()
+        tasks = [task for task in self.repo.list(Task, conversation_id=conversation_id) if task.id not in thread_tasks]
+        handles = [handle for handle in self.repo.list(Handle, conversation_id=conversation_id)
+                   if not self._is_thread_task(handle.arguments.get("task_id"), thread_tasks)]
+        events = self._epoch_events(conversation_id)
+        # Pending summaries are not lost if rolled out of the active epoch before review.
+        epoch_start = self.repo.epoch_start(conversation_id)
+        if epoch_start:
+            events = [event for event in self.repo.pending_thread_summaries(conversation_id) if event.id <= epoch_start] + events
         if phase == "act" and messages:
             messages = self._stage_message_attachments(messages)
         context: dict = {
             "memory": self._memory_context(conversation_id),
-            "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
-                      for task in self.repo.list(Task, conversation_id=conversation_id)
-                      if task.id not in thread_tasks
-                      and (task.status not in {"completed", "cancelled"} or task.id in hot_ids)],
+            "tasks": [{"task_id": task.id, "goal": redact_summary(task.goal), "status": task.status}
+                      for task in tasks if task.status not in {"completed", "cancelled"} or task.id in hot_ids],
+            "v5_summary": self._v5_summary(conversation_id, tasks, hot_ids, handles),
             "created_tasks": self._created_tasks(conversation_id, results),
             "clock": {
                 "local_time": self._now().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
@@ -280,8 +390,7 @@ class Router:
             context["router_plugin_tool_count"] = plugin_count
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
-            handles=self.repo.list(Handle, conversation_id=conversation_id),
-            events=self._epoch_events(conversation_id),
+            handles=handles, events=events,
             tools=[tool.describe() for tool in (self.tools.values() if tools is None else tools)],
             tool_results=list(results), revoked_scopes=sorted(self.repo.revoked_scopes(conversation_id)),
             context=context,
@@ -929,7 +1038,7 @@ class Router:
         return None
 
     def _task_goal(self, task_id) -> tuple[str, str] | None:
-        if not isinstance(task_id, str) or not task_id:
+        if not isinstance(task_id, str) or not task_id or self.repo.thread_for_task(task_id) is not None:
             return None
         try:
             task = self.repo.get(Task, task_id)
@@ -964,6 +1073,7 @@ class Router:
         terminal Task update closes it. A run with no progress event therefore
         still produces a started/finished pair (TASK-20 rule 3).
         """
+        thread_tasks = self.repo.thread_task_ids()
         while True:
             events = self.repo.events(self._activity_cursor, limit=1000)
             if not events:
@@ -971,6 +1081,9 @@ class Router:
             for event in events:
                 self._activity_cursor = event.id
                 payload = event.payload
+                task_id = payload.get("id" if event.kind == "task.updated" else "task_id")
+                if self._is_thread_task(task_id, thread_tasks):
+                    continue
                 if event.kind == "run.started":
                     self._start_task_activity(payload.get("task_id"))
                 elif event.kind == "worker.progress":
@@ -993,7 +1106,8 @@ class Router:
 
     def _has_chat_work(self, conversation_id: str) -> bool:
         return bool(self.repo.list(Message, conversation_id=conversation_id, state="open")
-                    or self.repo.pending_completions(conversation_id))
+                    or self.repo.pending_completions(conversation_id)
+                    or self.repo.pending_thread_summaries(conversation_id))
 
     def has_work(self, conversation_id: str) -> bool:
         if self._has_chat_work(conversation_id):
@@ -1080,10 +1194,43 @@ class Router:
         if code is not None:
             finished["abort"] = {"code": code, "reply_event_id": reply.id}
 
+    async def _review_thread_summaries(self, conversation_id: str, summaries: list[Event]) -> None:
+        instructions = self.repo.prior_chat_instructions(conversation_id)
+        # Only genuine main-chat text and this batch of untrusted summaries reach the reviewer.
+        instructions = [event.model_copy(update={"payload": {"message": {"content": redact_summary(
+            (event.payload.get("message") or {}).get("content") or "", 1400,
+        )}}}) for event in instructions]
+        summary_ids = [event.id for event in summaries]
+        request = ChatRequest(phase="review_threads", conversation_id=conversation_id, messages=[], background=True,
+                              events=sorted([*instructions, *summaries], key=lambda event: event.id))
+        conflict = ""
+        outcome = "silent"
+        try:
+            response = await self._chat(request)
+            text = (response.text or "").strip()
+            if response.tool_calls or response.classifications or response.waiting_user or response.message_ids:
+                outcome = "invalid_response"
+            elif text.upper() not in {"", "SILENT", "NO_CONFLICT"}:
+                match = re.fullmatch(r"CONFLICT #([0-9]{1,19}) #([0-9]{1,19}):\s*(.+)", text, flags=re.S)
+                if (match and int(match[1]) in summary_ids
+                        and any(event.id == int(match[2]) < int(match[1]) for event in instructions)):
+                    conflict = redact_summary(match[3], 500)
+                outcome = "conflict" if conflict else "invalid_response"
+        except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+            outcome = "deferred"
+        except Exception:
+            outcome = "model_error"
+        self.repo.review_thread_summaries(conversation_id, summary_ids, outcome=outcome,
+                                          conflict=conflict, standalone=True)
+
     async def run_turn(self, conversation_id: str, *, _served: bool = False) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
         async with self._turn_locks[conversation_id]:
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
+            summaries = self.repo.pending_thread_summaries(conversation_id)
+            if summaries and not messages:
+                await self._review_thread_summaries(conversation_id, summaries)
+                return True
             completions = self.repo.pending_completions(conversation_id)
             if not messages and not completions:
                 return False
@@ -1114,8 +1261,13 @@ class Router:
                 prepared = True
                 needs_act = bool(messages or any(event.id not in stopped for event in completions))
                 if needs_act:
+                    if messages:
+                        summaries = self.repo.pending_thread_summaries(conversation_id)
                     await self._act(conversation_id, messages, results, TurnState(),
                                     completion_only=not messages)
+                    if summaries and messages:
+                        self.repo.review_thread_summaries(conversation_id, [event.id for event in summaries],
+                                                          outcome="chat_turn")
             except TurnAborted as exc:
                 self._abort_turn(conversation_id, messages, finished, exc.reason.value, WATCHDOG_NOTICE)
             except asyncio.CancelledError:

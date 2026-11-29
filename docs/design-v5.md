@@ -73,6 +73,7 @@
   - V5-3d 后端契约：`propose_approval_on_behalf` 由 Core 在主聊天发布复述；同一会话只保留一个待处理的有效提议（5 分钟）。只有本地 `/messages` 无附件的精确「好」可绑定，且提议必须仍是 R 最近的回复。绑定后仍待审；`approve_on_behalf` 须显式提交同一决定。过期不改变审批状态。
   - 代批的 `approval.decided` 和两个线程审批读取接口共享 `decided_by`、`authorizing_message_id`、`authorizing_quote`、`consumed_at`、`proposal_id`；授权原话只显示在已消费的代批回执中。用 `approval_id` 和 `authorizing_message_id` 关联 `approval.authorization_bound`、`approval.authorization_consumed` 和 `pi.approval_applied`；无法安全续跑时只保存回执。若已预留续跑但启动时发现原会话不可恢复，该 Run 失败，不启动替换会话。
 - **R 的知情权**：用户在线程里直接对话时，每轮结束生成一行摘要给 R。只有和主聊天的指示冲突时，R 才出声。
+  - V5-3e 后端契约：登记线程的 Run 交付或带原因失败时，Core 同事务写入一条脱敏的 `thread.turn_summary`（单行、最多 200 字符、`untrusted`，每 Run 至多一次）；仅卡在审批时不算结束。主聊天有新消息时并入正常回合；没有新消息时由无工具的独立审阅比较此前的主聊天用户指示。仅接受引用有效摘要和更早用户消息的显式冲突提醒。静默、无效输出和不可用的审阅均不发消息、不自动重试；`thread.summary_reviewed` 持久化对应摘要 ID，冲突回复与回执同事务提交，重启不重播。
 - **验收**：R 派出的写类任务，以证据为准才算完成：R 读 diff、跑测试，或另开只读线程评审。日常任务看产物预览和来源。线程不能直接合并主分支。
 - **重启恢复**：R 持久化「线程 → 后端会话 id + 目录 + 角色 + 代际」。文件状态以 git worktree 或目录为准。
 
@@ -86,7 +87,7 @@
 
 - **保留**：事件采集去重（events/pipeline.py）、`tasks/briefs/runs/events`、Mandate、用量账本、WorkerRunner（隔离草稿、worktree、Pi 检查点）、写锁、冷清理防丢。
 - **改造**：
-  - Router：原来的热态档案袋卡，改为三块摘要：线程、后台活动、待审批。
+  - Router（V5-3e）：按会话投影三块只读摘要：线程、后台活动（不含登记线程）、待审批（含 `none` / `proposed` / `bound` 授权状态）；不可信文本只作为脱敏、截断的数据。线程内部事件继续隔离，仅向 R 转发线程摘要和审批请求、决定、授权事件；兼容旧 Task 上下文与非线程热态档案袋卡。复用现有表，无 schema 迁移。
   - 调度器：准入单位从 Task 改为 Worker 或线程。
   - `approvals`：加入授权绑定。
 - **新建**：

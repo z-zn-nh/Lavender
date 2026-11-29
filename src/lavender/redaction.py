@@ -33,6 +33,12 @@ def redact(text: str) -> str:
     return KEY.sub("[REDACTED]", text)
 
 
+def redact_summary(text: str, limit: int = 200) -> str:
+    """Compact a ledger or prompt preview without truncating credentials before scrubbing them."""
+    clean = " ".join(redact(text).split())
+    return clean if len(clean) <= limit else clean[:limit - 1].rstrip() + "…"
+
+
 def _log_values(value):
     if isinstance(value, dict):
         return {key: "[REDACTED]" if SECRET_KEY.fullmatch(key)

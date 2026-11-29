@@ -27,7 +27,7 @@ from lavender.events.models import (
 )
 from lavender.models.common import Permissions, Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
-from lavender.redaction import redact
+from lavender.redaction import redact, redact_summary
 
 from .schema import is_han_bigram
 
@@ -1461,6 +1461,33 @@ class Repository:
             (conversation_id, now.isoformat()),
         )]
 
+    def pending_authorization_states(self, conversation_id: str, approvals: Sequence[Approval]) -> dict[str, str]:
+        """Read usable V5 approval states without exposing consent or session bindings."""
+        if not approvals or self.revoked_scopes(conversation_id):
+            return {}
+        now = utcnow()
+        latest_reply = self.connection.execute(
+            "SELECT max(id) FROM events WHERE conversation_id = ? AND kind = 'reply.created'", (conversation_id,),
+        ).fetchone()[0]
+        proposals = {p["approval_id"]: p for p in self._pending_approval_proposals(conversation_id, now)
+                     if p["reply_event_id"] == latest_reply}
+        states = {}
+        for approval in approvals:
+            try:
+                binding = self._approval_authorization_binding(approval)
+            except ValueError:
+                continue
+            metadata = self.approval_decision_metadata(approval.id)
+            if metadata["authorizing_message_id"] is not None:
+                if (metadata["expires_at"] and now < datetime.fromisoformat(metadata["expires_at"])
+                        and metadata["consumed_at"] is None and metadata["decided_by"] is None
+                        and binding == (metadata["params_digest"], metadata["session_generation"])):
+                    states[approval.id] = "bound"
+            elif (proposal := proposals.get(approval.id)) is not None:
+                if binding == (proposal["params_digest"], proposal["session_generation"]):
+                    states[approval.id] = "proposed"
+        return states
+
     def propose_approval_authorization(self, conversation_id: str, approval_id: str,
                                        status: str, summary: str, *, message_ids: Sequence[str] = ()) -> dict:
         if status not in ("approved", "denied") or not isinstance(summary, str) or not summary.strip():
@@ -1891,6 +1918,21 @@ class Repository:
             "proposal_id": decision["proposal_id"] if proxy and decision is not None else None,
         }
 
+    def conversation_threads(self, conversation_id: str) -> list[dict]:
+        return [dict(row) for row in self.connection.execute("""
+            SELECT threads.id, threads.task_id, threads.folder_id, folders.root_path,
+                   threads.adapter, threads.role, tasks.status,
+                   (SELECT runs.status FROM runs WHERE runs.task_id = tasks.id ORDER BY rowid DESC LIMIT 1) AS run_status,
+                   coalesce(
+                       (SELECT json_extract(payload, '$.summary') FROM events
+                        WHERE conversation_id = tasks.conversation_id AND kind = 'thread.turn_summary'
+                        AND json_extract(payload, '$.thread_id') = threads.id ORDER BY events.id DESC LIMIT 1),
+                       (SELECT summary FROM results WHERE results.task_id = tasks.id ORDER BY rowid DESC LIMIT 1)
+                   ) AS latest_summary
+            FROM threads JOIN folders ON folders.id = threads.folder_id JOIN tasks ON tasks.id = threads.task_id
+            WHERE tasks.conversation_id = ? ORDER BY threads.id
+        """, (conversation_id,))]
+
     def thread_task_ids(self) -> set[str]:
         return {row[0] for row in self.connection.execute("SELECT task_id FROM threads")}
 
@@ -1930,25 +1972,30 @@ class Repository:
             run = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
         return run
 
-    def worker_statuses(self) -> list[dict]:
+    def worker_statuses(self, conversation_id: str | None = None) -> list[dict]:
         """Read registration and Run state from one SQLite snapshot."""
         rows = self.connection.execute("""
-            WITH run_state AS (
+            WITH registered AS (
+                SELECT workers.* FROM workers JOIN tasks ON tasks.id = workers.task_id
+                WHERE (? IS NULL OR tasks.conversation_id = ?)
+            ), run_state AS (
                 SELECT runs.task_id, max(runs.rowid) AS latest_rowid,
                        max(runs.status IN ('pending', 'running')) AS active
-                FROM runs JOIN workers ON workers.task_id = runs.task_id
+                FROM runs JOIN registered ON registered.task_id = runs.task_id
                 GROUP BY runs.task_id
             )
-            SELECT workers.id, workers.kind, workers.executor, workers.status, workers.output_target,
-                   coalesce(run_state.active, 0) AS active,
+            SELECT registered.id, registered.task_id, registered.kind, registered.executor, registered.status,
+                   registered.output_target, coalesce(run_state.active, 0) AS active,
                    latest.id AS run_id, latest.status AS run_status, latest.created_at AS run_created_at
-            FROM workers LEFT JOIN run_state ON run_state.task_id = workers.task_id
+            FROM registered LEFT JOIN run_state ON run_state.task_id = registered.task_id
             LEFT JOIN runs AS latest ON latest.rowid = run_state.latest_rowid
-            ORDER BY workers.id
-        """)
+            ORDER BY registered.id
+        """, (conversation_id, conversation_id))
         workers = []
         for row in rows:
             entry = dict(row)
+            if conversation_id is None:
+                entry.pop("task_id")  # Preserve the public Worker status contract.
             run_id = entry.pop("run_id")
             run_status = entry.pop("run_status")
             run_created_at = entry.pop("run_created_at")
@@ -2936,14 +2983,23 @@ class Repository:
                    outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None,
                    workspace_delivery: tuple[Result, dict, list[Approval]] | None = None,
                    pi_owner_lost: bool = False, thread_steer_ids: tuple[str, ...] = (),
-                   thread_approval: StuckReport | None = None) -> Run:
+                   thread_approval: StuckReport | None = None,
+                   thread_result: tuple[Result, dict] | None = None, failure_reason: str | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         with self.connection:
-            if thread_approval is not None:
-                # Serialize duplicate completion reports and concurrent decisions across connections.
+            if thread_approval is not None or status in {"delivered", "failed"}:
+                # Read the terminal transition under the write lock; a replay cannot emit another summary.
                 self.connection.execute("BEGIN IMMEDIATE")
             run = self.get(Run, run_id)
+            thread = self.thread_for_task(run.task_id) if status in {"delivered", "failed"} else None
+            if thread_result is not None:
+                result, _ = thread_result
+                if (thread is None or status != "delivered" or workspace_delivery is not None
+                        or result.task_id != run.task_id or result.run_id != run.id):
+                    raise ValueError("Result does not belong to this thread Run")
+            if thread is not None and run.status == status:
+                return run
             if thread_approval is not None:
                 task = self.get(Task, run.task_id)
                 if status != "stuck":
@@ -3036,6 +3092,26 @@ class Repository:
                     })
             if thread_approval is not None:
                 self._forward_thread_approval(run, self.get(Task, run.task_id), thread_approval)
+            if thread is not None:
+                task = self.get(Task, run.task_id)
+                text = failure_reason if status == "failed" else None
+                if thread_result is not None:
+                    result, payload = thread_result
+                    self._insert(result)
+                    self._event(task.conversation_id, "result.created", payload, "untrusted")
+                    if pi_checkpoint is None and task.status not in {"completed", "cancelled"}:
+                        self._update_task_in_transaction(task.id, status="completed")
+                    text = result.summary
+                elif status == "delivered":
+                    results = self.list(Result, task_id=task.id, run_id=run.id)
+                    text = results[-1].summary if results else None
+                summary = redact_summary(text or "")
+                if status == "delivered" or summary:
+                    self._event(task.conversation_id, "thread.turn_summary", {
+                        "thread_id": thread["id"], "folder_id": thread["folder_id"], "role": thread["role"],
+                        "task_id": task.id, "run_id": run.id, "status": status, "source": "thread_turn",
+                        "summary": summary or "Thread turn delivered.",
+                    }, "untrusted")
         self._notify()
         return finished
 
@@ -3283,6 +3359,45 @@ class Repository:
         consumed = {event_id for event in events if event.kind == "turn.finished"
                     for event_id in event.payload.get("completion_event_ids", [])}
         return [event for event in events if event.kind in TERMINAL_EVENTS and event.id not in consumed]
+
+    def pending_thread_summaries(self, conversation_id: str) -> list[Event]:
+        rows = self.connection.execute("""
+            SELECT * FROM events AS summary
+            WHERE summary.conversation_id = ? AND summary.kind = 'thread.turn_summary'
+              AND summary.trust = 'untrusted' AND NOT EXISTS (
+                SELECT 1 FROM events AS review, json_each(review.payload, '$.summary_event_ids') AS reviewed
+                WHERE review.conversation_id = summary.conversation_id AND review.id > summary.id
+                  AND review.kind = 'thread.summary_reviewed' AND review.trust = 'core' AND reviewed.value = summary.id
+              )
+            ORDER BY summary.id
+        """, (conversation_id,))
+        return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) for row in rows]
+
+    def prior_chat_instructions(self, conversation_id: str, *, limit: int = 50) -> list[Event]:
+        """Bound the independent reviewer to main-chat user messages, even after epoch rollup."""
+        rows = self.connection.execute(
+            "SELECT * FROM events WHERE conversation_id = ? AND kind = 'message.received' AND trust = 'user_typed'"
+            " ORDER BY id DESC LIMIT ?", (conversation_id, limit),
+        ).fetchall()
+        return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) for row in reversed(rows)]
+
+    def review_thread_summaries(self, conversation_id: str, summary_ids: Sequence[int], *,
+                                outcome: str, conflict: str = "", standalone: bool = False) -> None:
+        """Commit any alert with its receipt; concurrent reviewers cannot send the same alert twice."""
+        with self.task_creation_transaction():
+            if standalone and self.list(Message, conversation_id=conversation_id, state="open"):
+                return  # A user turn arrived during review; let it take precedence.
+            pending = {event.id for event in self.pending_thread_summaries(conversation_id)}
+            ids = sorted(pending.intersection(summary_ids))
+            if not ids or (conflict and len(ids) != len(summary_ids)):
+                return  # A stale alert may refer to a summary another reviewer already handled.
+            receipt = {"summary_event_ids": ids, "spoke": bool(conflict), "outcome": outcome}
+            if conflict:
+                reply = self._event(conversation_id, "reply.created", {
+                    "text": conflict, "message_ids": [], "waiting_user": False,
+                }, "untrusted")
+                receipt["reply_event_id"] = reply.id
+            self._event(conversation_id, "thread.summary_reviewed", receipt)
 
     # Memory aliases (managed by the local operator, not by Router tools).
 
