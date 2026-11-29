@@ -72,7 +72,10 @@ def test_local_api_creation_and_projection(api):
     key = detail["id"]
     assert client.get(f"/threads/{key}").json() == detail
     listed, = client.get("/threads").json()["threads"]
-    assert listed == {name: detail[name] for name in ["id", "folder_id", "task_id", "adapter", "role", "generation"]}
+    fields = ["id", "folder_id", "task_id", "adapter", "role", "generation",
+              "goal", "status", "active", "pending_approvals", "created_at", "latest_run"]
+    assert listed == {name: detail[name] for name in fields}
+    assert detail["goal"] == "inspect files" and detail["pending_approvals"] == 0
     assert detail["status"] == "open" and detail["active"] and not detail["has_session"]
     assert detail["latest_run"]["status"] == "pending"
     assert detail["capabilities"] == dict(worker_capabilities("pi_rpc"))

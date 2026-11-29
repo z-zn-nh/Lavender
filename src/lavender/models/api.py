@@ -22,6 +22,12 @@ class FoldersResponse(Model):
     folders: list[FolderView]
 
 
+class WorkerRunView(Model):
+    id: str
+    status: Literal["pending", "running", "delivered", "stuck", "failed", "cancelled"]
+    created_at: AwareDatetime
+
+
 class ThreadView(Model):
     id: str
     folder_id: str
@@ -29,16 +35,16 @@ class ThreadView(Model):
     adapter: str
     role: Literal["writer", "reviewer"]
     generation: int = Field(ge=0)
+    goal: str
+    status: str = Field(description="Backing Task status; see latest_run for Run status.")
+    active: bool
+    pending_approvals: int = Field(ge=0)
+    created_at: AwareDatetime
+    latest_run: WorkerRunView | None
 
 
 class ThreadsResponse(Model):
     threads: list[ThreadView]
-
-
-class WorkerRunView(Model):
-    id: str
-    status: Literal["pending", "running", "delivered", "stuck", "failed", "cancelled"]
-    created_at: AwareDatetime
 
 
 class ThreadCreateRequest(Model):
@@ -121,11 +127,8 @@ class ThreadApprovalActionRequest(Model):
 
 class ThreadDetail(ThreadView):
     root_path: str
-    status: str = Field(description="Backing Task status; see latest_run for Run status.")
-    active: bool
     has_session: bool
     capabilities: ThreadCapabilities | None
-    latest_run: WorkerRunView | None
     approvals: list[ThreadApprovalView]
 
 
@@ -157,6 +160,10 @@ class RssPanelResponse(Model):
     kind: Literal["rss"]
     enabled: bool
     items: list[RssPanelItem]
+
+
+class PanelsResponse(Model):
+    panels: list[RssPanelResponse]
 
 
 class AttachmentResponse(Model):

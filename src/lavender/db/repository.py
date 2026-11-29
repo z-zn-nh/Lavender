@@ -169,6 +169,18 @@ class Repository:
         return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
                 for row in self.connection.execute(sql, params)]
 
+    def thread_events(self, task: Task, *, after: int, limit: int) -> list[Event]:
+        rows = self.connection.execute("""
+            SELECT * FROM events
+            WHERE conversation_id = :conversation AND id > :after AND (
+                json_extract(payload, '$.task_id') = :task
+                OR json_extract(payload, '$.run_id') IN (SELECT id FROM runs WHERE task_id = :task)
+                OR (kind IN ('tasks.created', 'task.updated') AND json_extract(payload, '$.id') = :task)
+            ) ORDER BY id LIMIT :limit
+        """, {"conversation": task.conversation_id, "after": min(after, 2**63 - 1),
+              "task": task.id, "limit": limit})
+        return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) for row in rows]
+
     def queue_subscription_wait(self, state, run: Run) -> None:
         task = self.get(Task, run.task_id)
         parked = task.model_copy(update={"status": "open"})
@@ -470,7 +482,9 @@ class Repository:
         self._require_no_transaction("queue_worker_trigger")
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            worker = self.connection.execute("SELECT kind, task_id FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            worker = self.connection.execute(
+                "SELECT kind, task_id, status FROM workers WHERE id = ?", (worker_id,),
+            ).fetchone()
             if worker is None:
                 raise KeyError(worker_id)
             if worker["kind"] != kind:
@@ -486,6 +500,8 @@ class Repository:
                 ).fetchone()
             if receipt is not None:
                 return self.get(Run, receipt["run_id"])
+            if worker["status"] == "paused":
+                raise ValueError("Worker is paused")
             if source_event_id is not None and self.connection.execute(
                 "SELECT 1 FROM source_events WHERE id = ? AND stage <> 'dropped'"
                 " AND NOT EXISTS (SELECT 1 FROM source_event_pending WHERE source_event_id = ?)",
@@ -1461,6 +1477,19 @@ class Repository:
             (conversation_id, now.isoformat()),
         )]
 
+    def _has_chat_message_since(self, conversation_id: str, after: int, *, before: int | None = None) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM events WHERE conversation_id = ? AND id > ? AND (? IS NULL OR id < ?)"
+            " AND kind = 'message.received' LIMIT 1", (conversation_id, after, before, before),
+        ).fetchone() is not None
+
+    def _has_unclassified_chat(self, conversation_id: str, confirmation_id: str) -> bool:
+        # The confirmation itself can bind at receipt, before the Router classifies it.
+        return self.connection.execute(
+            "SELECT 1 FROM messages WHERE conversation_id = ? AND id <> ? AND classification IS NULL LIMIT 1",
+            (conversation_id, confirmation_id),
+        ).fetchone() is not None
+
     def pending_authorization_states(self, conversation_id: str, approvals: Sequence[Approval]) -> dict[str, str]:
         """Read usable V5 approval states without exposing consent or session bindings."""
         if not approvals or self.revoked_scopes(conversation_id):
@@ -1470,7 +1499,8 @@ class Repository:
             "SELECT max(id) FROM events WHERE conversation_id = ? AND kind = 'reply.created'", (conversation_id,),
         ).fetchone()[0]
         proposals = {p["approval_id"]: p for p in self._pending_approval_proposals(conversation_id, now)
-                     if p["reply_event_id"] == latest_reply}
+                     if p["reply_event_id"] == latest_reply
+                     and not self._has_chat_message_since(conversation_id, p["reply_event_id"])}
         states = {}
         for approval in approvals:
             try:
@@ -1478,10 +1508,11 @@ class Repository:
             except ValueError:
                 continue
             metadata = self.approval_decision_metadata(approval.id)
-            if metadata["authorizing_message_id"] is not None:
+            if (confirmation_id := metadata["authorizing_message_id"]) is not None:
                 if (metadata["expires_at"] and now < datetime.fromisoformat(metadata["expires_at"])
                         and metadata["consumed_at"] is None and metadata["decided_by"] is None
-                        and binding == (metadata["params_digest"], metadata["session_generation"])):
+                        and binding == (metadata["params_digest"], metadata["session_generation"])
+                        and not self._has_unclassified_chat(conversation_id, confirmation_id)):
                     states[approval.id] = "bound"
             elif (proposal := proposals.get(approval.id)) is not None:
                 if binding == (proposal["params_digest"], proposal["session_generation"]):
@@ -1580,7 +1611,7 @@ class Repository:
             "params_digest": params_digest, "session_generation": session_generation, "expires_at": expiry,
         })
 
-    def _bind_received_approval_confirmation(self, message: Message) -> None:
+    def _bind_received_approval_confirmation(self, message: Message, event_id: int) -> None:
         proposals = self._pending_approval_proposals(message.conversation_id, message.created_at)
         if len(proposals) != 1:
             return
@@ -1593,6 +1624,9 @@ class Repository:
             (message.conversation_id,),
         ).fetchone()
         if last_reply is None or last_reply["id"] != proposal.get("reply_event_id"):
+            return
+        # An earlier message might withdraw consent; a bare confirmation must directly answer the proposal.
+        if self._has_chat_message_since(message.conversation_id, last_reply["id"], before=event_id):
             return
         try:
             self._bind_approval_authorization_in_transaction(
@@ -1632,8 +1666,11 @@ class Repository:
                 raise ValueError("Approval authorization has expired")
             quote = self._verify_approval_confirmation(approval, message_id)
             proposal_id = self._bound_proposal_id(approval, message_id)
-            if thread_resume is not None and not proposal_id:
-                raise ValueError("Authorization was not bound to a Core proposal")
+            if thread_resume is not None:
+                if not proposal_id:
+                    raise ValueError("Authorization was not bound to a Core proposal")
+                if self._has_unclassified_chat(approval.conversation_id, message_id):
+                    raise ValueError("Wait for the Router to classify intervening chat before using authorization")
             thread = self.thread_for_task(approval.task_id)
             resumed = (self._thread_approval_resume(self.get(Task, approval.task_id), thread, approval)
                        if thread_resume else None)
@@ -1771,8 +1808,9 @@ class Repository:
     def _sync_rss_panel_worker(self, watch: Automation) -> None:
         status = "open" if watch.enabled and watch.archived_at is None else "paused"
         cursor = self.connection.execute(
-            "UPDATE workers SET status = ? WHERE kind = 'subscribe' AND executor = 'rss_panel' AND trigger_ref = ?",
-            (status, watch.id),
+            "UPDATE workers SET status = CASE WHEN status = 'active' AND ? = 'open' THEN status ELSE ? END"
+            " WHERE kind = 'subscribe' AND executor = 'rss_panel' AND trigger_ref = ?",
+            (status, status, watch.id),
         )
         if not cursor.rowcount:
             task = Task(conversation_id="rss-panels", goal="RSS panel", kind="background")
@@ -1790,7 +1828,7 @@ class Repository:
             return
         worker = self.connection.execute(
             "SELECT id, task_id FROM workers WHERE kind = 'subscribe' AND executor = 'rss_panel'"
-            " AND status = 'open' AND trigger_ref = ?", (watch.id,),
+            " AND status IN ('open', 'active') AND trigger_ref = ?", (watch.id,),
         ).fetchone()
         if worker is None:
             return
@@ -1804,25 +1842,34 @@ class Repository:
             (worker["id"], source_event_id, run.id),
         )
 
+    def rss_panels(self, panel_id: str | None = None) -> list[dict]:
+        workers = self.connection.execute("""
+            SELECT automations.id AS panel_id, workers.id, workers.status,
+                   automations.enabled, automations.archived_at
+            FROM workers JOIN automations ON automations.id = workers.trigger_ref
+            WHERE workers.kind = 'subscribe' AND workers.executor = 'rss_panel'
+              AND automations.action_kind = 'rss_watch' AND (? IS NULL OR automations.id = ?)
+            ORDER BY automations.id
+        """, (panel_id, panel_id))
+        panels = []
+        for worker in workers:
+            rows = self.connection.execute(
+                "SELECT source_events.id AS source_event_id, source_events.received_at,"
+                " substr(coalesce(json_extract(source_events.payload, '$.title'), ''), 1, 600) AS title"
+                " FROM worker_triggers JOIN source_events ON source_events.id = worker_triggers.source_event_id"
+                " WHERE worker_triggers.worker_id = ? AND worker_triggers.source_event_id IS NOT NULL"
+                " ORDER BY source_events.id DESC LIMIT 50", (worker["id"],),
+            )
+            panels.append({
+                "id": worker["panel_id"], "worker_id": worker["id"], "kind": "rss",
+                "enabled": bool(worker["enabled"] and worker["archived_at"] is None
+                                and worker["status"] in {"open", "active"}),
+                "items": [{**dict(row), "trust": "untrusted"} for row in rows],
+            })
+        return panels
+
     def rss_panel(self, panel_id: str) -> dict | None:
-        worker = self.connection.execute(
-            "SELECT workers.id, workers.status, automations.enabled, automations.archived_at FROM workers"
-            " JOIN automations ON automations.id = workers.trigger_ref WHERE workers.kind = 'subscribe'"
-            " AND workers.executor = 'rss_panel' AND automations.action_kind = 'rss_watch' AND automations.id = ?",
-            (panel_id,),
-        ).fetchone()
-        if worker is None:
-            return None
-        rows = self.connection.execute(
-            "SELECT source_events.id AS source_event_id, source_events.received_at,"
-            " substr(coalesce(json_extract(source_events.payload, '$.title'), ''), 1, 600) AS title"
-            " FROM worker_triggers JOIN source_events ON source_events.id = worker_triggers.source_event_id"
-            " WHERE worker_triggers.worker_id = ? AND worker_triggers.source_event_id IS NOT NULL"
-            " ORDER BY source_events.id DESC LIMIT 50", (worker["id"],),
-        )
-        return {"id": panel_id, "worker_id": worker["id"], "kind": "rss",
-                "enabled": bool(worker["enabled"] and worker["archived_at"] is None and worker["status"] == "open"),
-                "items": [{**dict(row), "trust": "untrusted"} for row in rows]}
+        return next(iter(self.rss_panels(panel_id)), None)
 
     def registered_folder(self, folder_id: str) -> dict:
         row = self.connection.execute("SELECT id, root_path FROM folders WHERE id = ?", (folder_id,)).fetchone()
@@ -1977,12 +2024,69 @@ class Repository:
             run = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
         return run
 
-    def worker_statuses(self, conversation_id: str | None = None) -> list[dict]:
+    def thread_statuses(self, thread_id: str | None = None) -> list[dict]:
+        """Project sidebar state in one query, without reading folders or adapter checkpoints."""
+        rows = self.connection.execute("""
+            SELECT threads.id, threads.folder_id, threads.task_id, threads.adapter, threads.role, threads.generation,
+                   tasks.goal, tasks.status, tasks.created_at,
+                   EXISTS (SELECT 1 FROM runs WHERE task_id = tasks.id AND status IN ('pending', 'running'))
+                   OR EXISTS (SELECT 1 FROM events WHERE conversation_id = tasks.conversation_id
+                              AND kind = 'pi.owner_unconfirmed' AND trust = 'core'
+                              AND json_extract(payload, '$.task_id') = tasks.id) AS active,
+                   (SELECT count(*) FROM approvals WHERE task_id = tasks.id AND status = 'pending'
+                    AND conversation_id = tasks.conversation_id) AS pending_approvals,
+                   latest.id AS run_id, latest.status AS run_status, latest.created_at AS run_created_at
+            FROM threads JOIN tasks ON tasks.id = threads.task_id
+            LEFT JOIN runs AS latest ON latest.rowid = (
+                SELECT rowid FROM runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1
+            )
+            WHERE (? IS NULL OR threads.id = ?)
+            ORDER BY threads.folder_id, threads.id
+        """, (thread_id, thread_id))
+        return [self._status_with_latest_run(row) for row in rows]
+
+    @staticmethod
+    def _status_with_latest_run(row: sqlite3.Row) -> dict:
+        entry = dict(row)
+        run_id = entry.pop("run_id")
+        run_status = entry.pop("run_status")
+        run_created_at = entry.pop("run_created_at")
+        entry["active"] = bool(entry["active"])
+        entry["latest_run"] = (
+            {"id": run_id, "status": run_status, "created_at": run_created_at} if run_id is not None else None
+        )
+        return entry
+
+    def set_worker_paused(self, worker_id: str, *, paused: bool) -> dict:
+        from lavender.automations import parse_time_trigger
+        from lavender.tasks.schedule import next_fire
+
+        with self.task_creation_transaction():
+            worker = self.connection.execute("SELECT * FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            if worker is None:
+                raise KeyError(worker_id)
+            if worker["kind"] == "subscribe" and worker["executor"] == "rss_panel":
+                watch = self.get_automation(worker["trigger_ref"])
+                if not paused and watch.archived_at is not None:
+                    raise ValueError("Cannot resume an archived RSS watch")
+                next_at = None if paused else (
+                    watch.next_fire_at if watch.enabled and watch.next_fire_at is not None
+                    else next_fire(parse_time_trigger(watch.trigger), utcnow())
+                )
+                self.connection.execute(
+                    "UPDATE automations SET enabled = ?, next_fire_at = ? WHERE id = ?",
+                    (int(not paused), next_at.isoformat() if next_at else None, watch.id),
+                )
+            self.connection.execute("UPDATE workers SET status = ? WHERE id = ?",
+                                    ("paused" if paused else "active", worker_id))
+            return self.worker_statuses(worker_id=worker_id)[0]
+
+    def worker_statuses(self, conversation_id: str | None = None, *, worker_id: str | None = None) -> list[dict]:
         """Read registration and Run state from one SQLite snapshot."""
         rows = self.connection.execute("""
             WITH registered AS (
                 SELECT workers.* FROM workers JOIN tasks ON tasks.id = workers.task_id
-                WHERE (? IS NULL OR tasks.conversation_id = ?)
+                WHERE (? IS NULL OR tasks.conversation_id = ?) AND (? IS NULL OR workers.id = ?)
             ), run_state AS (
                 SELECT runs.task_id, max(runs.rowid) AS latest_rowid,
                        max(runs.status IN ('pending', 'running')) AS active
@@ -1995,19 +2099,12 @@ class Repository:
             FROM registered LEFT JOIN run_state ON run_state.task_id = registered.task_id
             LEFT JOIN runs AS latest ON latest.rowid = run_state.latest_rowid
             ORDER BY registered.id
-        """, (conversation_id, conversation_id))
+        """, (conversation_id, conversation_id, worker_id, worker_id))
         workers = []
         for row in rows:
-            entry = dict(row)
+            entry = self._status_with_latest_run(row)
             if conversation_id is None:
                 entry.pop("task_id")  # Preserve the public Worker status contract.
-            run_id = entry.pop("run_id")
-            run_status = entry.pop("run_status")
-            run_created_at = entry.pop("run_created_at")
-            entry["active"] = bool(entry["active"])
-            entry["latest_run"] = (
-                {"id": run_id, "status": run_status, "created_at": run_created_at} if run_id is not None else None
-            )
             workers.append(entry)
         return workers
 
@@ -3274,7 +3371,7 @@ class Repository:
             event = self._event(conversation_id, "message.received",
                                 {"message": message.model_dump(mode="json")}, "user_typed")
             if may_confirm:
-                self._bind_received_approval_confirmation(message)
+                self._bind_received_approval_confirmation(message, event.id)
         self._notify()
         return message, event
 

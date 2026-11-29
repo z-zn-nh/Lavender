@@ -17,7 +17,7 @@ class WorkerRegistration:
     budget: str
 
     def allows(self, task: Task, brief: Brief) -> bool:
-        if self.status not in {"open", "running"} or task.parent_task_id is not None:
+        if self.status not in {"open", "running", "active"} or task.parent_task_id is not None:
             return False
         if task.kind == "script":
             return self.executor == "script"

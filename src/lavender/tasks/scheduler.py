@@ -320,6 +320,9 @@ class Scheduler:
             if is_paid(self.repo.current_brief(task.id)):
                 self._save(schedule, next_at=None)
                 continue
+            worker = worker_for_task(self.repo, task.id)
+            if worker is not None and worker.status == "paused":
+                continue
             blocked = self.worker_runner.pi_owner_unconfirmed(task)
             cooldown = not self.worker_runner.subscription_allows(self.repo.current_brief(task.id), scheduler=True)
             if blocked or cooldown or self._busy(task.id):
@@ -1056,6 +1059,9 @@ class Scheduler:
                 continue
             if not schedule.enabled:
                 continue
+            worker = worker_for_task(self.repo, task.id)
+            if worker is not None and worker.status == "paused":
+                continue
             if schedule.next_fire_at is not None and schedule.next_fire_at <= now:
                 if self.worker_runner.pi_owner_unconfirmed(task):
                     self.repo.append_event(task.conversation_id, "schedule.skipped", {
@@ -1065,7 +1071,7 @@ class Scheduler:
                     self.repo.append_event(task.conversation_id, "schedule.skipped", {
                         "task_id": task.id, "reason": "subscription_cooldown",
                     })
-                elif worker_for_task(self.repo, task.id) is not None and self._busy(task.id):
+                elif worker is not None and self._busy(task.id):
                     self.repo.append_event(task.conversation_id, "schedule.skipped",
                                            {"task_id": task.id, "reason": "still_running"})
                 elif config.misfire_policy == "run_once":

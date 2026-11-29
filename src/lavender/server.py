@@ -54,7 +54,7 @@ from lavender.models import (
 )
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
-    ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, ProfileRevertRequest,
+    ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, PanelsResponse, ProfileRevertRequest,
     RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
     ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadPromptRequest,
     ThreadPromptResponse, ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
@@ -78,7 +78,7 @@ from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_sp
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.lifecycle import stage as dossier_stage
-from lavender.tasks.pi_lifecycle import pi_brief, pi_owner_unconfirmed
+from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
     _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
@@ -191,29 +191,35 @@ _HTML_SNIFF_RE = re.compile(
     re.IGNORECASE,
 )
 _PUBLIC_ATTACHMENT_KEYS = ("id", "filename", "mime", "size")
+_THREAD_PRIVATE_EVENT_KEYS = frozenset({
+    "checkpoint", "session_id", "session_ref", "pi_session_ref", "snapshot_ref", "params_digest",
+    "handoff_ref", "stderr",
+})
 
 
-def _sanitize_payload_value(value):
+def _sanitize_payload_value(value, private_keys: frozenset[str] = frozenset()):
     if isinstance(value, list):
-        return [_sanitize_payload_value(item) for item in value]
+        return [_sanitize_payload_value(item, private_keys) for item in value]
     if isinstance(value, dict):
         sanitized: dict = {}
         for key, item in value.items():
+            if key in private_keys:
+                continue
             if key == "attachments" and isinstance(item, list):
                 sanitized[key] = [
                     {pub_key: entry[pub_key] for pub_key in _PUBLIC_ATTACHMENT_KEYS if pub_key in entry}
                     if isinstance(entry, dict)
-                    else _sanitize_payload_value(entry)
+                    else _sanitize_payload_value(entry, private_keys)
                     for entry in item
                 ]
             else:
-                sanitized[key] = _sanitize_payload_value(item)
+                sanitized[key] = _sanitize_payload_value(item, private_keys)
         return sanitized
     return value
 
 
-def _public_event(event: Event) -> Event:
-    sanitized = _sanitize_payload_value(event.payload)
+def _public_event(event: Event, *, thread_scoped: bool = False) -> Event:
+    sanitized = _sanitize_payload_value(event.payload, _THREAD_PRIVATE_EVENT_KEYS if thread_scoped else frozenset())
     if sanitized == event.payload:
         return event
     return event.model_copy(update={"payload": sanitized})
@@ -1560,10 +1566,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_threads(request: Request) -> ThreadsResponse:
         """List registered threads by folder ID and thread ID without exposing adapter session state."""
         _require_local_user(request, detail="Only trusted local users can list threads")
-        rows = app.state.repo.connection.execute(
-            "SELECT id, folder_id, task_id, adapter, role, generation FROM threads ORDER BY folder_id, id"
-        )
-        return ThreadsResponse(threads=[ThreadView.model_validate(dict(row)) for row in rows])
+        return ThreadsResponse(threads=[ThreadView.model_validate(row) for row in app.state.repo.thread_statuses()])
 
     def require_thread(thread_id: str) -> dict:
         try:
@@ -1580,15 +1583,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         entry = require_thread(thread_id)
         repo = app.state.repo
         task = repo.get(Task, entry["task_id"])
-        runs = repo.list(Run, task_id=task.id)
         caps = worker_capabilities(entry["adapter"])
         return ThreadDetail.model_validate({
-            **{key: entry[key] for key in ThreadView.model_fields},
-            "root_path": entry["root_path"], "status": task.status, "has_session": entry["session_id"] is not None,
-            "active": (any(run.status in {"pending", "running"} for run in runs)
-                       or pi_owner_unconfirmed(repo, task)),
+            **repo.thread_statuses(thread_id)[0],
+            "root_path": entry["root_path"], "has_session": entry["session_id"] is not None,
             "capabilities": dict(caps) if caps is not None else None,
-            "latest_run": runs[-1].model_dump(include={"id", "status", "created_at"}) if runs else None,
             "approvals": thread_approvals(entry, task),
         })
 
@@ -1611,6 +1610,16 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_thread(thread_id: str, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can read threads")
         return thread_detail(thread_id)
+
+    @app.get("/threads/{thread_id}/events", response_model=EventsResponse,
+             responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})
+    async def get_thread_events(thread_id: str, request: Request, after: Annotated[int, Query(ge=0)] = 0,
+                                limit: Annotated[int, Query(ge=1, le=1000)] = 500) -> EventsResponse:
+        _require_local_user(request, detail="Thread events are local only")
+        repo = app.state.repo
+        task = repo.get(Task, require_thread(thread_id)["task_id"])
+        events = [_public_event(event, thread_scoped=True) for event in repo.thread_events(task, after=after, limit=limit)]
+        return EventsResponse(events=events, last_event_id=events[-1].id if events else after)
 
     @app.get("/threads/{thread_id}/approvals", response_model=ThreadApprovalsResponse,
              responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})
@@ -1674,6 +1683,31 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         workers = [WorkerStatusView.model_validate(row) for row in app.state.repo.worker_statuses()]
         return WorkersResponse(workers=workers, active_count=sum(worker.active for worker in workers))
 
+    def change_worker_status(worker_id: str, request: Request, *, paused: bool) -> WorkerStatusView:
+        _require_local_user(request, detail="Only trusted local users can pause or resume workers")
+        try:
+            return WorkerStatusView.model_validate(app.state.repo.set_worker_paused(worker_id, paused=paused))
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Worker not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/workers/{worker_id}/pause", response_model=WorkerStatusView,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Worker not found"}})
+    async def pause_worker(worker_id: str, request: Request) -> WorkerStatusView:
+        return change_worker_status(worker_id, request, paused=True)
+
+    @app.post("/workers/{worker_id}/resume", response_model=WorkerStatusView,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Worker not found"},
+                         409: {"description": "Worker cannot be resumed"}})
+    async def resume_worker(worker_id: str, request: Request) -> WorkerStatusView:
+        return change_worker_status(worker_id, request, paused=False)
+
+    @app.get("/panels", response_model=PanelsResponse, responses={403: {"description": "Local user required"}})
+    async def get_panels(request: Request) -> PanelsResponse:
+        _require_local_user(request, detail="Only trusted local users can read panels")
+        return PanelsResponse(panels=app.state.repo.rss_panels())
+
     @app.get("/panels/{panel_id}", response_model=RssPanelResponse,
              responses={403: {"description": "Local user required"}, 404: {"description": "Panel not found"}})
     async def get_panel(panel_id: str, request: Request) -> RssPanelResponse:
@@ -1687,7 +1721,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     def legacy_task(task_id: str) -> Task:
         repo = app.state.repo
         try:
-            if repo.thread_for_task(task_id) is None:
+            if repo.thread_for_task(task_id) is None and task_id not in repo.rss_panel_task_ids():
                 return repo.get(Task, task_id)
         except KeyError:
             pass
@@ -2047,10 +2081,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.get("/inbox", response_model=InboxResponse)
     async def get_inbox(all: Annotated[bool, Query(alias="all")] = False) -> InboxResponse:
         repo = app.state.repo
-        thread_tasks = repo.thread_task_ids()
+        excluded = repo.thread_task_ids() | repo.rss_panel_task_ids()
         items = []
         for task in repo.list(Task):
-            if task.id in thread_tasks:
+            if task.id in excluded:
                 continue
             events = _task_events(repo, task)
             cooldown = any(event.kind == CARD and event.trust == "core" for event in events)
