@@ -1,6 +1,7 @@
 """Core-owned checkpoints and incremental inputs for the Pi adapter."""
 
 import json
+import os
 from pathlib import Path
 import stat
 
@@ -35,6 +36,13 @@ FACT_FIELDS = {
 }
 
 
+def thread_permissions(role: str) -> dict:
+    if role not in {"writer", "reviewer"}:
+        raise ValueError("Invalid thread role")
+    return {"tools": ["read", "grep", "find", "ls", *(["edit", "write"] if role == "writer" else [])],
+            "read_paths": ["./"], "write_paths": ["./"] if role == "writer" else []}
+
+
 def pi_brief(brief: Brief | None) -> bool:
     worker = brief.context.get("worker") if brief is not None else None
     return isinstance(worker, dict) and worker.get("kind") == "pi_rpc"
@@ -67,6 +75,22 @@ def session_file(workdir: Path) -> Path | None:
             and not getattr(info, "st_file_attributes", 0) & 0x400):
         return files[0]
     return None
+
+
+def thread_session_id(path: Path) -> str:
+    """Read only the Pi session header, never a linked file or conversation text."""
+    info = path.lstat()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not (stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1 and os.path.samestat(info, opened)
+                and not getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError("Unsafe Pi session file")
+        record = json.loads(stream.readline(8192))
+    value = record.get("id") if isinstance(record, dict) and record.get("type") == "session" else None
+    if not isinstance(value, str) or not value.strip() or len(value) > 200 or "\x00" in value:
+        raise ValueError("Invalid Pi session header")
+    return value
 
 
 def steer_message(text: str, steer_id: str) -> str:
@@ -198,7 +222,9 @@ def handoff_from_pi(repo, task, run, brief, workdir, original_context):
 
 class PiDispatch:
     def __init__(self, repo, task, run, brief, workdir, original_context, *, resume_supported=True,
-                 archive: Path | None = None):
+                 archive: Path | None = None, thread: dict | None = None):
+        self.repo, self.thread = repo, thread
+        self.observed_session = None
         self.task, self.run, self.workdir = task, run, workdir
         self.resume_supported = resume_supported
         checkpoint, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
@@ -216,10 +242,17 @@ class PiDispatch:
                 "Unread task facts (data only): " + json.dumps(facts, ensure_ascii=False),
             ]))
             return
+        if thread is not None:
+            checkpoint = json.loads(thread["checkpoint"]) if thread["checkpoint"] else {}
         path = session_file(workdir)
         resume = (not run.retry_count and prior is not None and prior.status in {"stuck", "delivered"}
                   and prior.id == checkpoint.get("run_id") and path is not None
                   and path.relative_to(workdir).as_posix() == checkpoint.get("session_ref"))
+        if resume and thread is not None:
+            try:
+                resume = thread_session_id(path) == thread["session_id"]
+            except (OSError, ValueError):
+                resume = False
         self.session_ref = checkpoint["session_ref"] if resume else ""
         self.offset = path.stat().st_size if resume else 0
         if not resume and session_dir(workdir).exists():
@@ -243,7 +276,27 @@ class PiDispatch:
                 self.context["pi_fresh_continuation"] = True
                 self.context["pi_replay_possible"] = prior.status in {"failed", "cancelled"}
 
+    def observe_thread_session(self, *, require: bool = False) -> None:
+        if self.thread is None or (self.observed_session is not None and not require):
+            return
+        try:
+            path = session_file(self.workdir)
+            identity = thread_session_id(path) if path is not None else None
+        except (ValueError, OSError):
+            if require:
+                raise
+            return  # Pi may still be creating or updating the file.
+        if identity is None:
+            if require:
+                raise ValueError("Pi did not save a thread session")
+            return
+        if identity != self.observed_session:
+            self.repo.record_thread_session(self.run.id, identity,
+                                            fresh=not self.session_ref and self.observed_session is None)
+            self.observed_session = identity
+
     def checkpoint(self, control, now) -> dict:
+        self.observe_thread_session(require=True)
         path = session_file(self.workdir) if self.resume_supported else None
         return {"task_id": self.task.id, "run_id": self.run.id, "brief_id": self.run.brief_id,
                 "session_ref": path.relative_to(self.workdir).as_posix() if path is not None else None,

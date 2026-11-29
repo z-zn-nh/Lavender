@@ -55,7 +55,8 @@ from lavender.models import (
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
     ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, ProfileRevertRequest,
-    RssPanelResponse, RssWatchRequest, ThreadsResponse, ThreadView, VersionRestoreRequest,
+    RssPanelResponse, RssWatchRequest, ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest,
+    ThreadDetail, ThreadPromptRequest, ThreadPromptResponse, ThreadsResponse, ThreadView, VersionRestoreRequest,
     WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
@@ -71,13 +72,13 @@ from lavender.router.workspace import (
     ensure_workspace, list_directory, read_file, relative_path, safe_workspace_path,
     router_workspace as resolve_router_workspace, workspace_tools,
 )
-from lavender.tasks import Scheduler
+from lavender.tasks import Scheduler, worker_capabilities
 from lavender.constants import WORKSPACE_DELIVERY_TOOL
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.lifecycle import stage as dossier_stage
-from lavender.tasks.pi_lifecycle import pi_brief
+from lavender.tasks.pi_lifecycle import pi_brief, pi_owner_unconfirmed
 from lavender.tasks.schedule import next_fire
 from lavender.tasks.tools import (
     _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
@@ -1499,21 +1500,24 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         rows = app.state.repo.connection.execute("SELECT id, root_path FROM folders ORDER BY root_path")
         return FoldersResponse(folders=[FolderView.model_validate(dict(row)) for row in rows])
 
-    @app.post("/folders", response_model=FolderView, responses={403: {"description": "Local user required"}})
-    async def register_folder(body: FolderRegistrationRequest, request: Request) -> FolderView:
-        """Register an existing local directory, returning the same ID for the same root."""
-        _require_local_user(request, detail="Only trusted local users can register folders")
+    def checked_folder_root(value: str) -> str:
         router = app.state.router
+        database = Path(workspace) / "core.db" if str(db_path) == ":memory:" else Path(db_path)
         try:
-            root = validate_folder_root(
-                body.root_path, workspace=Path(workspace), db_path=Path(db_path), memory=router.memory.root,
+            return validate_folder_root(
+                value, workspace=Path(workspace), db_path=database, memory=router.memory.root,
                 router_workspace=router.router_workspace, policy=load_policy(workspace, create=False),
             )
         except (OSError, RuntimeError):
             raise HTTPException(status_code=422, detail="Folder root is not an accessible directory") from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        return FolderView.model_validate(app.state.repo.register_folder(root))
+
+    @app.post("/folders", response_model=FolderView, responses={403: {"description": "Local user required"}})
+    async def register_folder(body: FolderRegistrationRequest, request: Request) -> FolderView:
+        """Register an existing local directory, returning the same ID for the same root."""
+        _require_local_user(request, detail="Only trusted local users can register folders")
+        return FolderView.model_validate(app.state.repo.register_folder(checked_folder_root(body.root_path)))
 
     @app.delete("/folders/{folder_id}", status_code=204,
                 responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"},
@@ -1537,6 +1541,78 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             "SELECT id, folder_id, task_id, adapter, role, generation FROM threads ORDER BY folder_id, id"
         )
         return ThreadsResponse(threads=[ThreadView.model_validate(dict(row)) for row in rows])
+
+    def require_thread(thread_id: str) -> dict:
+        try:
+            return app.state.repo.registered_thread(thread_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Thread not found") from None
+
+    def thread_detail(thread_id: str) -> ThreadDetail:
+        entry = require_thread(thread_id)
+        repo = app.state.repo
+        task = repo.get(Task, entry["task_id"])
+        runs = repo.list(Run, task_id=task.id)
+        caps = worker_capabilities(entry["adapter"])
+        return ThreadDetail.model_validate({
+            **{key: entry[key] for key in ThreadView.model_fields},
+            "root_path": entry["root_path"], "status": task.status, "has_session": entry["session_id"] is not None,
+            "active": (any(run.status in {"pending", "running"} for run in runs)
+                       or pi_owner_unconfirmed(repo, task)),
+            "capabilities": dict(caps) if caps is not None else None,
+            "latest_run": runs[-1].model_dump(include={"id", "status", "created_at"}) if runs else None,
+        })
+
+    @app.post("/threads", response_model=ThreadDetail, status_code=201,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"}})
+    async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadDetail:
+        _require_local_user(request, detail="Only trusted local users can create threads")
+        repo = app.state.repo
+        try:
+            folder = repo.registered_folder(body.folder_id)
+            checked_folder_root(folder["root_path"])
+            thread_id = repo.create_thread(body.folder_id, goal=body.goal, role=body.role,
+                                           conversation_id=body.conversation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Folder not found") from None
+        return thread_detail(thread_id)
+
+    @app.get("/threads/{thread_id}", response_model=ThreadDetail,
+             responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})
+    async def get_thread(thread_id: str, request: Request) -> ThreadDetail:
+        _require_local_user(request, detail="Only trusted local users can read threads")
+        return thread_detail(thread_id)
+
+    @app.post("/threads/{thread_id}/prompt", response_model=ThreadPromptResponse,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"},
+                         409: {"description": "Thread cannot accept a prompt"}})
+    async def prompt_thread(thread_id: str, body: ThreadPromptRequest, request: Request) -> ThreadPromptResponse:
+        _require_local_user(request, detail="Only trusted local users can prompt threads")
+        thread = require_thread(thread_id)
+        try:
+            mode, run_id = app.state.scheduler.prompt_thread(thread["task_id"], body.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return ThreadPromptResponse(mode=mode, run_id=run_id)
+
+    @app.post("/threads/{thread_id}/cancel", response_model=ThreadCancelResponse,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"},
+                         409: {"description": "Thread owner is unconfirmed"}})
+    async def cancel_thread(thread_id: str, request: Request, body: ThreadCancelRequest | None = None
+                            ) -> ThreadCancelResponse:
+        _require_local_user(request, detail="Only trusted local users can cancel threads")
+        task_id = require_thread(thread_id)["task_id"]
+        whole = body is not None and body.cancel_thread
+        scheduler = app.state.scheduler
+        try:
+            if whole:
+                await scheduler.cancel_task(task_id, trust="user_typed")
+                cancelled = True
+            else:
+                cancelled = await scheduler.cancel_run(task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return ThreadCancelResponse(cancelled=cancelled, cancel_thread=whole)
 
     @app.get("/workers", response_model=WorkersResponse, responses={403: {"description": "Local user required"}})
     async def get_workers(request: Request) -> WorkersResponse:

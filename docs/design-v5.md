@@ -99,6 +99,8 @@
 1. 增量建表，旧 API、旧 Task 界面和旧 ID 都保留。只回填归属明确的数据，不重写历史。升级前备份 `core.db`。
 2. 接入一个定时或订阅 Worker，再加一个只读面板，以及「后台 · N」入口。旧的自动化照常运行。
 3. 上线文件夹和 Pi 线程。先只做用户直批，再开放授权代批。
+   - Pi RPC threads start from a revalidated local folder or a dedicated worktree of its Git repository. The default Windows Low-integrity sandbox labels only Core-managed worktrees. Plain Windows folders require the existing explicit Pi sandbox opt-out (`LAVENDER_EXTERNAL_SANDBOX=0` and `LAVENDER_PI_RPC_ALLOW_UNSANDBOXED=1`); Core does not relabel the user's folder or opt out on their behalf.
+   - Registered threads restrict the native Pi tool set (no shell; reviewer tools are read-only). Pi RPC has no pre-tool hook, so cwd and tool selection do not provide an OS filesystem sandbox for reads or for unsandboxed writes.
 4. 验证审批断线恢复、撤回、重启去重、旧历史可读之后，再切换侧栏默认入口，隐藏旧 Task 列表。
 5. 接入 Codex app-server，然后是 Claude Agent SDK、Gemini ACP；之后做 diff 查看和 worktree 管理界面。
 

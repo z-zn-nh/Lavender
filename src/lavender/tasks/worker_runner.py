@@ -41,7 +41,7 @@ from lavender.models import (
     SideEffect, SideEffectEvent, StuckReport, Task, Ticket, Usage, UsageEvent,
     worker_event_adapter,
 )
-from lavender.models.common import utcnow
+from lavender.models.common import Permissions, utcnow
 from lavender.models.worker import (
     AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
@@ -65,7 +65,10 @@ from .snapshots import (
     snapshot_directory, validate_relative_subpath, walk_plain_files, walk_plain_tree,
 )
 from .cooldown_actions import is_paid, paid_run_authorized
-from .pi_lifecycle import PiDispatch, fallback_note, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir, unread_facts
+from .pi_lifecycle import (
+    PiDispatch, fallback_note, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir,
+    thread_permissions, unread_facts,
+)
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
 from .workspace_delivery import run_paths
@@ -981,6 +984,10 @@ class WorkerRunner(ScriptRunner):
             run = self.repo.update_run(run.id, brief_id=current.id)
         brief = self.repo.get(Brief, run.brief_id)
         worker = worker_for_task(self.repo, task.id)
+        thread = self.repo.thread_for_task(task.id)
+        if thread is not None and (self.pi_owner_unconfirmed(task) or
+                                   self.repo.list(Run, task_id=task.id, status="running")):
+            return self.repo.get(Run, run.id)
         if worker is not None and not worker.allows(task, brief):
             return run
         limits = worker_budget(worker, brief.budget) if worker is not None else None
@@ -1055,6 +1062,11 @@ class WorkerRunner(ScriptRunner):
                                  and isinstance(outcome.report, (DeliveredReport, StuckReport)),
                                  owner_gone=self.local_pi_owner_gone(current.id))
             report = outcome.report
+            if thread is not None and outcome.stopped:
+                await self._cancel_run(current, task)
+                if self.repo.get(Task, task.id).status == "running":
+                    self.repo.update_task(task.id, status="open")
+                return self.repo.get(Run, current.id)
             if outcome.usage_interrupted:
                 # The existing usage card is the only decision. Continue does not
                 # relaunch an adapter that could not pause at a request boundary.
@@ -1079,7 +1091,7 @@ class WorkerRunner(ScriptRunner):
                 return self._stuck(current, task, StuckReport(question=question, need="blocked"), model_blocked=True)
             if outcome.error is None and isinstance(report, DeliveredReport):
                 delivered = self._deliver(current, task, report, **outcome.finish_options)
-                if delivered.status == "delivered" and _coding_auto_merge(brief):
+                if delivered.status == "delivered" and thread is None and _coding_auto_merge(brief):
                     await self.merge_worktree(task, handles=self.handles)
                 return delivered
             if outcome.error is None and isinstance(report, StuckReport):
@@ -1105,7 +1117,7 @@ class WorkerRunner(ScriptRunner):
                 meter and (meter.failure_seen or meter.started.payload["probe"])
             )
             will_retry = retryable and current.retry_count < MAX_RETRIES
-            if task.kind == "background" or worker is not None:
+            if task.kind == "background" or worker is not None or thread is not None:
                 # Do not automatically replay a registered occurrence with uncertain effects.
                 will_retry = False
             outline_retry = self._retry_run(current, task) if correct_outline and will_retry else None
@@ -1126,6 +1138,8 @@ class WorkerRunner(ScriptRunner):
         handles=None,
     ):
         """Run lock-serialized read-only verify + merge for a coding dossier."""
+        if self.repo.thread_for_task(task.id) is not None:
+            raise ValueError("Registered threads cannot merge worktrees")
         brief = self.repo.current_brief(task.id)
         repo_path = coding_repo_path(brief)
         if repo_path is None:
@@ -1414,16 +1428,44 @@ class WorkerRunner(ScriptRunner):
             ignore.update(_ATTACHMENTS_IGNORE)
         return frozenset(ignore)
 
+    def _thread_root(self, thread: dict) -> Path:
+        from lavender.folder_registry import validate_folder_root
+        from lavender.memory import MemoryStore
+        from lavender.router.security import load_policy
+        from lavender.router.workspace import router_workspace
+
+        database = self.workspace / "core.db" if self.repo.db_path == ":memory:" else Path(self.repo.db_path)
+        root = validate_folder_root(
+            thread["root_path"], workspace=self.workspace, db_path=database,
+            memory=MemoryStore.from_env(self.workspace).root, router_workspace=router_workspace(self.workspace),
+            policy=load_policy(self.workspace, create=False),
+        )
+        if Path(root) != Path(thread["root_path"]):
+            raise ValueError("Registered folder root has changed")
+        return Path(root)
+
     async def _attempt(self, run: Run, task: Task, brief: Brief, *, adapter_usage: AdapterUsage | None = None,
                        run_buckets: tuple[str, ...] = (), outline_error: str | None = None,
                        execution_budget: Budget | None = None) -> _Outcome:
-        is_bg = self._is_background_workdir(task, brief)
-        lead, approval, planning = self._outline_state(run, task, brief)
+        thread = self.repo.thread_for_task(task.id)
+        thread_root = None
+        if thread is not None:
+            try:
+                if thread["adapter"] != "pi_rpc" or not pi_brief(brief) or self._worker_argv_override is not None:
+                    raise ValueError("Registered thread requires the Pi RPC adapter")
+                thread_root = self._thread_root(thread)
+            except (ValueError, OSError, RuntimeError) as exc:
+                return _Outcome(error=f"Registered folder cannot launch: {exc}", retryable=False)
+        is_bg = thread is None and self._is_background_workdir(task, brief)
+        lead, approval, planning = self._outline_state(run, task, brief) if thread is None else (False, None, False)
         if execution_budget is not None:
             brief = brief.model_copy(update={"budget": execution_budget})
         planning = planning or (outline_error is not None and approval is None)
         approved = approval is not None
-        coding_repo = coding_repo_path(brief) if not is_bg else None
+        if thread_root is None:
+            coding_repo = coding_repo_path(brief) if not is_bg else None
+        else:
+            coding_repo = thread_root if _lstat_if_present(thread_root / ".git") is not None else None
         is_coding = coding_repo is not None
         selected = external_adapter(brief) if self._worker_argv_override is None else None
         adapter = selected[1] if selected else None
@@ -1440,17 +1482,29 @@ class WorkerRunner(ScriptRunner):
                 coding_repo,
                 task,
                 workspace=self.workspace,
-                worktree_dir=coding_worktree_dir(brief),
-                base_branch=coding_base_branch(brief),
+                worktree_dir=(self._task_dir(task) / "worktree") if thread is not None else coding_worktree_dir(brief),
+                base_branch=None if thread is not None else coding_base_branch(brief),
             )
             workdir = worktree_info.path
+        elif thread_root is not None:
+            workdir = thread_root
         else:
             workdir = self._workdir(task, brief, run)
+        pi_state = workdir
+        if thread is not None:
+            # Reject aliased and special entries before the adapter can traverse them.
+            walk_plain_tree(workdir, include_internal=True)
+            if not is_coding:
+                pi_state = self._task_dir(task) / "thread-state"
+                safe_task_path(self.workspace, pi_state, allow_missing=True)
+                pi_state.mkdir(parents=True, exist_ok=True, mode=0o700)
+                safe_task_path(self.workspace, pi_state)
         task_dir = self._task_dir(task)
         is_task_root = workdir == task_dir
-        if not is_task_root and not is_bg and not is_coding:
+        if thread is None and not is_task_root and not is_bg and not is_coding:
             self._seed_draft_from_task(task, workdir)
-        workdir.mkdir(parents=True, exist_ok=True)
+        if thread is None:
+            workdir.mkdir(parents=True, exist_ok=True)
         snapshot = self.workspace / ".lavender" / "snapshots" / run.id
         run_dir = self.workspace / ".lavender" / "runs" / run.id
         staged_att_marker = self._staged_workdir_attachments_marker(run)
@@ -1459,13 +1513,14 @@ class WorkerRunner(ScriptRunner):
         preexisting_workdir_attachments = _lstat_if_present(workdir / "attachments") is not None
         if not is_pi and brief.context.get("cooldown_handoff"):
             archive_pi_sessions(workdir, run_dir / "handoff-pi-sessions", legacy=True)
-        snapshot_directory(
-            workdir,
-            snapshot,
-            pi_session=is_pi,
-            ignore_names=self._ignore_for_run(task, brief, run, workdir),
-        )
-        self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
+        if thread is None:
+            snapshot_directory(
+                workdir,
+                snapshot,
+                pi_session=is_pi,
+                ignore_names=self._ignore_for_run(task, brief, run, workdir),
+            )
+            self.repo.update_run(run.id, snapshot_ref=snapshot.relative_to(self.workspace).as_posix())
 
         max_seconds = brief.budget.max_seconds
         if opaque:
@@ -1514,8 +1569,8 @@ class WorkerRunner(ScriptRunner):
                 argv = [sys.executable, "-I", "-m", "lavender.worker", "--core-model", run.id, ticket_arg]
             else:
                 argv = [*self._worker_argv(brief), ticket_arg]
-            original_context = self._context(task, run, brief)
-            if worktree_info is not None:
+            original_context = self._context(task, run, brief) if thread is None else {}
+            if worktree_info is not None and thread is None:
                 original_context["coding"] = {
                     "repo_path": str(worktree_info.repo_path),
                     "worktree_path": str(worktree_info.path),
@@ -1523,8 +1578,8 @@ class WorkerRunner(ScriptRunner):
                     "base_branch": worktree_info.base_branch,
                     "resource_key": worktree_info.resource_key,
                 }
-            permissions = brief.permissions
-            if not is_bg:
+            permissions = brief.permissions if thread is None else Permissions(**thread_permissions(thread["role"]))
+            if not is_bg and thread is None:
                 shared_state = self._capture_shared_baseline(task, run)
                 shared_dir, shared_present, shared_hashes, _, _ = shared_state
                 shared_files = sorted(shared_hashes) if shared_present else None
@@ -1578,8 +1633,8 @@ class WorkerRunner(ScriptRunner):
                 else:
                     original_context.pop("attachments", None)
             if is_pi:
-                dispatch = PiDispatch(self.repo, task, run, brief, workdir, original_context,
-                                      archive=run_dir / "previous-pi-session")
+                dispatch = PiDispatch(self.repo, task, run, brief, pi_state, original_context,
+                                      archive=run_dir / "previous-pi-session", thread=thread)
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             if (fresh or approved or planning) and dispatch is None:
@@ -1595,7 +1650,7 @@ class WorkerRunner(ScriptRunner):
                 if not workdir.resolve().is_relative_to((self.workspace / "tasks").resolve()):
                     raise ValueError("External adapter worktree must be inside the tasks sandbox")
             ticket = Ticket(
-                goal=brief.goal, verify=list(brief.verify), permissions=permissions,
+                goal=brief.goal, verify=list(brief.verify) if thread is None else [], permissions=permissions,
                 budget=brief.budget.model_copy(update={"max_seconds": max_seconds}),
                 context=dispatch.context if dispatch is not None else original_context,
             )
@@ -1626,8 +1681,13 @@ class WorkerRunner(ScriptRunner):
             if kind in {"external", "pi_rpc"}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
             if kind == "pi_rpc":
-                control = self._pi_controls[task.id] = _PiControl(workdir, run_id=run.id)
-                if rotation_policy(options["env"]).enabled and not planning and not (
+                control = self._pi_controls[task.id] = _PiControl(pi_state, run_id=run.id)
+                if thread is not None:
+                    ticket.context["pi_thread_role"] = thread["role"]
+                    ticket.context["pi_thread_cwd"] = str(workdir)
+                    if pi_state != workdir:
+                        ticket.context["pi_thread_state"] = str(pi_state)
+                if thread is None and rotation_policy(options["env"]).enabled and not planning and not (
                     approved and (prior := prior_run(self.repo, run)) is not None
                     and prior.id == approval.arguments.get("run_id")
                 ):
@@ -1642,6 +1702,13 @@ class WorkerRunner(ScriptRunner):
                     ticket.context["pi_rotation"]["remaining_s"] = max(0.0, deadline - time.monotonic() + (
                         adapter_usage.waited_s if adapter_usage is not None else 0))
                 (run_dir / "ticket.json").write_text(ticket.model_dump_json(indent=2), encoding="utf-8")
+                if thread is not None:
+                    root = self._thread_root(thread)
+                    if root != thread_root or (not is_coding and workdir != root):
+                        raise ValueError("Registered folder root has changed")
+                    if is_coding:
+                        safe_task_path(self.workspace, workdir)
+                    safe_task_path(self.workspace, pi_state)
                 process = await spawn_process(
                     *argv, cwd=workdir, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, **options,
@@ -1663,6 +1730,8 @@ class WorkerRunner(ScriptRunner):
                 if adapter_usage is not None:
                     model_options.update(adapter_usage=adapter_usage,
                                          planning_draft_changed=draft_changed if planning else None)
+                if thread is not None:
+                    model_options["observe_thread_session"] = dispatch.observe_thread_session
                 current = await self._read_process(*args, **model_options)
                 current.stdout = outcome.stdout + current.stdout
                 current.stderr = outcome.stderr + current.stderr
@@ -1713,7 +1782,8 @@ class WorkerRunner(ScriptRunner):
                     if adapter_usage is not None:
                         adapter_usage.owner_gone = True
                         await self._drain_adapter_receipts(process, adapter_usage)
-                    cleanup_cli_state(workdir)
+                    if thread is None or is_coding:
+                        cleanup_cli_state(workdir)
                 if shared_input is not None and shared_input.is_dir():
                     with suppress(OSError, shutil.Error, ValueError):
                         rmtree_writable(shared_input)
@@ -1824,6 +1894,8 @@ class WorkerRunner(ScriptRunner):
                 outcome.error = (f"{shared_violation}; {outcome.error}"
                                  if outcome.error == _OUTLINE_SIDE_EFFECT_ERROR else shared_violation)
                 outcome.retryable = False
+        if thread is not None and outcome.error is None and isinstance(outcome.report, DeliveredReport):
+            outcome.report.artifacts = []  # Thread files stay in their folder/worktree, not in the legacy artifact store.
         if (outcome.error is None and isinstance(outcome.report, DeliveredReport)
                 and task.kind == "single_step" and not is_bg):
             try:
@@ -1967,7 +2039,8 @@ class WorkerRunner(ScriptRunner):
                             control: _PiControl | None = None, *,
                             model_session: _WorkerModelSession | None = None,
                             adapter_usage: AdapterUsage | None = None,
-                            planning_draft_changed: Callable[[], bool] | None = None) -> _Outcome:
+                            planning_draft_changed: Callable[[], bool] | None = None,
+                            observe_thread_session: Callable[[], None] | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -2133,6 +2206,8 @@ class WorkerRunner(ScriptRunner):
                         await self._kill_tree(process)
                         break
 
+                if observe_thread_session is not None:
+                    observe_thread_session()
                 if isinstance(event, ProgressEvent):
                     if control is not None and not control.ready and event.message == pi_rpc.CONTROL_READY:
                         control.mark_ready()
@@ -2357,9 +2432,10 @@ class WorkerRunner(ScriptRunner):
             return self._deliver_background(run, task, result, **finish_options)
         brief = self.repo.get(Brief, run.brief_id)
         stored_run = self.repo.get(Run, run.id)
-        paths = run_paths(self.repo, task, brief)
+        thread = self.repo.thread_for_task(task.id)
+        paths = [] if thread is not None else run_paths(self.repo, task, brief)
         is_multi = task.kind == "multi_step"
-        publishable = (artifacts if not is_multi else
+        publishable = ([] if thread is not None else artifacts if not is_multi else
                        [path for path in paths if path in artifacts and path in (merged_artifacts or ())])
         promotion: _StagedPromotion | None = None
         if (stored_run.status == "running" and (task.kind == "single_step" or is_multi)
@@ -2512,12 +2588,15 @@ class WorkerRunner(ScriptRunner):
         if task.kind == "background" and not provider_pause:
             return self._fail_background(run, task, reason)
         stored = self.repo.get(Run, run.id)
-        brief = self.repo.get(Brief, run.brief_id)
-        workdir = self._workdir(task, brief, run)
-        ignore_names = self._ignore_for_run(task, brief, stored, workdir)
-        clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
-            workdir, self._path(stored.snapshot_ref), ignore_names=ignore_names)
-        restored = clean or (stored.snapshot_ref is not None and self.rollback(run))
+        if self.repo.thread_for_task(task.id) is not None:
+            clean = restored = False  # User folders/worktrees are never rolled back by the dossier runner.
+        else:
+            brief = self.repo.get(Brief, run.brief_id)
+            workdir = self._workdir(task, brief, run)
+            ignore_names = self._ignore_for_run(task, brief, stored, workdir)
+            clean = provider_pause and stored.snapshot_ref and draft_matches_snapshot(
+                workdir, self._path(stored.snapshot_ref), ignore_names=ignore_names)
+            restored = clean or (stored.snapshot_ref is not None and self.rollback(run))
         if not restored and (provider_pause or stored.snapshot_ref is not None):
             reason += "; rollback incomplete"
             retryable = will_retry = outcome.retryable = False
@@ -2574,7 +2653,8 @@ class WorkerRunner(ScriptRunner):
         return failed
 
     def is_pi_run(self, run: Run) -> bool:
-        return self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))
+        return (self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))) or (
+            (thread := self.repo.thread_for_task(run.task_id)) is not None and thread["adapter"] == "pi_rpc")
 
     async def _drain_owner(self, run_id: str, process, *, confirm_tree: bool = False) -> None:
         is_pi_owner = run_id in self._pi_owners
@@ -2605,15 +2685,20 @@ class WorkerRunner(ScriptRunner):
             if stored.status not in {"pending", "running"}:
                 return stored
             if not owner_gone or not stored.snapshot_ref:
+                thread_owner_lost = not owner_gone and self.repo.thread_for_task(task.id) is not None
                 try:
-                    failed = self.repo.finish_run(run.id, "failed")
+                    if thread_owner_lost:
+                        failed = self.repo.finish_run(run.id, "failed", pi_owner_lost=True)
+                    else:
+                        failed = self.repo.finish_run(run.id, "failed")
                 except ValueError:
                     return self.repo.get(Run, run.id)
                 if not owner_gone:
                     reason += "; Pi process ownership unconfirmed"
-                    self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
-                        "task_id": task.id, "run_id": run.id,
-                    })
+                    if not thread_owner_lost:
+                        self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
+                            "task_id": task.id, "run_id": run.id,
+                        })
                 reason = redact(reason)
                 self.repo.append_event(task.conversation_id, "run.failed", {
                     "task_id": task.id, "run_id": run.id, "reason": reason,
@@ -2624,7 +2709,7 @@ class WorkerRunner(ScriptRunner):
                 self._notify_delegate_parent(task, failed, status="failed", reason=reason)
                 return failed
             outcome = _Outcome()
-            retry = task.kind != "background" and run.retry_count < MAX_RETRIES
+            retry = task.kind != "background" and self.repo.thread_for_task(task.id) is None and run.retry_count < MAX_RETRIES
             failed = self._fail(run, task, reason, outcome, True, retry)
             if retry and outcome.retryable:
                 self._next_run(run, task)
@@ -2696,6 +2781,8 @@ class WorkerRunner(ScriptRunner):
         self._notify_delegate_parent(task, cancelled, status="cancelled", reason="delegated child cancelled")
 
     def rollback(self, run: Run) -> bool:
+        if self.repo.thread_for_task(run.task_id) is not None:
+            return False
         stored = self.repo.get(Run, run.id)
         reference = stored.snapshot_ref or run.snapshot_ref
         if not reference:

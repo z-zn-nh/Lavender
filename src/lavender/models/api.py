@@ -1,6 +1,6 @@
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field, JsonValue, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, field_validator, model_validator
 
 from .common import Budget, Model
 from .rows import (
@@ -39,6 +39,62 @@ class WorkerRunView(Model):
     id: str
     status: Literal["pending", "running", "delivered", "stuck", "failed", "cancelled"]
     created_at: AwareDatetime
+
+
+class ThreadCreateRequest(Model):
+    folder_id: str
+    goal: str = Field(max_length=100_000)
+    adapter: Literal["pi_rpc"] = "pi_rpc"
+    role: Literal["writer", "reviewer"] = "writer"
+    conversation_id: str = Field(default="default", min_length=1, max_length=200)
+
+    @field_validator("goal")
+    @classmethod
+    def nonblank_goal(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("goal must not be blank")
+        return value.strip()
+
+
+class ThreadPromptRequest(Model):
+    text: str = Field(max_length=100_000)
+
+    @field_validator("text")
+    @classmethod
+    def nonblank_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text must not be blank")
+        return value.strip()
+
+
+class ThreadPromptResponse(Model):
+    mode: Literal["queued_run", "queued_steer"]
+    run_id: str
+
+
+class ThreadCancelRequest(Model):
+    cancel_thread: bool = False
+
+
+class ThreadCancelResponse(Model):
+    cancelled: bool
+    cancel_thread: bool
+
+
+class ThreadCapabilities(Model):
+    supports_resume: bool
+    supports_steer: Literal["queue_only"]
+    supports_usage: bool
+    supports_pre_tool_hook: bool
+
+
+class ThreadDetail(ThreadView):
+    root_path: str
+    status: str = Field(description="Backing Task status; see latest_run for Run status.")
+    active: bool
+    has_session: bool
+    capabilities: ThreadCapabilities | None
+    latest_run: WorkerRunView | None
 
 
 class WorkerStatusView(Model):

@@ -233,7 +233,8 @@ class Scheduler:
         self._expire_leases(current)
         self.worker_runner.subscriptions.recover(self._running)
         publish_cards(self)
-        tasks = list(self.repo.list(Task))
+        thread_tasks = self.repo.thread_task_ids()
+        tasks = [task for task in self.repo.list(Task) if task.id not in thread_tasks]
         if tasks:
             for parent_id in {child.parent_task_id for child in tasks if is_delegated_child(self.repo, child)}:
                 recover_delegate_results(self.repo, self.workspace, parent_id)
@@ -386,7 +387,9 @@ class Scheduler:
     ) -> None:
         """Queue one resume Run for each paused or delivered Lead dossier with eligible unread facts."""
         current = now or self._now()
-        task_list = list(self.repo.list(Task) if tasks is None else tasks)
+        thread_tasks = self.repo.thread_task_ids()
+        task_list = [task for task in (self.repo.list(Task) if tasks is None else tasks)
+                     if task.id not in thread_tasks]
         if not task_list:
             return
         if events_by_conv is None or task_events_by_id is None or payload_events_by_id is None:
@@ -556,8 +559,8 @@ class Scheduler:
                       if e.kind == "pi.approval_applied" and e.trust == "core"
                       and e.payload.get("outcome") == "outline_approved")
         for run in self.repo.list(Run):
-            if worker_for_task(self.repo, run.task_id) is not None:
-                continue
+            if worker_for_task(self.repo, run.task_id) is not None or self.repo.thread_for_task(run.task_id):
+                continue  # Registered sessions keep their Run identity on restart.
             if run.task_id in unknown_owners or (run.status == "pending" and (
                     run.id in parked or self._usage_paused(run.task_id))):
                 continue
@@ -578,6 +581,31 @@ class Scheduler:
             return None
         return self.worker_runner.active_pi_run_id(task_id)
 
+    def _require_thread_owner(self, task: Task) -> None:
+        if (self.worker_runner.pi_owner_unconfirmed(task) or (task.id not in self._running and
+                self.repo.list(Run, task_id=task.id, status="running"))):
+            raise ValueError("Pi process ownership is unconfirmed")
+
+    def prompt_thread(self, task_id: str, text: str) -> tuple[str, str]:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must not be blank")
+        task = self.repo.get(Task, task_id)
+        thread = self.repo.thread_for_task(task_id)
+        if thread is None or thread["adapter"] != "pi_rpc" or task.status == "cancelled":
+            raise ValueError("Thread cannot accept prompts")
+        self._require_thread_owner(task)
+        if task_id in self._stopping_tasks:
+            raise ValueError("Thread is stopping")
+        if self.repo.list(Run, task_id=task_id, status="pending"):
+            raise ValueError("This thread already has a pending Run")
+        running = self.repo.list(Run, task_id=task_id, status="running")
+        if running:
+            active = self.active_pi_run_id(task_id)
+            if active != running[-1].id or not self.steer_run(task_id, text):
+                raise ValueError("The active Run cannot accept a queued prompt")
+            return "queued_steer", active
+        return "queued_run", self.repo.queue_thread_prompt(task_id, text).id
+
     def steer_run(self, task_id: str, text: str) -> bool:
         """Queue a tune for opaque adapters; otherwise use Pi's live control."""
         if not isinstance(text, str) or not text.strip():
@@ -586,6 +614,10 @@ class Scheduler:
             task = self.repo.get(Task, task_id)
         except KeyError:
             return False
+        if self.repo.thread_for_task(task_id):
+            return (task.status != "cancelled" and task_id not in self._stopping_tasks
+                    and not self.worker_runner.pi_owner_unconfirmed(task)
+                    and self.active_pi_run_id(task_id) is not None and self.worker_runner.steer(task_id, text))
         if task.status == "waiting_user" and (approval := outline_approval(self.repo, task)) is not None:
             runs = self.repo.list(Run, task_id=task.id)
             if runs and approval.arguments.get("run_id") == runs[-1].id:
@@ -654,6 +686,10 @@ class Scheduler:
         return pi_stop
 
     async def cancel_task(self, task_id: str, *, trust: Trust = "core") -> Task:
+        if self.repo.thread_for_task(task_id):
+            self._require_thread_owner(self.repo.get(Task, task_id))
+            if task_id in self._stopping_tasks:
+                raise ValueError("Thread is stopping")
         self._stopping_tasks[task_id] = self._stopping_tasks.get(task_id, 0) + 1
         try:
             return await self._cancel_task_body(task_id, trust=trust)
@@ -672,6 +708,8 @@ class Scheduler:
         if self.usage_guard is not None:
             self.usage_guard.limiter.cancel_task_waits(task_id)
         await self._stop_running(task_id)
+        if self.repo.thread_for_task(task_id):
+            self._require_thread_owner(task)
         self._require_worker_owner_stopped(task_id)
         for child in self.repo.list(Task, parent_task_id=task_id):
             if child.status not in {"completed", "cancelled"}:
@@ -718,6 +756,20 @@ class Scheduler:
 
     async def cancel_run(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
         """Stop active Runs without cancelling the Task or changing its schedule."""
+        if not self.repo.thread_for_task(task_id):
+            return await self._cancel_run_body(task_id, expected_run_id=expected_run_id)
+        self._require_thread_owner(self.repo.get(Task, task_id))
+        if task_id in self._stopping_tasks:
+            raise ValueError("Thread is stopping")
+        self._stopping_tasks[task_id] = 1
+        try:
+            return await self._cancel_run_body(task_id, expected_run_id=expected_run_id)
+        finally:
+            self._stopping_tasks.pop(task_id, None)
+            if self._started:
+                self._spawn_pending()
+
+    async def _cancel_run_body(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
         if task_id not in self._running and any(self.worker_runner.is_pi_run(run)
                 for run in self.repo.list(Run, task_id=task_id, status="running")):
             raise ValueError("Cannot replace a Pi Run whose process owner is unconfirmed")
@@ -726,9 +778,12 @@ class Scheduler:
         existing = self._running.get(task_id)
         had_running = existing is not None and not existing.done()
         cancelled = await self._stop_running(task_id)
+        if self.repo.thread_for_task(task_id):
+            self._require_thread_owner(self.repo.get(Task, task_id))
         self._require_worker_owner_stopped(task_id)
         runs = self.repo.list(Run, task_id=task_id)
-        if (cancelled and self.repo.get(Task, task_id).status == "running"
+        if ((cancelled or (had_running and self.repo.thread_for_task(task_id)))
+                and self.repo.get(Task, task_id).status == "running"
                 and (expected_run_id is None or (runs and runs[-1].id == expected_run_id))):
             self.repo.update_task(task_id, status="open")
         for run in runs:
@@ -835,6 +890,13 @@ class Scheduler:
             " JOIN runs ON runs.task_id = workers.task_id WHERE runs.status = 'running'",
         ):
             active.setdefault(row["task_id"], "script" if row["executor"] == "script" else "model")
+        active.update((row["task_id"], "model") for row in self.repo.connection.execute(
+            "SELECT threads.task_id FROM threads WHERE EXISTS ("
+            " SELECT 1 FROM runs WHERE runs.task_id = threads.task_id AND runs.status = 'running'"
+            ") UNION SELECT threads.task_id FROM events JOIN threads"
+            " ON threads.task_id = json_extract(events.payload, '$.task_id')"
+            " WHERE events.kind = 'pi.owner_unconfirmed' AND events.trust = 'core'",
+        ))
         limit = REGISTERED_SCRIPT_SLOTS if lane == "script" else REGISTERED_MODEL_SLOTS
         return (sum(slot == lane for slot in active.values()) < limit
                 and (lane != "script" or monotonic() >= self._script_ready_at))
@@ -860,13 +922,16 @@ class Scheduler:
             return
         brief = self.repo.current_brief(task.id) or self.repo.get(Brief, run.brief_id)
         worker = worker_for_task(self.repo, task.id)
+        thread = self.repo.thread_for_task(task.id)
         lane = None
-        if worker is not None:
+        if thread is not None:
+            lane = "model"
+        elif worker is not None:
             if not worker.allows(task, brief):
                 return
             lane = "script" if worker.executor == "script" else "model"
-            if not self._registered_slot_available(lane):
-                return
+        if lane is not None and not self._registered_slot_available(lane):
+            return
         if task.kind in {"single_step", "background"} and not self.worker_runner.subscription_allows(
                 brief, scheduler=True, run_id=run.id):
             return
@@ -913,7 +978,8 @@ class Scheduler:
                 task = self.repo.get(Task, run.task_id)
                 current = self.repo.get(Run, run.id)
                 if current.status in {"pending", "running"}:
-                    if task.id in self._worker_slots and current.status == "running":
+                    if (task.id in self._worker_slots and current.status == "running"
+                            and self.repo.thread_for_task(task.id) is None):
                         return  # An unexpected executor error does not confirm teardown.
                     if task.kind in {"single_step", "background"}:
                         self.worker_runner.expire(current, task, str(exc),

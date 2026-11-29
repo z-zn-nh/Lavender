@@ -24,7 +24,7 @@ from lavender.events.models import (
     GitHubPollState, LocalDirPollState, MailPollState, RssBinding, RssBindingRequest, SourceEvent, SourceEventRecord,
     canonical_rss_feed, rss_thread_key, valid_github_thread,
 )
-from lavender.models.common import Trust, lowest_trust, new_id, utcnow
+from lavender.models.common import Permissions, Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
 
 from .schema import is_han_bigram
@@ -1650,6 +1650,78 @@ class Repository:
                 raise ValueError("Folder still has registered threads")
             self.connection.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
 
+    def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str) -> str:
+        from lavender.tasks.pi_lifecycle import thread_permissions
+
+        task = Task(conversation_id=conversation_id, goal=goal, kind="single_step", one_shot=True)
+        brief = Brief(task_id=task.id, version=1, goal=goal, created_by="user_typed",
+                      permissions=Permissions(**thread_permissions(role)),
+                      context={"worker": {"kind": "pi_rpc"}, "thread": {"folder_id": folder_id, "role": role}})
+        thread_id = new_id()
+        with self.task_creation_transaction():
+            self.registered_folder(folder_id)
+            self._add_in_transaction(task)
+            self._add_in_transaction(brief)
+            self.connection.execute(
+                "INSERT INTO threads(id, folder_id, task_id, adapter, role) VALUES (?, ?, ?, 'pi_rpc', ?)",
+                (thread_id, folder_id, task.id, role),
+            )
+            self._event(conversation_id, "threads.created", {
+                "id": thread_id, "folder_id": folder_id, "task_id": task.id,
+                "adapter": "pi_rpc", "role": role, "generation": 0,
+            }, "user_typed")
+            self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
+        return thread_id
+
+    def registered_thread(self, thread_id: str) -> dict:
+        row = self.connection.execute(
+            "SELECT threads.*, folders.root_path FROM threads JOIN folders ON folders.id = threads.folder_id"
+            " WHERE threads.id = ?", (thread_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(thread_id)
+        return dict(row)
+
+    def thread_for_task(self, task_id: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT threads.*, folders.root_path FROM threads JOIN folders ON folders.id = threads.folder_id"
+            " WHERE threads.task_id = ?", (task_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def thread_task_ids(self) -> set[str]:
+        return {row[0] for row in self.connection.execute("SELECT task_id FROM threads")}
+
+    def queue_thread_prompt(self, task_id: str, text: str) -> Run:
+        from lavender.redaction import redact
+        from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
+
+        if not text.strip():
+            raise ValueError("text must not be blank")
+        with self.task_creation_transaction():
+            task = self.get(Task, task_id)
+            thread = self.thread_for_task(task_id)
+            if thread is None or thread["adapter"] != "pi_rpc" or task.status == "cancelled":
+                raise ValueError("Thread cannot accept prompts")
+            if pi_owner_unconfirmed(self, task):
+                raise ValueError("Pi process ownership is unconfirmed")
+            if any(run.status in {"pending", "running"} for run in self.list(Run, task_id=task_id)):
+                raise ValueError("This thread already has an active Run")
+            brief = self.current_brief(task_id)
+            self._close_workspace_delivery_approvals_in_transaction(task)
+            if task.archived_at is not None:
+                self.connection.execute("UPDATE threads SET checkpoint = NULL WHERE task_id = ?", (task.id,))
+            feedback = Feedback(task_id=task_id, text=redact(text), trust="user_typed")
+            self._insert(feedback)
+            self._event(task.conversation_id, "feedback.created", feedback.model_dump(mode="json"), feedback.trust)
+            opened = task.model_copy(update={"status": "open", "archived_at": None,
+                                             "unarchived_at": utcnow() if task.archived_at else None})
+            if opened != task:
+                self._update(opened)
+                self._event(task.conversation_id, "task.updated", opened.model_dump(mode="json"))
+            run = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
+        return run
+
     def worker_statuses(self) -> list[dict]:
         """Read registration and Run state from one SQLite snapshot."""
         rows = self.connection.execute("""
@@ -2581,15 +2653,20 @@ class Repository:
             " (SELECT 1 FROM source_event_pending p WHERE p.source_event_id = e.id) ORDER BY id")]
 
     def start_run(self, run_id: str, lease_until) -> Run:
-        run = self.get(Run, run_id)
-        if run.status != "pending":
-            raise ValueError(f"Run {run.id} is not pending")
-        started = Run.model_validate({**run.model_dump(), "status": "running", "lease_until": lease_until})
-        with self.connection:
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            if run.status != "pending":
+                raise ValueError(f"Run {run.id} is not pending")
+            task = self.get(Task, run.task_id)
+            if self.thread_for_task(task.id) is not None:
+                from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
+
+                if (task.status == "cancelled" or pi_owner_unconfirmed(self, task)
+                        or self.list(Run, task_id=task.id, status="running")):
+                    raise ValueError("Thread cannot start another Run")
+            started = Run.model_validate({**run.model_dump(), "status": "running", "lease_until": lease_until})
             self._update(started)
-            self._event(self.get(Task, run.task_id).conversation_id, "run.started",
-                        {"task_id": run.task_id, "run_id": run.id})
-        self._notify()
+            self._event(task.conversation_id, "run.started", {"task_id": run.task_id, "run_id": run.id})
         return started
 
     def update_run(self, run_id: str, **changes) -> Run:
@@ -2601,11 +2678,31 @@ class Repository:
         self._notify()
         return updated
 
+    def record_thread_session(self, run_id: str, session_id: str, *, fresh: bool) -> None:
+        """Bind a verified Pi session to its active Run before approvals can use it."""
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            if run.status != "running":
+                raise ValueError("Only an active Run can establish a thread session")
+            changed = self.connection.execute(
+                "UPDATE threads SET session_id = ?, generation = generation + 1, checkpoint = NULL"
+                " WHERE task_id = ? AND (session_id IS NOT ? OR ?)",
+                (session_id, run.task_id, session_id, fresh),
+            ).rowcount
+            if changed:
+                thread = self.thread_for_task(run.task_id)
+                task = self.get(Task, run.task_id)
+                self._event(task.conversation_id, "thread.session_established", {
+                    "task_id": task.id, "run_id": run.id, "thread_id": thread["id"],
+                    "generation": thread["generation"],
+                })
+
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
                    feedback_ids: tuple[str, ...] | list[str] = (),
                    outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None,
-                   workspace_delivery: tuple[Result, dict, list[Approval]] | None = None) -> Run:
+                   workspace_delivery: tuple[Result, dict, list[Approval]] | None = None,
+                   pi_owner_lost: bool = False) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -2614,6 +2711,9 @@ class Repository:
         finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
         with self.connection:
             self._update(finished)
+            if pi_owner_lost:
+                task = self.get(Task, run.task_id)
+                self._event(task.conversation_id, "pi.owner_unconfirmed", {"task_id": task.id, "run_id": run.id})
             if outline is not None:
                 task = self.get(Task, run.task_id)
                 if (status != "stuck" or outline.task_id != task.id
@@ -2670,6 +2770,10 @@ class Repository:
                     if feedback.id in feedback_ids:
                         self._update(feedback.model_copy(update={"consumed_by_run_id": run.id}))
                 if pi_checkpoint is not None:
+                    self.connection.execute(
+                        "UPDATE threads SET checkpoint = ? WHERE task_id = ? AND session_id IS NOT NULL",
+                        (json.dumps(pi_checkpoint), task.id),
+                    )
                     self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
                 if inbox_cursor is not None:
                     self._event(task.conversation_id, "dossier.inbox_checkpoint", {

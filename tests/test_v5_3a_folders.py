@@ -107,4 +107,4 @@ def test_folder_writes_require_local_user_and_are_documented(folder_api, tmp_pat
     assert set(paths["/folders"]) == {"get", "post"}
     assert set(paths["/folders/{folder_id}"]) == {"delete"}
     assert {"204", "403", "404", "409"} <= paths["/folders/{folder_id}"]["delete"]["responses"].keys()
-    assert set(paths["/threads"]) == {"get"}
+    assert set(paths["/threads"]) == {"get", "post"}
