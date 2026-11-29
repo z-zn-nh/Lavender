@@ -17,10 +17,20 @@ test("expanded SidebarFooter shows Settings + Connectors while collapsed shows p
 	assert.match(sidebar, /<SidebarFooter>[\s\S]*?<SidebarMenuButton[\s\S]*?<span>设置<\/span>[\s\S]*?<SidebarMenuAction[\s\S]*?aria-label="连接器"[\s\S]*?连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
 });
 
-test("sidebar Thread items are larger with stacked title above status", () => {
-	assert.match(sidebar, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?isActive=\{isActive\}/);
-	assert.match(sidebar, /<ThreadStatusIcon status=\{item\.task\.status\} \/>/);
-	assert.match(sidebar, /<ItemContent[^>]*>[\s\S]*?<ItemHeader[^>]*>[\s\S]*?<ItemTitle[^>]*>\s*\{item\.task\.goal\}\s*<\/ItemTitle>[\s\S]*?tabular-nums[^>]*>\s*\{timeText\}[\s\S]*?<\/ItemHeader>[\s\S]*?<ItemDescription[^>]*>[\s\S]*?\{metaText\}[\s\S]*?<\/ItemDescription>[\s\S]*?<\/ItemContent>/);
+test("sidebar Thread items are larger with stacked title above status, truncation guards, and real map calls", () => {
+	const threadsGroupMatch = /<SidebarGroup aria-label="Threads">[\s\S]*?\n\t\t\t\t<\/SidebarGroup>\s*<\/SidebarContent>/.exec(sidebar);
+	assert.ok(threadsGroupMatch, "Sidebar renders Threads SidebarGroup");
+	const threadsGroup = threadsGroupMatch[0];
+	assert.match(threadsGroup, /projectScope === "all" \? \([\s\S]*?<SidebarMenu>\s*\{sortedTasks\.map\(renderThreadItem\)\}\s*<\/SidebarMenu>/);
+	assert.match(threadsGroup, /\)\s*:\s*\(\s*<SidebarMenu>[\s\S]*?sortedTasks\.map\(renderThreadItem\)[\s\S]*?<\/SidebarMenu>\s*\)/);
+	assert.equal(threadsGroup.match(/sortedTasks\.map\(renderThreadItem\)/g)?.length, 2);
+
+	const renderItemMatch = /const renderThreadItem = \(item: TaskView\) => \{[\s\S]*?\n\t\};/.exec(sidebar);
+	assert.ok(renderItemMatch, "Sidebar defines renderThreadItem");
+	const renderItem = renderItemMatch[0];
+	assert.match(renderItem, /<SidebarMenuButton[\s\S]*?size="lg"[\s\S]*?isActive=\{isActive\}[\s\S]*?onClick=\{\(\) => \{\s*onSelectTask\(item\.task\.id\);/);
+	assert.match(renderItem, /<ThreadStatusIcon status=\{item\.task\.status\} \/>/);
+	assert.match(renderItem, /<ItemContent className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?<ItemHeader className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?<ItemTitle className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\s*\{item\.task\.goal\}\s*<\/ItemTitle>[\s\S]*?tabular-nums[^>]*>\s*\{timeText\}[\s\S]*?<\/ItemHeader>[\s\S]*?<ItemDescription className="(?=[^"]*\bmin-w-0\b)[^"]*">[\s\S]*?className="(?=[^"]*\bmin-w-0\b)(?=[^"]*\btruncate\b)[^"]*">\{metaText\}<\/span>[\s\S]*?<\/ItemDescription>[\s\S]*?<\/ItemContent>/);
 });
 
 test("RightPanel TaskProgressPanel uses simplified rounded cards without divider hairlines", () => {

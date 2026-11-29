@@ -53,14 +53,68 @@ test("collapsed top-left icons align on titlebar row and persistent bottom-left 
 });
 
 test("unified Task status capsule stays inside --chat-header-h and never overlaps chat bubbles (TASK-35 #5 / Round 3)", () => {
-	const fadeMatch = /--chat-fade-h:\s*(\d+)px;/.exec(css);
-	const headerMatch = /--chat-header-h:\s*(\d+)px;/.exec(css);
-	assert.ok(fadeMatch && headerMatch);
-	const headerH = Number(headerMatch[1]);
-	const fadeH = Number(fadeMatch[1]);
-	const contentTop = headerH + fadeH;
+	const declaration = (name) => {
+		const found = new RegExp(`--${name}:\\s*([^;]+);`).exec(css);
+		assert.ok(found, `index.css must declare --${name}`);
+		return found[1].trim();
+	};
+	const length = (expr, seen = []) => {
+		const value = expr.trim();
+		const calc = /^calc\((.*)\)$/.exec(value);
+		if (calc) return calc[1].split("+").reduce((sum, part) => sum + length(part, seen), 0);
+		const ref = /^var\(--([\w-]+)\)$/.exec(value);
+		if (ref) {
+			assert.ok(!seen.includes(ref[1]), `cyclic custom property --${ref[1]}`);
+			return length(declaration(ref[1]), [...seen, ref[1]]);
+		}
+		const px = /^(-?[\d.]+)px$/.exec(value);
+		assert.ok(px, `unsupported length in index.css: ${value}`);
+		return Number(px[1]);
+	};
+	const parseTailwindPx = (token, prefix) => {
+		const m = new RegExp(`^${prefix}-(?:\\[(\\d+(?:\\.\\d+)?)px\\]|(\\d+(?:\\.\\d+)?))$`).exec(token);
+		if (!m) return null;
+		return m[1] !== undefined ? Number(m[1]) : Number(m[2]) * 4;
+	};
+
+	const headerH = length(declaration("chat-header-h"));
+	const fadeH = length(declaration("chat-fade-h"));
+	const contentTop = length(declaration("chat-content-top"));
+	assert.equal(contentTop, headerH + fadeH, "--chat-content-top in index.css must equal --chat-header-h + --chat-fade-h");
 	assert.ok(fadeH > 0 && contentTop > headerH, `message list start (${contentTop}px) must sit below ${headerH}px header`);
-	assert.ok(headerH >= 94, `header height (${headerH}px) must contain 14px pad + 44px avatar + 6px gap + 30px capsule (94px)`);
-	assert.match(app, /<header className="[^"]*h-\[var\(--chat-header-h\)\][^"]*pt-\[14px\]">[\s\S]*?chat-status-capsule[\s\S]*?foregroundTask\.task\.goal[\s\S]*?<\/header>/);
+
+	const headerBlockMatch = /<header className="([^"]*h-\[var\(--chat-header-h\)\][^"]*)">\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<div className="([^"]*)"[^>]*\/>\s*<div className="([^"]*\bchat-status-capsule\b[^"]*)">([\s\S]*?)<\/header>/.exec(app);
+	assert.ok(headerBlockMatch, "App.tsx must render chat header with avatar spacer and .chat-status-capsule");
+	const [, headerClass, avatarSpacerClass, capsuleClass, capsuleInner] = headerBlockMatch;
+	assert.match(capsuleInner, /foregroundTask\.task\.goal/);
+
+	const headerPt = parseTailwindPx(headerClass.split(/\s+/).find(t => /^pt-/.test(t)) ?? "", "pt");
+	const avatarH = parseTailwindPx(avatarSpacerClass.split(/\s+/).find(t => /^h-/.test(t)) ?? "", "h");
+	const capsuleTokens = capsuleClass.split(/\s+/);
+	const capsuleMt = parseTailwindPx(capsuleTokens.find(t => /^mt-/.test(t)) ?? "", "mt");
+	const capsulePy = parseTailwindPx(capsuleTokens.find(t => /^py-/.test(t)) ?? "", "py");
+	const capsuleFontMatch = /^text-\[([\d.]+)px\]$/.exec(capsuleTokens.find(t => /^text-\[[\d.]+px\]$/.test(t)) ?? "");
+	assert.ok(headerPt !== null && avatarH !== null && capsuleMt !== null && capsulePy !== null && capsuleFontMatch);
+
+	const capsuleLineBoxPx = Number(capsuleFontMatch[1]) * 1.6 + capsulePy * 2 + (capsuleTokens.includes("border") ? 2 : 0);
+	const capsuleExplicitHeights = capsuleTokens
+		.filter(t => /^(?:min-)?h-/.test(t))
+		.map(t => {
+			const px = parseTailwindPx(t, "(?:min-)?h");
+			assert.ok(px !== null, `unsupported height class on .chat-status-capsule: ${t}`);
+			return px;
+		});
+	for (const rule of css.matchAll(/\.chat-status-capsule\s*\{([^}]*)\}/g)) {
+		assert.doesNotMatch(rule[1], /flex-wrap:\s*wrap\b/);
+		for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;]+);/g)) {
+			capsuleExplicitHeights.push(length(hMatch[1]));
+		}
+	}
+	assert.ok(!capsuleTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line");
+	assert.match(capsuleInner, /\bmin-w-0\b[^\n]*\btruncate\b/);
+
+	const capsuleBottom = headerPt + avatarH + capsuleMt + Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights);
+	assert.ok(capsuleBottom <= headerH, `capsule bottom (${capsuleBottom}px) must fit within --chat-header-h (${headerH}px)`);
+	assert.ok(capsuleBottom <= contentTop, `capsule bottom (${capsuleBottom}px) must sit above --chat-content-top (${contentTop}px)`);
 	assert.match(app, /data\.coreUnresponsive \? "top-\[calc\(var\(--chat-header-h\)\+2rem\)\]" : "top-\[var\(--chat-header-h\)\]"/);
 });

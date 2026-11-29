@@ -47,12 +47,12 @@ test("the top bar has expand/search plus TaskBallMenu dropdown (TASK-34)", () =>
   assert.match(app, /aria-label="设置"/);
 });
 
-test("App renders no Inbox; approvals live in the chat, TaskDetail and Router badge", () => {
+test("App renders no legacy inline Inbox; approvals live in the chat, TaskDetail and Router badge", () => {
   assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the legacy Inbox");
   assert.doesNotMatch(app, /InboxCards|InboxPanel/, "App mounts no legacy Inbox panel UI");
   assert.match(app, /function openTask\(taskId: string\)/);
   assert.match(app, /switchView\("task"\);/);
-  // The Router avatar badge counts only overdue/pending approval attention and uses a single persistent Avatar.
+  // Router 头像角标仅显示逾期数字、待审批状态点，并复用单个持久化的 Avatar。
   assert.match(app, /const \{ count: approvalCount, waiting: approvalDot \} = data\.approvalAttention;/);
   assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
   assert.match(app, /<Avatar state=\{state\} size=\{44\} badge=\{approvalCount\} \/>/);

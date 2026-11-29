@@ -46,7 +46,29 @@ test("every chat flex/grid edge can shrink below its content", () => {
   for (const variant of variants) {
     assert.match(variant, /minmax\(0,1fr\)/, `inner grid track must stay shrinkable: ${variant}`);
   }
-  assert.match(panel, /className=(?:"[^"]*|\{`[^`]*)\bflex min-h-0 min-w-0 flex-col/, "the right panel must allow shrinking");
+  const rightPanelAside = /export default function RightPanel[\s\S]*?return <aside\b[\s\S]*?className=(?:"([^"]*)"|\{`([^`]*)`\})/.exec(panel);
+  assert.ok(rightPanelAside, "RightPanel root <aside> must declare className");
+  const rawClasses = rightPanelAside[1] ?? rightPanelAside[2];
+  let unconditional = "";
+  for (let i = 0; i < rawClasses.length; i += 1) {
+    if (rawClasses[i] === "$" && rawClasses[i + 1] === "{") {
+      let depth = 1;
+      i += 2;
+      while (i < rawClasses.length && depth > 0) {
+        if (rawClasses[i] === "{") depth += 1;
+        else if (rawClasses[i] === "}") depth -= 1;
+        i += 1;
+      }
+      i -= 1;
+      unconditional += " ";
+    } else {
+      unconditional += rawClasses[i];
+    }
+  }
+  const rootClasses = new Set(unconditional.trim().split(/\s+/).filter(Boolean));
+  for (const cls of ["flex", "min-h-0", "min-w-0", "flex-col"]) {
+    assert.ok(rootClasses.has(cls), `the right panel root must unconditionally include ${cls} outside \${...}`);
+  }
 });
 
 test("nothing sizes itself off the viewport width", () => {

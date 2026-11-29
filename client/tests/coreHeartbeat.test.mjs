@@ -148,8 +148,46 @@ test("the core notice is text-only and mounted once above all views and settings
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const hook = readFileSync(new URL("../src/useWorkspace.ts", import.meta.url), "utf8");
   const dialog = readFileSync(new URL("../src/components/ui/dialog.tsx", import.meta.url), "utf8");
-  assert.match(app, /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`pointer-events-none [^`]*z-\[80\][^`]*`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/);
-  assert.match(dialog, /\bz-50\b/);
+  const inboxDialog = readFileSync(new URL("../src/InboxDialog.tsx", import.meta.url), "utf8");
+  const settingsDialog = readFileSync(new URL("../src/SettingsDialog.tsx", import.meta.url), "utf8");
+
+  function extractZIndices(fragment) {
+    const values = [];
+    for (const match of fragment.matchAll(/(?:^|[\s"'`])z-(\d+|\[[^\]]+\]|auto)(?=$|[\s"'`])/g)) {
+      const raw = match[1];
+      if (raw === "auto") {
+        values.push(Infinity);
+        continue;
+      }
+      const bracket = /^\[(\d+)\]$/.exec(raw);
+      values.push(bracket ? Number(bracket[1]) : /^\d+$/.test(raw) ? Number(raw) : NaN);
+    }
+    return values;
+  }
+
+  const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/.exec(app);
+  assert.ok(bannerMatch, "App.tsx must mount the coreUnresponsive banner above dialogs");
+  const bannerZValues = extractZIndices(bannerMatch[1]);
+  assert.deepEqual(bannerZValues, [80]);
+  const bannerZ = bannerZValues[0];
+
+  const overlayFn = /function DialogOverlay\b[\s\S]*?\r?\n\}\r?\n/.exec(dialog);
+  const contentFn = /function DialogContent\b[\s\S]*?\r?\n\}\r?\n/.exec(dialog);
+  assert.ok(overlayFn && contentFn, "dialog.tsx must define DialogOverlay and DialogContent");
+  const overlayZ = extractZIndices(overlayFn[0]);
+  const contentZ = extractZIndices(contentFn[0]);
+  assert.ok(overlayZ.length > 0 && overlayZ.every(z => Number.isFinite(z) && z < bannerZ),
+    `DialogOverlay z-index (${overlayZ.join(", ")}) must stay below banner z-${bannerZ}`);
+  assert.ok(contentZ.length > 0 && contentZ.every(z => Number.isFinite(z) && z < bannerZ),
+    `DialogContent z-index (${contentZ.join(", ")}) must stay below banner z-${bannerZ}`);
+
+  for (const [name, src] of [["InboxDialog.tsx", inboxDialog], ["SettingsDialog.tsx", settingsDialog]]) {
+    for (const tag of src.matchAll(/<Dialog(?:Content|Overlay)\b(?:[^>"']|"[^"]*"|'[^']*'|\{[^}]*\})*>/g)) {
+      const overrides = extractZIndices(tag[0]);
+      assert.equal(overrides.length, 0, `${name} must not pass custom z-index overrides to DialogContent/DialogOverlay: ${tag[0]}`);
+    }
+  }
+
   assert.equal(app.match(/核心无响应，请重启/g)?.length, 1);
   assert.match(app, /const showChatConnectionStatus = !data\.coreUnresponsive && \(data\.error \|\| !data\.connected\)/);
   assert.match(hook, /heartbeat\.setConnected\(value\)/);

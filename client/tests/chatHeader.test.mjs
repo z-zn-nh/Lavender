@@ -56,10 +56,58 @@ const headerH = length(declaration("chat-header-h"));
 const fadeH = length(declaration("chat-fade-h"));
 const contentTop = length(declaration("chat-content-top"));
 
-// Geometry of the unified header content in App.tsx (`pt-[14px]`, `h-[44px]` avatar,
-// `mt-1.5` + `min-h-[30px]` status capsule): avatar 14..58, capsule 64..94.
-const AVATAR = [14, 58];
-const CAPSULE = [64, 94];
+function parseTailwindPx(token, prefix) {
+	const match = new RegExp(`^${prefix}-(?:\\[(\\d+(?:\\.\\d+)?)px\\]|(\\d+(?:\\.\\d+)?))$`).exec(token);
+	if (!match) return null;
+	return match[1] !== undefined ? Number(match[1]) : Number(match[2]) * 4;
+}
+
+const headerBlockMatch = /<header className="([^"]*)">\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<div className="([^"]*)"[^>]*\/>\s*<div className="([^"]*\bchat-status-capsule\b[^"]*)">([\s\S]*?)<\/header>/.exec(app);
+assert.ok(headerBlockMatch, "App.tsx must render the chat header with avatar spacer and .chat-status-capsule");
+const [, headerClass, avatarSpacerClass, capsuleClass, capsuleInner] = headerBlockMatch;
+
+const headerPtToken = headerClass.split(/\s+/).find(t => /^pt-/.test(t));
+const headerPt = headerPtToken ? parseTailwindPx(headerPtToken, "pt") : null;
+assert.ok(headerPt !== null, `chat header must declare explicit px/spacing pt-* class: ${headerClass}`);
+
+const avatarHToken = avatarSpacerClass.split(/\s+/).find(t => /^h-/.test(t));
+const avatarH = avatarHToken ? parseTailwindPx(avatarHToken, "h") : null;
+assert.ok(avatarH !== null, `avatar spacer must declare explicit px/spacing h-* class: ${avatarSpacerClass}`);
+
+const capsuleTokens = capsuleClass.split(/\s+/);
+const capsuleMtToken = capsuleTokens.find(t => /^mt-/.test(t));
+const capsuleMt = capsuleMtToken ? parseTailwindPx(capsuleMtToken, "mt") : null;
+assert.ok(capsuleMt !== null, `.chat-status-capsule must declare explicit mt-* class: ${capsuleClass}`);
+
+const capsulePyToken = capsuleTokens.find(t => /^py-/.test(t));
+const capsulePy = capsulePyToken ? parseTailwindPx(capsulePyToken, "py") : null;
+assert.ok(capsulePy !== null, `.chat-status-capsule must declare explicit py-* class: ${capsuleClass}`);
+
+const capsuleTextToken = capsuleTokens.find(t => /^text-\[[\d.]+px\]$/.test(t));
+assert.ok(capsuleTextToken, `.chat-status-capsule must declare explicit px font-size: ${capsuleClass}`);
+const capsuleFontPx = Number(/^text-\[([\d.]+)px\]$/.exec(capsuleTextToken)[1]);
+const capsuleLineBoxPx = capsuleFontPx * 1.6 + capsulePy * 2 + (capsuleTokens.includes("border") ? 2 : 0);
+
+const capsuleHeightTokens = capsuleTokens.filter(t => /^(?:min-)?h-/.test(t));
+assert.ok(capsuleHeightTokens.some(t => /^min-h-/.test(t)), `.chat-status-capsule must declare min-h-*: ${capsuleClass}`);
+const capsuleExplicitHeights = capsuleHeightTokens.map(t => {
+	const px = parseTailwindPx(t, "(?:min-)?h");
+	assert.ok(px !== null, `unsupported height class on .chat-status-capsule: ${t}`);
+	return px;
+});
+
+// Check index.css for any .chat-status-capsule height/min-height/wrap overrides.
+for (const rule of css.matchAll(/\.chat-status-capsule\s*\{([^}]*)\}/g)) {
+	assert.doesNotMatch(rule[1], /flex-wrap:\s*wrap\b/, ".chat-status-capsule CSS must stay single-line");
+	for (const hMatch of rule[1].matchAll(/(?:min-)?height:\s*([^;]+);/g)) {
+		capsuleExplicitHeights.push(length(hMatch[1]));
+	}
+}
+
+const capsuleHeightBound = Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights);
+const AVATAR = [headerPt, headerPt + avatarH];
+const capsuleTop = headerPt + avatarH + capsuleMt;
+const CAPSULE = [capsuleTop, capsuleTop + capsuleHeightBound];
 
 const veilSource = /const chatVeil = "([^"]+)";/.exec(app);
 assert.ok(veilSource, "App.tsx must define the chatVeil gradient");
@@ -95,8 +143,18 @@ test("veil is opaque black behind the whole avatar and name", () => {
 	assert.equal(veilStops[0].at, 0, "the veil must start at the top of the header");
 	assert.match(app, /flex h-\[var\(--chat-header-h\)\] flex-col items-center pt-\[14px\]/);
 	assert.match(app, /<div className="h-\[44px\] w-\[44px\] shrink-0"/);
-	assert.match(app, /className="chat-status-capsule [^"]*mt-1\.5 [^"]*min-h-\[30px\]/);
-	assert.ok(CAPSULE[1] <= headerH, `header content bottom (${CAPSULE[1]}px) must sit within --chat-header-h (${headerH}px)`);
+	assert.ok(!capsuleTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line without flex-wrap");
+	const goalButtons = [...capsuleInner.matchAll(/<button\b[\s\S]*?<\/button>/g)]
+		.map(m => m[0])
+		.filter(btn => /\.task\.goal\b/.test(btn));
+	assert.equal(goalButtons.length, 2, ".chat-status-capsule must truncate both foreground and background task goals");
+	for (const btn of goalButtons) {
+		const cls = /className="([^"]*)"/.exec(btn)?.[1] ?? "";
+		assert.match(cls, /\bmin-w-0\b/);
+		assert.match(cls, /\btruncate\b/);
+	}
+	assert.ok(CAPSULE[1] <= headerH, `capsule bottom (${CAPSULE[1]}px) must sit within --chat-header-h (${headerH}px)`);
+	assert.ok(CAPSULE[1] <= contentTop, `capsule bottom (${CAPSULE[1]}px) must sit above --chat-content-top (${contentTop}px)`);
 	// Opaque for at least the full header band: nothing may show through.
 	for (let y = 0; y <= headerH; y += 1) {
 		assert.equal(veilAlpha(y), 1, `veil must be opaque at y=${y}`);
