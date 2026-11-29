@@ -17,7 +17,8 @@ from pydantic import JsonValue
 
 from lavender.constants import OUTLINE_TOOL, WORKSPACE_DELIVERY_TOOL
 from lavender.models import (
-    Approval, Attachment, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule, SideEffect, Task,
+    Approval, Attachment, Automation, Brief, Event, Feedback, Handle, Mandate, Message, Result, Run, Schedule,
+    SideEffect, StuckReport, Task,
 )
 from lavender.events.models import (
     EXTERNAL_SOURCE_FACT, EXTERNAL_SOURCE_FIELDS, EventOwner, GitHubBinding, GitHubBindingRequest,
@@ -1198,6 +1199,9 @@ class Repository:
                     continue
                 item["approval_id"] = event.payload.get("approval_id")
                 item["outcome"] = event.payload.get("outcome")
+                if "generation" in event.payload and "thread_id" in event.payload:
+                    for key in ("decided_by", "generation", "run_id"):
+                        item[key] = event.payload[key]
             elif event.kind == "pi.subscription_update":
                 if event.trust != "core":
                     continue
@@ -1282,7 +1286,9 @@ class Repository:
         self._notify()
 
     def _close_workspace_delivery_approvals_in_transaction(self, task: Task) -> None:
-        """Close pending workspace approvals; the caller commits and notifies."""
+        """Close pending legacy workspace approvals; the caller commits and notifies."""
+        if self.thread_for_task(task.id) is not None:
+            return
         for approval in self.list(Approval, task_id=task.id, conversation_id=task.conversation_id,
                                   status="pending", tool_name=WORKSPACE_DELIVERY_TOOL):
             decided = Approval.model_validate({**approval.model_dump(), "status": "denied"})
@@ -1317,25 +1323,70 @@ class Repository:
                 }))
         self._notify()
 
-    def decide_approval(self, approval_id: str, status: str,
-                        trust: Trust = "user_typed") -> Approval:
+    def decide_approval(self, approval_id: str, status: str, trust: Trust = "user_typed", *,
+                        thread_resume: bool | None = None) -> Approval:
         if status not in {"approved", "denied"}:
             raise ValueError(f"Invalid approval status {status}")
         self._require_no_transaction("decide_approval")
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            updated = self._decide_approval_in_transaction(self.get(Approval, approval_id), status, trust)
+            approval = self.get(Approval, approval_id)
+            thread = self.thread_for_task(approval.task_id) if approval.task_id is not None else None
+            if thread is not None and trust != "user_typed":
+                raise ValueError("Thread approvals require a direct user decision")
+            receipt = None
+            resumed = None
+            if thread_resume is not None:
+                if thread is None:
+                    raise ValueError("Approval does not belong to a registered thread")
+                task = self.get(Task, thread["task_id"])
+                if task.conversation_id != approval.conversation_id:
+                    raise ValueError("Approval does not belong to this conversation")
+                if thread_resume and approval.status == "pending":
+                    resumed = self._thread_approval_resume(task, thread, approval)
+                receipt = {
+                    "approval_id": approval.id, "thread_id": thread["id"], "decided_by": "user",
+                    "generation": approval.arguments.get("generation", thread["generation"]),
+                    "resume_run_id": resumed.id if resumed is not None else None,
+                }
+            updated = self._decide_approval_in_transaction(approval, status, trust, receipt=receipt)
             if trust == "user_typed":
                 self.connection.execute("UPDATE approvals SET decided_by = 'user' WHERE id = ?", (approval_id,))
+            if resumed is not None:
+                self._add_in_transaction(resumed)
+                self._update_task_in_transaction(resumed.task_id, status="open")
+                self._event(updated.conversation_id, "pi.approval_applied", {
+                    "approval_id": approval.id, "task_id": resumed.task_id, "run_id": resumed.id,
+                    "thread_id": thread["id"], "generation": thread["generation"], "decided_by": "user",
+                    "outcome": "applied" if status == "approved" else "denied",
+                })
         self._notify()
         return updated
 
-    def _decide_approval_in_transaction(self, approval: Approval, status: str, trust: Trust) -> Approval:
+    def _thread_approval_resume(self, task: Task, thread: dict, approval: Approval) -> Run | None:
+        from lavender.tasks.pi_lifecycle import pi_brief, pi_owner_unconfirmed
+
+        args = approval.arguments
+        if (task.status != "waiting_user" or task.archived_at is not None or thread["adapter"] != "pi_rpc"
+                or args.get("thread_id") != thread["id"] or args.get("generation") != thread["generation"]
+                or pi_owner_unconfirmed(self, task)):
+            return None
+        runs = self.list(Run, task_id=task.id)
+        if (not runs or runs[-1].status != "stuck" or runs[-1].id != args.get("run_id")
+                or any(run.status in {"pending", "running"} for run in runs)):
+            return None
+        brief = self.current_brief(task.id)
+        return Run(task_id=task.id, brief_id=brief.id) if pi_brief(brief) else None
+
+    def _decide_approval_in_transaction(self, approval: Approval, status: str, trust: Trust, *,
+                                        receipt: dict | None = None) -> Approval:
         if approval.status != "pending":
             raise ValueError("Approval is not pending")
         updated = Approval.model_validate({**approval.model_dump(), "status": status})
         self._update(updated)
-        self._event(updated.conversation_id, "approval.decided", updated.model_dump(mode="json"), trust)
+        self._event(updated.conversation_id, "approval.decided", {
+            **updated.model_dump(mode="json"), **(receipt or {}),
+        }, trust)
         # Close waiting messages atomically with the decision.
         for message_id in updated.message_ids:
             try:
@@ -1345,7 +1396,8 @@ class Repository:
             if message.conversation_id == updated.conversation_id and message.state == "waiting_user":
                 self._message_update(message, state="answered", waiting_handle_id=None)
         if (status == "denied" and trust == "user_typed"
-                and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None):
+                and updated.tool_name == OUTLINE_TOOL and updated.task_id is not None
+                and self.thread_for_task(updated.task_id) is None):
             task = self.get(Task, updated.task_id)
             if task.conversation_id == updated.conversation_id and task.status in {"waiting_user", "open"}:
                 # A denied outline is terminal. Preserve the paused Run as history.
@@ -1689,6 +1741,26 @@ class Repository:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def thread_approval_view(self, thread: dict, approval: Approval) -> dict:
+        from lavender.router.security import user_only
+
+        metadata = self.approval_decision_metadata(approval.id)
+        decision = None
+        if approval.status != "pending":
+            decision = self.connection.execute(
+                "SELECT created_at, json_extract(payload, '$.resume_run_id') AS resume_run_id FROM events"
+                " WHERE conversation_id = ? AND kind = 'approval.decided' AND json_extract(payload, '$.id') = ?"
+                " ORDER BY id DESC LIMIT 1", (approval.conversation_id, approval.id),
+            ).fetchone()
+        return {
+            **approval.model_dump(mode="json", exclude={"message_ids", "handle_id"}),
+            "thread_id": thread["id"], "folder_id": thread["folder_id"], "role": thread["role"],
+            "generation": approval.arguments.get("generation", thread["generation"]),
+            "user_only": user_only(approval), "decided_by": metadata["decided_by"],
+            "decided_at": decision["created_at"] if decision is not None else None,
+            "resume_run_id": decision["resume_run_id"] if decision is not None else None,
+        }
+
     def thread_task_ids(self) -> set[str]:
         return {row[0] for row in self.connection.execute("SELECT task_id FROM threads")}
 
@@ -1705,8 +1777,14 @@ class Repository:
                 raise ValueError("Thread cannot accept prompts")
             if pi_owner_unconfirmed(self, task):
                 raise ValueError("Pi process ownership is unconfirmed")
-            if any(run.status in {"pending", "running"} for run in self.list(Run, task_id=task_id)):
+            runs = self.list(Run, task_id=task_id)
+            if any(run.status in {"pending", "running"} for run in runs):
                 raise ValueError("This thread already has an active Run")
+            if runs and runs[-1].status == "stuck" and any(
+                approval.arguments.get("thread_id") == thread["id"] and approval.arguments.get("run_id") == runs[-1].id
+                for approval in self.list(Approval, task_id=task_id, status="pending")
+            ):
+                raise ValueError("Decide the pending thread approval before prompting")
             brief = self.current_brief(task_id)
             self._close_workspace_delivery_approvals_in_transaction(task)
             if task.archived_at is not None:
@@ -2697,19 +2775,54 @@ class Repository:
                     "generation": thread["generation"],
                 })
 
+    def _forward_thread_approval(self, run: Run, task: Task, report: StuckReport) -> None:
+        from lavender.redaction import redact, redact_line
+        from lavender.router.security import user_only
+
+        thread = self.thread_for_task(task.id)
+        if thread is None or report.need not in {"approval", "permission"}:
+            raise ValueError("Invalid thread approval request")
+        # Worker arguments are descriptive data. Only Core supplies the binding fields.
+        arguments = json.loads(redact_line(json.dumps(report.arguments)))
+        arguments.pop("user_only", None)
+        arguments.update(thread_id=thread["id"], folder_id=thread["folder_id"], role=thread["role"],
+                         generation=thread["generation"], run_id=run.id, need=report.need,
+                         question=redact(report.question))
+        approval = Approval(conversation_id=task.conversation_id, task_id=task.id,
+                            tool_name=report.tool_name or f"thread_{report.need}",
+                            action_tiers=report.action_tiers, arguments=arguments)
+        self._insert(approval)
+        self._event(task.conversation_id, "approvals.created", {
+            **approval.model_dump(mode="json"), "approval_id": approval.id,
+            "thread_id": thread["id"], "folder_id": thread["folder_id"], "role": thread["role"],
+            "generation": thread["generation"], "run_id": run.id, "question": arguments["question"],
+            "user_only": user_only(approval),
+        }, "untrusted")
+        self._update_task_in_transaction(task.id, status="waiting_user")
+
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
                    feedback_ids: tuple[str, ...] | list[str] = (),
                    outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None,
                    workspace_delivery: tuple[Result, dict, list[Approval]] | None = None,
-                   pi_owner_lost: bool = False, thread_steer_ids: tuple[str, ...] = ()) -> Run:
+                   pi_owner_lost: bool = False, thread_steer_ids: tuple[str, ...] = (),
+                   thread_approval: StuckReport | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
-        run = self.get(Run, run_id)
-        if run.status not in {"pending", "running"}:
-            raise ValueError(f"Invalid run transition {run.status} -> {status}")
-        finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
         with self.connection:
+            if thread_approval is not None:
+                # Serialize duplicate completion reports and concurrent decisions across connections.
+                self.connection.execute("BEGIN IMMEDIATE")
+            run = self.get(Run, run_id)
+            if thread_approval is not None:
+                task = self.get(Task, run.task_id)
+                if status != "stuck":
+                    raise ValueError("Thread approval requires a stuck Run")
+                if task.status == "cancelled" or run.status == "stuck":
+                    return run
+            if run.status not in {"pending", "running"}:
+                raise ValueError(f"Invalid run transition {run.status} -> {status}")
+            finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
             self._update(finished)
             if pi_owner_lost:
                 task = self.get(Task, run.task_id)
@@ -2775,7 +2888,8 @@ class Repository:
                         (json.dumps(pi_checkpoint), task.id),
                     ).rowcount
                     self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
-                    if session_saved and status in {"delivered", "stuck"} and task.status == "running":
+                    if (thread_approval is None and session_saved and status in {"delivered", "stuck"}
+                            and task.status == "running"):
                         from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
 
                         # Late live steers are already durable facts; only enqueue a Run, not new feedback.
@@ -2790,6 +2904,8 @@ class Repository:
                     self._event(task.conversation_id, "dossier.inbox_checkpoint", {
                         "task_id": task.id, "run_id": run.id, "read_through": inbox_cursor,
                     })
+            if thread_approval is not None:
+                self._forward_thread_approval(run, self.get(Task, run.task_id), thread_approval)
         self._notify()
         return finished
 

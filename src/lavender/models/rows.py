@@ -2,7 +2,7 @@ from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, JsonValue, model_validator
 
-from .common import ActionTier, Budget, Model, Permissions, Trust, Usage, new_id, utcnow
+from .common import ApprovalActionTier, Budget, Model, Permissions, Trust, Usage, new_id, utcnow
 
 MessageState = Literal["open", "waiting_handle", "waiting_user", "answered"]
 MessageKind = Literal["new_work", "question", "correction", "revoke", "ambiguous"]
@@ -149,7 +149,7 @@ class Approval(Row):
     conversation_id: str
     tool_name: str
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
-    action_tiers: list[ActionTier]
+    action_tiers: list[ApprovalActionTier]
     message_ids: list[str] = Field(default_factory=list)
     handle_id: str | None = None
     task_id: str | None = None

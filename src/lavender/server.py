@@ -55,9 +55,9 @@ from lavender.models import (
 from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
     ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, ProfileRevertRequest,
-    RssPanelResponse, RssWatchRequest, ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest,
-    ThreadDetail, ThreadPromptRequest, ThreadPromptResponse, ThreadsResponse, ThreadView, VersionRestoreRequest,
-    WorkersResponse, WorkerStatusView,
+    RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
+    ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadPromptRequest,
+    ThreadPromptResponse, ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1310,6 +1310,17 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         )
         return PostMessageResponse(message=message, event_id=event.id)
 
+    def decide_thread_approval(thread: dict, approval: Approval, action: str) -> ThreadApprovalView:
+        if action not in {"approve", "reject"}:
+            raise HTTPException(status_code=422, detail="Expected approve or reject")
+        try:
+            decided = app.state.scheduler.decide_thread_approval(
+                approval, "approved" if action == "approve" else "denied",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return ThreadApprovalView.model_validate(app.state.repo.thread_approval_view(thread, decided))
+
     @app.post("/conversations/{conversation_id}/approvals/{approval_id}/actions")
     async def conversation_approval(conversation_id: str, approval_id: str,
                                     request: InboxActionRequest, http_request: Request) -> dict:
@@ -1318,6 +1329,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             approval = repo.get(Approval, approval_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Approval not found") from None
+        thread = repo.thread_for_task(approval.task_id) if approval.task_id is not None else None
+        if thread is not None:
+            _require_local_user(http_request, detail="Thread approval decisions are local only")
+            if approval.conversation_id == conversation_id:
+                return decide_thread_approval(thread, approval, request.action).model_dump(mode="json")
         if approval.conversation_id != conversation_id or approval.task_id is not None:
             raise HTTPException(status_code=409, detail="Approval does not belong to this conversation")
         if approval.tool_name == "browser":
@@ -1343,10 +1359,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         for approval in repo.list(Approval, status="pending"):
             if approval.created_at > cutoff:
                 continue
+            thread = repo.thread_for_task(approval.task_id) if approval.task_id is not None else None
             waiting.append({
                 "id": approval.id,
                 "conversation_id": approval.conversation_id,
                 "task_id": approval.task_id,
+                "thread_id": thread["id"] if thread is not None else None,
                 "tool_name": approval.tool_name,
                 "action_tiers": list(approval.action_tiers),
                 "created_at": approval.created_at.isoformat(),
@@ -1548,6 +1566,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         except KeyError:
             raise HTTPException(status_code=404, detail="Thread not found") from None
 
+    def thread_approvals(thread: dict, task: Task) -> list[ThreadApprovalView]:
+        repo = app.state.repo
+        return [ThreadApprovalView.model_validate(repo.thread_approval_view(thread, approval))
+                for approval in repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id)]
+
     def thread_detail(thread_id: str) -> ThreadDetail:
         entry = require_thread(thread_id)
         repo = app.state.repo
@@ -1561,6 +1584,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                        or pi_owner_unconfirmed(repo, task)),
             "capabilities": dict(caps) if caps is not None else None,
             "latest_run": runs[-1].model_dump(include={"id", "status", "created_at"}) if runs else None,
+            "approvals": thread_approvals(entry, task),
         })
 
     @app.post("/threads", response_model=ThreadDetail, status_code=201,
@@ -1582,6 +1606,30 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_thread(thread_id: str, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can read threads")
         return thread_detail(thread_id)
+
+    @app.get("/threads/{thread_id}/approvals", response_model=ThreadApprovalsResponse,
+             responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})
+    async def get_thread_approvals(thread_id: str, request: Request) -> ThreadApprovalsResponse:
+        _require_local_user(request, detail="Thread approvals are local only")
+        thread = require_thread(thread_id)
+        return ThreadApprovalsResponse(approvals=thread_approvals(thread, app.state.repo.get(Task, thread["task_id"])))
+
+    @app.post("/threads/{thread_id}/approvals/{approval_id}/actions", response_model=ThreadApprovalView,
+              responses={403: {"description": "Local user required"}, 404: {"description": "Approval not found"},
+                         409: {"description": "Approval is not pending"}})
+    async def post_thread_approval(thread_id: str, approval_id: str, body: ThreadApprovalActionRequest,
+                                   request: Request) -> ThreadApprovalView:
+        _require_local_user(request, detail="Thread approval decisions are local only")
+        thread = require_thread(thread_id)
+        repo = app.state.repo
+        try:
+            approval = repo.get(Approval, approval_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Approval not found") from None
+        if (approval.task_id != thread["task_id"]
+                or approval.conversation_id != repo.get(Task, thread["task_id"]).conversation_id):
+            raise HTTPException(status_code=404, detail="Approval not found")
+        return decide_thread_approval(thread, approval, body.action)
 
     @app.post("/threads/{thread_id}/prompt", response_model=ThreadPromptResponse,
               responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"},

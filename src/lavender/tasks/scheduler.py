@@ -638,8 +638,18 @@ class Scheduler:
         return bool(pi_brief(brief) and self.repo.wake_stuck_run(
             task, brief, fact_kind="pi.steer", fact={"text": redact(text)}))
 
+    def decide_thread_approval(self, approval: Approval, status: str) -> Approval:
+        """Commit the user receipt, and queue delivery only while the thread is safe to resume."""
+        task = self.repo.get(Task, approval.task_id)
+        can_resume = (not self._closing and task.id not in self._stopping_tasks
+                      and self.active_pi_run_id(task.id) is None
+                      and not self.worker_runner.pi_owner_unconfirmed(task))
+        return self.repo.decide_approval(approval.id, status, trust="user_typed", thread_resume=can_resume)
+
     def wake_pi_approval(self, approval: Approval) -> bool:
-        if approval.task_id is None or approval.status != "approved":
+        # Registered threads deliver only through the atomic local decision path above.
+        if (approval.task_id is None or approval.status != "approved"
+                or self.repo.thread_for_task(approval.task_id) is not None):
             return False
         stored = self.repo.get(Approval, approval.id)
         if stored != approval:
@@ -728,9 +738,10 @@ class Scheduler:
                 except ValueError:
                     pass
         task = self.repo.update_task(task_id, status="cancelled")
-        for approval in self.repo.list(Approval, task_id=task_id, status="pending",
-                                       tool_name=constants.WORKSPACE_DELIVERY_TOOL):
-            self.repo.decide_approval(approval.id, "denied", trust="core")
+        if self.repo.thread_for_task(task_id) is None:
+            for approval in self.repo.list(Approval, task_id=task_id, status="pending",
+                                           tool_name=constants.WORKSPACE_DELIVERY_TOOL):
+                self.repo.decide_approval(approval.id, "denied", trust="core")
         self.repo.append_event(task.conversation_id, "task.cancelled",
                                {"task_id": task.id}, trust)
         if task.parent_task_id is not None and is_delegated_child(self.repo, task):

@@ -1061,9 +1061,10 @@ class SecurityGuard:
         return payload
 
 
-# TASK-28 B: tiers only the user may decide. The Router must never approve
-# these on the user's behalf; everything fails closed.
-USER_ONLY_TIERS = frozenset({"spend", "delete", "send", "outbound", "write_outside_workspace"})
+# v5 §4: operations only the user may decide, not a permission grant.
+USER_ONLY_TIERS = frozenset({"spend", "delete", "send", "outbound", "write_outside_workspace",
+                             "push", "replace_running_binary"})
+USER_ONLY_OPERATIONS = USER_ONLY_TIERS | {"git_push", "replace_running_program", "replace_running_executable"}
 # Tool names that send something out on the user's behalf, whatever their tier.
 OUTBOUND_TOOL_RE = re.compile(r"^(send|post|publish|reply|email|message|notify)(_|$)", re.I)
 # Local, recoverable tools the Router may approve when no tier says otherwise.
@@ -1071,20 +1072,16 @@ ROUTER_APPROVABLE_TOOLS = frozenset({"ws_write", "ws_edit", "run_command"})
 
 
 def user_only(approval) -> bool:
-    """True when only the user may decide this approval (TASK-28 B).
-
-    Spend, delete, outbound (send) and write_outside_workspace tiers are
-    always user-only, as is any tool whose name is outbound-shaped. Writes
-    outside the workspace are conservative: the user clicks them in person.
-    An approval carrying other tiers is
-    Router-approvable; without tiers a small whitelist of local, recoverable
-    tools decides. Anything the function cannot classify fails closed (True).
-    """
+    """Classify explicit operation names/tiers before considering recoverable tools."""
     tiers = {str(tier) for tier in (getattr(approval, "action_tiers", None) or ())}
-    if tiers & USER_ONLY_TIERS:
-        return True
     name = str(getattr(approval, "tool_name", "") or "")
-    if OUTBOUND_TOOL_RE.match(name):
+    args = getattr(approval, "arguments", None) or {}
+    operations = {re.sub(r"[ .:/-]+", "_", value.lower())
+                  for value in (name, args.get("action"), args.get("operation")) if isinstance(value, str)}
+    if tiers & USER_ONLY_TIERS or operations & USER_ONLY_OPERATIONS or OUTBOUND_TOOL_RE.match(name):
+        return True
+    argv = args.get("argv")
+    if name == "run_command" and isinstance(argv, list) and argv[:2] in (["git", "push"], ["git.exe", "push"]):
         return True
     if tiers:
         return False

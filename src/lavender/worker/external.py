@@ -236,7 +236,8 @@ def parse_report(line: str):
                                artifacts=[str(a) for a in data.get("artifacts") or []])
     if status == "stuck":
         return StuckReport(question=str(data.get("question") or "The Worker is blocked."),
-                           need=data.get("need", "answer"))
+                           need=data.get("need", "answer"),
+                           **{key: data[key] for key in ("tool_name", "action_tiers", "arguments") if key in data})
     return FailedReport(reason=str(data.get("reason") or "the CLI reported failure"))
 
 

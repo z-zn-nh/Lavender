@@ -63,6 +63,8 @@
   - 线程发出的审批请求，以审批卡的形式出现在 R 的主聊天里，按钮为「批准 / 拒绝 / 问 R」；点「问 R」会把这张卡引用进输入框。
   - 线程页顶部同时吸顶显示这张卡。两处共用同一个 `approval_id`，任意一处处理后，两处都定格为回执。
   - 没有超时代批。
+  - V5-3c 后端契约：`approvals.created`（请求）和 `approval.decided`（回执）通过 `/events` 与 `/ws` 投影；`GET /threads/{id}` 的 `approvals` 和 `GET /threads/{id}/approvals` 读取同一批记录。两个页面分别向 `/conversations/{id}/approvals/{approval_id}/actions` 或 `/threads/{id}/approvals/{approval_id}/actions` 提交 `approve` / `reject`，仅接受本地用户，重复提交返回 `409`。
+  - `resume_run_id` 表示已为决定预留续跑，不代表原操作已执行。无法安全续跑时回执仍保留，该字段为 `null`。审批结果仅投递给绑定的续跑和会话代际，不扩大 Pi 的工具或目录权限。
 - **授权代批**（用户 2026-11-27 确认）：
   - 用户和 R 商量后，R 用一句话复述它要替用户提交什么：哪条线程、哪项审批、批准还是拒绝。用户在聊天里回「好」即视为授权。模糊的回答不算。
   - Core 绑定以下信息：用户这条消息的 ID、审批 ID、决定、参数摘要、会话代际、有效期。一次授权只能使用一次。

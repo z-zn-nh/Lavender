@@ -1,8 +1,8 @@
 """TASK-28 B: the Router may approve local, recoverable approvals on behalf.
 
-``approve_on_behalf`` refuses anything :func:`router.security.user_only` marks
-as user-only (spend / delete / outbound); everything else goes through the
-existing decide + apply flow and is recorded as ``approvals.router_approved``.
+``approve_on_behalf`` refuses registered thread approvals and anything
+:func:`router.security.user_only` marks as user-only. Legacy eligible approvals
+use the existing decide + apply flow, recorded as ``approvals.router_approved``.
 """
 
 from __future__ import annotations
@@ -21,10 +21,7 @@ APPROVE_ON_BEHALF_PARAMETERS = {
     "required": ["approval_id", "reason"],
 }
 
-USER_ONLY_REFUSAL = (
-    "This approval is user-only (spend, delete or outbound): "
-    "the user has to decide it themselves."
-)
+USER_ONLY_REFUSAL = "This approval is user-only: the user has to decide it themselves."
 
 
 async def _approve_on_behalf(context, arguments):
@@ -39,6 +36,9 @@ async def _approve_on_behalf(context, arguments):
         approval = repo.get(Approval, approval_id)
     except KeyError:
         return {"approved": False, "approval_id": approval_id, "error": "approval not found"}
+    if approval.task_id is not None and repo.thread_for_task(approval.task_id) is not None:
+        return {"approved": False, "approval_id": approval_id, "refused": True,
+                "reason": "Registered thread approvals require a direct local user decision."}
     if approval.status != "pending":
         return {"approved": False, "approval_id": approval_id,
                 "error": f"approval is {approval.status}"}
@@ -61,7 +61,8 @@ def approval_tools() -> list[Tool]:
         Tool("approve_on_behalf", _approve_on_behalf,
              "Approve a pending approval on the user's behalf ONLY when the user explicitly delegates "
              "the decision in chat (never automatically or by default; pending approvals default to "
-             "relaying to the user in chat). Only local, recoverable actions qualify; spend, delete, "
-             "outbound/send, and write_outside_workspace approvals are refused for the user to decide.",
+             "relaying to the user in chat). Only local, recoverable, non-thread actions qualify; "
+             "spend, delete, outbound/send, write_outside_workspace, push, and replacement of running "
+             "programs are refused for the user to decide.",
              APPROVE_ON_BEHALF_PARAMETERS),
     ]

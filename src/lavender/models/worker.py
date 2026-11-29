@@ -6,7 +6,7 @@ from pydantic import Field, JsonValue, TypeAdapter, field_validator
 
 from lavender.artifacts import internal_path
 
-from .common import Budget, Model, Permissions, RequestUsage, Usage
+from .common import ApprovalActionTier, Budget, Model, Permissions, RequestUsage, Usage
 
 
 class Ticket(Model):
@@ -91,6 +91,11 @@ class StuckReport(Model):
     question: str = Field(min_length=1)
     need: Literal["answer", "approval", "blocked", "permission"] = "answer"
     handoff_ref: str | None = None
+    # Optional structured details for a registered thread's approval request.
+    tool_name: str | None = Field(default=None, max_length=200, pattern=r"^[A-Za-z0-9_.:/-]+$",
+                                  exclude_if=lambda value: value is None)
+    action_tiers: list[ApprovalActionTier] = Field(default_factory=list, exclude_if=lambda value: not value)
+    arguments: dict[str, JsonValue] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class PiSubscriptionEvent(Model):

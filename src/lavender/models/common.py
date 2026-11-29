@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Trust = Literal["user_typed", "core", "untrusted"]
 ActionTier = Literal["spend", "delete", "send", "write_outside_workspace"]
+# Approval classification is not a grant of additional Brief permissions.
+ApprovalActionTier = Literal[ActionTier, "outbound", "push", "replace_running_binary"]
 
 
 def new_id() -> str:

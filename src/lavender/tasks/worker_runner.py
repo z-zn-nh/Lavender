@@ -1980,6 +1980,10 @@ class WorkerRunner(ScriptRunner):
             "handoff": (run_dir / "pi-handoff.json").relative_to(self.workspace).as_posix(),
         })
         dispatch.session_ref, dispatch.offset = "", 0
+        if dispatch.thread is not None:
+            # A rotated session cannot act on a decision bound to the previous generation.
+            ticket.context["pi_facts"] = [fact for fact in ticket.context["pi_facts"]
+                                          if fact["kind"] != "pi.approval_applied"]
         ticket.context.update(pi_session_ref="", pi_rotation_handoff=handoff)
         ticket.context.pop("pi_revised_goal", None)
         ticket.context["pi_rotation"].update(resume=False, context_tokens=None)
@@ -2574,6 +2578,8 @@ class WorkerRunner(ScriptRunner):
         if task.kind == "background" and not model_blocked:
             return self._fail(run, task, f"needs input: {report.question}",
                               _Outcome(), False, False)
+        if report.need in {"approval", "permission"} and self.repo.thread_for_task(task.id) is not None:
+            return self.repo.finish_run(run.id, "stuck", thread_approval=report, **finish_options)
         try:
             finished = self.repo.finish_run(run.id, "stuck", **finish_options)
         except ValueError:

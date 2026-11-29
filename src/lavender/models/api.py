@@ -2,7 +2,7 @@ from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, JsonValue, ValidationInfo, field_validator, model_validator
 
-from .common import Budget, Model
+from .common import ApprovalActionTier, Budget, Model
 from .rows import (
     Approval, Brief, Event, Feedback, Message, Result, Run, Schedule, SideEffect, Task,
 )
@@ -88,6 +88,33 @@ class ThreadCapabilities(Model):
     supports_pre_tool_hook: bool
 
 
+class ThreadApprovalView(Model):
+    id: str
+    conversation_id: str
+    task_id: str
+    thread_id: str
+    folder_id: str
+    role: Literal["writer", "reviewer"]
+    generation: int
+    tool_name: str
+    action_tiers: list[ApprovalActionTier]
+    arguments: dict[str, JsonValue]
+    status: Literal["pending", "approved", "denied"]
+    user_only: bool
+    decided_by: Literal["user", "router_on_behalf"] | None
+    created_at: AwareDatetime
+    decided_at: AwareDatetime | None
+    resume_run_id: str | None = Field(description="Reserved continuation Run, if the decision could safely queue one.")
+
+
+class ThreadApprovalsResponse(Model):
+    approvals: list[ThreadApprovalView]
+
+
+class ThreadApprovalActionRequest(Model):
+    action: Literal["approve", "reject"]
+
+
 class ThreadDetail(ThreadView):
     root_path: str
     status: str = Field(description="Backing Task status; see latest_run for Run status.")
@@ -95,6 +122,7 @@ class ThreadDetail(ThreadView):
     has_session: bool
     capabilities: ThreadCapabilities | None
     latest_run: WorkerRunView | None
+    approvals: list[ThreadApprovalView]
 
 
 class WorkerStatusView(Model):

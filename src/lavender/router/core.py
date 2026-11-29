@@ -718,7 +718,8 @@ class Router:
 
         Other approval types keep their existing stub behavior.
         """
-        if approval.status != "approved":
+        if approval.status != "approved" or (approval.task_id is not None
+                and self.repo.thread_for_task(approval.task_id) is not None):
             return False
         if approval.tool_name == constants.WORKSPACE_DELIVERY_TOOL:
             try:

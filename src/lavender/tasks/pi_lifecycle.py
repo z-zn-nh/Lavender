@@ -14,7 +14,7 @@ from .snapshots import PI_SESSION_DIR, archive_pi_sessions, safe_task_path
 CHECKPOINT = "pi.session_checkpoint"
 FACT_FIELDS = {
     "task.answer": ("answer",),
-    "pi.approval_applied": ("approval_id", "outcome"),
+    "pi.approval_applied": ("approval_id", "outcome", "decided_by", "generation", "run_id"),
     "pi.steer": ("text", "steer_id"),
     "pi.subscription_update": ("scheduled_for",),
     "external.tune": ("text",),
@@ -198,7 +198,8 @@ def fallback_note(repo, task, prior, workdir, original_context):
     note = original_context.get("handoff_note") or original_context.get("last_result_summary")
     if not note and prior is not None:
         note = next((e.payload.get("question") for e in reversed(repo.events(conversation_id=task.conversation_id))
-                     if e.kind == "card.inserted" and e.payload.get("run_id") == prior.id), None)
+                     if e.kind in {"card.inserted", "approvals.created"} and e.payload.get("run_id") == prior.id),
+                    None)
     shared = workdir / "shared"
     lines = [redact(note)[:1500]] if isinstance(note, str) and note else []
     if shared.is_dir():
@@ -253,6 +254,13 @@ class PiDispatch:
                 resume = thread_session_id(path) == thread["session_id"]
             except (OSError, ValueError):
                 resume = False
+        if thread is not None:
+            # Thread decisions are scoped to the reserved Run and saved session. Do not
+            # redeliver one to a replacement session or a later manual prompt.
+            facts = [fact for fact in facts if fact["kind"] != "pi.approval_applied" or (
+                (resume or thread["session_id"] is None) and fact.get("generation") == thread["generation"]
+                and fact.get("run_id") == run.id
+            )]
         self.session_ref = checkpoint["session_ref"] if resume else ""
         self.offset = path.stat().st_size if resume else 0
         if not resume and session_dir(workdir).exists():
