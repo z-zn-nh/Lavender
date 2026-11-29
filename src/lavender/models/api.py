@@ -102,6 +102,10 @@ class ThreadApprovalView(Model):
     status: Literal["pending", "approved", "denied"]
     user_only: bool
     decided_by: Literal["user", "router_on_behalf"] | None
+    authorizing_message_id: str | None = None
+    authorizing_quote: str | None = Field(default=None, description="Redacted confirmation, shown only on a proxy receipt.")
+    consumed_at: str | None = None
+    proposal_id: str | None = None
     created_at: AwareDatetime
     decided_at: AwareDatetime | None
     resume_run_id: str | None = Field(description="Reserved continuation Run, if the decision could safely queue one.")

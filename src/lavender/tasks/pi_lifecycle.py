@@ -14,7 +14,8 @@ from .snapshots import PI_SESSION_DIR, archive_pi_sessions, safe_task_path
 CHECKPOINT = "pi.session_checkpoint"
 FACT_FIELDS = {
     "task.answer": ("answer",),
-    "pi.approval_applied": ("approval_id", "outcome", "decided_by", "generation", "run_id"),
+    "pi.approval_applied": ("approval_id", "outcome", "decided_by", "generation", "run_id",
+                            "thread_id", "authorizing_message_id"),
     "pi.steer": ("text", "steer_id"),
     "pi.subscription_update": ("scheduled_for",),
     "external.tune": ("text",),
@@ -257,9 +258,17 @@ class PiDispatch:
         if thread is not None:
             # Thread decisions are scoped to the reserved Run and saved session. Do not
             # redeliver one to a replacement session or a later manual prompt.
+            def reserved_approval(fact):
+                return fact["kind"] == "pi.approval_applied" and fact.get("run_id") == run.id
+
+            # A proxy continuation must not start a fresh process for a replacement session.
+            if any(reserved_approval(fact) and fact.get("decided_by") == "router_on_behalf" and (
+                not resume or fact.get("thread_id") != thread["id"] or fact.get("generation") != thread["generation"]
+            ) for fact in facts):
+                raise ValueError("The authorized Pi session cannot be resumed; start a new prompt explicitly")
             facts = [fact for fact in facts if fact["kind"] != "pi.approval_applied" or (
-                (resume or thread["session_id"] is None) and fact.get("generation") == thread["generation"]
-                and fact.get("run_id") == run.id
+                reserved_approval(fact) and fact.get("generation") == thread["generation"]
+                and (resume or thread["session_id"] is None)
             )]
         self.session_ref = checkpoint["session_ref"] if resume else ""
         self.offset = path.stat().st_size if resume else 0

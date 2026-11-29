@@ -114,14 +114,18 @@ def _is_loopback(host: str | None) -> bool:
         return False
 
 
-def _require_local_user(request: Request, *, detail: str) -> None:
+def _is_local_user(request: Request) -> bool:
     # The desktop API has no remotely authenticated user. Check Host as well as
     # the peer and Origin so browser requests cannot rely on DNS rebinding or CORS alone.
     origin = request.headers.get("origin")
     host = request.url.hostname
-    if (request.client is None or not _is_loopback(request.client.host)
-            or (host != "localhost" and not _is_loopback(host))
-            or (origin is not None and origin not in _cors_origins())):
+    return (request.client is not None and _is_loopback(request.client.host)
+            and (host == "localhost" or _is_loopback(host))
+            and (origin is None or origin in _cors_origins()))
+
+
+def _require_local_user(request: Request, *, detail: str) -> None:
+    if not _is_local_user(request):
         raise HTTPException(status_code=403, detail=detail)
 
 
@@ -1307,6 +1311,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             request.conversation_id,
             request.content,
             attachments=attached_meta or None,
+            local_chat=_is_local_user(http_request),
         )
         return PostMessageResponse(message=message, event_id=event.id)
 

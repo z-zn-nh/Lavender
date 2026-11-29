@@ -27,6 +27,7 @@ from lavender.events.models import (
 )
 from lavender.models.common import Permissions, Trust, lowest_trust, new_id, utcnow
 from lavender.models.rows import LATE_TASK_COLUMN_DEFAULTS, Row
+from lavender.redaction import redact
 
 from .schema import is_han_bigram
 
@@ -42,6 +43,7 @@ JSON_FIELDS = {
 }
 TERMINAL_EVENTS = {"handle.completed", "handle.failed", "handle.cancelled",
                    "background.completed", "background.failed"}
+APPROVAL_PROPOSAL_TTL = timedelta(minutes=5)
 
 
 def workspace_delivery_binding(approval: Approval) -> str:
@@ -767,6 +769,7 @@ class Repository:
             payload = json.loads(ev_row["payload"])
             ev_msg = payload.get("message") if isinstance(payload, dict) else None
             if (not isinstance(ev_msg, dict) or ev_msg.get("id") != mid
+                    or payload.get("role", "user") != "user" or ev_msg.get("role", "user") != "user"
                     or ev_msg.get("conversation_id") != conversation_id
                     or not isinstance(ev_msg.get("content"), str)
                     or ev_msg["content"] != msg_row["content"]):
@@ -1200,8 +1203,9 @@ class Repository:
                 item["approval_id"] = event.payload.get("approval_id")
                 item["outcome"] = event.payload.get("outcome")
                 if "generation" in event.payload and "thread_id" in event.payload:
-                    for key in ("decided_by", "generation", "run_id"):
-                        item[key] = event.payload[key]
+                    for key in ("decided_by", "generation", "run_id", "thread_id", "authorizing_message_id"):
+                        if key in event.payload:
+                            item[key] = event.payload[key]
             elif event.kind == "pi.subscription_update":
                 if event.trust != "core":
                     continue
@@ -1348,20 +1352,26 @@ class Repository:
                     "approval_id": approval.id, "thread_id": thread["id"], "decided_by": "user",
                     "generation": approval.arguments.get("generation", thread["generation"]),
                     "resume_run_id": resumed.id if resumed is not None else None,
+                    "authorizing_message_id": None, "authorizing_quote": None, "consumed_at": None,
+                    "proposal_id": None,
                 }
             updated = self._decide_approval_in_transaction(approval, status, trust, receipt=receipt)
             if trust == "user_typed":
                 self.connection.execute("UPDATE approvals SET decided_by = 'user' WHERE id = ?", (approval_id,))
             if resumed is not None:
-                self._add_in_transaction(resumed)
-                self._update_task_in_transaction(resumed.task_id, status="open")
-                self._event(updated.conversation_id, "pi.approval_applied", {
-                    "approval_id": approval.id, "task_id": resumed.task_id, "run_id": resumed.id,
-                    "thread_id": thread["id"], "generation": thread["generation"], "decided_by": "user",
-                    "outcome": "applied" if status == "approved" else "denied",
-                })
+                self._queue_thread_approval_resume(updated, resumed, receipt)
         self._notify()
         return updated
+
+    def _queue_thread_approval_resume(self, approval: Approval, run: Run, receipt: dict) -> None:
+        self._add_in_transaction(run)
+        self._update_task_in_transaction(run.task_id, status="open")
+        self._event(approval.conversation_id, "pi.approval_applied", {
+            "approval_id": approval.id, "task_id": run.task_id, "run_id": run.id,
+            "thread_id": receipt["thread_id"], "generation": receipt["generation"],
+            "decided_by": receipt["decided_by"], "authorizing_message_id": receipt["authorizing_message_id"],
+            "outcome": "applied" if approval.status == "approved" else "denied",
+        })
 
     def _thread_approval_resume(self, task: Task, thread: dict, approval: Approval) -> Run | None:
         from lavender.tasks.pi_lifecycle import pi_brief, pi_owner_unconfirmed
@@ -1420,17 +1430,21 @@ class Repository:
         return dict(row)
 
     def _approval_authorization_binding(self, approval: Approval) -> tuple[str, int]:
+        from lavender.router.security import THREAD_PROXY_READ_TOOLS, user_only
+
         if approval.status != "pending":
             raise ValueError("Approval is not pending")
-        if approval.action_tiers or approval.tool_name not in {"read_file", "list_dir"}:
+        if approval.tool_name not in THREAD_PROXY_READ_TOOLS or user_only(approval):
             raise ValueError("This approval requires a direct user decision")
-        thread = self.connection.execute(
-            "SELECT id, adapter, session_id, generation FROM threads WHERE task_id = ? AND session_id IS NOT NULL",
-            (approval.task_id,),
-        ).fetchone()
-        if thread is None:
+        thread = self.thread_for_task(approval.task_id) if approval.task_id is not None else None
+        if thread is None or not thread["session_id"]:
             raise ValueError("Approval has no active thread session")
+        if self.get(Task, thread["task_id"]).conversation_id != approval.conversation_id:
+            raise ValueError("Approval does not belong to this conversation")
         generation = thread["generation"]
+        if (approval.arguments.get("thread_id", thread["id"]) != thread["id"]
+                or approval.arguments.get("generation", generation) != generation):
+            raise ValueError("Approval belongs to a different thread or session generation")
         payload = [workspace_delivery_binding(approval), thread["id"], thread["adapter"], thread["session_id"]]
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest(), generation
 
@@ -1438,74 +1452,182 @@ class Repository:
         """Snapshot the parameters and thread identity for a trusted consent proposal."""
         return self._approval_authorization_binding(self.get(Approval, approval_id))
 
-    def _verify_approval_confirmation(self, approval: Approval, message_id: str) -> None:
+    def _pending_approval_proposals(self, conversation_id: str, now: datetime) -> list[dict]:
+        return [json.loads(row[0]) for row in self.connection.execute(
+            "SELECT events.payload FROM events JOIN approvals ON approvals.id = json_extract(events.payload, '$.approval_id')"
+            " WHERE events.conversation_id = ? AND events.kind = 'approval.authorization_proposed'"
+            " AND events.trust = 'core' AND approvals.status = 'pending'"
+            " AND json_extract(events.payload, '$.expires_at') > ? ORDER BY events.id",
+            (conversation_id, now.isoformat()),
+        )]
+
+    def propose_approval_authorization(self, conversation_id: str, approval_id: str,
+                                       status: str, summary: str, *, message_ids: Sequence[str] = ()) -> dict:
+        if status not in ("approved", "denied") or not isinstance(summary, str) or not summary.strip():
+            raise ValueError("A decision and a one-line proposal summary are required")
+        summary = redact(" ".join(summary.split()))
+        if len(summary) > 500:
+            raise ValueError("Proposal summary is too long")
+        with self.task_creation_transaction():
+            approval = self.get(Approval, approval_id)
+            if approval.conversation_id != conversation_id:
+                raise ValueError("Approval does not belong to this conversation")
+            digest, generation = self.approval_authorization_binding(approval_id)
+            if self.revoked_scopes(conversation_id):
+                raise ValueError("Conversation has a permission revocation; require a direct decision")
+            if self.approval_decision_metadata(approval_id)["authorizing_message_id"] is not None:
+                raise ValueError("Approval already has an authorization; it cannot be replaced")
+            now = utcnow()
+            proposals = self._pending_approval_proposals(conversation_id, now)
+            if proposals:
+                raise ValueError("Another proposal is awaiting resolution; use direct approval or wait for expiry")
+            thread = self.thread_for_task(approval.task_id)
+            messages = [self.get(Message, mid) for mid in dict.fromkeys(message_ids)]
+            if any(message.conversation_id != conversation_id for message in messages):
+                raise ValueError("Proposal cannot cover messages in another conversation")
+            proposal = {
+                "proposal_id": new_id(), "approval_id": approval.id, "thread_id": thread["id"],
+                "decision": status, "summary": summary, "params_digest": digest, "session_generation": generation,
+                "created_at": now.isoformat(), "expires_at": (now + APPROVAL_PROPOSAL_TTL).isoformat(),
+            }
+            # Do not rely on a second model reply to accurately present the decision.
+            decision_label = "批准" if status == "approved" else "拒绝"
+            text = (f"我提议替你{decision_label}线程 {thread['id']} 的 {approval.tool_name} 审批"
+                    f"（{approval.id}）；同意这项代批请在有效期内回复「好」。")
+            reply = self._event(conversation_id, "reply.created", {
+                "text": text, "message_ids": [message.id for message in messages], "waiting_user": False,
+            })
+            proposal["reply_event_id"] = reply.id
+            for message in messages:
+                self._message_update(message, covered_by=reply.id, state="answered", waiting_handle_id=None)
+            self._event(conversation_id, "approval.authorization_proposed", proposal)
+        return proposal
+
+    def _verify_approval_confirmation(self, approval: Approval, message_id: str) -> str:
         _, quote = self.verify_user_messages(approval.conversation_id, [message_id])
         message = self.get(Message, message_id)
         if message.created_at <= approval.created_at or quote.strip() != "\u597d" or message.attachments:
             raise ValueError("Approval requires an explicit user confirmation after creation")
         if self.revoked_scopes(approval.conversation_id):
             raise ValueError("Conversation has a permission revocation; require a direct decision")
+        return redact(quote)
 
     def bind_approval_authorization(self, approval_id: str, status: str, *, authorizing_message_id: str,
                                     params_digest: str, session_generation: int, expires_at: datetime) -> None:
-        """Bind once. Trusted callers must verify consent for this specific proposal first."""
+        """Low-level V5-1b binding for trusted callers; never exposed as a model tool or API."""
+        with self.task_creation_transaction():
+            self._bind_approval_authorization_in_transaction(
+                approval_id, status, authorizing_message_id=authorizing_message_id,
+                params_digest=params_digest, session_generation=session_generation, expires_at=expires_at,
+            )
+
+    def _bind_approval_authorization_in_transaction(
+        self, approval_id: str, status: str, *, authorizing_message_id: str,
+        params_digest: str, session_generation: int, expires_at: datetime, proposal_id: str | None = None,
+    ) -> None:
         if status not in {"approved", "denied"}:
             raise ValueError(f"Invalid approval status {status}")
         if expires_at.utcoffset() is None or type(session_generation) is not int:
             raise ValueError("Authorization requires an aware expiry and integer generation")
-        self._require_no_transaction("bind_approval_authorization")
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
-            if expires_at <= utcnow():
-                raise ValueError("Approval authorization has expired")
-            approval = self.get(Approval, approval_id)
-            if self._approval_authorization_binding(approval) != (params_digest, session_generation):
-                raise ValueError("Approval parameters or session have changed")
-            self._verify_approval_confirmation(approval, authorizing_message_id)
-            if self.connection.execute(
-                "SELECT 1 FROM approvals WHERE id = ? AND authorizing_message_id IS NOT NULL"
-                " OR authorizing_message_id = ?", (approval_id, authorizing_message_id),
-            ).fetchone():
-                raise ValueError("Approval or confirmation is already bound")
-            expiry = expires_at.isoformat()
-            self.connection.execute(
-                "UPDATE approvals SET authorizing_message_id = ?, params_digest = ?, session_generation = ?,"
-                " expires_at = ?, authorized_status = ? WHERE id = ?",
-                (authorizing_message_id, params_digest, session_generation, expiry, status, approval_id),
-            )
-            self._event(approval.conversation_id, "approval.authorization_bound", {
-                "approval_id": approval_id, "decision": status, "authorizing_message_id": authorizing_message_id,
-                "params_digest": params_digest, "session_generation": session_generation, "expires_at": expiry,
-            })
-        self._notify()
+        if expires_at <= utcnow():
+            raise ValueError("Approval authorization has expired")
+        approval = self.get(Approval, approval_id)
+        if self._approval_authorization_binding(approval) != (params_digest, session_generation):
+            raise ValueError("Approval parameters or session have changed")
+        self._verify_approval_confirmation(approval, authorizing_message_id)
+        if self.connection.execute(
+            "SELECT 1 FROM approvals WHERE id = ? AND authorizing_message_id IS NOT NULL"
+            " OR authorizing_message_id = ?", (approval_id, authorizing_message_id),
+        ).fetchone():
+            raise ValueError("Approval or confirmation is already bound")
+        expiry = expires_at.isoformat()
+        self.connection.execute(
+            "UPDATE approvals SET authorizing_message_id = ?, params_digest = ?, session_generation = ?,"
+            " expires_at = ?, authorized_status = ? WHERE id = ?",
+            (authorizing_message_id, params_digest, session_generation, expiry, status, approval_id),
+        )
+        thread = self.thread_for_task(approval.task_id)
+        self._event(approval.conversation_id, "approval.authorization_bound", {
+            "approval_id": approval_id, "thread_id": thread["id"], "decision": status,
+            "authorizing_message_id": authorizing_message_id, "proposal_id": proposal_id,
+            "params_digest": params_digest, "session_generation": session_generation, "expires_at": expiry,
+        })
 
-    def consume_approval_authorization(self, approval_id: str, status: str) -> Approval:
-        """Atomically record one decision, without executing or forwarding the approved action."""
-        self._require_no_transaction("consume_approval_authorization")
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
+    def _bind_received_approval_confirmation(self, message: Message) -> None:
+        proposals = self._pending_approval_proposals(message.conversation_id, message.created_at)
+        if len(proposals) != 1:
+            return
+        proposal, = proposals
+        if message.created_at <= datetime.fromisoformat(proposal["created_at"]):
+            return
+        # The bare reply must answer the visible proposal, not a later question from R.
+        last_reply = self.connection.execute(
+            "SELECT id FROM events WHERE conversation_id = ? AND kind = 'reply.created' ORDER BY id DESC LIMIT 1",
+            (message.conversation_id,),
+        ).fetchone()
+        if last_reply is None or last_reply["id"] != proposal.get("reply_event_id"):
+            return
+        try:
+            self._bind_approval_authorization_in_transaction(
+                proposal["approval_id"], proposal["decision"], authorizing_message_id=message.id,
+                params_digest=proposal["params_digest"], session_generation=proposal["session_generation"],
+                expires_at=datetime.fromisoformat(proposal["expires_at"]), proposal_id=proposal["proposal_id"],
+            )
+        except ValueError:
+            # A stale, already-bound or revoked proposal doesn't stop ordinary chat.
+            return
+
+    def _bound_proposal_id(self, approval: Approval, message_id: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT json_extract(payload, '$.proposal_id') FROM events"
+            " WHERE conversation_id = ? AND kind = 'approval.authorization_bound' AND trust = 'core'"
+            " AND json_extract(payload, '$.approval_id') = ?"
+            " AND json_extract(payload, '$.authorizing_message_id') = ? ORDER BY id DESC LIMIT 1",
+            (approval.conversation_id, approval.id, message_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
+    def consume_approval_authorization(self, approval_id: str, status: str, *,
+                                       thread_resume: bool | None = None) -> Approval:
+        """Record one decision; the scheduler path also requires a Core proposal and may queue delivery."""
+        with self.task_creation_transaction():
             approval = self.get(Approval, approval_id)
             binding = self._approval_authorization_binding(approval)
             metadata = self.approval_decision_metadata(approval_id)
+            message_id = metadata["authorizing_message_id"]
             if (status not in {"approved", "denied"} or status != metadata["authorized_status"]
-                    or metadata["decided_by"] is not None or metadata["consumed_at"] is not None
+                    or not message_id or not metadata["expires_at"] or metadata["decided_by"] is not None
+                    or metadata["consumed_at"] is not None
                     or binding != (metadata["params_digest"], metadata["session_generation"])):
                 raise ValueError("No matching approval authorization")
             now = utcnow()
             if now >= datetime.fromisoformat(metadata["expires_at"]):
                 raise ValueError("Approval authorization has expired")
-            self._verify_approval_confirmation(approval, metadata["authorizing_message_id"])
-            updated = self._decide_approval_in_transaction(approval, status, "core")
-            consumed_at = now.isoformat()
+            quote = self._verify_approval_confirmation(approval, message_id)
+            proposal_id = self._bound_proposal_id(approval, message_id)
+            if thread_resume is not None and not proposal_id:
+                raise ValueError("Authorization was not bound to a Core proposal")
+            thread = self.thread_for_task(approval.task_id)
+            resumed = (self._thread_approval_resume(self.get(Task, approval.task_id), thread, approval)
+                       if thread_resume else None)
+            receipt = {
+                "approval_id": approval_id, "thread_id": thread["id"], "decided_by": "router_on_behalf",
+                "generation": binding[1], "resume_run_id": resumed.id if resumed is not None else None,
+                "authorizing_message_id": message_id, "authorizing_quote": quote, "consumed_at": now.isoformat(),
+                "proposal_id": proposal_id,
+            }
+            updated = self._decide_approval_in_transaction(approval, status, "core", receipt=receipt)
             self.connection.execute(
                 "UPDATE approvals SET decided_by = 'router_on_behalf', consumed_at = ? WHERE id = ?",
-                (consumed_at, approval_id),
+                (receipt["consumed_at"], approval_id),
             )
             self._event(approval.conversation_id, "approval.authorization_consumed", {
-                "approval_id": approval_id, "decision": status,
-                "authorizing_message_id": metadata["authorizing_message_id"], "consumed_at": consumed_at,
+                "approval_id": approval_id, "thread_id": thread["id"], "decision": status,
+                "authorizing_message_id": message_id, "consumed_at": receipt["consumed_at"],
+                "proposal_id": proposal_id, "resume_run_id": receipt["resume_run_id"],
             })
-        self._notify()
+            if resumed is not None:
+                self._queue_thread_approval_resume(updated, resumed, receipt)
         return updated
 
     def update_task(self, task_id: str, **changes) -> Task:
@@ -1748,10 +1870,14 @@ class Repository:
         decision = None
         if approval.status != "pending":
             decision = self.connection.execute(
-                "SELECT created_at, json_extract(payload, '$.resume_run_id') AS resume_run_id FROM events"
-                " WHERE conversation_id = ? AND kind = 'approval.decided' AND json_extract(payload, '$.id') = ?"
+                "SELECT created_at, json_extract(payload, '$.resume_run_id') AS resume_run_id,"
+                " json_extract(payload, '$.authorizing_quote') AS authorizing_quote,"
+                " json_extract(payload, '$.proposal_id') AS proposal_id FROM events"
+                " WHERE conversation_id = ? AND kind = 'approval.decided' AND trust IN ('core', 'user_typed')"
+                " AND json_extract(payload, '$.id') = ?"
                 " ORDER BY id DESC LIMIT 1", (approval.conversation_id, approval.id),
             ).fetchone()
+        proxy = metadata["decided_by"] == "router_on_behalf" and metadata["consumed_at"] is not None
         return {
             **approval.model_dump(mode="json", exclude={"message_ids", "handle_id"}),
             "thread_id": thread["id"], "folder_id": thread["folder_id"], "role": thread["role"],
@@ -1759,6 +1885,10 @@ class Repository:
             "user_only": user_only(approval), "decided_by": metadata["decided_by"],
             "decided_at": decision["created_at"] if decision is not None else None,
             "resume_run_id": decision["resume_run_id"] if decision is not None else None,
+            "authorizing_message_id": metadata["authorizing_message_id"] if proxy else None,
+            "authorizing_quote": decision["authorizing_quote"] if proxy and decision is not None else None,
+            "consumed_at": metadata["consumed_at"] if proxy else None,
+            "proposal_id": decision["proposal_id"] if proxy and decision is not None else None,
         }
 
     def thread_task_ids(self) -> set[str]:
@@ -3049,13 +3179,21 @@ class Repository:
         return len(stale)
 
     def receive_message(self, conversation_id: str, content: str,
-                        attachments: Sequence[dict[str, JsonValue]] | None = None) -> tuple[Message, Event]:
+                        attachments: Sequence[dict[str, JsonValue]] | None = None, *,
+                        local_chat: bool = False) -> tuple[Message, Event]:
         attachment_items = [dict(item) for item in (attachments or ())]
-        message = Message(conversation_id=conversation_id, content=content, attachments=attachment_items)
+        may_confirm = local_chat and not attachment_items and content.strip() == "\u597d"
+        self._require_no_transaction("receive_message")
         with self.connection:
+            if may_confirm:
+                # Order against proposals from other connections and bind before the Router is notified.
+                self.connection.execute("BEGIN IMMEDIATE")
+            message = Message(conversation_id=conversation_id, content=content, attachments=attachment_items)
             self._insert(message)
             event = self._event(conversation_id, "message.received",
                                 {"message": message.model_dump(mode="json")}, "user_typed")
+            if may_confirm:
+                self._bind_received_approval_confirmation(message)
         self._notify()
         return message, event
 

@@ -167,7 +167,7 @@ def test_local_sources_and_legacy_router_isolation(api):
     thread = create(client, folder)
     pause(app, client, thread, StuckReport(question="Write?", need="approval", tool_name="ws_write"))
     view, = approvals(client, thread)
-    assert not view["user_only"]  # Even an otherwise Router-approvable tool is blocked for threads.
+    assert view["user_only"]  # A write with no verifiable path requires a direct decision.
     thread_action, chat_action = paths(thread, view)
     with closing(TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.2", 5000))) as remote:
         remote.portal = client.portal  # Run requests on the event loop that owns this SQLite connection.

@@ -638,16 +638,25 @@ class Scheduler:
         return bool(pi_brief(brief) and self.repo.wake_stuck_run(
             task, brief, fact_kind="pi.steer", fact={"text": redact(text)}))
 
+    def _can_resume_thread_approval(self, task: Task) -> bool:
+        return (not self._closing and task.id not in self._stopping_tasks
+                and self.active_pi_run_id(task.id) is None
+                and not self.worker_runner.pi_owner_unconfirmed(task))
+
     def decide_thread_approval(self, approval: Approval, status: str) -> Approval:
         """Commit the user receipt, and queue delivery only while the thread is safe to resume."""
         task = self.repo.get(Task, approval.task_id)
-        can_resume = (not self._closing and task.id not in self._stopping_tasks
-                      and self.active_pi_run_id(task.id) is None
-                      and not self.worker_runner.pi_owner_unconfirmed(task))
-        return self.repo.decide_approval(approval.id, status, trust="user_typed", thread_resume=can_resume)
+        return self.repo.decide_approval(approval.id, status, trust="user_typed",
+                                         thread_resume=self._can_resume_thread_approval(task))
+
+    def decide_thread_approval_on_behalf(self, approval: Approval, status: str) -> Approval:
+        task = self.repo.get(Task, approval.task_id)
+        return self.repo.consume_approval_authorization(
+            approval.id, status, thread_resume=self._can_resume_thread_approval(task),
+        )
 
     def wake_pi_approval(self, approval: Approval) -> bool:
-        # Registered threads deliver only through the atomic local decision path above.
+        # Registered threads deliver only through the atomic decision paths above.
         if (approval.task_id is None or approval.status != "approved"
                 or self.repo.thread_for_task(approval.task_id) is not None):
             return False

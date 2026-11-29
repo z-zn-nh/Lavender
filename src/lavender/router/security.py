@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 import json
 import logging
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -1067,27 +1067,74 @@ USER_ONLY_TIERS = frozenset({"spend", "delete", "send", "outbound", "write_outsi
 USER_ONLY_OPERATIONS = USER_ONLY_TIERS | {"git_push", "replace_running_program", "replace_running_executable"}
 # Tool names that send something out on the user's behalf, whatever their tier.
 OUTBOUND_TOOL_RE = re.compile(r"^(send|post|publish|reply|email|message|notify)(_|$)", re.I)
-# Local, recoverable tools the Router may approve when no tier says otherwise.
+# Registered-thread proxy eligibility is narrower than the legacy Router path.
+THREAD_PROXY_READ_TOOLS = frozenset({"read_file", "list_dir"})
 ROUTER_APPROVABLE_TOOLS = frozenset({"ws_write", "ws_edit", "run_command"})
+_EXECUTABLE_SUFFIXES = frozenset({
+    ".app", ".bat", ".bin", ".cmd", ".com", ".dll", ".dylib", ".exe", ".jar", ".lnk",
+    ".msi", ".ps1", ".psm1", ".scr", ".sh", ".so", ".sys", ".vbs", ".wsf",
+})
 
 
-def user_only(approval) -> bool:
-    """Classify explicit operation names/tiers before considering recoverable tools."""
-    tiers = {str(tier) for tier in (getattr(approval, "action_tiers", None) or ())}
-    name = str(getattr(approval, "tool_name", "") or "")
-    args = getattr(approval, "arguments", None) or {}
+def _user_only_write(args: dict, workspace: Path | None, policy: dict | None) -> bool:
+    value = args.get("path")
+    try:
+        rel = safe_rel(value)
+        parts = rel.split("/")
+        if (re.search(r'[\x00-\x1f:<>"|?*]', value)
+                or any(part.rstrip(" .") != part or PureWindowsPath(part).is_reserved() for part in parts)
+                or any(part.casefold() in {".git", ".versions", ".trash", "memory"} for part in parts)
+                or parts[-1].casefold().startswith("soul.md")
+                or find_protected(DEFAULT_POLICY, rel.casefold()) is not None
+                or Path(rel).suffix.casefold() in _EXECUTABLE_SUFFIXES):
+            return True
+        if workspace is None:
+            return True  # No trusted root against which to verify the destination.
+        from .workspace import safe_workspace_path
+
+        target = safe_workspace_path(workspace, value)
+        if target == workspace or find_protected(policy or DEFAULT_POLICY, rel, str(target)):
+            return True
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            return False  # New file, at a verified in-workspace path.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or (os.name != "nt" and info.st_mode & 0o111):
+            return True
+        with target.open("rb") as stream:
+            return stream.read(4).startswith((b"MZ", b"\x7fELF", b"#!"))
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def user_only(approval, *, workspace: Path | None = None, policy: dict | None = None) -> bool:
+    """Classify operation names, tiers and actual parameters, never caller-supplied flags."""
+    tiers = {str(tier).casefold() for tier in (getattr(approval, "action_tiers", None) or ())}
+    name = str(getattr(approval, "tool_name", "") or "").casefold()
+    args = getattr(approval, "arguments", None)
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return True
     operations = {re.sub(r"[ .:/-]+", "_", value.lower())
                   for value in (name, args.get("action"), args.get("operation")) if isinstance(value, str)}
-    if tiers & USER_ONLY_TIERS or operations & USER_ONLY_OPERATIONS or OUTBOUND_TOOL_RE.match(name):
+    if (tiers & USER_ONLY_TIERS or operations & USER_ONLY_OPERATIONS
+            or any(OUTBOUND_TOOL_RE.match(operation) for operation in operations)
+            or name == "ws_delete"):
         return True
-    argv = args.get("argv")
-    if name == "run_command" and isinstance(argv, list) and argv[:2] in (["git", "push"], ["git.exe", "push"]):
+    # Historical empty-argument stubs cannot execute an operation. Keep their
+    # legacy classification; forwarded thread requests always have Core args.
+    if not args and not tiers and name in ROUTER_APPROVABLE_TOOLS:
+        return False
+    if name == "run_command":
+        # argv/command are not proof of confinement: executables, Git helpers
+        # and shell indirection can hide writes, deletion or outbound effects.
         return True
-    if tiers:
-        return False
-    if name in ROUTER_APPROVABLE_TOOLS:
-        return False
-    return True
+    if name in {"ws_write", "ws_edit"}:
+        return _user_only_write(args, workspace, policy)
+    if name in THREAD_PROXY_READ_TOOLS:
+        return bool(tiers)
+    return not tiers  # Preserve the legacy classification for other explicitly tiered tools.
 
 
 def _command_text(arguments: dict) -> str:

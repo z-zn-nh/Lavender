@@ -70,7 +70,8 @@
   - Core 绑定以下信息：用户这条消息的 ID、审批 ID、决定、参数摘要、会话代际、有效期。一次授权只能使用一次。
   - 留痕记录「用户授权 → R 提交 → 线程接收」，卡片上显示「由 R 代批（点击查看授权原话）」。
   - R 只提交审批决定，不代为执行原操作。§4 中「仅限本人亲手确认」的几类不提供代批入口。
-  - 现有 `approvals.py` 只接收审批 ID 和理由，不能作为授权凭证，需要改造。
+  - V5-3d 后端契约：`propose_approval_on_behalf` 由 Core 在主聊天发布复述；同一会话只保留一个待处理的有效提议（5 分钟）。只有本地 `/messages` 无附件的精确「好」可绑定，且提议必须仍是 R 最近的回复。绑定后仍待审；`approve_on_behalf` 须显式提交同一决定。过期不改变审批状态。
+  - 代批的 `approval.decided` 和两个线程审批读取接口共享 `decided_by`、`authorizing_message_id`、`authorizing_quote`、`consumed_at`、`proposal_id`；授权原话只显示在已消费的代批回执中。用 `approval_id` 和 `authorizing_message_id` 关联 `approval.authorization_bound`、`approval.authorization_consumed` 和 `pi.approval_applied`；无法安全续跑时只保存回执。若已预留续跑但启动时发现原会话不可恢复，该 Run 失败，不启动替换会话。
 - **R 的知情权**：用户在线程里直接对话时，每轮结束生成一行摘要给 R。只有和主聊天的指示冲突时，R 才出声。
 - **验收**：R 派出的写类任务，以证据为准才算完成：R 读 diff、跑测试，或另开只读线程评审。日常任务看产物预览和来源。线程不能直接合并主分支。
 - **重启恢复**：R 持久化「线程 → 后端会话 id + 目录 + 角色 + 代际」。文件状态以 git worktree 或目录为准。

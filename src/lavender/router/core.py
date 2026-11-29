@@ -1321,6 +1321,10 @@ class Router:
                 else:
                     watchdog.observe(Observation(signature, state=context.result_fingerprint))
                     results.append(ToolResult(name=call.name, value=value))
+                    if (call.name == "propose_approval_on_behalf" and isinstance(value, dict)
+                            and value.get("proposed") is True):
+                        # The Core reply already presents the proposal. End the turn before any more model calls.
+                        return
                     if call.name == "give_feedback":
                         applied_routed.update(mid for mid in ids if mid in routed_targets)
             watchdog.finish_response()
