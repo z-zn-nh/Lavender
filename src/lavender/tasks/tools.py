@@ -230,7 +230,7 @@ def pi_stop_target(context) -> str | None:
     run_id = scheduler.active_pi_run_id(task_id)
     if run_id is None:
         return None
-    task = context.router.repo.get(Task, task_id)
+    task = _legacy_tool_task(context.router.repo, task_id)
     if task.conversation_id != context.conversation_id or task.status != "running":
         raise ValueError("The targeted Pi Task is not running in this conversation")
     if context.tool.execute is cancel_task:
@@ -566,6 +566,15 @@ async def create_multi_step_task(context, arguments):
     return {"task_id": task.id, "brief_id": brief.id, "run_id": run.id, "steps": order}
 
 
+def _legacy_tool_task(repo, task_id: str) -> Task:
+    try:
+        if repo.thread_for_task(task_id) is None:
+            return repo.get(Task, task_id)
+    except KeyError:
+        pass
+    raise ValueError(f"Unknown task {task_id}")
+
+
 async def _answer_task(context, arguments, trust: Trust = "untrusted"):
     repo = context.router.repo
     task_id = arguments.get("task_id")
@@ -574,10 +583,7 @@ async def _answer_task(context, arguments, trust: Trust = "untrusted"):
         raise ValueError("task_id is required")
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("answer is required")
-    try:
-        task = repo.get(Task, task_id)
-    except KeyError as exc:
-        raise ValueError(f"Unknown task {task_id}") from exc
+    task = _legacy_tool_task(repo, task_id)
     if task.status != "waiting_user":
         raise ValueError("Task is not waiting for an answer")
     runs = repo.list(Run, task_id=task.id)
@@ -625,10 +631,7 @@ async def _retry_task(context, arguments, trust: Trust = "core"):
     task_id = arguments.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id is required")
-    try:
-        task = repo.get(Task, task_id)
-    except KeyError as exc:
-        raise ValueError(f"Unknown task {task_id}") from exc
+    task = _legacy_tool_task(repo, task_id)
     if pi_owner_unconfirmed(repo, task):
         raise ValueError("Cannot retry a Pi Run whose process owner is unconfirmed")
     if task.status != "waiting_user":
@@ -655,11 +658,9 @@ async def _cancel_task(context, arguments, trust: Trust = "core"):
     task_id = arguments.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("task_id is required")
+    _legacy_tool_task(context.router.repo, task_id)
     scheduler = _scheduler(context)
-    try:
-        task = await scheduler.cancel_task(task_id, trust=trust)
-    except KeyError as exc:
-        raise ValueError(f"Unknown task {task_id}") from exc
+    task = await scheduler.cancel_task(task_id, trust=trust)
     return {"task_id": task.id, "status": task.status}
 
 
@@ -689,7 +690,7 @@ async def cancel_task(context, arguments):
     task_id = arguments.get("task_id")
     _authorize_cancel(context, task_id)
     if isinstance(task_id, str) and (run_id := _bound_pi_stop(context, task_id)) is not None:
-        _check_pi_stop(context, context.router.repo.get(Task, task_id), run_id)
+        _check_pi_stop(context, _legacy_tool_task(context.router.repo, task_id), run_id)
     return await _cancel_task(context, arguments, "core")
 
 
@@ -780,10 +781,7 @@ async def _give_feedback(context, arguments, trust: Trust = "untrusted"):
     mode = arguments.get("mode", "next_run")
     if mode not in {"next_run", "immediate"}:
         raise ValueError("mode must be next_run or immediate")
-    try:
-        task = repo.get(Task, task_id)
-    except KeyError as exc:
-        raise ValueError(f"Unknown task {task_id}") from exc
+    task = _legacy_tool_task(repo, task_id)
     if task.status == "cancelled":
         raise ValueError("Task is cancelled")
     approval = outline_approval(repo, task)

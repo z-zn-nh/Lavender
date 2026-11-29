@@ -2702,7 +2702,7 @@ class Repository:
                    feedback_ids: tuple[str, ...] | list[str] = (),
                    outline: Approval | None = None, outline_retry: tuple[Run, str] | None = None,
                    workspace_delivery: tuple[Result, dict, list[Approval]] | None = None,
-                   pi_owner_lost: bool = False) -> Run:
+                   pi_owner_lost: bool = False, thread_steer_ids: tuple[str, ...] = ()) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         run = self.get(Run, run_id)
@@ -2770,11 +2770,22 @@ class Repository:
                     if feedback.id in feedback_ids:
                         self._update(feedback.model_copy(update={"consumed_by_run_id": run.id}))
                 if pi_checkpoint is not None:
-                    self.connection.execute(
+                    session_saved = self.connection.execute(
                         "UPDATE threads SET checkpoint = ? WHERE task_id = ? AND session_id IS NOT NULL",
                         (json.dumps(pi_checkpoint), task.id),
-                    )
+                    ).rowcount
                     self._event(task.conversation_id, "pi.session_checkpoint", pi_checkpoint)
+                    if session_saved and status in {"delivered", "stuck"} and task.status == "running":
+                        from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
+
+                        # Late live steers are already durable facts; only enqueue a Run, not new feedback.
+                        unacked = set(thread_steer_ids).difference(pi_checkpoint.get("steer_acks", ()))
+                        follow_up = unacked and not pi_owner_lost and not pi_owner_unconfirmed(self, task)
+                        if follow_up and not self.list(Run, task_id=task.id, status="pending"):
+                            brief = self.current_brief(task.id)
+                            self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
+                        next_status = "open" if follow_up else ("completed" if status == "delivered" else "waiting_user")
+                        self._update_task_in_transaction(task.id, status=next_status)
                 if inbox_cursor is not None:
                     self._event(task.conversation_id, "dossier.inbox_checkpoint", {
                         "task_id": task.id, "run_id": run.id, "read_through": inbox_cursor,
@@ -3135,12 +3146,14 @@ class Repository:
             "SELECT DISTINCT conversation_id FROM events ORDER BY conversation_id")]
 
     def hot_dossiers(self, conversation_id: str, *, now: datetime | None = None) -> list[Task]:
-        """Return top-level non-background dossiers in ``conversation_id`` currently in stage ``hot``."""
+        """Return top-level legacy dossiers in ``conversation_id`` currently in stage ``hot``."""
         from lavender.tasks.lifecycle import bucket_events, group_by_task_id, stage
 
+        thread_tasks = self.thread_task_ids()
         tasks = [
             task for task in self.list(Task, conversation_id=conversation_id)
-            if task.parent_task_id is None and task.kind != "background" and task.status != "cancelled"
+            if task.id not in thread_tasks and task.parent_task_id is None
+            and task.kind != "background" and task.status != "cancelled"
         ]
         if not tasks:
             return []

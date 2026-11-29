@@ -259,6 +259,8 @@ class PiDispatch:
             if archive is None:
                 raise ValueError("Missing private Pi session archive")
             archive_pi_sessions(workdir, archive)
+        self.fact_steer_ids = {fact["steer_id"] for fact in facts
+                               if fact["kind"] == "pi.steer" and isinstance(fact.get("steer_id"), str)}
         self.context = {"pi_session_ref": self.session_ref, "pi_facts": facts}
         for key in ("mandate", "shared", "step", "workspace_delivery"):
             if key in original_context:
@@ -298,7 +300,10 @@ class PiDispatch:
     def checkpoint(self, control, now) -> dict:
         self.observe_thread_session(require=True)
         path = session_file(self.workdir) if self.resume_supported else None
+        acks = set()
+        if path is not None:
+            # The clean prompt consumed these durable facts; live commands need session evidence.
+            acks = self.fact_steer_ids.union(_seen_steers(path, control.steers, self.offset))
         return {"task_id": self.task.id, "run_id": self.run.id, "brief_id": self.run.brief_id,
                 "session_ref": path.relative_to(self.workdir).as_posix() if path is not None else None,
-                "read_through": self.cursor, "last_active_at": now.isoformat(),
-                "steer_acks": _seen_steers(path, control.steers, self.offset) if path is not None else []}
+                "read_through": self.cursor, "last_active_at": now.isoformat(), "steer_acks": sorted(acks)}

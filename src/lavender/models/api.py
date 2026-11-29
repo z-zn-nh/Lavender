@@ -1,6 +1,6 @@
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field, JsonValue, field_validator, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, ValidationInfo, field_validator, model_validator
 
 from .common import Budget, Model
 from .rows import (
@@ -48,11 +48,11 @@ class ThreadCreateRequest(Model):
     role: Literal["writer", "reviewer"] = "writer"
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
 
-    @field_validator("goal")
+    @field_validator("goal", "conversation_id")
     @classmethod
-    def nonblank_goal(cls, value: str) -> str:
+    def nonblank(cls, value: str, info: ValidationInfo) -> str:
         if not value.strip():
-            raise ValueError("goal must not be blank")
+            raise ValueError(f"{info.field_name} must not be blank")
         return value.strip()
 
 

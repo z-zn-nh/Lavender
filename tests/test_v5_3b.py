@@ -13,12 +13,15 @@ import pytest
 
 from lavender.db import Repository
 from lavender.model import FakeModelClient
-from lavender.models import Approval, Brief, Feedback, Run, Task
+from lavender.models import Approval, Brief, Feedback, Message, Run, Task
 from lavender.models.common import utcnow
 from lavender.router.security import POLICY_NAME
+from lavender.router.tools import ToolContext, TurnState
 from lavender.server import create_app
 from lavender.tasks import Scheduler, worker_capabilities, worker_runner
-from lavender.tasks.pi_lifecycle import session_file
+from lavender.tasks.pi_lifecycle import CHECKPOINT, session_file, unread_facts
+from lavender.tasks.tools import _answer_task, _cancel_task, _give_feedback, _retry_task
+from conftest import classify
 from test_pi_rpc_runner import configure
 from test_pi_rpc_worker import FAKE_PI, records
 from test_v5_2a_worker_admission import register
@@ -65,7 +68,7 @@ def task_thread(repo, folder, **kwargs):
 
 def test_local_api_creation_and_projection(api):
     app, client, _, folder = api
-    detail = create(client, folder, role="reviewer", conversation_id="thread-chat")
+    detail = create(client, folder, role="reviewer", conversation_id=" thread-chat ")
     key = detail["id"]
     assert client.get(f"/threads/{key}").json() == detail
     listed, = client.get("/threads").json()["threads"]
@@ -81,20 +84,96 @@ def test_local_api_creation_and_projection(api):
     assert not brief.permissions.write_paths and not brief.permissions.actions
     assert client.delete(f"/folders/{detail['folder_id']}").status_code == 409
     assert client.post(f"/threads/{key}/prompt", json={"text": "pending"}).status_code == 409
+    remote_peer = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.1", 50301))
     for method, path, body in [("POST", "/threads", {"folder_id": detail["folder_id"], "goal": "valid"}),
                                ("GET", "/threads", None), ("GET", f"/threads/{key}", None),
                                ("POST", f"/threads/{key}/prompt", {"text": "valid"}),
                                ("POST", f"/threads/{key}/cancel", {})]:
-        assert client.request(method, path, json=body, headers={"Origin": "https://remote.example"}).status_code == 403
+        for system, headers in [(client, {"Origin": "https://remote.example"}),
+                                (client, {"Host": "remote.example"}), (remote_peer, {})]:
+            reply = system.request(method, path, json=body, headers=headers)
+            assert reply.status_code == 403, (method, path, headers, reply.text)
+    remote_peer.close()
+    assert client.get(f"/threads/{key}").json() == detail
     assert client.post("/threads", json={"folder_id": "missing", "goal": "valid"}).status_code == 404
     assert client.get("/threads/missing").status_code == 404
     assert client.post("/threads/missing/prompt", json={"text": "valid"}).status_code == 404
     assert client.post("/threads/missing/cancel", json={}).status_code == 404
-    for bad in ({"goal": " \n "}, {"role": "admin"}, {"adapter": "codex"}):
+    for bad in ({"goal": " \n "}, {"role": "admin"}, {"adapter": "codex"}, {"conversation_id": " \t "}):
         assert client.post("/threads", json={"folder_id": detail["folder_id"], "goal": "valid", **bad}).status_code == 422
     assert client.post(f"/threads/{key}/prompt", json={"text": "  "}).status_code == 422
     folder.rmdir()
     assert client.post("/threads", json={"folder_id": detail["folder_id"], "goal": "valid"}).status_code == 422
+
+
+def test_legacy_task_and_inbox_routes_hide_threads(api):
+    app, client, _, folder = api
+    repo = app.state.repo
+    detail = create(client, folder)
+    task_id = detail["task_id"]
+    legacy = client.portal.call(repo.add, Task(conversation_id="default", goal="ordinary task"))
+
+    def snapshot():
+        return (repo.get(Task, task_id), repo.registered_thread(detail["id"]), repo.list(Brief, task_id=task_id),
+                repo.list(Run, task_id=task_id), repo.list(Feedback, task_id=task_id), repo.events())
+
+    before = client.portal.call(snapshot)
+    assert [view["task"]["id"] for view in client.get("/tasks").json()["tasks"]] == [legacy.id]
+    assert [view["task_id"] for view in client.get("/inbox?all=true").json()["tasks"]] == [legacy.id]
+    assert not client.get("/inbox").json()["tasks"]
+    for method, path, data in [
+        ("GET", f"/tasks/{task_id}", None), ("POST", f"/tasks/{task_id}/viewed", None),
+        ("POST", f"/tasks/{task_id}/unarchive", None), ("GET", f"/inbox/{task_id}", None),
+        *(("POST", f"/inbox/{task_id}/actions", body) for body in [
+            {"action": "retry"}, {"action": "cancel"},
+            {"action": "feedback", "mode": "immediate", "text": "change", "goal": "rewrite"},
+        ]),
+    ]:
+        reply = client.request(method, path, json=data)
+        assert reply.status_code == 404 and reply.json() == {"detail": "Task not found"}
+    assert client.portal.call(snapshot) == before
+    assert client.get(f"/tasks/{legacy.id}").status_code == 200
+    assert client.get(f"/inbox/{legacy.id}").status_code == 200
+
+
+def test_router_excludes_threads_from_lookups_and_correction_routing(api, monkeypatch):
+    app, client, _, folder = api
+    router, repo = app.state.router, app.state.repo
+    detail = create(client, folder)
+    task_id = detail["task_id"]
+    monkeypatch.setattr(router, "_chat", AsyncMock(side_effect=classify("correction")))
+
+    async def check():
+        assert not repo.hot_dossiers("default")
+        request = router._request("default", "classify", [])
+        assert request.context["tasks"] == []
+        assert task_id not in request.model_dump_json()
+        assert router._approval_task({"task_id": task_id}, "default") is None
+        before = (repo.get(Task, task_id), repo.list(Brief), repo.list(Run), repo.events())
+        for execute, name, args in [
+            (_retry_task, "retry_task", {}), (_cancel_task, "cancel_task", {}),
+            (_answer_task, "answer_task", {"answer": "answer"}),
+            (_give_feedback, "give_feedback", {"text": "tune", "mode": "immediate", "goal": "rewrite"}),
+            (_give_feedback, "give_feedback", {"text": "replace", "level": "overturn"}),
+            (router.tools["lookup_task_shared"].execute, "lookup_task_shared", {}),
+        ]:
+            args = {**args, "task_id": task_id}
+            context = ToolContext(router, "default", router.tools[name], args, [], TurnState())
+            with pytest.raises(ValueError, match="Unknown task|not visible"):
+                await execute(context, args)
+        lookup = router.tools["lookup_task_shared"]
+        query = {"query": "inspect files"}
+        assert not (await lookup.execute(ToolContext(router, "default", lookup, query, [], TurnState()), query))["matches"]
+        assert (repo.get(Task, task_id), repo.list(Brief), repo.list(Run), repo.events()) == before
+        assert repo.thread_for_task(task_id)["id"] == detail["id"]
+        msg, _ = repo.receive_message("default", "actually use the new value")
+        await router.classify_unread("default")
+        assert repo.get(Message, msg.id).classification == "question"
+        assert not any(e.kind in {"correction.routed", "handle.correction"} for e in repo.events())
+        repo.append_event("default", "correction.routed", {"message_id": msg.id, "task_id": task_id})
+        assert router._routed_correction_targets("default", [msg]) == {}
+
+    client.portal.call(check)
 
 
 def test_creation_and_prompt_roll_back_ledger_and_rows(roots, monkeypatch):
@@ -125,6 +204,43 @@ def test_creation_and_prompt_roll_back_ledger_and_rows(roots, monkeypatch):
                 repo.queue_thread_prompt(thread["task_id"], "follow up")
         assert not repo.list(Feedback) and repo.events() == checkpoint
         assert len(repo.list(Run)) == 1
+    finally:
+        repo.close()
+
+
+def test_late_steer_handoff_commits_with_checkpoint(roots, monkeypatch):
+    core, folder = roots
+    repo = Repository(core / "test.db")
+    try:
+        thread, run = task_thread(repo, folder)
+        task_id = run.task_id
+        repo.start_run(run.id, utcnow() + timedelta(minutes=1))
+        repo.update_task(task_id, status="running")
+        repo.record_thread_session(run.id, "session", fresh=True)
+        steer = repo.append_event("default", "pi.steer", {
+            "task_id": task_id, "steer_id": "late", "text": "keep this prompt",
+        })
+        checkpoint = {"task_id": task_id, "run_id": run.id, "read_through": steer.id - 1, "steer_acks": []}
+        finish = repo.finish_run
+        emit = repo._event
+
+        def fail_queue(conv, kind, *args, **kwargs):
+            if kind == "runs.created":
+                raise RuntimeError("queue write failed")
+            return emit(conv, kind, *args, **kwargs)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(repo, "_event", fail_queue)
+            with pytest.raises(RuntimeError, match="queue write failed"):
+                finish(run.id, "delivered", pi_checkpoint=checkpoint, thread_steer_ids=("late",))
+        assert repo.events()[-1] == steer
+        assert repo.get(Run, run.id).status == repo.get(Task, task_id).status == "running"
+        assert repo.registered_thread(thread["id"])["checkpoint"] is None
+        finish(run.id, "delivered", pi_checkpoint=checkpoint, thread_steer_ids=("late",))
+        assert [r.status for r in repo.list(Run, task_id=task_id)] == ["delivered", "pending"]
+        assert repo.get(Task, task_id).status == "open"
+        stored = repo.registered_thread(thread["id"])
+        assert (stored["session_id"], stored["generation"], json.loads(stored["checkpoint"])) == ("session", 1, checkpoint)
     finally:
         repo.close()
 
@@ -168,9 +284,16 @@ def fake_thread_pi(tmp, monkeypatch, mode, *, sandbox=True):
                             'elif mode == "thread-write":\n'
                             '            Path("doc.txt").write_text("changed in Pi cwd", encoding="utf-8")\n'
                             '            turn("changed")\n'
+                            '        elif mode == "thread-settle-stuck" and "--session" not in args:\n'
+                            '            turn(\'LAVENDER_REPORT {"status":"stuck","question":"Continue?"}\')\n'
                             '        elif mode == "incomplete-events":')
+    source = source.replace('if mode == "nonzero":',
+                            'if mode.startswith("thread-settle-"):\n'
+                            '    Path("settled-exit").touch()  # stdin closed after agent_settled\n'
+                            'if mode == "nonzero":')
     configure(tmp, monkeypatch, mode, source=source)
     if not sandbox:
+        # Fake-Pi lifecycle tests are not Low-IL tests. Production stays fail-closed.
         monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
         monkeypatch.setenv("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "1")
 
@@ -267,6 +390,125 @@ def test_live_steer_and_cancel(api, monkeypatch):
     assert client.post(path + "/prompt", json={"text": "refused"}).status_code == 409
 
 
+@pytest.mark.parametrize("first_status", ["delivered", "stuck"])
+def test_settled_live_steer_runs_once_in_same_session(api, monkeypatch, first_status):
+    app, client, core, folder = api
+    fake_thread_pi(core.parent, monkeypatch, f"thread-settle-{first_status}", sandbox=False)
+    runner, repo = app.state.scheduler.worker_runner, app.state.repo
+    thread = create(client, folder)
+    path, task_id = f"/threads/{thread['id']}", thread["task_id"]
+    first_id = thread["latest_run"]["id"]
+    read_process, drain_owner = runner._read_process, runner._drain_owner
+    settling, release_read = asyncio.Event(), asyncio.Event()
+    tearing_down, release_drain = asyncio.Event(), asyncio.Event()
+
+    async def hold_settled_report(process, run, *args, **kwargs):
+        outcome = await read_process(process, run, *args, **kwargs)
+        if run.id == first_id:
+            assert outcome.error is None and outcome.report.status == first_status
+            assert (folder / "settled-exit").exists()
+            settling.set()
+            await release_read.wait()
+        return outcome
+
+    async def hold_teardown(run_id, process, **kwargs):
+        if run_id == first_id:
+            tearing_down.set()
+            await release_drain.wait()
+        await drain_owner(run_id, process, **kwargs)
+
+    async def wait_for(event):
+        await asyncio.wait_for(event.wait(), 40)
+
+    monkeypatch.setattr(runner, "_read_process", hold_settled_report)
+    monkeypatch.setattr(runner, "_drain_owner", hold_teardown)
+    steer_text = "late change after Pi settled"
+    try:
+        client.portal.call(app.state.scheduler.tick)
+        client.portal.call(wait_for, settling)
+        reply = client.post(path + "/prompt", json={"text": steer_text})
+        assert reply.status_code == 200 and reply.json() == {"mode": "queued_steer", "run_id": first_id}
+        client.portal.call(release_read.set)
+        client.portal.call(wait_for, tearing_down)
+        assert client.post(path + "/prompt", json={"text": "dead handle prompt"}).status_code == 409
+        assert not client.portal.call(runner.steer, task_id, "also refused")
+    finally:
+        client.portal.call(release_read.set)
+        client.portal.call(release_drain.set)
+
+    # No second tick: finishing the first Run must schedule the follow-up itself.
+    client.portal.call(app.state.scheduler.drain)
+    assert app.state.scheduler.last_error is None
+    runs = client.portal.call(lambda: repo.list(Run, task_id=task_id))
+    assert [run.status for run in runs] == [first_status, "delivered"]
+    events = client.portal.call(repo.events)
+    steer, = [e.payload for e in events if e.kind == "pi.steer"]
+    first, resumed = [e.payload for e in events if e.kind == CHECKPOINT]
+    assert first["run_id"] == first_id and first["read_through"] < next(e.id for e in events if e.kind == "pi.steer")
+    assert first["steer_acks"] == []
+    assert resumed["run_id"] == runs[-1].id and resumed["steer_acks"] == [steer["steer_id"]]
+    stored = client.portal.call(repo.registered_thread, thread["id"])
+    assert stored["generation"] == 1 and stored["session_id"] == "fake-session"
+    start, resume = records(folder, "session-launches.jsonl")
+    assert not start["resumed"] and resume["resumed"] and resume["path"] == start["path"]
+    assert not any(command["type"] == "steer" for command in records(folder))
+    prompts = [c["message"] for c in records(folder) if c["type"] == "prompt"]
+    assert len(prompts) == 2 and steer_text not in prompts[0] and prompts[1].count(steer_text) == 1
+    assert steer["steer_id"] in prompts[1]
+    _, _, facts, _ = client.portal.call(lambda: unread_facts(repo, repo.get(Task, task_id)))
+    assert facts == [] and not client.portal.call(lambda: repo.list(Feedback, task_id=task_id))
+    assert client.post(path + "/prompt", json={"text": "explicit third prompt"}).status_code == 200
+    run_next(client, app)
+    prompts = [c["message"] for c in records(folder) if c["type"] == "prompt"]
+    assert len(prompts) == 3 and steer_text not in prompts[-1] and steer["steer_id"] not in prompts[-1]
+
+
+@pytest.mark.parametrize("stale_status", [False, True], ids=["confirmed-shutdown", "older-db"])
+def test_shutdown_restart_does_not_replay_thread(roots, monkeypatch, stale_status):
+    core, folder = roots
+    fake_thread_pi(core.parent, monkeypatch, "stop", sandbox=False)
+    app, client = local_app(core)
+    with patch.object(Scheduler, "start"), client:
+        scheduler, repo = app.state.scheduler, app.state.repo
+        thread = create(client, folder)
+        path, task_id = f"/threads/{thread['id']}", thread["task_id"]
+        run_id = thread["latest_run"]["id"]
+        drain_owner = AsyncMock(wraps=scheduler.worker_runner._drain_owner)
+        monkeypatch.setattr(scheduler.worker_runner, "_drain_owner", drain_owner)
+
+        async def wait_for_prompt():
+            scheduler.tick()
+            async with asyncio.timeout(40):
+                while not (repo.registered_thread(thread["id"])["session_id"]
+                           and scheduler.active_pi_run_id(task_id) == run_id):
+                    await asyncio.sleep(0.02)
+
+        client.portal.call(wait_for_prompt)
+        assert client.get(path).json()["status"] == "running"
+        client.portal.call(scheduler.close)
+        assert drain_owner.await_args_list[0].kwargs["confirm_tree"] is True
+        stopped = client.get(path).json()
+        assert stopped["status"] == "open" and not stopped["active"]
+        assert stopped["latest_run"]["status"] == "cancelled"
+        if stale_status:
+            client.portal.call(lambda: repo.update_task(task_id, status="running"))
+
+    fake_thread_pi(core.parent, monkeypatch, "thread-write", sandbox=False)
+    app, client = local_app(core)
+    with client:
+        repo = app.state.repo
+        recovered = client.get(path).json()
+        assert recovered["status"] == "open" and not recovered["active"]
+        assert recovered["latest_run"]["id"] == run_id and recovered["latest_run"]["status"] == "cancelled"
+        assert [r.id for r in client.portal.call(lambda: repo.list(Run, task_id=task_id))] == [run_id]
+        reply = client.post(path + "/prompt", json={"text": "explicit continuation"})
+        assert reply.status_code == 200 and reply.json()["mode"] == "queued_run"
+        run_next(client, app)
+        assert client.get(path).json()["latest_run"]["status"] == "delivered"
+        prompts = [c["message"] for c in records(folder) if c["type"] == "prompt"]
+        assert len(prompts) == 2 and "explicit continuation" in prompts[-1]
+
+
 def test_unconfirmed_cold_owner_blocks_prompt_cancel_and_dispatch(roots):
     core, folder = roots
     with patch.object(Scheduler, "start"):
@@ -342,13 +584,58 @@ def test_plain_windows_thread_never_silently_disables_sandbox(api, monkeypatch):
     assert any(e.kind == "run.failed" and "explicit Pi sandbox opt-out" in e.payload["reason"] for e in events)
 
 
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+def init_git(root):
+    git(root, "init", "-b", "main")
+    git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "initial")
+
+
+def test_nested_folder_does_not_use_parent_git_repo(api, monkeypatch):
+    app, client, core, folder = api
+    fake_thread_pi(core.parent, monkeypatch, "thread-write", sandbox=False)
+    init_git(folder)
+    child = folder / "subdir"
+    child.mkdir()
+    (folder / "doc.txt").write_text("parent stays as-is", encoding="utf-8")
+    initial_worktrees = git(folder, "worktree", "list", "--porcelain")
+    detail = create(client, child)
+    run_next(client, app)
+    assert client.get(f"/threads/{detail['id']}").json()["latest_run"]["status"] == "delivered"
+    assert (child / "doc.txt").read_text(encoding="utf-8") == "changed in Pi cwd"
+    assert (folder / "doc.txt").read_text(encoding="utf-8") == "parent stays as-is"
+    assert git(folder, "worktree", "list", "--porcelain") == initial_worktrees
+    assert not git(folder, "branch", "--list", "lavender/*")
+    assert not (core / "tasks" / detail["task_id"] / "worktree").exists()
+
+
+@pytest.mark.parametrize("git_state", ["empty", "invalid"])
+def test_thread_git_root_without_valid_head_fails_closed(api, monkeypatch, git_state):
+    app, client, core, folder = api
+    if git_state == "empty":
+        git(folder, "init", "-b", "main")
+    else:
+        init_git(folder)
+        folder = folder / "invalid-subdir"
+        folder.mkdir()
+        (folder / ".git").write_text("not valid Git metadata", encoding="utf-8")
+    never_spawn = AsyncMock(side_effect=AssertionError("invalid Git root launched Pi"))
+    monkeypatch.setattr(worker_runner, "spawn_process", never_spawn)
+    detail = create(client, folder)
+    run_next(client, app)
+    stopped = client.get(f"/threads/{detail['id']}").json()
+    assert stopped["latest_run"]["status"] == "failed"
+    assert not stopped["active"] and not stopped["has_session"]
+    assert not (core / "tasks" / detail["task_id"] / "worktree").exists()
+    assert not git(folder if git_state == "empty" else folder.parent, "branch", "--list", "lavender/*")
+    never_spawn.assert_not_awaited()
+
+
 def test_git_thread_runs_in_worktree_without_merging(api, monkeypatch):
     app, client, core, folder = api
-    fake_thread_pi(core.parent, monkeypatch, "thread-write")
-
-    def git(root, *args):
-        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
-
+    fake_thread_pi(core.parent, monkeypatch, "thread-write", sandbox=False)
     git(folder, "init", "-b", "main")
     (folder / "doc.txt").write_text("main version", encoding="utf-8")
     git(folder, "add", "doc.txt")

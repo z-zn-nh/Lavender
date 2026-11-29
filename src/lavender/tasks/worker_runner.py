@@ -637,6 +637,7 @@ class _PiControl:
         if not _plain_file(self.identity):
             raise ValueError("Pi control file must be a regular, unlinked file")
         self.ready = False
+        self.accepting_steers = True
         self.pending: list[dict] = []
         self.stop_deadline: float | None = None
         self.stopping = asyncio.Event()
@@ -903,7 +904,7 @@ class WorkerRunner(ScriptRunner):
 
     def steer(self, task_id: str, text: str) -> bool:
         control = self._pi_controls.get(task_id)
-        if control is None or control.stop_deadline is not None:
+        if control is None or not control.accepting_steers or control.stop_deadline is not None:
             return False
         if not isinstance(text, str) or not text.strip():
             raise ValueError("steer text must not be empty")
@@ -1064,8 +1065,6 @@ class WorkerRunner(ScriptRunner):
             report = outcome.report
             if thread is not None and outcome.stopped:
                 await self._cancel_run(current, task)
-                if self.repo.get(Task, task.id).status == "running":
-                    self.repo.update_task(task.id, status="open")
                 return self.repo.get(Run, current.id)
             if outcome.usage_interrupted:
                 # The existing usage card is the only decision. Continue does not
@@ -1732,7 +1731,11 @@ class WorkerRunner(ScriptRunner):
                                          planning_draft_changed=draft_changed if planning else None)
                 if thread is not None:
                     model_options["observe_thread_session"] = dispatch.observe_thread_session
-                current = await self._read_process(*args, **model_options)
+                try:
+                    current = await self._read_process(*args, **model_options)
+                finally:
+                    if control is not None:
+                        control.accepting_steers = False
                 current.stdout = outcome.stdout + current.stdout
                 current.stderr = outcome.stderr + current.stderr
                 current.attempted_delegation |= outcome.attempted_delegation
@@ -1760,7 +1763,10 @@ class WorkerRunner(ScriptRunner):
                 control.ready = False
                 control.pending = [{"cmd": "steer", "steer_id": key, "text": text}
                                    for key, text in control.steers.items()]
+                control.accepting_steers = True
         except asyncio.CancelledError:
+            if control is not None:
+                control.accepting_steers = False
             await self._cancel_run(started, task, process)
             self._verify_and_restore_shared(task, shared_state)
             raise
@@ -1772,13 +1778,15 @@ class WorkerRunner(ScriptRunner):
             if process is not None and not is_pi and not run_buckets and execution_budget is None:
                 await self._kill_tree(process)
         finally:
+            if control is not None:
+                control.accepting_steers = False
             self._processes.pop(run.id, None)
             if model_session is not None:
                 self._drain_model_later(model_session.model)
             try:
                 if process is not None:
                     await self._drain_owner(run.id, process, confirm_tree=(
-                        bool(run_buckets) or execution_budget is not None))
+                        thread is not None or bool(run_buckets) or execution_budget is not None))
                     if adapter_usage is not None:
                         adapter_usage.owner_gone = True
                         await self._drain_adapter_receipts(process, adapter_usage)
@@ -1920,6 +1928,8 @@ class WorkerRunner(ScriptRunner):
                 if outcome.context_tokens is not None:
                     checkpoint["context_tokens"] = outcome.context_tokens
                 outcome.finish_options = {"pi_checkpoint": checkpoint, "feedback_ids": dispatch.feedback_ids}
+                if thread is not None:
+                    outcome.finish_options["thread_steer_ids"] = tuple(control.steers)
             except (ValueError, OSError) as exc:
                 outcome.error = f"unsafe Pi session checkpoint: {exc}"
                 outcome.retryable = False
@@ -2520,9 +2530,10 @@ class WorkerRunner(ScriptRunner):
             )
         if not paths:
             self.repo.record_result(result, "result.created", result_payload(), "untrusted")
-            # Recurring subscriptions stay open; all other Worker Tasks complete.
-            recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
-            self.repo.update_task(task.id, status="open" if recurring else "completed")
+            # Thread status is committed with the Pi checkpoint and any follow-up Run.
+            if thread is None or finish_options.get("pi_checkpoint") is None:
+                recurring = not task.one_shot and isinstance(brief.context.get("subscription"), dict)
+                self.repo.update_task(task.id, status="open" if recurring else "completed")
         self._notify_delegate_parent(
             task,
             finished,
@@ -2567,7 +2578,10 @@ class WorkerRunner(ScriptRunner):
             finished = self.repo.finish_run(run.id, "stuck", **finish_options)
         except ValueError:
             finished = self.repo.get(Run, run.id)
-        self.repo.update_task(task.id, status="waiting_user")
+        if finished.status != "stuck":
+            return finished
+        if finish_options.get("pi_checkpoint") is None or self.repo.thread_for_task(task.id) is None:
+            self.repo.update_task(task.id, status="waiting_user")
         self.repo.append_event(task.conversation_id, "card.inserted", {
             "kind": "task_stuck", "task_id": task.id, "run_id": run.id,
             "question": redact(report.question), "handoff_ref": report.handoff_ref,
@@ -2766,15 +2780,21 @@ class WorkerRunner(ScriptRunner):
 
     async def _cancel_run(self, run: Run, task: Task,
                           process: asyncio.subprocess.Process | None = None) -> None:
+        thread = self.repo.thread_for_task(task.id)
         if process is not None:
-            await self._drain_owner(run.id, process, confirm_tree=worker_for_task(self.repo, task.id) is not None)
+            await self._drain_owner(run.id, process, confirm_tree=(
+                thread is not None or worker_for_task(self.repo, task.id) is not None))
+        if thread is not None and not self.local_pi_owner_gone(run.id):
+            raise RuntimeError("Pi process exit is unconfirmed")
         self._processes.pop(run.id, None)
         restored = self.rollback(run)
         try:
             cancelled = self.repo.finish_run(run.id, "cancelled")
         except ValueError:
             return
-        # Shutdown only cancels the Run; keep the Task and its schedule intact.
+        # Thread shutdown leaves the thread available for an explicit prompt, not a replay.
+        if thread is not None and self.repo.get(Task, task.id).status == "running":
+            self.repo.update_task(task.id, status="open")
         self.repo.append_event(task.conversation_id, "run.cancelled",
                                {"task_id": task.id, "run_id": run.id,
                                 "rollback_complete": restored})

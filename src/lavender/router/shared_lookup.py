@@ -126,8 +126,9 @@ def _lookup(router, conversation_id: str, arguments: dict) -> dict:
         if not isinstance(query, str) or not query.strip() or len(query) > 120 or artifact is not None:
             raise ValueError("Use a nonempty task title query without an artifact")
         matches = []
+        thread_tasks = repo.thread_task_ids()
         for task in reversed(repo.list(Task, conversation_id=conversation_id)):
-            if task.kind != "background" and query.strip().casefold() in task.goal.casefold():
+            if task.id not in thread_tasks and task.kind != "background" and query.strip().casefold() in task.goal.casefold():
                 matches.append({"task_id": task.id, "title": _clip(task.goal, 120)})
                 if len(matches) > _MAX_ITEMS:
                     break
@@ -140,7 +141,8 @@ def _lookup(router, conversation_id: str, arguments: dict) -> dict:
         task = repo.get(Task, task_id)
     except KeyError:
         raise ValueError("Task is not visible in this conversation") from None
-    if task.conversation_id != conversation_id or task.kind == "background":
+    if (task.conversation_id != conversation_id or task.kind == "background"
+            or repo.thread_for_task(task.id) is not None):
         raise ValueError("Task is not visible in this conversation")
     if artifact is not None and (not isinstance(artifact, str) or not 0 < len(artifact) <= _MAX_PATH):
         raise ValueError("Expected an indexed artifact name")

@@ -1631,12 +1631,21 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=404, detail="Panel not found")
         return RssPanelResponse.model_validate(panel)
 
+    def legacy_task(task_id: str) -> Task:
+        repo = app.state.repo
+        try:
+            if repo.thread_for_task(task_id) is None:
+                return repo.get(Task, task_id)
+        except KeyError:
+            pass
+        raise HTTPException(status_code=404, detail="Task not found")
+
     @app.get("/tasks", response_model=TasksResponse)
     async def get_tasks(archived: Annotated[bool, Query()] = False) -> TasksResponse:
         repo = app.state.repo
-        panel_tasks = repo.rss_panel_task_ids()
+        excluded = repo.rss_panel_task_ids() | repo.thread_task_ids()
         tasks = [task for task in repo.list(Task)
-                 if task.id not in panel_tasks and (task.archived_at is not None) == archived]
+                 if task.id not in excluded and (task.archived_at is not None) == archived]
         if not tasks:
             return TasksResponse(tasks=[])
         events_by_conversation: dict[str, list[Event]] = {}
@@ -1661,30 +1670,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.post("/tasks/{task_id}/viewed", response_model=TaskView)
     async def mark_task_viewed(task_id: str) -> TaskView:
         """Record that the user has seen a finished Task (TASK-28 A archive rule)."""
+        legacy_task(task_id)
         repo = app.state.repo
-        try:
-            task = repo.update_task(task_id, viewed_at=utcnow())
-        except KeyError:
-            raise HTTPException(status_code=404, detail="Task not found") from None
-        return _task_view(repo, task)
+        return _task_view(repo, repo.update_task(task_id, viewed_at=utcnow()))
 
     @app.post("/tasks/{task_id}/unarchive", response_model=TaskView)
     async def unarchive_task(task_id: str) -> TaskView:
         """Bring an archived Task back; archiving never deletes anything."""
+        legacy_task(task_id)
         repo = app.state.repo
-        try:
-            task = repo.update_task(task_id, archived_at=None, unarchived_at=utcnow())
-        except KeyError:
-            raise HTTPException(status_code=404, detail="Task not found") from None
-        return _task_view(repo, task)
+        return _task_view(repo, repo.update_task(task_id, archived_at=None, unarchived_at=utcnow()))
 
     @app.get("/tasks/{task_id}", response_model=TaskView)
     async def get_task(task_id: str) -> TaskView:
-        try:
-            task = app.state.repo.get(Task, task_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Task not found") from exc
-        return _task_view(app.state.repo, task)
+        return _task_view(app.state.repo, legacy_task(task_id))
 
     @app.post("/tasks", response_model=TaskView, status_code=201)
     async def create_task(request: CreateTaskRequest) -> TaskView:
@@ -1995,8 +1994,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.get("/inbox", response_model=InboxResponse)
     async def get_inbox(all: Annotated[bool, Query(alias="all")] = False) -> InboxResponse:
         repo = app.state.repo
+        thread_tasks = repo.thread_task_ids()
         items = []
         for task in repo.list(Task):
+            if task.id in thread_tasks:
+                continue
             events = _task_events(repo, task)
             cooldown = any(event.kind == CARD and event.trust == "core" for event in events)
             paused = task.status != "cancelled" and app.state.usage_guard.active_episode(task.id) is not None
@@ -2048,10 +2050,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_inbox_detail(task_id: str,
                                before: Annotated[int | None, Query(ge=0)] = None) -> InboxDetail:
         repo = app.state.repo
-        try:
-            task = repo.get(Task, task_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Task not found") from exc
+        task = legacy_task(task_id)
         events = _task_events(repo, task)
         if before is not None:
             events = [event for event in events if event.id < before]
@@ -2079,14 +2078,11 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.post("/inbox/{task_id}/actions", response_model=InboxActionResponse)
     async def post_inbox_action(task_id: str, request: InboxActionRequest,
                                 http_request: Request) -> InboxActionResponse:
+        task = legacy_task(task_id)
         if request.action in {"usage_continue", "usage_stop"}:
             _require_local_user(http_request, detail="仅受信的本地用户可以处理用量暂停。")
         repo = app.state.repo
         router = app.state.router
-        try:
-            task = repo.get(Task, task_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Task not found") from exc
         try:
             if request.action in {"usage_continue", "usage_stop"}:
                 if not request.episode:

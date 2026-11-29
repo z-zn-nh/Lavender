@@ -200,6 +200,11 @@ class Scheduler:
         # their Tasks running. Explicit user cancellation also cancels the Task.
         for task in self.repo.list(Task, status="running"):
             runs = self.repo.list(Run, task_id=task.id)
+            if self.repo.thread_for_task(task.id) is not None:
+                if (runs and runs[-1].status == "cancelled" and not any(run.status == "running" for run in runs)
+                        and not self.worker_runner.pi_owner_unconfirmed(task)):
+                    self.repo.update_task(task.id, status="open")
+                continue  # Interrupted threads require a new, explicit prompt.
             if (task.kind in {"multi_step", "single_step", "background"} and runs
                     and not is_delegated_child(self.repo, task)
                     and worker_for_task(self.repo, task.id) is None

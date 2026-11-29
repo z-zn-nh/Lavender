@@ -128,8 +128,11 @@ class Router:
 
     def _epoch_events(self, conversation_id: str) -> list:
         # Denials are security audit, not completed effects or reusable tool context.
+        thread_tasks = self.repo.thread_task_ids()
         return [event for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
                 if event.kind not in INBOX_ONLY_EVENTS
+                and event.payload.get("task_id") not in thread_tasks
+                and not (event.kind in {"tasks.created", "task.updated"} and event.payload.get("id") in thread_tasks)
                 and not (event.kind == "security.action" and event.payload.get("decision") == "deny")]
 
     def _memory_context(self, conversation_id: str) -> dict:
@@ -255,13 +258,15 @@ class Router:
                  plugin_count: int = 0) -> ChatRequest:
         non_empty_desk, hot_dossiers = self._desk_status(conversation_id)
         hot_ids = {task.id for task in hot_dossiers}
+        thread_tasks = self.repo.thread_task_ids()
         if phase == "act" and messages:
             messages = self._stage_message_attachments(messages)
         context: dict = {
             "memory": self._memory_context(conversation_id),
             "tasks": [{"task_id": task.id, "goal": task.goal, "status": task.status}
                       for task in self.repo.list(Task, conversation_id=conversation_id)
-                      if task.status not in {"completed", "cancelled"} or task.id in hot_ids],
+                      if task.id not in thread_tasks
+                      and (task.status not in {"completed", "cancelled"} or task.id in hot_ids)],
             "created_tasks": self._created_tasks(conversation_id, results),
             "clock": {
                 "local_time": self._now().astimezone(ZoneInfo(constants.DREAM_TIMEZONE)).isoformat(timespec="seconds"),
@@ -409,13 +414,15 @@ class Router:
 
     def _routed_correction_targets(self, conversation_id: str, messages: list[Message]) -> dict[str, str]:
         present = {message.id for message in messages}
+        thread_tasks = self.repo.thread_task_ids()
         routed: dict[str, str] = {}
         for event in self.repo.events(conversation_id=conversation_id):
             if event.trust != "core" or event.kind != "correction.routed":
                 continue
             message_id = event.payload.get("message_id")
             task_id = event.payload.get("task_id")
-            if isinstance(message_id, str) and isinstance(task_id, str) and message_id in present:
+            if (isinstance(message_id, str) and isinstance(task_id, str)
+                    and message_id in present and task_id not in thread_tasks):
                 routed[message_id] = task_id
         return routed
 
@@ -444,8 +451,9 @@ class Router:
                 if (set(classifications) != {message.id for message in unread}
                         or len(classifications) != len(response.classifications)):
                     raise ValueError("Model must classify every unread message exactly once")
+                thread_tasks = self.repo.thread_task_ids()
                 active = [handle for handle in self.repo.list(Handle, conversation_id=conversation_id)
-                          if handle.status in {"queued", "running"}]
+                          if handle.status in {"queued", "running"} and handle.arguments.get("task_id") not in thread_tasks]
                 hot_candidates = self.repo.hot_dossiers(conversation_id, now=self._now())
                 hot_ids = {task.id for task in hot_candidates}
                 unbound_active = [
@@ -697,7 +705,7 @@ class Router:
     def _approval_task(self, arguments: dict, conversation_id: str) -> str | None:
         """Only attach approvals to Tasks in the requesting conversation."""
         task_id = arguments.get("task_id")
-        if not isinstance(task_id, str):
+        if not isinstance(task_id, str) or self.repo.thread_for_task(task_id) is not None:
             return None
         try:
             task = self.repo.get(Task, task_id)
