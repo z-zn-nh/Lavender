@@ -3066,7 +3066,7 @@ class Repository:
         return updated
 
     def record_thread_session(self, run_id: str, session_id: str, *, fresh: bool) -> None:
-        """Bind a verified Pi session to its active Run before approvals can use it."""
+        """Bind a confirmed adapter session to its active Run before approvals can use it."""
         with self.task_creation_transaction():
             run = self.get(Run, run_id)
             if run.status != "running":
@@ -3083,6 +3083,28 @@ class Repository:
                     "task_id": task.id, "run_id": run.id, "thread_id": thread["id"],
                     "generation": thread["generation"],
                 })
+
+    def clear_missing_claude_session(self, run_id: str, session_id: str) -> None:
+        """Forget only the binding that this active Run could not resume."""
+        from lavender.tasks.thread_backends import CLAUDE
+
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            if run.status != "running":
+                raise ValueError("Only an active Run can clear a missing session")
+            changed = self.connection.execute(
+                "UPDATE threads SET session_id = NULL, checkpoint = NULL"
+                " WHERE task_id = ? AND adapter = ? AND session_id = ?",
+                (run.task_id, CLAUDE, session_id),
+            ).rowcount
+            if not changed:
+                raise ValueError("The missing session no longer belongs to this thread")
+            thread = self.thread_for_task(run.task_id)
+            task = self.get(Task, run.task_id)
+            self._event(task.conversation_id, "thread.session_lost", {
+                "task_id": task.id, "run_id": run.id, "thread_id": thread["id"],
+                "generation": thread["generation"],
+            })
 
     def _live_thread_approval(self, approval: Approval, thread: dict) -> bool:
         args = approval.arguments

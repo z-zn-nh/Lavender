@@ -57,30 +57,37 @@ class Bridge:
     def __init__(self, ticket: Ticket, control_root: Path, *, client_factory=None):
         self.ticket = ticket
         self.cwd = Path.cwd().resolve(strict=True)
+        self.root_stat = self.cwd.stat()
         self.control = ControlFile(lambda: control_root / CONTROL_PATH)
         self.client_factory = client_factory
         self.resume = ticket.context["claude_session_id"]
         self.session_id = str(UUID(self.resume)) if self.resume is not None else str(uuid4())
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.submitted = asyncio.Event()
+        self.session_confirmed = asyncio.Event()
         self.prompt_sent = False
         self.stopping = False
 
-    def _read_path(self, arguments: dict) -> Path | None:
+    def _read_path(self, arguments: dict) -> tuple[Path, os.stat_result] | None:
         path = arguments.get("file_path")
         if not isinstance(path, str) or not path or len(path) > 1000:
             return None
         candidate = Path(path)
         if not candidate.is_absolute() or ".." in candidate.parts:
             return None
-        if os.name == "nt" and (len(candidate.drive) != 2 or any(":" in part for part in candidate.parts[1:])):
-            return None  # No UNC, device namespaces or alternate data streams.
+        if os.name == "nt" and (len(candidate.drive) != 2 or candidate.drive.casefold() != self.cwd.drive.casefold()
+                                or any(":" in part for part in candidate.parts[1:])):
+            return None  # No cross-drive paths, UNC, device namespaces or alternate data streams.
         try:
             resolved = candidate.resolve(strict=True)
-            if resolved.is_relative_to(self.cwd):
-                info = resolved.stat()
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    return resolved
+            info = resolved.stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_dev != self.root_stat.st_dev):
+                return None
+            # Windows path equality folds case even on case-sensitive NTFS directories.
+            for parent in resolved.parents:
+                if os.path.samestat(parent.stat(), self.root_stat):
+                    return resolved, info
         except (OSError, RuntimeError, ValueError):
             pass
         return None
@@ -97,9 +104,17 @@ class Bridge:
     async def permission(self, tool_name, arguments, _context):
         from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
 
-        path = self._read_path(arguments) if isinstance(arguments, dict) else None
-        if self.stopping or not self.prompt_sent or tool_name != "Read" or path is None or len(self.pending) >= 32:
+        if self.stopping or not self.prompt_sent or tool_name != "Read" or not isinstance(arguments, dict):
             return PermissionResultDeny(message="Only regular files in the registered folder may be read")
+        # SDK control callbacks can run before the turn task has processed the init message.
+        try:
+            await asyncio.wait_for(self.session_confirmed.wait(), 3)
+        except TimeoutError:
+            return PermissionResultDeny(message="Claude session has not been confirmed")
+        target = self._read_path(arguments)
+        if self.stopping or target is None or len(self.pending) >= 32:
+            return PermissionResultDeny(message="Only regular files in the registered folder may be read")
+        path, approved_stat = target
         token = uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pending[token] = future
@@ -116,9 +131,10 @@ class Bridge:
             self.pending.pop(token, None)
         if not approved or self.stopping:
             return PermissionResultDeny(message="Denied by user or Lavender policy")
-        if self._read_path({"file_path": str(path)}) != path:
-            return PermissionResultDeny(message="Approved path is no longer a regular file in the registered folder")
-        return PermissionResultAllow(updated_input={**arguments, "file_path": str(path)})
+        verified = self._read_path({"file_path": str(path)})
+        if verified is None or not os.path.samestat(verified[1], approved_stat):
+            return PermissionResultDeny(message="Approved file is no longer the same regular file in the registered folder")
+        return PermissionResultAllow(updated_input={**arguments, "file_path": str(verified[0])})
 
     async def controls(self, client):
         while True:
@@ -138,6 +154,18 @@ class Bridge:
                 emit({"type": "claude_poll"})
             await asyncio.sleep(POLL_S)
 
+    def confirm_session(self, session_id):
+        if session_id != self.session_id:
+            raise ValueError("Claude confirmed an unexpected session ID")
+        if not self.session_confirmed.is_set():
+            emit({"type": "claude_session", "session_id": session_id})
+            self.session_confirmed.set()
+
+    def forget_missing_resume(self, errors):
+        if (self.resume is not None and not self.session_confirmed.is_set()
+                and f"No conversation found with session ID: {self.resume}" in errors):
+            emit({"type": "claude_session_missing", "session_id": self.resume})
+
     async def turn(self, client, sdk):
         await self.submitted.wait()
         if self.stopping:
@@ -147,12 +175,15 @@ class Bridge:
         full_text = partial_text = ""
         streamed = False
         async for message in client.receive_messages():
+            if isinstance(message, sdk.SystemMessage) and message.subtype == "init":
+                self.confirm_session(message.data.get("session_id"))
+                continue
             if isinstance(message, sdk.ResultMessage):
                 if message.is_error or message.subtype != "success":
+                    self.forget_missing_resume((*(message.errors or ()), message.result))
                     reason = message.result or "; ".join(message.errors or ()) or message.subtype
                     return FailedReport(reason=f"Claude turn failed: {reason}"[:1000], retryable=False)
-                if message.session_id != self.session_id:
-                    raise ValueError("Claude returned a result for an unexpected session")
+                self.confirm_session(message.session_id)
                 return DeliveredReport(summary=(full_text or message.result or partial_text or "Claude turn completed.")[:MAX_TEXT])
             if getattr(message, "session_id", None) not in (None, self.session_id):
                 continue
@@ -190,19 +221,23 @@ class Bridge:
         sdk = _sdk()
         client_factory = self.client_factory or sdk.ClaudeSDKClient
         emit({"type": "claude_ready"})
-        async with client_factory(options=self.options(sdk)) as client:
-            # SDK initialization uses no prompt. Core persists the binding and inbox fence first.
-            emit({"type": "claude_submit", "session_id": self.session_id})
-            controls = asyncio.create_task(self.controls(client))
-            turn = asyncio.create_task(self.turn(client, sdk))
-            try:
-                await asyncio.wait({controls, turn}, return_when=asyncio.FIRST_COMPLETED)
-                return await (controls if controls.done() or self.stopping else turn)
-            finally:
-                for task in (turn, controls):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(turn, controls, return_exceptions=True)
+        try:
+            async with client_factory(options=self.options(sdk)) as client:
+                # Fence prompt delivery first; keep the UUID in memory until the CLI confirms it.
+                emit({"type": "claude_submit", "session_id": self.session_id})
+                controls = asyncio.create_task(self.controls(client))
+                turn = asyncio.create_task(self.turn(client, sdk))
+                try:
+                    await asyncio.wait({controls, turn}, return_when=asyncio.FIRST_COMPLETED)
+                    return await (controls if controls.done() or self.stopping else turn)
+                finally:
+                    for task in (turn, controls):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(turn, controls, return_exceptions=True)
+        except sdk.ResultError as exc:
+            self.forget_missing_resume((*exc.errors, exc.result))
+            raise
 
 
 async def main(*, client_factory=None):

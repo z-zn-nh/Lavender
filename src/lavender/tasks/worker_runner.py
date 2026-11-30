@@ -628,7 +628,8 @@ class LiveThreadDispatch:
 
     def __init__(self, repo, task, run, brief, thread):
         self.repo, self.run = repo, run
-        self.label = "Claude" if thread["adapter"] == CLAUDE else "Codex"
+        self.claude = thread["adapter"] == CLAUDE
+        self.label = "Claude" if self.claude else "Codex"
         self.prefix = self.label.lower() + "_"
         self.session_id = thread["session_id"]
         _, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
@@ -636,7 +637,7 @@ class LiveThreadDispatch:
         if facts:
             prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
                       + json.dumps(facts, ensure_ascii=False))
-        if thread["adapter"] == CLAUDE:
+        if self.claude:
             queued = next((event.payload["text"] for event in repo.events(conversation_id=task.conversation_id)
                            if event.kind == "thread.prompt_queued" and event.trust == "user_typed"
                            and event.payload.get("task_id") == task.id and event.payload.get("run_id") == run.id), None)
@@ -644,6 +645,8 @@ class LiveThreadDispatch:
                 prompt += f"\nUser follow-up for this turn:\n{queued}"
         self.context = {self.prefix + "session_id": self.session_id, self.prefix + "prompt": prompt}
         self.submitted = False
+        self.reserved_id: str | None = None
+        self.session_confirmed = False
         self.pending: dict[str, str] = {}
 
     def handle(self, frame, control):
@@ -659,16 +662,33 @@ class LiveThreadDispatch:
                     self.session_id is not None and self.session_id != session):
                 raise ValueError("Unexpected session binding")
             if control.stop_deadline is None:
-                self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
+                if not self.claude:
+                    self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
+                    self.session_confirmed = True
+                self.reserved_id = session
                 self.repo.record_thread_submission(self.run.id, self.cursor, self.feedback_ids)
                 self.submitted = True
                 control.append({"cmd": "submitted"})
+        elif kind == "session" and self.claude:
+            if control.stop_deadline is not None:
+                return True
+            session = frame.get("session_id")
+            if not self.submitted or self.session_confirmed or session != self.reserved_id:
+                raise ValueError("Unexpected Claude session confirmation")
+            self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
+            self.session_confirmed = True
+        elif kind == "session_missing" and self.claude:
+            session = frame.get("session_id")
+            if self.session_confirmed or not self.session_id or session != self.session_id:
+                raise ValueError("Unexpected Claude session loss")
+            self.repo.clear_missing_claude_session(self.run.id, session)
+            self.session_id = None
         elif kind == "approval":
             if control.stop_deadline is not None:
                 return True
             token = frame.get("token")
-            if (not self.submitted or not isinstance(token, str) or token in self.pending
-                    or frame.get("tool_name") not in {"read_file", "run_command"}):
+            if (not self.session_confirmed or not isinstance(token, str) or token in self.pending
+                    or frame.get("tool_name") not in ({"read_file"} if self.claude else {"read_file", "run_command"})):
                 raise ValueError("Invalid live approval request")
             approval = self.repo.create_live_thread_approval(self.run.id, StuckReport(
                 question=frame["question"], need="permission", tool_name=frame["tool_name"],

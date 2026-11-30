@@ -1,18 +1,22 @@
 """Exercise Claude threads through Core and the installed SDK's control protocol."""
 
+import asyncio
 from datetime import timedelta
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 
-from lavender.models import Run
-from lavender.models.common import utcnow
+from lavender.models import Budget, Feedback, Run, Ticket
+from lavender.models.common import Permissions, utcnow
 from lavender.tasks import Scheduler, WorkerRunner
 from lavender.tasks.thread_backends import CLAUDE
+from lavender.worker import claude_agent_sdk
 from test_v5_3b import api, create, local_app, roots, run_next
 from test_v5_3d import propose, submit
 from test_v5_4a_readiness import approvals, assert_duplicate_is_noop, assert_receipt, paths, post, run_ids
@@ -35,7 +39,7 @@ if mode == "missing_sdk":
     asyncio.run(bridge.main())
     sys.exit(0)
 
-from claude_agent_sdk import ClaudeSDKClient, ProcessError, Transport
+from claude_agent_sdk import ClaudeSDKClient, ProcessError, ResultError, Transport
 
 class FakeTransport(Transport):
     def __init__(self, options):
@@ -92,6 +96,11 @@ class FakeTransport(Transport):
             request = frame["request"]
             if request["subtype"] == "initialize":
                 self.hook, = request["hooks"]["PreToolUse"][0]["hookCallbackIds"]
+                if mode == "missing_resume":
+                    assert self.options.resume
+                    raise ResultError("Cannot resume", data={
+                        "errors": [f"No conversation found with session ID: {self.session}"],
+                    }, exit_code=1)
                 self.control_reply(frame["request_id"], commands=[])
             elif request["subtype"] == "interrupt":
                 self.send(type="control_cancel_request", request_id="read")
@@ -109,6 +118,9 @@ class FakeTransport(Transport):
             if mode == "result_error":
                 self.result(error=True)
                 return
+            self.send(type="system", subtype="init", session_id=self.session if mode != "wrong_id" else "other")
+            if mode == "wrong_id":
+                return
             self.send(type="stream_event", uuid="fake", session_id=self.session,
                       event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Claude response."}})
             if mode == "ok":
@@ -120,6 +132,7 @@ class FakeTransport(Transport):
             elif mode == "policy":
                 self.hook_request("outside", "Read", self.options.cwd.parent / "outside.txt")
                 self.hook_request("network", "WebFetch", self.options.cwd / "README.md")
+                self.hook_request("bash", "Bash", self.options.cwd / "README.md")
                 self.hook_request("write", "Write", self.options.cwd / "README.md")
                 # Also exercise the permission callback directly, without the pre-tool hook.
                 self.permission("outside-fallback", "Read", {"file_path": str(self.options.cwd.parent / "outside.txt")})
@@ -380,7 +393,7 @@ def test_claude_failure_reports_reason_without_retry(api, monkeypatch, mode, rea
     assert summary["run_id"] == failed["run_id"] and reason in summary["summary"]
 
 
-def test_claude_denies_network_write_and_out_of_root_reads(api, monkeypatch):
+def test_claude_denies_network_bash_write_and_out_of_root_reads(api, monkeypatch):
     app, client, core, folder = api
     (folder / "README.md").touch()
     (core.parent / "outside.txt").touch()
@@ -390,8 +403,184 @@ def test_claude_denies_network_write_and_out_of_root_reads(api, monkeypatch):
     run_next(client, app)
     assert client.get(path).json()["latest_run"]["status"] == "delivered", events(client, path, "run.failed")
     assert not approvals(client, thread)
-    for key in ("outside", "network", "write"):
+    for key in ("outside", "network", "bash", "write"):
         denied, = responses(records, "hook-" + key)
         assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     denied, = responses(records, "outside-fallback")
     assert denied["behavior"] == "deny"
+
+
+def test_claude_first_unconfirmed_turn_is_not_resumed_or_replayed(roots, monkeypatch):
+    core, folder = roots
+    records = configure(core, monkeypatch, "disconnect")
+    app, client = local_app(core)
+    with patch.object(Scheduler, "start"), client:
+        thread = create(client, folder, adapter=CLAUDE)
+        path = f"/threads/{thread['id']}"
+        run_id = thread["latest_run"]["id"]
+        client.portal.call(app.state.repo.add, Feedback(task_id=thread["task_id"], text="first turn only",
+                                                       trust="user_typed"))
+        run_next(client, app)
+        detail = client.get(path).json()
+        assert detail["latest_run"]["status"] == "failed" and not detail["has_session"]
+        assert detail["generation"] == 0 and not events(client, path, "thread.session_established")
+
+    configure(core, monkeypatch, "ok")
+    app, client = local_app(core)
+    with patch.object(Scheduler, "start"), client:
+        run_next(client, app)
+        assert run_ids(app, client, thread["task_id"]) == [run_id]
+        assert client.post(path + "/prompt", json={"text": "fresh prompt"}).status_code == 200
+        run_next(client, app)
+        detail = client.get(path).json()
+        assert detail["latest_run"]["status"] == "delivered" and detail["generation"] == 1
+        established, = events(client, path, "thread.session_established")
+        assert established["run_id"] == detail["latest_run"]["id"]
+    old, new = [r for r in records() if r["type"] == "connect"]
+    assert old["resume"] is new["resume"] is None and old["new"] != new["new"]
+    first, second = [r for r in records() if r["type"] == "user"]
+    assert first["session_id"] == old["new"] and second["session_id"] == new["new"]
+    assert "first turn only" in first["message"]["content"]
+    assert "fresh prompt" in second["message"]["content"] and "first turn only" not in second["message"]["content"]
+
+
+def test_claude_does_not_bind_mismatched_init(api, monkeypatch):
+    app, client, core, folder = api
+    configure(core, monkeypatch, "wrong_id")
+    thread = create(client, folder, adapter=CLAUDE)
+    path = f"/threads/{thread['id']}"
+    run_next(client, app)
+    assert not client.get(path).json()["has_session"]
+    failed, = events(client, path, "run.failed")
+    assert "unexpected session ID" in failed["reason"] and not failed["will_retry"]
+
+
+def test_claude_forgets_cli_rejected_resume_binding(api, monkeypatch):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "ok")
+    thread = create(client, folder, adapter=CLAUDE)
+    path = f"/threads/{thread['id']}"
+    run_next(client, app)
+    configure(core, monkeypatch, "missing_resume")
+    assert client.post(path + "/prompt", json={"text": "attempt resume"}).status_code == 200
+    run_next(client, app)
+    detail = client.get(path).json()
+    assert detail["latest_run"]["status"] == "failed" and not detail["has_session"]
+    lost, = events(client, path, "thread.session_lost")
+    assert lost["run_id"] == detail["latest_run"]["id"]
+    configure(core, monkeypatch, "ok")
+    assert client.post(path + "/prompt", json={"text": "new session"}).status_code == 200
+    run_next(client, app)
+    detail = client.get(path).json()
+    assert detail["latest_run"]["status"] == "delivered" and detail["generation"] == 2
+    first, rejected, fresh = [r for r in records() if r["type"] == "connect"]
+    assert rejected["resume"] == first["new"] and fresh["resume"] is None and fresh["new"] != first["new"]
+    assert [r["session_id"] for r in records() if r["type"] == "user"] == [first["new"], fresh["new"]]
+
+
+def make_bridge(cwd, monkeypatch):
+    monkeypatch.chdir(cwd)
+    ticket = Ticket(goal="test", verify=[], budget=Budget(), permissions=Permissions(), context={"claude_session_id": None})
+    return claude_agent_sdk.Bridge(ticket, cwd)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS per-directory case sensitivity requires Windows")
+def test_claude_rejects_case_distinct_ntfs_sibling(tmp_path, monkeypatch):
+    try:
+        setting = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(tmp_path), "enable"],
+                                 capture_output=True, text=True, errors="replace", timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f"NTFS case sensitivity setup unavailable: {exc}")
+    if setting.returncode:
+        pytest.skip(f"fsutil could not enable NTFS case sensitivity: {(setting.stderr or setting.stdout).strip()}")
+
+    registered, sibling = tmp_path / "Registered", tmp_path / "REGISTERED"
+    registered.mkdir()
+    sibling.mkdir()
+    inner, outer = registered / "file.txt", sibling / "file.txt"
+    inner.touch()
+    outer.touch()
+    bridge = make_bridge(registered, monkeypatch)
+    assert not registered.samefile(sibling)
+    assert outer.resolve(strict=True).is_relative_to(bridge.cwd)  # reproduces pathlib's lexical match
+    assert bridge._read_path({"file_path": str(inner)}) is not None
+    assert bridge._read_path({"file_path": str(outer)}) is None
+
+
+def test_claude_does_not_trust_case_folded_path_containment(tmp_path, monkeypatch):
+    registered, sibling = tmp_path / "Registered", tmp_path / "Sibling"
+    registered.mkdir()
+    sibling.mkdir()
+    inner, outer = registered / "file.txt", sibling / "file.txt"
+    inner.touch()
+    outer.touch()
+    bridge = make_bridge(registered, monkeypatch)
+    original = Path.is_relative_to
+
+    def case_folded(path, other):
+        if path == outer.resolve() and other == bridge.cwd:
+            return True  # model the old containment test on differently cased NTFS names
+        return original(path, other)
+
+    monkeypatch.setattr(Path, "is_relative_to", case_folded)
+    assert outer.resolve().is_relative_to(bridge.cwd)
+    assert bridge._read_path({"file_path": str(inner)}) is not None
+    assert bridge._read_path({"file_path": str(outer)}) is None
+    assert bridge._read_path({"file_path": str(registered / ".." / sibling.name / outer.name)}) is None
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "junction"])
+def test_claude_rejects_link_escaping_registered_root(tmp_path, monkeypatch, link_type):
+    registered, outside = tmp_path / "registered", tmp_path / "outside"
+    registered.mkdir()
+    outside.mkdir()
+    (outside / "file.txt").touch()
+    link = registered / "redirect"
+    if link_type == "junction":
+        if os.name != "nt":
+            pytest.skip("directory junctions require Windows")
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                                capture_output=True, text=True, errors="replace", timeout=15)
+        if result.returncode:
+            pytest.skip(f"cannot create a directory junction: {(result.stderr or result.stdout).strip()}")
+    else:
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            pytest.skip(f"cannot create a directory symlink: {exc}")
+    escaped = link / "file.txt"
+    assert escaped.is_file()
+    assert make_bridge(registered, monkeypatch)._read_path({"file_path": str(escaped)}) is None
+
+
+@pytest.mark.parametrize("replace", ["file", "registered_root"])
+def test_claude_revalidates_identity_after_approval(tmp_path, monkeypatch, replace):
+    registered = tmp_path / "registered"
+    registered.mkdir()
+    target = registered / "file.txt"
+    target.touch()
+    # Keep the old object alive so an inode cannot be reused by the replacement.
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "file.txt").touch()
+    bridge = make_bridge(registered, monkeypatch)
+    monkeypatch.chdir(tmp_path)  # Windows will not rename the current working directory.
+
+    async def check():
+        bridge.prompt_sent = True
+        bridge.session_confirmed.set()
+
+        def approve(frame):
+            if replace == "registered_root":
+                registered.rename(tmp_path / "old_root")
+                replacement.rename(registered)
+            else:
+                target.rename(registered / "old_file.txt")
+                (replacement / "file.txt").rename(target)
+            bridge.pending[frame["token"]].set_result(True)
+
+        monkeypatch.setattr(claude_agent_sdk, "emit", approve)
+        result = await bridge.permission("Read", {"file_path": str(target)}, None)
+        assert result.behavior == "deny" and "no longer the same" in result.message
+
+    asyncio.run(check())
