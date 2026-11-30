@@ -56,8 +56,10 @@ import type { AttentionCard } from "./workspaceModel";
 import {
   buildApprovalState,
   computePendingApprovalGap,
+  createCoalescedThreadDetailScheduler,
   isApprovalThreadCancelled,
   reconcileApprovalEventsPaginated,
+  reconcileRefreshedThreads,
   resolveApprovalTarget,
 } from "./v5WorkspaceModel";
 import type { ApprovalOwnershipHint, ApprovalSurface } from "./v5WorkspaceModel";
@@ -162,6 +164,9 @@ export function useWorkspace() {
   const trackedTaskIds = useRef<Set<string>>(new Set());
   const trackedThreadIds = useRef<Set<string>>(new Set());
   const threadDetailSeqRef = useRef<Record<string, number>>({});
+  const threadFreshnessCounterRef = useRef(0);
+  const threadDetailVersionRef = useRef<Record<string, number>>({});
+  const reconcileFallbackCursorRef = useRef<Record<string, number>>({});
   const threadDetailsRef = useRef(threadDetails);
   threadDetailsRef.current = threadDetails;
   const threadsRef = useRef(threads);
@@ -310,6 +315,9 @@ export function useWorkspace() {
   const clearReconcileFailures = useCallback((ids: Iterable<string>) => {
     const idList = [...ids].filter(Boolean);
     if (idList.length === 0) return;
+    for (const id of idList) {
+      delete reconcileFallbackCursorRef.current[id];
+    }
     if (reconcileFailedApprovalIdsRef.current.size > 0) {
       const nextRef = new Set(reconcileFailedApprovalIdsRef.current);
       let refChanged = false;
@@ -394,9 +402,14 @@ export function useWorkspace() {
     trackedThreadIds.current.add(threadId);
     const seq = (threadDetailSeqRef.current[threadId] ?? 0) + 1;
     threadDetailSeqRef.current[threadId] = seq;
+    const fetchVersion = ++threadFreshnessCounterRef.current;
     try {
       const detail = await getThread(threadId);
       if (threadDetailSeqRef.current[threadId] !== seq) return null;
+      threadDetailVersionRef.current[threadId] = Math.max(
+        threadDetailVersionRef.current[threadId] ?? 0,
+        fetchVersion,
+      );
       recordApprovalHints(
         detail.approvals.map(apr => ({
           id: apr.id,
@@ -409,6 +422,7 @@ export function useWorkspace() {
           },
         })),
       );
+      threadDetailsRef.current = { ...threadDetailsRef.current, [threadId]: detail };
       setThreadDetails(current => ({ ...current, [threadId]: detail }));
       syncThreadRowFromDetail(detail);
       setFailedThreadDetailIds(current => {
@@ -444,6 +458,7 @@ export function useWorkspace() {
 
   const refresh = useCallback(async (): Promise<boolean> => {
     const request = ++generation.current;
+    const threadsFetchVersion = ++threadFreshnessCounterRef.current;
     const threadsFetchStartedEventId = Math.max(
       maxSeenEventIdRef.current,
       ...eventsRef.current.map(ev => ev.id),
@@ -488,9 +503,22 @@ export function useWorkspace() {
         setFolders(foldersResult.value.folders);
       }
 
+      const cachedDetailsSnapshot = threadDetailsRef.current;
       const nextThreads = threadsResult.status === "fulfilled" ? threadsResult.value : null;
-      if (nextThreads) {
-        setThreads(nextThreads.threads);
+      const reconciledThreads = nextThreads
+        ? reconcileRefreshedThreads({
+            fetchedThreads: nextThreads.threads,
+            threadsFetchVersion,
+            cachedDetails: cachedDetailsSnapshot,
+            threadDetailVersions: threadDetailVersionRef.current,
+            trackedThreadIds: trackedThreadIds.current,
+            locallyCancelledThreadIds: locallyCancelledThreadIdsRef.current,
+            currentThreads: threadsRef.current,
+          })
+        : null;
+      if (reconciledThreads) {
+        threadsRef.current = reconciledThreads.threads;
+        setThreads(reconciledThreads.threads);
         setThreadsLoaded(true);
         threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
         threadsSnapshotTimeMsRef.current = threadsFetchStartedAtMs;
@@ -583,7 +611,6 @@ export function useWorkspace() {
         })();
       }
 
-      const cachedDetailsSnapshot = threadDetailsRef.current;
       // Persist ownership hints before any pending cache stripping or deletion so
       // ID-less approval events keep their thread/task ownership monotonically.
       const cachedHintEntries: Array<{ id: string; hint: Partial<ApprovalOwnershipHint> }> = [];
@@ -603,31 +630,14 @@ export function useWorkspace() {
       }
       recordApprovalHints(cachedHintEntries);
 
-      const threadIdsToFetch = new Set<string>();
-      const staleZeroPendingIds = new Set<string>();
-      if (nextThreads) {
-        for (const item of nextThreads.threads) {
-          const cached = cachedDetailsSnapshot[item.id];
-          const cachedHasPending = Boolean(
-            cached && (cached.pending_approvals > 0 || cached.approvals.some(a => a.status === "pending")),
-          );
-          if (item.pending_approvals === 0 && cachedHasPending) {
-            staleZeroPendingIds.add(item.id);
-          }
-          if (
-            item.pending_approvals > 0
-            || trackedThreadIds.current.has(item.id)
-            || staleZeroPendingIds.has(item.id)
-          ) {
-            threadIdsToFetch.add(item.id);
-          }
-        }
-      }
-
-      const validThreadIds = nextThreads ? new Set(nextThreads.threads.map(t => t.id)) : null;
+      const threadIdsToFetch = reconciledThreads?.threadIdsToFetch ?? new Set<string>();
+      const staleZeroPendingIds = reconciledThreads?.staleZeroPendingIds ?? new Set<string>();
+      const validThreadIds = reconciledThreads
+        ? new Set(reconciledThreads.threads.map(t => t.id))
+        : null;
       if (validThreadIds) {
         for (const id of [...trackedThreadIds.current]) {
-          if (!validThreadIds.has(id)) {
+          if (!validThreadIds.has(id) && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion) {
             trackedThreadIds.current.delete(id);
           }
         }
@@ -635,11 +645,12 @@ export function useWorkspace() {
           let changed = false;
           const next: Record<string, ThreadDetail> = {};
           for (const [id, item] of Object.entries(current)) {
-            if (!validThreadIds.has(id)) {
+            const hasFresher = (threadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion;
+            if (!validThreadIds.has(id) && !hasFresher) {
               changed = true;
               continue;
             }
-            if (staleZeroPendingIds.has(id)) {
+            if (staleZeroPendingIds.has(id) && !hasFresher) {
               const nonPending = item.approvals.filter(a => a.status !== "pending");
               if (item.pending_approvals !== 0 || nonPending.length !== item.approvals.length) {
                 changed = true;
@@ -649,13 +660,17 @@ export function useWorkspace() {
             }
             next[id] = item;
           }
-          return changed ? next : current;
+          if (changed) {
+            threadDetailsRef.current = next;
+            return next;
+          }
+          return current;
         });
         setFailedThreadDetailIds(current => {
           let changed = false;
           const next = new Set(current);
           for (const id of [...next]) {
-            if (!validThreadIds.has(id)) {
+            if (!validThreadIds.has(id) && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion) {
               next.delete(id);
               changed = true;
             }
@@ -667,9 +682,14 @@ export function useWorkspace() {
       for (const id of threadIdsToFetch) {
         const nextSeq = (threadDetailSeqRef.current[id] ?? 0) + 1;
         threadDetailSeqRef.current[id] = nextSeq;
+        const detailFetchVersion = ++threadFreshnessCounterRef.current;
         void getThread(id).then(
           fresh => {
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
+            threadDetailVersionRef.current[id] = Math.max(
+              threadDetailVersionRef.current[id] ?? 0,
+              detailFetchVersion,
+            );
             recordApprovalHints(
               fresh.approvals.map(apr => ({
                 id: apr.id,
@@ -682,6 +702,7 @@ export function useWorkspace() {
                 },
               })),
             );
+            threadDetailsRef.current = { ...threadDetailsRef.current, [id]: fresh };
             setThreadDetails(current => ({ ...current, [id]: fresh }));
             syncThreadRowFromDetail(fresh);
             setFailedThreadDetailIds(current => {
@@ -704,11 +725,15 @@ export function useWorkspace() {
           },
           () => {
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
-            if (staleZeroPendingIds.has(id)) {
+            if (
+              staleZeroPendingIds.has(id)
+              && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion
+            ) {
               setThreadDetails(current => {
                 if (!current[id]) return current;
                 const next = { ...current };
                 delete next[id];
+                threadDetailsRef.current = next;
                 return next;
               });
             }
@@ -736,13 +761,15 @@ export function useWorkspace() {
     const stream = new EventStream(0);
     const heartbeat = watchCoreHeartbeat(signal => probeCore(API_BASE, signal), setCoreUnresponsive);
     const feed = watchAttention(getAttention, setAttention);
+    const detailScheduler = createCoalescedThreadDetailScheduler({
+      loadDetail: loadThreadDetail,
+    });
     attentionFeed.current = feed;
     const refreshVisibleAttention = () => {
       if (document.visibilityState === "visible") feed.refresh();
     };
     let timer: number | undefined;
     let disposed = false;
-    let liveConnected = false;
     const scheduleRefresh = () => {
       if (timer !== undefined) return;
       timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
@@ -752,11 +779,13 @@ export function useWorkspace() {
       if (event.id > maxSeenEventIdRef.current) {
         maxSeenEventIdRef.current = event.id;
       }
+      detailScheduler.noteStreamFrame();
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (
         event.kind === "approvals.created"
         || event.kind === "approval.reassigned"
         || event.kind === "approval.decided"
+        || event.kind === "approvals.router_approved"
       ) {
         const p = event.payload ?? {};
         const approvalId =
@@ -799,9 +828,11 @@ export function useWorkspace() {
             },
           ]);
         }
-        if (liveConnected && resolvedThreadId) {
-          void loadThreadDetail(resolvedThreadId).catch(() => {});
-        }
+        detailScheduler.onApprovalEvent({
+          threadId: resolvedThreadId,
+          approvalId: approvalId || null,
+          eventKind: event.kind,
+        });
       }
       if (/^approvals?\./.test(event.kind)) feed.refresh();
       if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
@@ -813,9 +844,13 @@ export function useWorkspace() {
     const unsubscribeProviderWaits = stream.onProviderWaits(waits => {
       if (!disposed) setProviderWaits(waits);
     });
-    stream.onConnection(value => {
+    stream.onConnection((value, meta) => {
       if (disposed) return;
-      liveConnected = value;
+      if (value) {
+        detailScheduler.onConnected(meta?.catchUpSucceeded ?? true);
+      } else {
+        detailScheduler.onDisconnected();
+      }
       setConnected(value);
       heartbeat.setConnected(value);
       feed.setConnected(value);
@@ -834,6 +869,7 @@ export function useWorkspace() {
       window.removeEventListener("focus", refreshVisibleAttention);
       document.removeEventListener("visibilitychange", refreshVisibleAttention);
       attentionFeed.current = null;
+      detailScheduler.dispose();
       feed.dispose();
       heartbeat.dispose();
       unsubscribeProviderWaits();
@@ -1170,9 +1206,15 @@ export function useWorkspace() {
             try {
               const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
                 initialAfter: maxSeenEventIdRef.current,
+                fallbackAfter: reconcileFallbackCursorRef.current[approval.id] ?? 0,
                 relatedTaskId: normalizedApproval.task_id,
                 relatedThreadId,
               });
+              if (evRes.nextFallbackCursor != null) {
+                reconcileFallbackCursorRef.current[approval.id] = evRes.nextFallbackCursor;
+              } else {
+                delete reconcileFallbackCursorRef.current[approval.id];
+              }
               mergeFetchedEvents(evRes.events);
               if (evRes.cancelled) {
                 reconciledCancelled = true;
@@ -1231,16 +1273,35 @@ export function useWorkspace() {
     const relatedThreadId = normalized.thread_id ?? matchedThread?.id ?? null;
 
     if (relatedThreadId) {
-      const detail = await loadThreadDetail(relatedThreadId);
+      const detail = await loadThreadDetail(relatedThreadId).catch(() => null);
       const found = detail?.approvals.find(item => item.id === approval.id);
       if (
         detail
         && (detail.status === "cancelled"
-          || (found && (found.status === "approved" || found.status === "denied" || found.status === "pending")))
+          || (found && (found.status === "approved" || found.status === "denied")))
       ) {
         clearReconcileFailures([approval.id]);
       } else {
-        throw new Error("未能确认该线程审批的最新状态，请稍后重试。");
+        const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
+          initialAfter: maxSeenEventIdRef.current,
+          fallbackAfter: reconcileFallbackCursorRef.current[approval.id] ?? 0,
+          relatedThreadId,
+          relatedTaskId: normalized.task_id,
+        });
+        if (evRes.nextFallbackCursor != null) {
+          reconcileFallbackCursorRef.current[approval.id] = evRes.nextFallbackCursor;
+        } else {
+          delete reconcileFallbackCursorRef.current[approval.id];
+        }
+        mergeFetchedEvents(evRes.events);
+        if (evRes.decidedStatus) {
+          setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));
+        }
+        if (evRes.resolved || (detail && found?.status === "pending")) {
+          clearReconcileFailures([approval.id]);
+        } else {
+          throw new Error("未能确认该线程审批的最新状态，请稍后重试。");
+        }
       }
     } else if (normalized.task_id) {
       const detail = await loadTaskDetail(normalized.task_id).catch(() => null);
@@ -1254,8 +1315,14 @@ export function useWorkspace() {
       } else {
         const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
           initialAfter: maxSeenEventIdRef.current,
+          fallbackAfter: reconcileFallbackCursorRef.current[approval.id] ?? 0,
           relatedTaskId: normalized.task_id,
         });
+        if (evRes.nextFallbackCursor != null) {
+          reconcileFallbackCursorRef.current[approval.id] = evRes.nextFallbackCursor;
+        } else {
+          delete reconcileFallbackCursorRef.current[approval.id];
+        }
         mergeFetchedEvents(evRes.events);
         if (evRes.decidedStatus) {
           setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));
@@ -1269,7 +1336,13 @@ export function useWorkspace() {
     } else {
       const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
         initialAfter: maxSeenEventIdRef.current,
+        fallbackAfter: reconcileFallbackCursorRef.current[approval.id] ?? 0,
       });
+      if (evRes.nextFallbackCursor != null) {
+        reconcileFallbackCursorRef.current[approval.id] = evRes.nextFallbackCursor;
+      } else {
+        delete reconcileFallbackCursorRef.current[approval.id];
+      }
       mergeFetchedEvents(evRes.events);
       if (evRes.decidedStatus) {
         setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));

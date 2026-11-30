@@ -1,5 +1,5 @@
 import type { LavenderEvent, ProviderWait } from "./api";
-import { getActivity, getEvents, websocketUrl } from "./api";
+import { getActivity, getEvents, websocketUrl } from "./api.ts";
 import type { ActivityEvent } from "./activity";
 
 const STORAGE_KEY = "lavender.last_event_id";
@@ -27,6 +27,10 @@ function writeCursor(id: number): void {
 
 export type EventListener = (event: LavenderEvent) => void;
 export type ActivityListener = (event: ActivityEvent) => void;
+export interface EventStreamConnectionMeta {
+  catchUpSucceeded: boolean;
+}
+export type ConnectionListener = (connected: boolean, meta?: EventStreamConnectionMeta) => void;
 
 export class EventStream {
   private readonly listeners = new Set<EventListener>();
@@ -40,7 +44,8 @@ export class EventStream {
   private timer: number | null = null;
   private attempt = 0;
   private stopped = false;
-  private connectionListener: ((connected: boolean) => void) | null = null;
+  private lastCatchUpSucceeded = true;
+  private connectionListener: ConnectionListener | null = null;
 
   constructor(cursor: number = readCursor()) {
     this.cursor = cursor;
@@ -71,15 +76,19 @@ export class EventStream {
 
   async start(): Promise<void> {
     if (this.stopped) return;
+    let catchUpSucceeded = false;
     try {
       await this.catchUp();
+      catchUpSucceeded = true;
     } catch {
       // The server may still be starting; the reconnect loop takes over.
+      catchUpSucceeded = false;
     }
+    this.lastCatchUpSucceeded = catchUpSucceeded;
     if (!this.stopped) this.connect();
   }
 
-  onConnection(listener: (connected: boolean) => void): void {
+  onConnection(listener: ConnectionListener): void {
     this.connectionListener = listener;
   }
 
@@ -146,7 +155,7 @@ export class EventStream {
     this.socket = socket;
     socket.onopen = () => {
       this.attempt = 0;
-      this.connectionListener?.(true);
+      this.connectionListener?.(true, { catchUpSucceeded: this.lastCatchUpSucceeded });
     };
     socket.onmessage = (message: MessageEvent) => {
       if (this.stopped) return;
@@ -177,7 +186,7 @@ export class EventStream {
       if (this.socket !== socket) return;
       this.socket = null;
       for (const listener of this.providerWaitListeners) listener([]);
-      this.connectionListener?.(false);
+      this.connectionListener?.(false, { catchUpSucceeded: this.lastCatchUpSucceeded });
       this.scheduleReconnect();
     };
   }

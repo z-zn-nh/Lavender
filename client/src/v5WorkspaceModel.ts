@@ -1177,6 +1177,7 @@ export interface PaginatedEventReconcileResult extends ApprovalEventReconcileMat
   events: LavenderEvent[];
   lastEventId: number;
   pagesFetched: number;
+  nextFallbackCursor: number | null;
 }
 
 export async function reconcileApprovalEventsPaginated(
@@ -1184,6 +1185,7 @@ export async function reconcileApprovalEventsPaginated(
   approvalId: string,
   options: {
     initialAfter?: number;
+    fallbackAfter?: number;
     relatedTaskId?: string | null;
     relatedThreadId?: string | null;
     maxPages?: number;
@@ -1194,10 +1196,16 @@ export async function reconcileApprovalEventsPaginated(
   let pagesFetched = 0;
   let maxEventId = Math.max(0, options.initialAfter ?? 0);
 
-  const scanFrom = async (startAfter: number): Promise<ApprovalEventReconcileMatch> => {
+  const scanFrom = async (
+    startAfter: number,
+    stopAtCursor: number,
+    pageLimit: number,
+  ): Promise<{ match: ApprovalEventReconcileMatch; cursor: number; exhausted: boolean }> => {
     let cursor = Math.max(0, startAfter);
-    while (pagesFetched < maxPages) {
+    let passPages = 0;
+    while (passPages < pageLimit) {
       const page = await fetchEventsPage(cursor);
+      passPages += 1;
       pagesFetched += 1;
       const pageEvents = Array.isArray(page.events) ? page.events : [];
       if (pageEvents.length > 0) {
@@ -1223,20 +1231,44 @@ export async function reconcileApprovalEventsPaginated(
         options.relatedThreadId,
       );
       if (match.resolved) {
-        return match;
+        return { match, cursor: nextCursor, exhausted: true };
       }
       if (pageEvents.length === 0 || nextCursor <= cursor) {
-        break;
+        return {
+          match: { resolved: false, decidedStatus: null, cancelled: false },
+          cursor: nextCursor,
+          exhausted: true,
+        };
       }
       cursor = nextCursor;
+      if (cursor >= stopAtCursor) {
+        return {
+          match: { resolved: false, decidedStatus: null, cancelled: false },
+          cursor,
+          exhausted: true,
+        };
+      }
     }
-    return { resolved: false, decidedStatus: null, cancelled: false };
+    return {
+      match: { resolved: false, decidedStatus: null, cancelled: false },
+      cursor,
+      exhausted: false,
+    };
   };
 
   const initialAfter = Math.max(0, options.initialAfter ?? 0);
-  let match = await scanFrom(initialAfter);
-  if (!match.resolved && initialAfter > 0 && pagesFetched < maxPages) {
-    match = await scanFrom(0);
+  const inc = await scanFrom(initialAfter, Number.POSITIVE_INFINITY, maxPages);
+  let match = inc.match;
+  let nextFallbackCursor: number | null = null;
+  if (!match.resolved && initialAfter > 0) {
+    const fallbackStart = Math.max(0, Math.min(options.fallbackAfter ?? 0, initialAfter));
+    if (fallbackStart < initialAfter) {
+      const fb = await scanFrom(fallbackStart, initialAfter, maxPages);
+      match = fb.match;
+      if (!match.resolved && !fb.exhausted && fb.cursor < initialAfter) {
+        nextFallbackCursor = fb.cursor;
+      }
+    }
   }
   const mergedEvents = mergeThreadEvents([], collected);
   const finalMatch = match.resolved
@@ -1252,6 +1284,354 @@ export async function reconcileApprovalEventsPaginated(
     events: mergedEvents,
     lastEventId: maxEventId,
     pagesFetched,
+    nextFallbackCursor: finalMatch.resolved ? null : nextFallbackCursor,
+  };
+}
+
+export interface ReconcileRefreshedThreadsResult {
+  threads: ThreadView[];
+  staleZeroPendingIds: Set<string>;
+  threadIdsToFetch: Set<string>;
+  fresherThreadIds: Set<string>;
+}
+
+/**
+ * Reconcile a freshly returned `/threads` snapshot against any newer per-thread
+ * detail commits that started after the `/threads` fetch began.
+ *
+ * Ensures an older `/threads` response with `pending_approvals === 0` can never
+ * roll back a fresher `loadThreadDetail` that already committed `pending_approvals > 0`
+ * and its live pending approval, nor strip those pending approvals from cache.
+ */
+export function reconcileRefreshedThreads({
+  fetchedThreads,
+  threadsFetchVersion,
+  cachedDetails,
+  threadDetailVersions,
+  trackedThreadIds,
+  locallyCancelledThreadIds,
+  currentThreads = [],
+}: {
+  fetchedThreads: readonly ThreadView[];
+  threadsFetchVersion: number;
+  cachedDetails: Readonly<Record<string, ThreadDetail>>;
+  threadDetailVersions: Readonly<Record<string, number>>;
+  trackedThreadIds: ReadonlySet<string>;
+  locallyCancelledThreadIds: ReadonlySet<string>;
+  currentThreads?: readonly ThreadView[];
+}): ReconcileRefreshedThreadsResult {
+  const threads: ThreadView[] = [];
+  const staleZeroPendingIds = new Set<string>();
+  const threadIdsToFetch = new Set<string>();
+  const fresherThreadIds = new Set<string>();
+  const seenIds = new Set<string>();
+
+  for (const item of fetchedThreads) {
+    seenIds.add(item.id);
+    const locallyCancelled = locallyCancelledThreadIds.has(item.id);
+    const cached = cachedDetails[item.id];
+    const detailVersion = threadDetailVersions[item.id] ?? 0;
+    const hasFresherDetail = Boolean(cached && detailVersion > threadsFetchVersion);
+
+    if (locallyCancelled) {
+      threads.push({
+        ...item,
+        status: "cancelled",
+        active: false,
+        pending_approvals: 0,
+      });
+      const cachedHasPending = Boolean(
+        cached && (cached.pending_approvals > 0 || cached.approvals.some(a => a.status === "pending")),
+      );
+      if (cachedHasPending) {
+        staleZeroPendingIds.add(item.id);
+      }
+      if (trackedThreadIds.has(item.id) || staleZeroPendingIds.has(item.id)) {
+        threadIdsToFetch.add(item.id);
+      }
+      continue;
+    }
+
+    if (hasFresherDetail && cached) {
+      fresherThreadIds.add(item.id);
+      threads.push({
+        ...item,
+        status: cached.status,
+        active: cached.active,
+        pending_approvals: cached.pending_approvals,
+        generation: cached.generation,
+        latest_run: cached.latest_run,
+      });
+      continue;
+    }
+
+    threads.push(item);
+    const cachedHasPending = Boolean(
+      cached && (cached.pending_approvals > 0 || cached.approvals.some(a => a.status === "pending")),
+    );
+    if (item.pending_approvals === 0 && cachedHasPending) {
+      staleZeroPendingIds.add(item.id);
+    }
+    if (
+      item.pending_approvals > 0
+      || trackedThreadIds.has(item.id)
+      || staleZeroPendingIds.has(item.id)
+    ) {
+      threadIdsToFetch.add(item.id);
+    }
+  }
+
+  // Also protect brand-new threads whose detail was loaded after this `/threads` fetch started.
+  const currentById = new Map(currentThreads.map(row => [row.id, row]));
+  for (const [id, cached] of Object.entries(cachedDetails)) {
+    if (seenIds.has(id)) continue;
+    const detailVersion = threadDetailVersions[id] ?? 0;
+    if (detailVersion <= threadsFetchVersion) continue;
+    fresherThreadIds.add(id);
+    const locallyCancelled = locallyCancelledThreadIds.has(id);
+    const existing = currentById.get(id);
+    if (existing) {
+      threads.push({
+        ...existing,
+        status: locallyCancelled ? "cancelled" : cached.status,
+        active: locallyCancelled ? false : cached.active,
+        pending_approvals: locallyCancelled ? 0 : cached.pending_approvals,
+        generation: cached.generation,
+        latest_run: cached.latest_run,
+      });
+    } else {
+      const {
+        root_path: _rootPath,
+        has_session: _hasSession,
+        capabilities: _capabilities,
+        approvals: _approvals,
+        ...baseView
+      } = cached;
+      threads.push({
+        ...baseView,
+        status: locallyCancelled ? "cancelled" : cached.status,
+        active: locallyCancelled ? false : cached.active,
+        pending_approvals: locallyCancelled ? 0 : cached.pending_approvals,
+      });
+    }
+  }
+
+  return { threads, staleZeroPendingIds, threadIdsToFetch, fresherThreadIds };
+}
+
+export interface CoalescedThreadDetailScheduler {
+  onConnected: (catchUpSucceeded: boolean) => void;
+  onDisconnected: () => void;
+  noteStreamFrame: () => void;
+  onApprovalEvent: (params: {
+    threadId: string | null;
+    approvalId: string | null;
+    eventKind: string;
+  }) => void;
+  dispose: () => void;
+  getState: () => {
+    connected: boolean;
+    inReplayWindow: boolean;
+    pendingThreadIds: string[];
+    inFlightThreadIds: string[];
+  };
+}
+
+/**
+ * Coalesces per-thread detail refreshes from WS approval events:
+ * - Deduplicates rapid bursts per thread via debounce + per-thread single-flight.
+ * - When HTTP catch-up failed before WS opened (`catchUpSucceeded === false`),
+ *   holds detail fetches during the WS historical replay burst until quiescence,
+ *   then drops approvals already decided within the burst and fires at most one
+ *   detail fetch per unique thread still having an undecided approval.
+ */
+export function createCoalescedThreadDetailScheduler({
+  loadDetail,
+  debounceMs = 100,
+  replayQuietMs = 220,
+}: {
+  loadDetail: (threadId: string) => Promise<unknown>;
+  debounceMs?: number;
+  replayQuietMs?: number;
+}): CoalescedThreadDetailScheduler {
+  let disposed = false;
+  let connected = false;
+  let inReplayWindow = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let replayTimer: ReturnType<typeof setTimeout> | null = null;
+  const pendingIds = new Set<string>();
+  const inFlightIds = new Set<string>();
+  const requeueAfterInFlight = new Set<string>();
+
+  // Track approvals seen during a catch-up-failed WS replay burst so already-decided
+  // historical approvals do not trigger redundant `GET /threads/{id}` calls.
+  const replayPendingByThread = new Map<string, Set<string>>();
+  const replayIdlessThreads = new Set<string>();
+  const replayDecidedApprovals = new Set<string>();
+
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const clearReplayTimer = () => {
+    if (replayTimer !== null) {
+      clearTimeout(replayTimer);
+      replayTimer = null;
+    }
+  };
+
+  const clearReplayState = () => {
+    inReplayWindow = false;
+    clearReplayTimer();
+    replayPendingByThread.clear();
+    replayIdlessThreads.clear();
+    replayDecidedApprovals.clear();
+  };
+
+  const flush = () => {
+    flushTimer = null;
+    if (disposed || !connected) return;
+    const batch = [...pendingIds];
+    pendingIds.clear();
+    for (const threadId of batch) {
+      if (inFlightIds.has(threadId)) {
+        requeueAfterInFlight.add(threadId);
+        continue;
+      }
+      inFlightIds.add(threadId);
+      void Promise.resolve()
+        .then(() => loadDetail(threadId))
+        .catch(() => {})
+        .finally(() => {
+          inFlightIds.delete(threadId);
+          if (disposed) return;
+          if (requeueAfterInFlight.delete(threadId) && connected) {
+            scheduleThread(threadId);
+          }
+        });
+    }
+  };
+
+  const scheduleThread = (threadId: string) => {
+    if (disposed || !connected || !threadId) return;
+    if (inFlightIds.has(threadId)) {
+      requeueAfterInFlight.add(threadId);
+      return;
+    }
+    pendingIds.add(threadId);
+    if (flushTimer === null) {
+      flushTimer = setTimeout(flush, debounceMs);
+    }
+  };
+
+  const finishReplayWindow = () => {
+    replayTimer = null;
+    if (!inReplayWindow || disposed || !connected) return;
+    const threadsToRefresh = new Set<string>(replayIdlessThreads);
+    for (const [threadId, approvalIds] of replayPendingByThread.entries()) {
+      for (const approvalId of approvalIds) {
+        if (!replayDecidedApprovals.has(approvalId)) {
+          threadsToRefresh.add(threadId);
+          break;
+        }
+      }
+    }
+    clearReplayState();
+    for (const threadId of threadsToRefresh) {
+      scheduleThread(threadId);
+    }
+  };
+
+  const armReplayTimer = () => {
+    clearReplayTimer();
+    if (!inReplayWindow || disposed || !connected) return;
+    replayTimer = setTimeout(finishReplayWindow, replayQuietMs);
+  };
+
+  const onConnected = (catchUpSucceeded: boolean) => {
+    if (disposed) return;
+    connected = true;
+    clearReplayState();
+    if (!catchUpSucceeded) {
+      inReplayWindow = true;
+      armReplayTimer();
+    }
+  };
+
+  const onDisconnected = () => {
+    connected = false;
+    clearReplayState();
+    clearFlushTimer();
+    pendingIds.clear();
+    requeueAfterInFlight.clear();
+  };
+
+  const noteStreamFrame = () => {
+    if (disposed || !connected || !inReplayWindow) return;
+    armReplayTimer();
+  };
+
+  const onApprovalEvent = ({
+    threadId,
+    approvalId,
+    eventKind,
+  }: {
+    threadId: string | null;
+    approvalId: string | null;
+    eventKind: string;
+  }) => {
+    if (disposed || !connected) return;
+    if (inReplayWindow) {
+      armReplayTimer();
+      if (eventKind === "approval.decided" || eventKind === "approvals.router_approved") {
+        if (approvalId) {
+          replayDecidedApprovals.add(approvalId);
+        }
+        return;
+      }
+      if (!threadId) return;
+      if (approvalId) {
+        if (replayDecidedApprovals.has(approvalId)) return;
+        let ids = replayPendingByThread.get(threadId);
+        if (!ids) {
+          ids = new Set<string>();
+          replayPendingByThread.set(threadId, ids);
+        }
+        ids.add(approvalId);
+      } else {
+        replayIdlessThreads.add(threadId);
+      }
+      return;
+    }
+    if (threadId) {
+      scheduleThread(threadId);
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    connected = false;
+    clearReplayState();
+    clearFlushTimer();
+    pendingIds.clear();
+    requeueAfterInFlight.clear();
+  };
+
+  return {
+    onConnected,
+    onDisconnected,
+    noteStreamFrame,
+    onApprovalEvent,
+    dispose,
+    getState: () => ({
+      connected,
+      inReplayWindow,
+      pendingThreadIds: [...pendingIds],
+      inFlightThreadIds: [...inFlightIds],
+    }),
   };
 }
 
@@ -1350,6 +1730,7 @@ export function createThreadEventSyncRunner({
     const task = (async () => {
       let nextMode: ThreadEventSyncMode | null = mode;
       let queuedRetries = 0;
+      let retryingQueuedMode: ThreadEventSyncMode | null = null;
 
       try {
         while (nextMode !== null && !disposed && !signal.aborted) {
@@ -1395,6 +1776,7 @@ export function createThreadEventSyncRunner({
             onHasMoreChange?.(res.hasMore);
             onErrorChange?.(null);
             queuedRetries = 0;
+            retryingQueuedMode = null;
 
             const queued: ThreadEventSyncMode | null = pendingMode;
             if (queued) {
@@ -1407,17 +1789,22 @@ export function createThreadEventSyncRunner({
             }
             onErrorChange?.(exc);
 
-            const queued: ThreadEventSyncMode | null = pendingMode;
-            if (queued && queuedRetries < maxQueuedRetries) {
+            const effectiveQueued: ThreadEventSyncMode | null =
+              pendingMode === "full" || retryingQueuedMode === "full"
+                ? "full"
+                : (pendingMode ?? retryingQueuedMode);
+            if (effectiveQueued && queuedRetries < maxQueuedRetries) {
               pendingMode = null;
+              retryingQueuedMode = effectiveQueued;
               queuedRetries += 1;
-              nextMode = queued === "full" && lastEventId === 0 ? "full" : "incremental";
+              nextMode = effectiveQueued === "full" && lastEventId === 0 ? "full" : "incremental";
               await waitAbortable(retryDelayMs, signal);
               if (disposed || signal.aborted) return;
               continue;
             }
-            // Retry budget exhausted or no follow-up queued: clear stale pending flag cleanly.
+            // Retry budget exhausted or no follow-up queued: clear stale pending flags cleanly.
             pendingMode = null;
+            retryingQueuedMode = null;
             break;
           }
         }

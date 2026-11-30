@@ -7,6 +7,7 @@ import {
 	buildAskRouterApprovalDraft,
 	collectPendingApprovals,
 	computePendingApprovalGap,
+	createCoalescedThreadDetailScheduler,
 	createThreadEventSyncRunner,
 	fetchThreadEventsPaginated,
 	findApprovalDecisionInEvents,
@@ -20,11 +21,13 @@ import {
 	mergeApprovalRecord,
 	mergeThreadEvents,
 	reconcileApprovalEventsPaginated,
+	reconcileRefreshedThreads,
 	resolveApprovalTarget,
 	threadMetaLabel,
 	threadStatusKind,
 	threadSteerCapabilityHint,
 } from "../src/v5WorkspaceModel.ts";
+import { EventStream } from "../src/events.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 
@@ -1648,6 +1651,14 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(chat, /<ThreadApprovalCard\b/);
 	assert.match(chat, /mergeApprovalRecord/);
 
+	assert.match(hook, /reconcileRefreshedThreads/);
+	assert.match(hook, /createCoalescedThreadDetailScheduler/);
+	assert.match(hook, /reconcileFallbackCursorRef/);
+	assert.match(hook, /threadFreshnessCounterRef/);
+	assert.match(hook, /threadDetailVersionRef/);
+	const eventsSrc = read("../src/events.ts");
+	assert.match(eventsSrc, /catchUpSucceeded/);
+
 	assert.match(sidebar, /export const SIDEBAR_DEFAULT_WIDTH = 256;/);
 	assert.match(sidebar, /role="tablist"[\s\S]*?<span>线程<\/span>[\s\S]*?<span>产出<\/span>/);
 	assert.match(sidebar, /后台 · \{workersCount\}/);
@@ -1659,4 +1670,401 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(panelView, /让 R 整理此面板/);
 	assert.match(panelView, /fetchSeqRef/);
 	assert.match(search, /group:\s*"线程"/);
+});
+
+test("Review-4 Blocker 1: stale /threads(pending=0) never overwrites a fresher loadThreadDetail(pending=1)", () => {
+	// refresh() started at version 1; while in flight, loadThreadDetail("t-1") started at version 2
+	// and committed pending_approvals=1 with approval apr-live.
+	const fresherDetail = {
+		id: "t-1",
+		folder_id: "f-1",
+		folder_path: "D:\\Lavender",
+		task_id: "task-1",
+		adapter: "pi_rpc",
+		role: "writer",
+		title: "Live Thread",
+		status: "waiting_user",
+		active: true,
+		generation: 1,
+		created_at: "2026-11-30T00:00:00Z",
+		updated_at: "2026-11-30T00:01:00Z",
+		pending_approvals: 1,
+		latest_run: null,
+		approvals: [
+			{
+				id: "apr-live",
+				created_at: "2026-11-30T00:01:00Z",
+				status: "pending",
+				tool_name: "write_file",
+				arguments: { path: "a.ts" },
+				reason: "write",
+				thread_id: "t-1",
+				task_id: "task-1",
+			},
+		],
+	};
+
+	const olderListSnapshot = [
+		{
+			id: "t-1",
+			folder_id: "f-1",
+			folder_path: "D:\\Lavender",
+			task_id: "task-1",
+			adapter: "pi_rpc",
+			role: "writer",
+			title: "Live Thread",
+			status: "running",
+			active: true,
+			generation: 1,
+			created_at: "2026-11-30T00:00:00Z",
+			updated_at: "2026-11-30T00:00:00Z",
+			pending_approvals: 0,
+			latest_run: null,
+		},
+	];
+
+	const reconciled = reconcileRefreshedThreads({
+		fetchedThreads: olderListSnapshot,
+		threadsFetchVersion: 1,
+		cachedDetails: { "t-1": fresherDetail },
+		threadDetailVersions: { "t-1": 2 },
+		trackedThreadIds: new Set(["t-1"]),
+		locallyCancelledThreadIds: new Set(),
+	});
+
+	assert.equal(reconciled.fresherThreadIds.has("t-1"), true);
+	assert.equal(reconciled.staleZeroPendingIds.has("t-1"), false);
+	assert.equal(reconciled.threadIdsToFetch.has("t-1"), false);
+	assert.equal(reconciled.threads[0].pending_approvals, 1);
+	assert.equal(reconciled.threads[0].status, "waiting_user");
+
+	// Downstream approval state & gap stay consistent with approval apr-live visible
+	const state = buildApprovalState({
+		threads: reconciled.threads,
+		threadDetails: [fresherDetail],
+		events: [],
+		details: [],
+		decisions: {},
+		folders: [],
+		approvalReceipts: {},
+	});
+	const pending = state.pending;
+	assert.equal(state.confirmedPendingIds.has("apr-live"), true);
+	assert.equal(pending.map((item) => item.approval.id).includes("apr-live"), true);
+	const gap = computePendingApprovalGap(
+		reconciled.threads,
+		{ "t-1": fresherDetail },
+		pending,
+	);
+	assert.equal(gap.totalCount, 1);
+	assert.equal(gap.unresolvedCount, 0);
+
+	// Conversely, when the cached detail is OLDER than refresh (version 1 <= fetchVersion 2),
+	// pending_approvals=0 IS treated as staleZeroPending and scheduled for refresh.
+	const staleReconciled = reconcileRefreshedThreads({
+		fetchedThreads: olderListSnapshot,
+		threadsFetchVersion: 2,
+		cachedDetails: { "t-1": fresherDetail },
+		threadDetailVersions: { "t-1": 1 },
+		trackedThreadIds: new Set(),
+		locallyCancelledThreadIds: new Set(),
+	});
+	assert.equal(staleReconciled.fresherThreadIds.has("t-1"), false);
+	assert.equal(staleReconciled.staleZeroPendingIds.has("t-1"), true);
+	assert.equal(staleReconciled.threadIdsToFetch.has("t-1"), true);
+	assert.equal(staleReconciled.threads[0].pending_approvals, 0);
+});
+
+test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids HTTP storm and coalesces per thread", async () => {
+	const origWindow = globalThis.window;
+	const origFetch = globalThis.fetch;
+	const origWebSocket = globalThis.WebSocket;
+
+	const sockets = [];
+	class MockWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.onopen = null;
+			this.onmessage = null;
+			this.onerror = null;
+			this.onclose = null;
+			sockets.push(this);
+		}
+		close() {}
+	}
+
+	globalThis.window = {
+		setTimeout: globalThis.setTimeout.bind(globalThis),
+		clearTimeout: globalThis.clearTimeout.bind(globalThis),
+		localStorage: {
+			getItem: () => null,
+			setItem: () => {},
+		},
+		location: { protocol: "http:", host: "127.0.0.1:8787" },
+	};
+	globalThis.fetch = async () => new Response("service unavailable", { status: 503 });
+	globalThis.WebSocket = MockWebSocket;
+
+	const detailCalls = [];
+	const scheduler = createCoalescedThreadDetailScheduler({
+		loadDetail: async (threadId) => {
+			detailCalls.push(threadId);
+		},
+		debounceMs: 20,
+		replayQuietMs: 40,
+	});
+	const stream = new EventStream(0);
+	const connectionEvents = [];
+
+	try {
+		stream.onConnection((connected, meta) => {
+			connectionEvents.push({ connected, catchUpSucceeded: meta?.catchUpSucceeded });
+			if (connected) scheduler.onConnected(meta?.catchUpSucceeded ?? true);
+			else scheduler.onDisconnected();
+		});
+		stream.on((event) => {
+			scheduler.noteStreamFrame();
+			if (
+				event.kind === "approvals.created"
+				|| event.kind === "approval.reassigned"
+				|| event.kind === "approval.decided"
+				|| event.kind === "approvals.router_approved"
+			) {
+				const p = event.payload ?? {};
+				scheduler.onApprovalEvent({
+					threadId: typeof p.thread_id === "string" ? p.thread_id : null,
+					approvalId:
+						typeof p.id === "string"
+							? p.id
+							: typeof p.approval_id === "string"
+								? p.approval_id
+								: null,
+					eventKind: event.kind,
+				});
+			}
+		});
+
+		await stream.start();
+		assert.equal(sockets.length, 1);
+		const sock = sockets[0];
+		sock.onopen?.();
+		assert.deepEqual(connectionEvents, [{ connected: true, catchUpSucceeded: false }]);
+		assert.equal(scheduler.getState().inReplayWindow, true);
+
+		// Replay 10 historical already-decided approval pairs for thread t-hist
+		// plus 10 undecided historical approval frames for thread t-open.
+		let evId = 1;
+		for (let i = 0; i < 10; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: "2026-11-30T00:00:00Z",
+						kind: "approvals.created",
+						payload: { id: `apr-done-${i}`, thread_id: "t-hist" },
+					},
+				}),
+			});
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: "2026-11-30T00:00:01Z",
+						kind: "approval.decided",
+						payload: { approval_id: `apr-done-${i}`, thread_id: "t-hist", status: "approved" },
+					},
+				}),
+			});
+		}
+		for (let i = 0; i < 10; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: "2026-11-30T00:00:02Z",
+						kind: "approvals.created",
+						payload: { id: `apr-open-${i}`, thread_id: "t-open" },
+					},
+				}),
+			});
+		}
+
+		// During replay burst, zero detail fetches fired immediately.
+		assert.equal(detailCalls.length, 0);
+
+		// Wait past replayQuietMs + debounceMs.
+		await new Promise((r) => setTimeout(r, 110));
+		assert.equal(scheduler.getState().inReplayWindow, false);
+		// t-hist had only decided approvals -> 0 calls; t-open had 10 frames -> coalesced to exactly 1 call!
+		assert.deepEqual(detailCalls, ["t-open"]);
+
+		// Subsequent live burst of 5 frames on t-live coalesces to exactly 1 call.
+		for (let i = 0; i < 5; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: "2026-11-30T00:01:00Z",
+						kind: "approvals.created",
+						payload: { id: `apr-live-${i}`, thread_id: "t-live" },
+					},
+				}),
+			});
+		}
+		await new Promise((r) => setTimeout(r, 60));
+		assert.deepEqual(detailCalls, ["t-open", "t-live"]);
+	} finally {
+		scheduler.dispose();
+		stream.close();
+		globalThis.window = origWindow;
+		globalThis.fetch = origFetch;
+		globalThis.WebSocket = origWebSocket;
+	}
+});
+
+test("Review-4 Blocker 3: createThreadEventSyncRunner preserves a single queued sync across consecutive retries up to maxQueuedRetries", async () => {
+	// Scenario A: page 1 commits cursor 2; while page 2 is in flight, incremental is queued ONCE;
+	// after=2 fails TWICE and succeeds on the 3rd attempt (maxQueuedRetries=2).
+	const cursorsA = [];
+	let page2FailuresLeft = 2;
+	let runnerA;
+	let eventsA = [];
+	const errorsA = [];
+
+	runnerA = createThreadEventSyncRunner({
+		fetchPage: async (after) => {
+			cursorsA.push(after);
+			if (after === 0) {
+				return {
+					events: [
+						{ id: 1, created_at: "2026-11-30T00:00:01Z", kind: "pi.delta", payload: {} },
+						{ id: 2, created_at: "2026-11-30T00:00:02Z", kind: "pi.delta", payload: {} },
+					],
+					last_event_id: 2,
+				};
+			}
+			if (after === 2) {
+				if (page2FailuresLeft === 2) {
+					// Queue incremental ONLY ONCE while page 2 is in flight.
+					void runnerA.trigger("incremental");
+				}
+				if (page2FailuresLeft > 0) {
+					page2FailuresLeft -= 1;
+					throw new Error("transient network error");
+				}
+				return {
+					events: [
+						{ id: 3, created_at: "2026-11-30T00:00:03Z", kind: "pi.delta", payload: {} },
+					],
+					last_event_id: 3,
+				};
+			}
+			return { events: [], last_event_id: after };
+		},
+		pageSize: 2,
+		maxPages: 5,
+		maxQueuedRetries: 2,
+		retryDelayMs: 5,
+		onReplaceEvents: (evs) => {
+			eventsA = [...evs];
+		},
+		onAppendEvents: (evs) => {
+			eventsA = mergeThreadEvents(eventsA, evs);
+		},
+		onErrorChange: (err) => errorsA.push(err),
+	});
+
+	await runnerA.trigger("full");
+	assert.deepEqual(cursorsA, [0, 2, 2, 2]);
+	assert.deepEqual(eventsA.map((e) => e.id), [1, 2, 3]);
+	assert.equal(errorsA[errorsA.length - 1], null);
+	assert.equal(runnerA.getState().inFlight, false);
+	assert.equal(runnerA.getState().pendingMode, null);
+
+	// Scenario B: 3 consecutive failures stop cleanly after exhausting maxQueuedRetries=2 (no infinite loop).
+	const cursorsB = [];
+	let queuedOnce = false;
+	let runnerB;
+	runnerB = createThreadEventSyncRunner({
+		fetchPage: async (after) => {
+			cursorsB.push(after);
+			if (after === 0) {
+				return {
+					events: [
+						{ id: 1, created_at: "2026-11-30T00:00:01Z", kind: "pi.delta", payload: {} },
+						{ id: 2, created_at: "2026-11-30T00:00:02Z", kind: "pi.delta", payload: {} },
+					],
+					last_event_id: 2,
+				};
+			}
+			if (!queuedOnce) {
+				queuedOnce = true;
+				void runnerB.trigger("incremental");
+			}
+			throw new Error("persistent outage");
+		},
+		pageSize: 2,
+		maxPages: 5,
+		maxQueuedRetries: 2,
+		retryDelayMs: 5,
+		onReplaceEvents: () => {},
+		onAppendEvents: () => {},
+	});
+
+	await runnerB.trigger("full");
+	assert.deepEqual(cursorsB, [0, 2, 2, 2]);
+	assert.equal(runnerB.getState().inFlight, false);
+	assert.equal(runnerB.getState().pendingMode, null);
+});
+
+test("Review-4 Non-blocking 1: reconcileApprovalEventsPaginated separates fallback budget and continues via nextFallbackCursor", async () => {
+	// Simulate 51000 historical events (1000 per page) with decision at event id 50001.
+	const fetchEventsPage = async (after) => {
+		if (after >= 51000) {
+			return { events: [], last_event_id: 51000 };
+		}
+		const start = after + 1;
+		const end = Math.min(after + 1000, 51000);
+		const events = [];
+		if (50001 >= start && 50001 <= end) {
+			events.push({
+				id: 50001,
+				created_at: "2026-11-30T00:00:00Z",
+				kind: "approval.decided",
+				payload: { approval_id: "apr-deep", status: "approved" },
+			});
+		} else {
+			events.push({
+				id: end,
+				created_at: "2026-11-30T00:00:00Z",
+				kind: "pi.delta",
+				payload: {},
+			});
+		}
+		return { events, last_event_id: end };
+	};
+
+	// Pass 1: incremental (1 page at 51000) + fallback (50 full pages: 0 -> 50000).
+	const pass1 = await reconcileApprovalEventsPaginated(fetchEventsPage, "apr-deep", {
+		initialAfter: 51000,
+		maxPages: 50,
+	});
+	assert.equal(pass1.resolved, false);
+	assert.equal(pass1.pagesFetched, 51);
+	assert.equal(pass1.nextFallbackCursor, 50000);
+
+	// Pass 2: resumes fallback from nextFallbackCursor=50000 and immediately finds decision 50001.
+	const pass2 = await reconcileApprovalEventsPaginated(fetchEventsPage, "apr-deep", {
+		initialAfter: 51000,
+		fallbackAfter: pass1.nextFallbackCursor,
+		maxPages: 50,
+	});
+	assert.equal(pass2.resolved, true);
+	assert.equal(pass2.decidedStatus, "approved");
+	assert.equal(pass2.nextFallbackCursor, null);
+	assert.equal(pass2.pagesFetched, 2);
 });
