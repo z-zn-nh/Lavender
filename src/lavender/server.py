@@ -2254,9 +2254,14 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         if origin is not None and origin not in _cors_origins():
             await websocket.close(code=1008)
             return
-        await websocket.accept()
         repo = app.state.repo
         activity = app.state.router.activity.bus
+        # Freeze both replay sources before accepting the connection. New entries
+        # stay in the ledger/bus until the live loop reads them after the marker.
+        replay_through = repo.latest_event_id()
+        replay_activity = activity.snapshot(activity_after) if activity_after > 0 else []
+        activity_after = max(activity_after, activity.last_seq)
+        await websocket.accept()
         listener = repo.subscribe()
         activity_listener = activity.subscribe()
         limiter = app.state.provider_rate_limiter
@@ -2268,13 +2273,21 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         changes: list[asyncio.Task] = []
         last_waits = None
         try:
-            # Only a reconnecting client has a cursor; a fresh client wants live only.
-            if activity_after > 0:
-                for frame in activity.snapshot(activity_after):
-                    await websocket.send_json({"type": "activity", "activity": frame})
-                    activity_after = frame["seq"]
-            else:
-                activity_after = activity.last_seq
+            for frame in replay_activity:
+                await websocket.send_json({"type": "activity", "activity": frame})
+            replay_cursor = None
+            replay_count = 0
+            while after < replay_through:
+                events = repo.events(after, limit=1000, through=replay_through)
+                if not events:
+                    break
+                for event in events:
+                    await websocket.send_json(WebSocketEvent(event=_public_event(event)).model_dump(mode="json"))
+                    after = replay_cursor = event.id
+                    replay_count += 1
+                if receive.done() and receive.result()["type"] == "websocket.disconnect":
+                    return
+            await websocket.send_json({"type": "replay_complete", "cursor": replay_cursor, "count": replay_count})
             while True:
                 for signal in listeners:
                     signal.clear()

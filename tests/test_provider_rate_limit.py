@@ -282,6 +282,7 @@ def test_core_queue_snapshot_reconnect_and_cancel_with_control_routes(tmp_path, 
         holder = client.portal.call(start, core_limiter)
         url = f"/ws?provider_waits=true&after={after}"
         with client.websocket_connect(url) as ws:
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             assert ws.receive_json() == {"type": "provider_waits", "waits": []}
             attempt = client.portal.start_task_soon(core_limiter.acquire, "chatflowsai")
             snapshot = ws.receive_json()
@@ -289,6 +290,7 @@ def test_core_queue_snapshot_reconnect_and_cancel_with_control_routes(tmp_path, 
             wait, = snapshot["waits"]
             assert wait == {"id": wait["id"], "provider": "chatflowsai", "source": "core", "reasons": ["concurrency"]}
         with client.websocket_connect(url) as ws:
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             assert ws.receive_json() == snapshot
             cancel_path = f"/model/rate-limit/waits/{wait['id']}/cancel"
             assert client.post(cancel_path).json() == {"cancelled": True}

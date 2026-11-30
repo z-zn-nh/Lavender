@@ -155,10 +155,16 @@ class Repository:
         self._notify()
         return event
 
+    def latest_event_id(self) -> int:
+        return self.connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+
     def events(self, after: int = 0, conversation_id: str | None = None,
-               limit: int | None = None) -> list[Event]:
+               limit: int | None = None, *, through: int | None = None) -> list[Event]:
         sql = "SELECT * FROM events WHERE id > ?"
         params: list = [after]
+        if through is not None:
+            sql += " AND id <= ?"
+            params.append(through)
         if conversation_id is not None:
             sql += " AND conversation_id = ?"
             params.append(conversation_id)

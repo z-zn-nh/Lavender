@@ -512,7 +512,10 @@ def test_post_message_with_attachments_no_abs_paths_and_local_guard(tmp_path):
 
             ws_events = []
             while True:
-                ev = ws.receive_json()["event"]
+                frame = ws.receive_json()
+                if frame["type"] != "event":
+                    continue
+                ev = frame["event"]
                 ws_events.append(ev)
                 if ev["kind"] == "turn.finished":
                     break

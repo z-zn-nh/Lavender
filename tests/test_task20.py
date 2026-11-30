@@ -280,6 +280,7 @@ def test_activity_endpoint_and_websocket_push(tmp_path):
 
         last_event = client.get("/events").json()["last_event_id"]
         with client.websocket_connect(f"/ws?after={last_event}") as ws:
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             client.portal.call(emit)
             frame = ws.receive_json()
             assert frame["type"] == "activity"
@@ -296,6 +297,7 @@ def test_websocket_does_not_replay_activity_without_a_cursor(tmp_path):
             conversation_id="default", tool="ws_write", summary="旧的"))
         last_event = client.get("/events").json()["last_event_id"]
         with client.websocket_connect(f"/ws?after={last_event}") as ws:
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             client.portal.call(lambda: app.state.router.activity.start(
                 conversation_id="default", tool="ws_read", summary="新的"))
             frame = ws.receive_json()

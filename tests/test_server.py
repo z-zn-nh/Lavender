@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocket
 
 from lavender.model import ChatResponse, FakeModelClient
 from lavender.models import EventsResponse, PostMessageResponse, WebSocketEvent
@@ -20,6 +21,7 @@ def test_http_and_websocket_live_events_and_reconnect(tmp_path):
     ]), workspace=tmp_path)
     with TestClient(app) as client:
         with client.websocket_connect("/ws?after=0") as websocket:
+            assert websocket.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             response = client.post("/messages", json={"conversation_id": "chat", "content": "Hi"})
             assert response.status_code == 202
             accepted = PostMessageResponse.model_validate(response.json())
@@ -42,7 +44,10 @@ def test_http_and_websocket_live_events_and_reconnect(tmp_path):
         with client.websocket_connect(f"/ws?after={cursor}") as websocket:
             resumed = []
             while True:
-                event = websocket.receive_json()["event"]
+                frame = websocket.receive_json()
+                if frame["type"] == "replay_complete":
+                    continue
+                event = frame["event"]
                 resumed.append(event)
                 if event["kind"] == "turn.finished":
                     break
@@ -58,6 +63,7 @@ def test_http_validation_pagination_and_offline_default(tmp_path):
         assert client.get("/events?after=-1").status_code == 422
         assert client.get("/events?limit=1001").status_code == 422
         with client.websocket_connect("/ws") as websocket:
+            assert websocket.receive_json() == {"type": "replay_complete", "cursor": None, "count": 0}
             assert client.post("/messages", json={"content": "Hello"}).status_code == 202
             while websocket.receive_json()["event"]["kind"] != "turn.finished":
                 pass
@@ -75,3 +81,41 @@ def test_http_validation_pagination_and_offline_default(tmp_path):
     # Reopening the app keeps the event cursor and ledger.
     with TestClient(create_app(tmp_path / "core.db", workspace=tmp_path)) as client:
         assert client.get("/events").json() == whole
+
+
+def test_websocket_replay_boundary_across_pages(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "core.db", FakeModelClient([]), workspace=tmp_path)
+    with TestClient(app) as client:
+        repo = app.state.repo
+        activity = app.state.router.activity.bus
+
+        def seed():
+            before = repo.append_event("chat", "test.before", {}).id
+            history = [repo.append_event("chat", "test.history", {}).id for _ in range(1001)]
+            activity_cursor = activity.publish("test.before", {})["seq"]
+            historic_activity = activity.publish("test.history", {})
+            return before, history, activity_cursor, historic_activity
+
+        before, history, activity_cursor, historic_activity = client.portal.call(seed)
+        live_ids = []
+        live_activity = []
+        send_json = WebSocket.send_json
+
+        async def send_with_concurrent_write(ws, frame):
+            if frame.get("event", {}).get("id") == history[0]:
+                live_ids.extend(repo.append_event("chat", "test.live", {}).id for _ in range(2))
+                live_activity.append(activity.publish("test.live", {}))
+            await send_json(ws, frame)
+
+        monkeypatch.setattr(WebSocket, "send_json", send_with_concurrent_write)
+        with client.websocket_connect(f"/ws?after={before}&activity_after={activity_cursor}") as ws:
+            assert ws.receive_json() == {"type": "activity", "activity": historic_activity}
+            for event_id in history:
+                frame = ws.receive_json()
+                assert frame["type"] == "event" and frame["event"]["id"] == event_id
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": history[-1], "count": len(history)}
+            assert len(live_ids) == 2
+            for event_id in live_ids:
+                frame = ws.receive_json()
+                assert frame["type"] == "event" and frame["event"]["id"] == event_id
+            assert ws.receive_json() == {"type": "activity", "activity": live_activity[0]}
