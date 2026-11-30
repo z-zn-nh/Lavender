@@ -21,6 +21,7 @@ import {
 	isThreadCancelled,
 	mergeApprovalRecord,
 	mergeThreadEvents,
+	REPLAY_REFRESH_RETRY_DELAYS_MS,
 	reconcileApprovalEventsPaginated,
 	reconcileRefreshedThreads,
 	resolveApprovalTarget,
@@ -2816,4 +2817,173 @@ test("Review-6 Blocker 2 & Non-blocking: split slow WS historical replay (510ms 
 	const hookSource = read("../src/useWorkspace.ts");
 	assert.match(hookSource, /deferredAttentionConnect/);
 	assert.match(hookSource, /currentFrameHistoricalAfterSync/);
+});
+
+test("Review-7 Blocker 2: server clock ahead (+1s) does not exit replay window early or trigger per-thread detail fan-out", async () => {
+	const origWindow = globalThis.window;
+	const origFetch = globalThis.fetch;
+	const origWebSocket = globalThis.WebSocket;
+
+	const sockets = [];
+	class MockWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.onopen = null;
+			this.onmessage = null;
+			this.onerror = null;
+			this.onclose = null;
+			sockets.push(this);
+		}
+		close() {}
+	}
+
+	globalThis.window = {
+		setTimeout: globalThis.setTimeout.bind(globalThis),
+		clearTimeout: globalThis.clearTimeout.bind(globalThis),
+		localStorage: { getItem: () => null, setItem: () => {} },
+		location: { protocol: "http:", host: "127.0.0.1:8787" },
+	};
+	globalThis.fetch = async () => new Response("service unavailable", { status: 503 });
+	globalThis.WebSocket = MockWebSocket;
+
+	const detailCalls = [];
+	let replayCompleteCount = 0;
+
+	// Use production defaults (replayQuietMs=450, historicalSkewMs=0)!
+	const scheduler = createCoalescedThreadDetailScheduler({
+		loadDetail: async (threadId) => {
+			detailCalls.push(threadId);
+		},
+		onReplayComplete: () => {
+			replayCompleteCount += 1;
+		},
+	});
+	const stream = new EventStream(0);
+
+	try {
+		stream.onConnection((connected, meta) => {
+			if (connected) scheduler.onConnected(meta?.catchUpSucceeded ?? true);
+			else scheduler.onDisconnected();
+		});
+		stream.on((event) => {
+			scheduler.noteStreamFrame(event.created_at);
+			if (
+				event.kind === "approvals.created"
+				|| event.kind === "approval.reassigned"
+				|| event.kind === "approval.decided"
+				|| event.kind === "approvals.router_approved"
+			) {
+				const p = event.payload ?? {};
+				scheduler.onApprovalEvent({
+					threadId: typeof p.thread_id === "string" ? p.thread_id : null,
+					approvalId: typeof p.id === "string" ? p.id : typeof p.approval_id === "string" ? p.approval_id : null,
+					eventKind: event.kind,
+					createdAt: event.created_at,
+				});
+			}
+		});
+
+		await stream.start();
+		const sock = sockets[0];
+		const connectBrowserMs = Date.now();
+		// Server clock is +1000ms ahead of browser clock.
+		const serverSkewMs = 1_000;
+		sock.onopen?.();
+		assert.equal(scheduler.isInReplayWindow(), true);
+
+		// Replay 16 already-decided threads (32 frames) created 50ms..10ms before connect on server clock
+		// (so their created_at is ~+950ms..+990ms AHEAD of browser connectTimeMs!).
+		let evId = 1;
+		const skewedCreatedIso = new Date(connectBrowserMs + serverSkewMs - 50).toISOString();
+		const skewedDecidedIso = new Date(connectBrowserMs + serverSkewMs - 10).toISOString();
+		for (let i = 0; i < 16; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: skewedCreatedIso,
+						kind: "approvals.created",
+						payload: { id: `apr-skew-${i}`, thread_id: `t-skew-${i}` },
+					},
+				}),
+			});
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: skewedDecidedIso,
+						kind: "approval.decided",
+						payload: { approval_id: `apr-skew-${i}`, thread_id: `t-skew-${i}`, status: "approved" },
+					},
+				}),
+			});
+		}
+
+		// Must remain in replay window with 0 detail calls!
+		assert.equal(scheduler.isInReplayWindow(), true);
+		assert.equal(detailCalls.length, 0);
+
+		// Wait past replayQuietMs (450ms): exactly 1 onReplayComplete and STILL 0 detail calls.
+		await new Promise((r) => setTimeout(r, 510));
+		assert.equal(scheduler.isInReplayWindow(), false);
+		assert.equal(replayCompleteCount, 1);
+		assert.equal(detailCalls.length, 0);
+
+		// A late slow historical chunk with server-skewed timestamp <= observed replay ceiling is still absorbed.
+		sock.onmessage?.({
+			data: JSON.stringify({
+				type: "event",
+				event: {
+					id: evId++,
+					created_at: skewedDecidedIso,
+					kind: "approval.decided",
+					payload: { approval_id: "apr-skew-late", thread_id: "t-skew-late", status: "approved" },
+				},
+			}),
+		});
+		await new Promise((r) => setTimeout(r, 140));
+		assert.equal(detailCalls.length, 0);
+		assert.equal(replayCompleteCount, 1);
+
+		// A genuine live event on the same +1s server clock (now + serverSkewMs) triggers normal debounced detail fetch.
+		const liveServerIso = new Date(Date.now() + serverSkewMs).toISOString();
+		sock.onmessage?.({
+			data: JSON.stringify({
+				type: "event",
+				event: {
+					id: evId++,
+					created_at: liveServerIso,
+					kind: "approvals.created",
+					payload: { id: "apr-skew-live", thread_id: "t-skew-live" },
+				},
+			}),
+		});
+		await new Promise((r) => setTimeout(r, 140));
+		assert.deepEqual(detailCalls, ["t-skew-live"]);
+		assert.equal(replayCompleteCount, 1);
+	} finally {
+		scheduler.dispose();
+		stream.close();
+		globalThis.window = origWindow;
+		globalThis.fetch = origFetch;
+		globalThis.WebSocket = origWebSocket;
+	}
+});
+
+test("Review-7 Blocker 1: failed authoritative post-replay /threads refresh schedules bounded backoff retries without re-triggering onReplayComplete", () => {
+	assert.ok(Array.isArray(REPLAY_REFRESH_RETRY_DELAYS_MS));
+	assert.ok(REPLAY_REFRESH_RETRY_DELAYS_MS.length >= 3 && REPLAY_REFRESH_RETRY_DELAYS_MS.length <= 8);
+	for (let i = 1; i < REPLAY_REFRESH_RETRY_DELAYS_MS.length; i += 1) {
+		assert.ok(REPLAY_REFRESH_RETRY_DELAYS_MS[i] >= REPLAY_REFRESH_RETRY_DELAYS_MS[i - 1]);
+	}
+
+	const hookSource = read("../src/useWorkspace.ts");
+	assert.match(hookSource, /onRefreshSettledRef\.current\?\.\(threadsOk, request\)/);
+	assert.match(hookSource, /onRefreshSettledRef\.current\?\.\(false, request\)/);
+	assert.match(hookSource, /replaySyncPending = true/);
+	assert.match(hookSource, /replaySyncMinGen = generation\.current/);
+	assert.match(hookSource, /REPLAY_REFRESH_RETRY_DELAYS_MS/);
+	assert.match(hookSource, /resetReplayRetry\(\)/);
 });

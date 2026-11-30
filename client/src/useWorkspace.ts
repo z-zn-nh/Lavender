@@ -58,6 +58,7 @@ import {
   computePendingApprovalGap,
   createCoalescedThreadDetailScheduler,
   isApprovalThreadCancelled,
+  REPLAY_REFRESH_RETRY_DELAYS_MS,
   reconcileApprovalEventsPaginated,
   reconcileRefreshedThreads,
   resolveApprovalTarget,
@@ -208,6 +209,7 @@ export function useWorkspace() {
   const approvalHintsRef = useRef(approvalHints);
   approvalHintsRef.current = approvalHints;
   const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+  const onRefreshSettledRef = useRef<((threadsOk: boolean, requestGen: number) => void) | null>(null);
 
   const recordApprovalHints = useCallback(
     (entries: ReadonlyArray<{ id: string; hint: Partial<ApprovalOwnershipHint> }>) => {
@@ -812,11 +814,14 @@ export function useWorkspace() {
           },
         );
       }
-      return legacyErrors.length === 0 && threadsResult.status === "fulfilled";
+      const threadsOk = threadsResult.status === "fulfilled";
+      onRefreshSettledRef.current?.(threadsOk, request);
+      return legacyErrors.length === 0 && threadsOk;
     } catch (exc) {
       if (request === generation.current) {
         setError(errorText(exc));
         setLoading(false);
+        onRefreshSettledRef.current?.(false, request);
       }
       return false;
     }
@@ -828,11 +833,27 @@ export function useWorkspace() {
     const heartbeat = watchCoreHeartbeat(signal => probeCore(API_BASE, signal), setCoreUnresponsive);
     const feed = watchAttention(getAttention, setAttention);
     let timer: number | undefined;
+    let replayRetryTimer: number | undefined;
     let disposed = false;
+    let streamConnected = false;
     let deferredStreamRefresh = false;
     let deferredAttentionRefresh = false;
     let deferredAttentionConnect = false;
     let currentFrameHistoricalAfterSync = false;
+    let replaySyncPending = false;
+    let replaySyncMinGen = 0;
+    let replayRetryAttempt = 0;
+    const clearReplayRetryTimer = () => {
+      if (replayRetryTimer !== undefined) {
+        window.clearTimeout(replayRetryTimer);
+        replayRetryTimer = undefined;
+      }
+    };
+    const resetReplayRetry = () => {
+      clearReplayRetryTimer();
+      replaySyncPending = false;
+      replayRetryAttempt = 0;
+    };
     const enqueueRefresh = () => {
       if (timer !== undefined) return;
       timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
@@ -858,10 +879,36 @@ export function useWorkspace() {
         }
         if (deferredStreamRefresh) {
           deferredStreamRefresh = false;
+          clearReplayRetryTimer();
+          replaySyncPending = true;
+          replaySyncMinGen = generation.current;
+          replayRetryAttempt = 0;
           enqueueRefresh();
         }
       },
     });
+    onRefreshSettledRef.current = (threadsOk, requestGen) => {
+      if (disposed) return;
+      if (!replaySyncPending || requestGen <= replaySyncMinGen) return;
+      if (threadsOk) {
+        resetReplayRetry();
+        return;
+      }
+      if (!streamConnected || detailScheduler.isInReplayWindow()) return;
+      if (timer !== undefined || replayRetryTimer !== undefined) return;
+      if (replayRetryAttempt >= REPLAY_REFRESH_RETRY_DELAYS_MS.length) {
+        replaySyncPending = false;
+        return;
+      }
+      const delayMs = REPLAY_REFRESH_RETRY_DELAYS_MS[replayRetryAttempt];
+      replayRetryAttempt += 1;
+      replayRetryTimer = window.setTimeout(() => {
+        replayRetryTimer = undefined;
+        if (disposed || !streamConnected || !replaySyncPending || detailScheduler.isInReplayWindow()) return;
+        if (timer !== undefined) return;
+        void refresh();
+      }, delayMs);
+    };
     const scheduleRefresh = () => {
       if (detailScheduler.isInReplayWindow()) {
         pausePendingStreamRefreshForReplay();
@@ -969,6 +1016,8 @@ export function useWorkspace() {
     });
     stream.onConnection((value, meta) => {
       if (disposed) return;
+      streamConnected = value;
+      resetReplayRetry();
       if (value) {
         detailScheduler.onConnected(meta?.catchUpSucceeded ?? true);
         if (detailScheduler.isInReplayWindow()) {
@@ -1000,6 +1049,8 @@ export function useWorkspace() {
       disposed = true;
       generation.current += 1;
       window.clearTimeout(timer);
+      resetReplayRetry();
+      onRefreshSettledRef.current = null;
       window.removeEventListener("focus", enqueueRefresh);
       window.removeEventListener("focus", refreshVisibleAttention);
       document.removeEventListener("visibilitychange", refreshVisibleAttention);

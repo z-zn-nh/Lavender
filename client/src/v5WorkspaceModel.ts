@@ -1511,25 +1511,29 @@ export interface CoalescedThreadDetailScheduler {
   };
 }
 
+export const REPLAY_REFRESH_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000, 4000, 8000];
+
 /**
  * Coalesces per-thread detail refreshes from WS approval events:
  * - Deduplicates rapid bursts per thread via debounce + per-thread single-flight.
  * - When HTTP catch-up failed before WS opened (`catchUpSucceeded === false`),
- *   suppresses per-thread `GET /threads/{id}` fan-out for historical replay frames
- *   and holds workspace-level refresh until quiescence (`replayQuietMs`), then invokes
- *   `onReplayComplete` AT MOST ONCE per connection so a single authoritative `/threads`
- *   refresh reconciles currently pending threads (avoiding N-thread detail storms even
- *   when slow historical chunks are separated by more than `replayQuietMs`).
- * - Any subsequent slow historical chunk (`created_at < connectedAtMs - historicalSkewMs`
- *   before a live event is observed, within `replayHistoricalGraceMs`) is absorbed silently
- *   without triggering per-thread detail fetches or duplicate `onReplayComplete` callbacks.
- * - The first genuinely live event (`created_at >= connectedAtMs - historicalSkewMs`)
- *   exits historical mode immediately and resumes normal per-thread debounced loading.
+ *   suppresses per-thread `GET /threads/{id}` fan-out for all frames arriving during the
+ *   initial replay quiescence window (`replayQuietMs`, bounded by `replayMaxWaitMs`)
+ *   regardless of server-vs-browser clock skew, then invokes `onReplayComplete` AT MOST
+ *   ONCE per connection so a single authoritative `/threads` refresh reconciles currently
+ *   pending threads.
+ * - Any subsequent slow historical chunk arriving within `replayHistoricalGraceMs`
+ *   (before a live event is observed, anchored to `connectedAtMs` plus any positive
+ *   server clock skew observed during the replay window) is absorbed silently without
+ *   triggering per-thread detail fetches or duplicate `onReplayComplete` callbacks.
+ * - The first genuinely live event after the replay window exits historical mode
+ *   immediately and resumes normal per-thread debounced loading.
  */
 export function createCoalescedThreadDetailScheduler({
   loadDetail,
   debounceMs = 100,
   replayQuietMs = 450,
+  replayMaxWaitMs = Math.max(replayQuietMs * 4, 2_000),
   replayHistoricalGraceMs = 60_000,
   historicalSkewMs = 0,
   now = () => Date.now(),
@@ -1538,6 +1542,7 @@ export function createCoalescedThreadDetailScheduler({
   loadDetail: (threadId: string) => Promise<unknown>;
   debounceMs?: number;
   replayQuietMs?: number;
+  replayMaxWaitMs?: number;
   replayHistoricalGraceMs?: number;
   historicalSkewMs?: number;
   now?: () => number;
@@ -1549,9 +1554,11 @@ export function createCoalescedThreadDetailScheduler({
   let catchUpFailedOnConnection = false;
   let replaySyncCompleted = false;
   let connectedAtMs = 0;
+  let maxObservedServerSkewMs = 0;
   let seenLiveEvent = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let replayTimer: ReturnType<typeof setTimeout> | null = null;
+  let replayMaxTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingIds = new Set<string>();
   const inFlightIds = new Set<string>();
   const requeueAfterInFlight = new Set<string>();
@@ -1563,18 +1570,27 @@ export function createCoalescedThreadDetailScheduler({
     }
   };
 
-  const clearReplayTimer = () => {
+  const clearQuietTimer = () => {
     if (replayTimer !== null) {
       clearTimeout(replayTimer);
       replayTimer = null;
     }
   };
 
+  const clearReplayTimers = () => {
+    clearQuietTimer();
+    if (replayMaxTimer !== null) {
+      clearTimeout(replayMaxTimer);
+      replayMaxTimer = null;
+    }
+  };
+
   const clearAllReplayState = () => {
     inReplayWindow = false;
-    clearReplayTimer();
+    clearReplayTimers();
     catchUpFailedOnConnection = false;
     replaySyncCompleted = false;
+    maxObservedServerSkewMs = 0;
     seenLiveEvent = false;
   };
 
@@ -1584,19 +1600,32 @@ export function createCoalescedThreadDetailScheduler({
     return Number.isFinite(parsed) ? parsed : null;
   };
 
+  const observeReplaySkew = (ts: number | null) => {
+    if (ts === null) return;
+    const skew = ts - now();
+    if (skew > maxObservedServerSkewMs) {
+      maxObservedServerSkewMs = skew;
+    }
+  };
+
   const classifyFrame = (createdAt?: string | null): "historical" | "live" => {
     if (!catchUpFailedOnConnection || seenLiveEvent) return "live";
     const ts = parseTimestampMs(createdAt);
-    if (ts === null) {
-      return inReplayWindow ? "historical" : "live";
-    }
-    if (ts >= connectedAtMs - historicalSkewMs) {
-      return "live";
-    }
-    if (inReplayWindow || now() - connectedAtMs <= replayHistoricalGraceMs) {
+    if (inReplayWindow) {
+      observeReplaySkew(ts);
       return "historical";
     }
-    return "live";
+    if (ts === null) {
+      return "live";
+    }
+    if (now() - connectedAtMs > replayHistoricalGraceMs) {
+      return "live";
+    }
+    const isBeforeConnect =
+      maxObservedServerSkewMs > 0
+        ? ts <= connectedAtMs + maxObservedServerSkewMs - historicalSkewMs
+        : ts < connectedAtMs - historicalSkewMs;
+    return isBeforeConnect ? "historical" : "live";
   };
 
   const flush = () => {
@@ -1636,7 +1665,7 @@ export function createCoalescedThreadDetailScheduler({
   };
 
   const finishReplayWindow = () => {
-    clearReplayTimer();
+    clearReplayTimers();
     if (!inReplayWindow || disposed || !connected) return;
     inReplayWindow = false;
     if (!replaySyncCompleted) {
@@ -1646,7 +1675,7 @@ export function createCoalescedThreadDetailScheduler({
   };
 
   const armReplayTimer = () => {
-    clearReplayTimer();
+    clearQuietTimer();
     if (!inReplayWindow || disposed || !connected) return;
     replayTimer = setTimeout(finishReplayWindow, replayQuietMs);
   };
@@ -1661,6 +1690,7 @@ export function createCoalescedThreadDetailScheduler({
       connectedAtMs = now();
       inReplayWindow = true;
       armReplayTimer();
+      replayMaxTimer = setTimeout(finishReplayWindow, replayMaxWaitMs);
     }
   };
 
