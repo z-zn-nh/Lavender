@@ -26,7 +26,7 @@ import { patchAutomation, reanchorAutomation } from "./api";
 import type { Approval, AutomationItem } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
-import { buildApprovalQuoteContext, folderDisplayName } from "./v5WorkspaceModel";
+import { buildApprovalQuoteContext, buildHiddenReconcileApprovals, folderDisplayName } from "./v5WorkspaceModel";
 import type { ApprovalQuoteContext, PendingApprovalItem } from "./v5WorkspaceModel";
 import {
 	SIDEBAR_WIDTH_KEY,
@@ -429,6 +429,36 @@ export default function App() {
 			setActionError(errorText(exc));
 		}
 	}
+	const hiddenReconcileApprovals = useMemo(
+		() =>
+			buildHiddenReconcileApprovals({
+				reconcileFailedIds: data.reconcileFailedApprovalIds,
+				visibleApprovalIds: new Set(data.pendingApprovals.map(item => item.approval.id)),
+				approvalById: data.approvalState.byId,
+				approvalHints: data.approvalHints,
+				decided: { ...data.approvalState.decided, ...data.decisions },
+			}),
+		[
+			data.approvalHints,
+			data.approvalState.byId,
+			data.approvalState.decided,
+			data.decisions,
+			data.pendingApprovals,
+			data.reconcileFailedApprovalIds,
+		],
+	);
+	async function handleReconcileHiddenApprovals() {
+		setActionError(null);
+		let firstError: string | null = null;
+		for (const apr of hiddenReconcileApprovals) {
+			try {
+				await data.reconcileApproval(apr);
+			} catch (exc) {
+				if (!firstError) firstError = errorText(exc);
+			}
+		}
+		if (firstError) setActionError(firstError);
+	}
 
 	return <div
 		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
@@ -558,7 +588,7 @@ export default function App() {
 								aria-label={`待确认 (${data.pendingApprovalGap.totalCount})`}
 								data-pending-approvals={data.pendingApprovalGap.totalCount}
 								className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium tabular-nums transition-colors ${
-									data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads)
+									data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads) || hiddenReconcileApprovals.length > 0
 										? "border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[var(--status-attention-soft)] text-[var(--status-attention)] hover:brightness-95"
 										: "border-border bg-background/75 text-dim hover:bg-foreground/[0.06] hover:text-ink"
 								}`}
@@ -615,8 +645,25 @@ export default function App() {
 									)}
 								</div>
 							)}
+							{hiddenReconcileApprovals.length > 0 && (
+								<div
+									role="alert"
+									className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-2.5 py-2 text-[11.5px] text-[var(--status-error)]"
+								>
+									<span className="min-w-0 flex-1">
+										有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+									</span>
+									<button
+										type="button"
+										onClick={() => void handleReconcileHiddenApprovals()}
+										className="shrink-0 font-medium underline underline-offset-2"
+									>
+										刷新状态
+									</button>
+								</div>
+							)}
 							{data.pendingApprovals.length === 0 ? (
-								data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads ? (
+								data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads && hiddenReconcileApprovals.length === 0 ? (
 									<div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
 										暂无待确认事项
 									</div>
@@ -888,6 +935,7 @@ export default function App() {
 						decisions={data.decisions}
 						busyApprovalIds={data.busyApprovalIds}
 						reconcileFailedApprovalIds={data.reconcileFailedApprovalIds}
+						approvalHints={data.approvalHints}
 						approvalReceipts={data.approvalReceipts}
 						approvalStateById={data.approvalState.byId}
 						approvalStateDecided={data.approvalState.decided}

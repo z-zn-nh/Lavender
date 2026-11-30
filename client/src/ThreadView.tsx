@@ -24,6 +24,7 @@ import ThreadApprovalCard from "./ThreadApprovalCard";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
+  buildHiddenReconcileApprovals,
   createThreadEventSyncRunner,
   folderDisplayName,
   formatThreadEventSummary,
@@ -34,10 +35,11 @@ import {
   threadStatusKind,
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
-import type { ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
+import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
 import { Button } from "@/components/ui/button";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
 
 const THREAD_STATUS_LABELS: Record<string, string> = {
   open: "排队中",
@@ -70,6 +72,7 @@ export default function ThreadView({
   decisions,
   busyApprovalIds,
   approvalReceipts,
+  approvalHints = EMPTY_APPROVAL_HINTS,
   approvalStateById = EMPTY_APPROVAL_MAP,
   approvalStateDecided = EMPTY_DECISIONS,
   suppressedPendingApprovalIds = EMPTY_ID_SET,
@@ -95,6 +98,7 @@ export default function ThreadView({
   decisions: Record<string, string>;
   busyApprovalIds: Record<string, boolean>;
   approvalReceipts: Record<string, Approval | ThreadApprovalView>;
+  approvalHints?: Readonly<Record<string, ApprovalOwnershipHint>>;
   approvalStateById?: ReadonlyMap<string, Approval>;
   approvalStateDecided?: Record<string, string>;
   suppressedPendingApprovalIds?: ReadonlySet<string>;
@@ -443,6 +447,44 @@ export default function ThreadView({
     });
   }, [approvalReceipts, approvalStateDecided, confirmedDetailPendingIds, decisions, suppressedPendingApprovalIds, thread?.generation, threadApprovals]);
 
+  const hiddenReconcileApprovals = useMemo(() => {
+    const mergedById = new Map<string, Approval>(approvalStateById);
+    for (const item of threadApprovals) {
+      if (!mergedById.has(item.id)) mergedById.set(item.id, item);
+    }
+    return buildHiddenReconcileApprovals({
+      reconcileFailedIds: reconcileFailedApprovalIds,
+      visibleApprovalIds: new Set(stickyApprovals.map((item) => item.id)),
+      approvalById: mergedById,
+      approvalHints,
+      decided: { ...approvalStateDecided, ...decisions },
+      threadId,
+    });
+  }, [
+    approvalHints,
+    approvalStateById,
+    approvalStateDecided,
+    decisions,
+    reconcileFailedApprovalIds,
+    stickyApprovals,
+    threadApprovals,
+    threadId,
+  ]);
+
+  const handleRefreshHiddenReconcileApprovals = useCallback(async () => {
+    if (!onRefreshApprovalState || hiddenReconcileApprovals.length === 0) return;
+    setActionError(null);
+    let firstError: string | null = null;
+    for (const apr of hiddenReconcileApprovals) {
+      try {
+        await onRefreshApprovalState(apr);
+      } catch (exc) {
+        if (!firstError) firstError = errorText(exc);
+      }
+    }
+    if (firstError) setActionError(firstError);
+  }, [hiddenReconcileApprovals, onRefreshApprovalState]);
+
   const cancelledByEvents = useMemo(() => {
     const knownTaskId = thread?.task_id ?? null;
     for (const ev of [...threadEvents, ...events]) {
@@ -712,6 +754,24 @@ export default function ThreadView({
                   className="shrink-0 underline underline-offset-2"
                 >
                   重试
+                </button>
+              </div>
+            )}
+
+            {hiddenReconcileApprovals.length > 0 && onRefreshApprovalState && (
+              <div
+                role="alert"
+                className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
+              >
+                <span className="min-w-0 truncate">
+                  有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshHiddenReconcileApprovals()}
+                  className="shrink-0 font-medium underline underline-offset-2"
+                >
+                  刷新状态
                 </button>
               </div>
             )}

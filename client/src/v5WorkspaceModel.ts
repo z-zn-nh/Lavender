@@ -1178,6 +1178,7 @@ export interface PaginatedEventReconcileResult extends ApprovalEventReconcileMat
   lastEventId: number;
   pagesFetched: number;
   nextFallbackCursor: number | null;
+  partialError?: unknown | null;
 }
 
 export async function reconcileApprovalEventsPaginated(
@@ -1200,11 +1201,21 @@ export async function reconcileApprovalEventsPaginated(
     startAfter: number,
     stopAtCursor: number,
     pageLimit: number,
-  ): Promise<{ match: ApprovalEventReconcileMatch; cursor: number; exhausted: boolean }> => {
+  ): Promise<{ match: ApprovalEventReconcileMatch; cursor: number; exhausted: boolean; error: unknown | null }> => {
     let cursor = Math.max(0, startAfter);
     let passPages = 0;
     while (passPages < pageLimit) {
-      const page = await fetchEventsPage(cursor);
+      let page: { events: LavenderEvent[]; last_event_id?: number };
+      try {
+        page = await fetchEventsPage(cursor);
+      } catch (exc) {
+        return {
+          match: { resolved: false, decidedStatus: null, cancelled: false },
+          cursor,
+          exhausted: false,
+          error: exc,
+        };
+      }
       passPages += 1;
       pagesFetched += 1;
       const pageEvents = Array.isArray(page.events) ? page.events : [];
@@ -1231,13 +1242,14 @@ export async function reconcileApprovalEventsPaginated(
         options.relatedThreadId,
       );
       if (match.resolved) {
-        return { match, cursor: nextCursor, exhausted: true };
+        return { match, cursor: nextCursor, exhausted: true, error: null };
       }
       if (pageEvents.length === 0 || nextCursor <= cursor) {
         return {
           match: { resolved: false, decidedStatus: null, cancelled: false },
           cursor: nextCursor,
           exhausted: true,
+          error: null,
         };
       }
       cursor = nextCursor;
@@ -1246,6 +1258,7 @@ export async function reconcileApprovalEventsPaginated(
           match: { resolved: false, decidedStatus: null, cancelled: false },
           cursor,
           exhausted: true,
+          error: null,
         };
       }
     }
@@ -1253,21 +1266,35 @@ export async function reconcileApprovalEventsPaginated(
       match: { resolved: false, decidedStatus: null, cancelled: false },
       cursor,
       exhausted: false,
+      error: null,
     };
   };
 
   const initialAfter = Math.max(0, options.initialAfter ?? 0);
   const inc = await scanFrom(initialAfter, Number.POSITIVE_INFINITY, maxPages);
+  if (inc.error !== null && pagesFetched === 0) {
+    throw inc.error;
+  }
   let match = inc.match;
+  let partialError: unknown | null = inc.error;
   let nextFallbackCursor: number | null = null;
-  if (!match.resolved && initialAfter > 0) {
+  if (!match.resolved && initialAfter > 0 && inc.error === null) {
     const fallbackStart = Math.max(0, Math.min(options.fallbackAfter ?? 0, initialAfter));
     if (fallbackStart < initialAfter) {
       const fb = await scanFrom(fallbackStart, initialAfter, maxPages);
       match = fb.match;
+      if (fb.error !== null) {
+        partialError = fb.error;
+      }
       if (!match.resolved && !fb.exhausted && fb.cursor < initialAfter) {
         nextFallbackCursor = fb.cursor;
       }
+    }
+  } else if (!match.resolved && initialAfter > 0 && inc.error !== null) {
+    // Incremental pass failed mid-way: preserve any existing fallback cursor so callers don't reset to 0.
+    const existingFallback = options.fallbackAfter ?? 0;
+    if (existingFallback > 0 && existingFallback < initialAfter) {
+      nextFallbackCursor = existingFallback;
     }
   }
   const mergedEvents = mergeThreadEvents([], collected);
@@ -1285,6 +1312,7 @@ export async function reconcileApprovalEventsPaginated(
     lastEventId: maxEventId,
     pagesFetched,
     nextFallbackCursor: finalMatch.resolved ? null : nextFallbackCursor,
+    partialError,
   };
 }
 
@@ -1293,21 +1321,25 @@ export interface ReconcileRefreshedThreadsResult {
   staleZeroPendingIds: Set<string>;
   threadIdsToFetch: Set<string>;
   fresherThreadIds: Set<string>;
+  inFlightFresherThreadIds: Set<string>;
 }
 
 /**
  * Reconcile a freshly returned `/threads` snapshot against any newer per-thread
- * detail commits that started after the `/threads` fetch began.
+ * detail commits (or newer in-flight detail requests) that started after the
+ * `/threads` fetch began.
  *
  * Ensures an older `/threads` response with `pending_approvals === 0` can never
  * roll back a fresher `loadThreadDetail` that already committed `pending_approvals > 0`
- * and its live pending approval, nor strip those pending approvals from cache.
+ * and its live pending approval, strip those pending approvals from cache, or
+ * preempt a newer in-flight `loadThreadDetail` request.
  */
 export function reconcileRefreshedThreads({
   fetchedThreads,
   threadsFetchVersion,
   cachedDetails,
   threadDetailVersions,
+  inFlightThreadDetailVersions = {},
   trackedThreadIds,
   locallyCancelledThreadIds,
   currentThreads = [],
@@ -1316,6 +1348,7 @@ export function reconcileRefreshedThreads({
   threadsFetchVersion: number;
   cachedDetails: Readonly<Record<string, ThreadDetail>>;
   threadDetailVersions: Readonly<Record<string, number>>;
+  inFlightThreadDetailVersions?: Readonly<Record<string, number>>;
   trackedThreadIds: ReadonlySet<string>;
   locallyCancelledThreadIds: ReadonlySet<string>;
   currentThreads?: readonly ThreadView[];
@@ -1324,6 +1357,7 @@ export function reconcileRefreshedThreads({
   const staleZeroPendingIds = new Set<string>();
   const threadIdsToFetch = new Set<string>();
   const fresherThreadIds = new Set<string>();
+  const inFlightFresherThreadIds = new Set<string>();
   const seenIds = new Set<string>();
 
   for (const item of fetchedThreads) {
@@ -1331,7 +1365,9 @@ export function reconcileRefreshedThreads({
     const locallyCancelled = locallyCancelledThreadIds.has(item.id);
     const cached = cachedDetails[item.id];
     const detailVersion = threadDetailVersions[item.id] ?? 0;
+    const inFlightVersion = inFlightThreadDetailVersions[item.id] ?? 0;
     const hasFresherDetail = Boolean(cached && detailVersion > threadsFetchVersion);
+    const hasFresherInFlight = inFlightVersion > threadsFetchVersion;
 
     if (locallyCancelled) {
       threads.push({
@@ -1346,7 +1382,7 @@ export function reconcileRefreshedThreads({
       if (cachedHasPending) {
         staleZeroPendingIds.add(item.id);
       }
-      if (trackedThreadIds.has(item.id) || staleZeroPendingIds.has(item.id)) {
+      if (!hasFresherInFlight && (trackedThreadIds.has(item.id) || staleZeroPendingIds.has(item.id))) {
         threadIdsToFetch.add(item.id);
       }
       continue;
@@ -1362,6 +1398,15 @@ export function reconcileRefreshedThreads({
         generation: cached.generation,
         latest_run: cached.latest_run,
       });
+      continue;
+    }
+
+    if (hasFresherInFlight) {
+      inFlightFresherThreadIds.add(item.id);
+      // A newer loadThreadDetail started after this /threads snapshot began.
+      // Do not preempt it with a stale background fetch or strip cached pending
+      // before the newer in-flight detail settles.
+      threads.push(item);
       continue;
     }
 
@@ -1416,18 +1461,26 @@ export function reconcileRefreshedThreads({
     }
   }
 
-  return { threads, staleZeroPendingIds, threadIdsToFetch, fresherThreadIds };
+  return {
+    threads,
+    staleZeroPendingIds,
+    threadIdsToFetch,
+    fresherThreadIds,
+    inFlightFresherThreadIds,
+  };
 }
 
 export interface CoalescedThreadDetailScheduler {
   onConnected: (catchUpSucceeded: boolean) => void;
   onDisconnected: () => void;
-  noteStreamFrame: () => void;
+  noteStreamFrame: (createdAt?: string | null) => void;
   onApprovalEvent: (params: {
     threadId: string | null;
     approvalId: string | null;
     eventKind: string;
+    createdAt?: string | null;
   }) => void;
+  isInReplayWindow: () => boolean;
   dispose: () => void;
   getState: () => {
     connected: boolean;
@@ -1441,22 +1494,38 @@ export interface CoalescedThreadDetailScheduler {
  * Coalesces per-thread detail refreshes from WS approval events:
  * - Deduplicates rapid bursts per thread via debounce + per-thread single-flight.
  * - When HTTP catch-up failed before WS opened (`catchUpSucceeded === false`),
- *   holds detail fetches during the WS historical replay burst until quiescence,
- *   then drops approvals already decided within the burst and fires at most one
+ *   holds detail fetches (and notifies callers via `isInReplayWindow` / `onReplayComplete`
+ *   so workspace-level refreshes also defer) during the WS historical replay burst until
+ *   quiescence, then drops approvals already decided within the burst and fires at most one
  *   detail fetch per unique thread still having an undecided approval.
+ * - If slow historical replay chunks arrive separated by more than `replayQuietMs`
+ *   with timestamps older than `connectedAtMs - historicalSkewMs` (before any live event
+ *   is observed), re-enters the replay window so historical frames are never misclassified
+ *   as live per-frame triggers.
  */
 export function createCoalescedThreadDetailScheduler({
   loadDetail,
   debounceMs = 100,
-  replayQuietMs = 220,
+  replayQuietMs = 450,
+  replayHistoricalGraceMs = 15000,
+  historicalSkewMs = 0,
+  now = () => Date.now(),
+  onReplayComplete,
 }: {
   loadDetail: (threadId: string) => Promise<unknown>;
   debounceMs?: number;
   replayQuietMs?: number;
+  replayHistoricalGraceMs?: number;
+  historicalSkewMs?: number;
+  now?: () => number;
+  onReplayComplete?: () => void;
 }): CoalescedThreadDetailScheduler {
   let disposed = false;
   let connected = false;
   let inReplayWindow = false;
+  let catchUpFailedOnConnection = false;
+  let connectedAtMs = 0;
+  let seenLiveEvent = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let replayTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingIds = new Set<string>();
@@ -1483,12 +1552,39 @@ export function createCoalescedThreadDetailScheduler({
     }
   };
 
-  const clearReplayState = () => {
+  const clearReplayBatchState = () => {
     inReplayWindow = false;
     clearReplayTimer();
     replayPendingByThread.clear();
     replayIdlessThreads.clear();
+  };
+
+  const clearAllReplayState = () => {
+    clearReplayBatchState();
+    catchUpFailedOnConnection = false;
+    seenLiveEvent = false;
     replayDecidedApprovals.clear();
+  };
+
+  const parseTimestampMs = (iso?: string | null): number | null => {
+    if (!iso) return null;
+    const parsed = Date.parse(iso);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const maybeReenterHistoricalReplay = (createdAt?: string | null) => {
+    if (inReplayWindow || !catchUpFailedOnConnection || seenLiveEvent) return;
+    const ts = parseTimestampMs(createdAt);
+    if (ts === null) return;
+    if (ts >= connectedAtMs - historicalSkewMs) {
+      seenLiveEvent = true;
+      replayDecidedApprovals.clear();
+      return;
+    }
+    if (now() - connectedAtMs <= replayHistoricalGraceMs) {
+      inReplayWindow = true;
+      armReplayTimer();
+    }
   };
 
   const flush = () => {
@@ -1539,10 +1635,19 @@ export function createCoalescedThreadDetailScheduler({
         }
       }
     }
-    clearReplayState();
+    clearReplayBatchState();
     for (const threadId of threadsToRefresh) {
-      scheduleThread(threadId);
+      if (inFlightIds.has(threadId)) {
+        requeueAfterInFlight.add(threadId);
+      } else {
+        pendingIds.add(threadId);
+      }
     }
+    if (pendingIds.size > 0) {
+      clearFlushTimer();
+      flush();
+    }
+    onReplayComplete?.();
   };
 
   const armReplayTimer = () => {
@@ -1554,8 +1659,10 @@ export function createCoalescedThreadDetailScheduler({
   const onConnected = (catchUpSucceeded: boolean) => {
     if (disposed) return;
     connected = true;
-    clearReplayState();
+    clearAllReplayState();
     if (!catchUpSucceeded) {
+      catchUpFailedOnConnection = true;
+      connectedAtMs = now();
       inReplayWindow = true;
       armReplayTimer();
     }
@@ -1563,14 +1670,18 @@ export function createCoalescedThreadDetailScheduler({
 
   const onDisconnected = () => {
     connected = false;
-    clearReplayState();
+    clearAllReplayState();
     clearFlushTimer();
     pendingIds.clear();
     requeueAfterInFlight.clear();
   };
 
-  const noteStreamFrame = () => {
-    if (disposed || !connected || !inReplayWindow) return;
+  const noteStreamFrame = (createdAt?: string | null) => {
+    if (disposed || !connected) return;
+    if (!inReplayWindow) {
+      maybeReenterHistoricalReplay(createdAt);
+      return;
+    }
     armReplayTimer();
   };
 
@@ -1578,12 +1689,17 @@ export function createCoalescedThreadDetailScheduler({
     threadId,
     approvalId,
     eventKind,
+    createdAt,
   }: {
     threadId: string | null;
     approvalId: string | null;
     eventKind: string;
+    createdAt?: string | null;
   }) => {
     if (disposed || !connected) return;
+    if (!inReplayWindow) {
+      maybeReenterHistoricalReplay(createdAt);
+    }
     if (inReplayWindow) {
       armReplayTimer();
       if (eventKind === "approval.decided" || eventKind === "approvals.router_approved") {
@@ -1614,7 +1730,7 @@ export function createCoalescedThreadDetailScheduler({
   const dispose = () => {
     disposed = true;
     connected = false;
-    clearReplayState();
+    clearAllReplayState();
     clearFlushTimer();
     pendingIds.clear();
     requeueAfterInFlight.clear();
@@ -1625,6 +1741,7 @@ export function createCoalescedThreadDetailScheduler({
     onDisconnected,
     noteStreamFrame,
     onApprovalEvent,
+    isInReplayWindow: () => inReplayWindow,
     dispose,
     getState: () => ({
       connected,
@@ -1633,6 +1750,79 @@ export function createCoalescedThreadDetailScheduler({
       inFlightThreadIds: [...inFlightIds],
     }),
   };
+}
+
+/**
+ * Build synthetic read-only Approval records for approvals that failed 409 state
+ * reconciliation and are currently hidden from normal pending approval cards
+ * (e.g. because their thread detail endpoint keeps returning 503).
+ *
+ * Allows Top Bar and ThreadView to retain a "刷新状态" (reconcile) affordance
+ * without re-exposing stale approve/reject action buttons.
+ */
+export function buildHiddenReconcileApprovals({
+  reconcileFailedIds,
+  visibleApprovalIds,
+  approvalById,
+  approvalHints = {},
+  decided = {},
+  threadId = null,
+}: {
+  reconcileFailedIds: ReadonlySet<string>;
+  visibleApprovalIds: ReadonlySet<string>;
+  approvalById: ReadonlyMap<string, Approval>;
+  approvalHints?: Readonly<Record<string, ApprovalOwnershipHint>>;
+  decided?: Readonly<Record<string, string>>;
+  threadId?: string | null;
+}): Approval[] {
+  if (reconcileFailedIds.size === 0) return [];
+  const hidden: Approval[] = [];
+  for (const id of reconcileFailedIds) {
+    if (visibleApprovalIds.has(id)) continue;
+    const status = decided[id];
+    if (status === "approved" || status === "denied" || status === "router_approved") {
+      continue;
+    }
+    const existing = approvalById.get(id);
+    const hint = approvalHints[id];
+    const resolvedThreadId = existing?.thread_id ?? hint?.thread_id ?? null;
+    if (threadId !== null && resolvedThreadId !== threadId) continue;
+    if (existing) {
+      hidden.push(
+        resolvedThreadId && !existing.thread_id
+          ? {
+              ...existing,
+              thread_id: resolvedThreadId,
+              task_id: existing.task_id ?? hint?.task_id ?? null,
+              folder_id: existing.folder_id ?? hint?.folder_id ?? undefined,
+              role: existing.role ?? hint?.role ?? undefined,
+              generation: existing.generation ?? hint?.generation ?? undefined,
+            }
+          : existing,
+      );
+      continue;
+    }
+    hidden.push({
+      id,
+      created_at: "",
+      conversation_id: "",
+      tool_name: "approval",
+      arguments: {},
+      action_tiers: [],
+      message_ids: [],
+      handle_id: null,
+      task_id: hint?.task_id ?? null,
+      thread_id: resolvedThreadId,
+      folder_id: hint?.folder_id ?? undefined,
+      role: hint?.role ?? undefined,
+      generation: hint?.generation ?? undefined,
+      status: "pending",
+      decided_at: null,
+      decided_by: null,
+      user_only: false,
+    });
+  }
+  return hidden;
 }
 
 export type ThreadEventSyncMode = "full" | "incremental";
@@ -1781,6 +1971,7 @@ export function createThreadEventSyncRunner({
             const queued: ThreadEventSyncMode | null = pendingMode;
             if (queued) {
               pendingMode = null;
+              retryingQueuedMode = queued;
               nextMode = queued === "full" && lastEventId === 0 ? "full" : "incremental";
             }
           } catch (exc) {

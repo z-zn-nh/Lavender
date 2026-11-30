@@ -166,6 +166,8 @@ export function useWorkspace() {
   const threadDetailSeqRef = useRef<Record<string, number>>({});
   const threadFreshnessCounterRef = useRef(0);
   const threadDetailVersionRef = useRef<Record<string, number>>({});
+  const inFlightThreadDetailVersionRef = useRef<Record<string, number>>({});
+  const lastCommittedThreadsFetchVersionRef = useRef(0);
   const reconcileFallbackCursorRef = useRef<Record<string, number>>({});
   const threadDetailsRef = useRef(threadDetails);
   threadDetailsRef.current = threadDetails;
@@ -403,9 +405,11 @@ export function useWorkspace() {
     const seq = (threadDetailSeqRef.current[threadId] ?? 0) + 1;
     threadDetailSeqRef.current[threadId] = seq;
     const fetchVersion = ++threadFreshnessCounterRef.current;
+    inFlightThreadDetailVersionRef.current[threadId] = fetchVersion;
     try {
       const detail = await getThread(threadId);
       if (threadDetailSeqRef.current[threadId] !== seq) return null;
+      delete inFlightThreadDetailVersionRef.current[threadId];
       threadDetailVersionRef.current[threadId] = Math.max(
         threadDetailVersionRef.current[threadId] ?? 0,
         fetchVersion,
@@ -445,6 +449,7 @@ export function useWorkspace() {
       return detail;
     } catch (exc) {
       if (threadDetailSeqRef.current[threadId] === seq) {
+        delete inFlightThreadDetailVersionRef.current[threadId];
         setFailedThreadDetailIds(current => {
           if (current.has(threadId)) return current;
           const next = new Set(current);
@@ -504,20 +509,30 @@ export function useWorkspace() {
       }
 
       const cachedDetailsSnapshot = threadDetailsRef.current;
-      const nextThreads = threadsResult.status === "fulfilled" ? threadsResult.value : null;
+      const nextThreads =
+        threadsResult.status === "fulfilled"
+        && threadsFetchVersion >= lastCommittedThreadsFetchVersionRef.current
+          ? threadsResult.value
+          : null;
       const reconciledThreads = nextThreads
         ? reconcileRefreshedThreads({
             fetchedThreads: nextThreads.threads,
             threadsFetchVersion,
             cachedDetails: cachedDetailsSnapshot,
             threadDetailVersions: threadDetailVersionRef.current,
+            inFlightThreadDetailVersions: inFlightThreadDetailVersionRef.current,
             trackedThreadIds: trackedThreadIds.current,
             locallyCancelledThreadIds: locallyCancelledThreadIdsRef.current,
             currentThreads: threadsRef.current,
           })
         : null;
       if (reconciledThreads) {
+        lastCommittedThreadsFetchVersionRef.current = Math.max(
+          lastCommittedThreadsFetchVersionRef.current,
+          threadsFetchVersion,
+        );
         threadsRef.current = reconciledThreads.threads;
+        threadsLoadedRef.current = true;
         setThreads(reconciledThreads.threads);
         setThreadsLoaded(true);
         threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
@@ -637,7 +652,11 @@ export function useWorkspace() {
         : null;
       if (validThreadIds) {
         for (const id of [...trackedThreadIds.current]) {
-          if (!validThreadIds.has(id) && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion) {
+          if (
+            !validThreadIds.has(id)
+            && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion
+            && (inFlightThreadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion
+          ) {
             trackedThreadIds.current.delete(id);
           }
         }
@@ -645,7 +664,9 @@ export function useWorkspace() {
           let changed = false;
           const next: Record<string, ThreadDetail> = {};
           for (const [id, item] of Object.entries(current)) {
-            const hasFresher = (threadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion;
+            const hasFresher =
+              (threadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion
+              || (inFlightThreadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion;
             if (!validThreadIds.has(id) && !hasFresher) {
               changed = true;
               continue;
@@ -670,7 +691,11 @@ export function useWorkspace() {
           let changed = false;
           const next = new Set(current);
           for (const id of [...next]) {
-            if (!validThreadIds.has(id) && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion) {
+            if (
+              !validThreadIds.has(id)
+              && (threadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion
+              && (inFlightThreadDetailVersionRef.current[id] ?? 0) <= threadsFetchVersion
+            ) {
               next.delete(id);
               changed = true;
             }
@@ -680,11 +705,22 @@ export function useWorkspace() {
       }
 
       for (const id of threadIdsToFetch) {
+        // Never preempt a newer detail commit or newer in-flight detail fetch.
+        if (
+          (threadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion
+          || (inFlightThreadDetailVersionRef.current[id] ?? 0) > threadsFetchVersion
+        ) {
+          continue;
+        }
         const nextSeq = (threadDetailSeqRef.current[id] ?? 0) + 1;
         threadDetailSeqRef.current[id] = nextSeq;
         const detailFetchVersion = ++threadFreshnessCounterRef.current;
+        inFlightThreadDetailVersionRef.current[id] = detailFetchVersion;
         void getThread(id).then(
           fresh => {
+            if (threadDetailSeqRef.current[id] === nextSeq) {
+              delete inFlightThreadDetailVersionRef.current[id];
+            }
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
             threadDetailVersionRef.current[id] = Math.max(
               threadDetailVersionRef.current[id] ?? 0,
@@ -724,6 +760,9 @@ export function useWorkspace() {
             clearReconcileFailures(resolvedIds);
           },
           () => {
+            if (threadDetailSeqRef.current[id] === nextSeq) {
+              delete inFlightThreadDetailVersionRef.current[id];
+            }
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
             if (
               staleZeroPendingIds.has(id)
@@ -761,25 +800,56 @@ export function useWorkspace() {
     const stream = new EventStream(0);
     const heartbeat = watchCoreHeartbeat(signal => probeCore(API_BASE, signal), setCoreUnresponsive);
     const feed = watchAttention(getAttention, setAttention);
+    let timer: number | undefined;
+    let disposed = false;
+    let deferredStreamRefresh = false;
+    let deferredAttentionRefresh = false;
+    const enqueueRefresh = () => {
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
+    };
+    const pausePendingStreamRefreshForReplay = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+        deferredStreamRefresh = true;
+      }
+    };
     const detailScheduler = createCoalescedThreadDetailScheduler({
       loadDetail: loadThreadDetail,
+      onReplayComplete: () => {
+        if (disposed) return;
+        if (deferredAttentionRefresh) {
+          deferredAttentionRefresh = false;
+          feed.refresh();
+        }
+        if (deferredStreamRefresh) {
+          deferredStreamRefresh = false;
+          enqueueRefresh();
+        }
+      },
     });
+    const scheduleRefresh = () => {
+      if (detailScheduler.isInReplayWindow()) {
+        pausePendingStreamRefreshForReplay();
+        deferredStreamRefresh = true;
+        return;
+      }
+      enqueueRefresh();
+    };
     attentionFeed.current = feed;
     const refreshVisibleAttention = () => {
       if (document.visibilityState === "visible") feed.refresh();
-    };
-    let timer: number | undefined;
-    let disposed = false;
-    const scheduleRefresh = () => {
-      if (timer !== undefined) return;
-      timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
     };
     stream.on(event => {
       if (disposed) return;
       if (event.id > maxSeenEventIdRef.current) {
         maxSeenEventIdRef.current = event.id;
       }
-      detailScheduler.noteStreamFrame();
+      detailScheduler.noteStreamFrame(event.created_at);
+      if (detailScheduler.isInReplayWindow()) {
+        pausePendingStreamRefreshForReplay();
+      }
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
       if (
         event.kind === "approvals.created"
@@ -832,9 +902,16 @@ export function useWorkspace() {
           threadId: resolvedThreadId,
           approvalId: approvalId || null,
           eventKind: event.kind,
+          createdAt: event.created_at,
         });
       }
-      if (/^approvals?\./.test(event.kind)) feed.refresh();
+      if (/^approvals?\./.test(event.kind)) {
+        if (detailScheduler.isInReplayWindow()) {
+          deferredAttentionRefresh = true;
+        } else {
+          feed.refresh();
+        }
+      }
       if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
@@ -848,7 +925,13 @@ export function useWorkspace() {
       if (disposed) return;
       if (value) {
         detailScheduler.onConnected(meta?.catchUpSucceeded ?? true);
+        if (detailScheduler.isInReplayWindow()) {
+          pausePendingStreamRefreshForReplay();
+          deferredStreamRefresh = true;
+        }
       } else {
+        deferredStreamRefresh = false;
+        deferredAttentionRefresh = false;
         detailScheduler.onDisconnected();
       }
       setConnected(value);
@@ -858,14 +941,14 @@ export function useWorkspace() {
     });
     void refresh();
     void stream.start();
-    window.addEventListener("focus", scheduleRefresh);
+    window.addEventListener("focus", enqueueRefresh);
     window.addEventListener("focus", refreshVisibleAttention);
     document.addEventListener("visibilitychange", refreshVisibleAttention);
     return () => {
       disposed = true;
       generation.current += 1;
       window.clearTimeout(timer);
-      window.removeEventListener("focus", scheduleRefresh);
+      window.removeEventListener("focus", enqueueRefresh);
       window.removeEventListener("focus", refreshVisibleAttention);
       document.removeEventListener("visibilitychange", refreshVisibleAttention);
       attentionFeed.current = null;
@@ -1047,6 +1130,7 @@ export function useWorkspace() {
 
     try {
       if (!knownThreadsLoaded && approval.task_id && !approval.thread_id) {
+        const threadsFetchVersion = ++threadFreshnessCounterRef.current;
         const threadsFetchStartedEventId = Math.max(
           maxSeenEventIdRef.current,
           ...eventsRef.current.map(ev => ev.id),
@@ -1055,16 +1139,36 @@ export function useWorkspace() {
         const threadsFetchStartedAtMs = Date.now();
         try {
           const fresh = await getThreads();
-          knownThreads = fresh.threads;
-          knownThreadsLoaded = true;
-          liveSnapshotEventId = threadsFetchStartedEventId;
-          liveSnapshotTimeMs = threadsFetchStartedAtMs;
-          threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
-          threadsSnapshotTimeMsRef.current = threadsFetchStartedAtMs;
-          setThreads(fresh.threads);
-          setThreadsLoaded(true);
-          setThreadsSnapshotEventId(threadsFetchStartedEventId);
-          setThreadsSnapshotTimeMs(threadsFetchStartedAtMs);
+          if (threadsFetchVersion >= lastCommittedThreadsFetchVersionRef.current) {
+            const reconciled = reconcileRefreshedThreads({
+              fetchedThreads: fresh.threads,
+              threadsFetchVersion,
+              cachedDetails: threadDetailsRef.current,
+              threadDetailVersions: threadDetailVersionRef.current,
+              inFlightThreadDetailVersions: inFlightThreadDetailVersionRef.current,
+              trackedThreadIds: trackedThreadIds.current,
+              locallyCancelledThreadIds: locallyCancelledThreadIdsRef.current,
+              currentThreads: threadsRef.current,
+            });
+            lastCommittedThreadsFetchVersionRef.current = threadsFetchVersion;
+            knownThreads = reconciled.threads;
+            knownThreadsLoaded = true;
+            liveSnapshotEventId = threadsFetchStartedEventId;
+            liveSnapshotTimeMs = threadsFetchStartedAtMs;
+            threadsRef.current = reconciled.threads;
+            threadsLoadedRef.current = true;
+            threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
+            threadsSnapshotTimeMsRef.current = threadsFetchStartedAtMs;
+            setThreads(reconciled.threads);
+            setThreadsLoaded(true);
+            setThreadsSnapshotEventId(threadsFetchStartedEventId);
+            setThreadsSnapshotTimeMs(threadsFetchStartedAtMs);
+          } else {
+            knownThreads = threadsRef.current;
+            knownThreadsLoaded = threadsLoadedRef.current;
+            liveSnapshotEventId = threadsSnapshotEventIdRef.current;
+            liveSnapshotTimeMs = threadsSnapshotTimeMsRef.current;
+          }
           setResourceErrors(current => ({ ...current, threads: null }));
         } catch (exc) {
           setResourceErrors(current => ({ ...current, threads: classifyResourceError(exc) }));
@@ -1418,6 +1522,15 @@ export function useWorkspace() {
   const createThread = useCallback(async (payload: ThreadCreateRequest) => {
     const detail = await apiCreateThread(payload);
     trackedThreadIds.current.add(detail.id);
+    const version = ++threadFreshnessCounterRef.current;
+    threadDetailVersionRef.current[detail.id] = Math.max(
+      threadDetailVersionRef.current[detail.id] ?? 0,
+      version,
+    );
+    threadDetailsRef.current = { ...threadDetailsRef.current, [detail.id]: detail };
+    if (!threadsRef.current.some(t => t.id === detail.id)) {
+      threadsRef.current = [detail, ...threadsRef.current];
+    }
     setThreadDetails(current => ({ ...current, [detail.id]: detail }));
     setThreads(current => (current.some(t => t.id === detail.id) ? current : [detail, ...current]));
     await syncAfterMutation();
@@ -1459,11 +1572,25 @@ export function useWorkspace() {
         next.add(threadId);
         return next;
       });
+      threadsRef.current = threadsRef.current.map(item =>
+        item.id === threadId ? { ...item, status: "cancelled", active: false, pending_approvals: 0 } : item,
+      );
       setThreads(current =>
         current.map(item =>
           item.id === threadId ? { ...item, status: "cancelled", active: false, pending_approvals: 0 } : item,
         ),
       );
+      if (threadDetailsRef.current[threadId]) {
+        threadDetailsRef.current = {
+          ...threadDetailsRef.current,
+          [threadId]: {
+            ...threadDetailsRef.current[threadId],
+            status: "cancelled",
+            active: false,
+            pending_approvals: 0,
+          },
+        };
+      }
       setThreadDetails(current => {
         const existing = current[threadId];
         if (!existing) return current;
@@ -1511,6 +1638,7 @@ export function useWorkspace() {
     cards,
     pending,
     approvalState,
+    approvalHints,
     pendingApprovals,
     pendingApprovalGap,
     approvalAttention,
