@@ -50,7 +50,7 @@ class ThreadsResponse(Model):
 class ThreadCreateRequest(Model):
     folder_id: str
     goal: str = Field(max_length=100_000)
-    adapter: Literal["pi_rpc", "codex_app_server"] = "pi_rpc"
+    adapter: Literal["pi_rpc", "codex_app_server", "claude_agent_sdk"] = "pi_rpc"
     role: Literal["writer", "reviewer"] = "writer"
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
 

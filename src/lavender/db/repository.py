@@ -1911,12 +1911,12 @@ class Repository:
     def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str,
                       adapter: str = "pi_rpc") -> str:
         from lavender.tasks.pi_lifecycle import thread_permissions
-        from lavender.tasks.thread_backends import CODEX, THREAD_BACKENDS
+        from lavender.tasks.thread_backends import LIVE_THREAD_BACKENDS, THREAD_BACKENDS
 
         if adapter not in THREAD_BACKENDS:
             raise ValueError("Unsupported thread adapter")
         permissions = thread_permissions(role)
-        if adapter == CODEX:
+        if adapter in LIVE_THREAD_BACKENDS:
             permissions = thread_permissions("reviewer")
 
         task = Task(conversation_id=conversation_id, goal=goal, kind="single_step", one_shot=True)
@@ -2006,9 +2006,10 @@ class Repository:
             "SELECT runs.id FROM runs JOIN threads ON threads.task_id = runs.task_id"
         )}
 
-    def queue_thread_prompt(self, task_id: str, text: str) -> Run:
+    def queue_thread_prompt(self, task_id: str, text: str, *, after_run_id: str | None = None) -> Run:
         from lavender.redaction import redact
         from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
+        from lavender.tasks.thread_backends import CLAUDE
 
         if not text.strip():
             raise ValueError("text must not be blank")
@@ -2020,6 +2021,17 @@ class Repository:
             if pi_owner_unconfirmed(self, task):
                 raise ValueError("Pi process ownership is unconfirmed")
             runs = self.list(Run, task_id=task_id)
+            if after_run_id is not None:
+                if (thread["adapter"] != CLAUDE or task.status != "running"
+                        or [r.id for r in runs if r.status == "running"] != [after_run_id]
+                        or any(r.status == "pending" for r in runs)):
+                    raise ValueError("Cannot queue a prompt behind this Run")
+                brief = self.current_brief(task_id)
+                queued = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
+                self._event(task.conversation_id, "thread.prompt_queued", {
+                    "task_id": task_id, "run_id": queued.id, "text": redact(text),
+                }, "user_typed")
+                return queued
             if any(run.status in {"pending", "running"} for run in runs):
                 raise ValueError("This thread already has an active Run")
             if runs and runs[-1].status == "stuck" and any(
@@ -3086,16 +3098,16 @@ class Repository:
                 and self.get(Task, run.task_id).status == "running")
 
     def create_live_thread_approval(self, run_id: str, report: StuckReport) -> Approval:
-        from lavender.tasks.thread_backends import CODEX
+        from lavender.tasks.thread_backends import LIVE_THREAD_BACKENDS
 
         with self.task_creation_transaction():
             run = self.get(Run, run_id)
             task = self.get(Task, run.task_id)
             thread = self.thread_for_task(task.id)
             if (run.status != "running" or task.status != "running" or thread is None
-                    or thread["adapter"] != CODEX or not thread["session_id"]):
+                    or thread["adapter"] not in LIVE_THREAD_BACKENDS or not thread["session_id"]):
                 raise ValueError("Cannot create a live approval outside its owning Run")
-            return self._forward_thread_approval(run, task, report, live_adapter=CODEX)
+            return self._forward_thread_approval(run, task, report, live_adapter=thread["adapter"])
 
     def withdraw_live_thread_approval(self, run_id: str, approval_id: str) -> None:
         with self.task_creation_transaction():

@@ -43,6 +43,7 @@ from lavender.tasks.runtime_state import cleanup_cli_state
 from lavender.tasks.sandbox import READY, prepare_workspace, validate_workspace
 
 from . import external
+from .control_file import CONTROL_PATH, ControlFile
 from .loop import emit_event
 from .pi_rotation import context_tokens, rotation_policy, token_estimate
 from .pi_subscription import model_selection_from_env, provider_failure, subscription_from_env
@@ -55,7 +56,6 @@ CAPABILITIES = MappingProxyType({
     "supports_usage": True,
     "supports_pre_tool_hook": False,
 })
-CONTROL_PATH = ".lavender/pi-control.jsonl"
 CONTROL_READY = "starting Pi RPC"
 UNSANDBOXED_WARNING = "Pi RPC is running without the Windows Low-integrity sandbox"
 DEFAULT_MODEL_WARNING = ("Pi RPC will use Pi's global default provider/model; "
@@ -355,33 +355,9 @@ def _report(last: dict, aborted: bool):
                   "agent_settled without a final assistant message_end")
 
 
-class _ControlFile:
+class _ControlFile(ControlFile):
     def __init__(self, workspace: Path):
-        self.workspace = workspace
-        with suppress(FileNotFoundError):
-            self.offset = self.path.stat().st_size
-            return
-        self.offset = 0
-
-    @property
-    def path(self):
-        return _workspace_path(self.workspace, CONTROL_PATH)
-
-    def commands(self):
-        try:
-            stream = self.path.open("rb")
-        except FileNotFoundError:
-            return
-        with stream:
-            stream.seek(self.offset)
-            while (line := stream.readline()).endswith(b"\n"):
-                self.offset = stream.tell()
-                try:
-                    command = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if isinstance(command, dict):
-                    yield command
+        super().__init__(lambda: _workspace_path(workspace, CONTROL_PATH))
 
 
 def parse_delegate_command(command: dict) -> DelegateEvent:

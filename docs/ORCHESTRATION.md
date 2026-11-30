@@ -18,6 +18,7 @@
 - activity 快照与游标上界在同一把锁内取得（0fabc6c6）。
 
 ## 阶段状态
+- V5-5b：Claude Agent SDK 接入 Core Thread/Run 与在线审批；支持续接和取消，运行中提示排队下一轮，默认仅审批登记目录内的 Read。
 - V5-5a：Codex app-server 已接入 Core thread Run/approval lifecycle，fake stdio 测试覆盖提交、审批/拒绝、断连恢复与异常退出。
 - V5-4b/4c：复审-10 通过，2026-11-30 收尾（HEAD 0fabc6c6）。
 - 下一阶段：待定。建议优先回复层（何时说话、多条消息、语气）与客户端可见可改的记忆。

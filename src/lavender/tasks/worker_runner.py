@@ -45,7 +45,8 @@ from lavender.models.common import Permissions, utcnow
 from lavender.models.worker import (
     AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
-from lavender.tasks.thread_backends import CODEX, THREAD_BACKENDS
+from lavender.tasks.thread_backends import CLAUDE, CODEX, LIVE_THREAD_BACKENDS, THREAD_BACKENDS
+from lavender.worker import claude_agent_sdk
 from lavender.worker import codex_app_server
 from lavender.worker import external, pi_rpc
 from lavender.worker.cli import load_model
@@ -617,29 +618,42 @@ class _ExternalSubscription:
 
 def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
+    if kind == CLAUDE:
+        return claude_agent_sdk.CAPABILITIES
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
 
 
-class CodexDispatch:
+class LiveThreadDispatch:
     """Bind bridge requests to Core's owning Run; never replay a submitted turn."""
 
     def __init__(self, repo, task, run, brief, thread):
         self.repo, self.run = repo, run
+        self.label = "Claude" if thread["adapter"] == CLAUDE else "Codex"
+        self.prefix = self.label.lower() + "_"
         self.session_id = thread["session_id"]
         _, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
         prompt = brief.goal
         if facts:
             prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
                       + json.dumps(facts, ensure_ascii=False))
-        self.context = {"codex_session_id": self.session_id, "codex_prompt": prompt}
+        if thread["adapter"] == CLAUDE:
+            queued = next((event.payload["text"] for event in repo.events(conversation_id=task.conversation_id)
+                           if event.kind == "thread.prompt_queued" and event.trust == "user_typed"
+                           and event.payload.get("task_id") == task.id and event.payload.get("run_id") == run.id), None)
+            if queued is not None:
+                prompt += f"\nUser follow-up for this turn:\n{queued}"
+        self.context = {self.prefix + "session_id": self.session_id, self.prefix + "prompt": prompt}
         self.submitted = False
         self.pending: dict[str, str] = {}
 
     def handle(self, frame, control):
         kind = frame.get("type") if isinstance(frame, dict) else None
-        if kind == "codex_ready":
+        if not isinstance(kind, str) or not kind.startswith(self.prefix):
+            return False
+        kind = kind.removeprefix(self.prefix)
+        if kind == "ready":
             control.mark_ready()
-        elif kind == "codex_submit":
+        elif kind == "submit":
             session = frame.get("session_id")
             if self.submitted or not isinstance(session, str) or not session or (
                     self.session_id is not None and self.session_id != session):
@@ -649,7 +663,7 @@ class CodexDispatch:
                 self.repo.record_thread_submission(self.run.id, self.cursor, self.feedback_ids)
                 self.submitted = True
                 control.append({"cmd": "submitted"})
-        elif kind == "codex_approval":
+        elif kind == "approval":
             if control.stop_deadline is not None:
                 return True
             token = frame.get("token")
@@ -661,11 +675,11 @@ class CodexDispatch:
                 arguments=frame["arguments"],
             ))
             self.pending[token] = approval.id
-        elif kind == "codex_approval_resolved":
+        elif kind == "approval_resolved":
             token = frame.get("token")
             if isinstance(token, str) and (approval_id := self.pending.pop(token, None)) is not None:
                 self.repo.withdraw_live_thread_approval(self.run.id, approval_id)
-        elif kind == "codex_poll":
+        elif kind == "poll":
             if control.stop_deadline is None:
                 for token, approval_id in list(self.pending.items()):
                     approval = self.repo.get(Approval, approval_id)
@@ -1181,8 +1195,8 @@ class WorkerRunner(ScriptRunner):
             correct_outline = (outcome.outline_invalid and outline_error is None
                                and current.retry_count < MAX_RETRIES)
             outcome.retryable |= correct_outline
-            codex_thread = thread is not None and thread["adapter"] == CODEX
-            retryable = outcome.retryable and not codex_thread and not is_paid(brief) and not (
+            live_thread = thread is not None and thread["adapter"] in LIVE_THREAD_BACKENDS
+            retryable = outcome.retryable and not live_thread and not is_paid(brief) and not (
                 meter and (meter.failure_seen or meter.started.payload["probe"])
             )
             will_retry = retryable and current.retry_count < MAX_RETRIES
@@ -1536,7 +1550,9 @@ class WorkerRunner(ScriptRunner):
         if thread_root is None:
             coding_repo = coding_repo_path(brief) if not is_bg else None
         else:
-            coding_repo = thread_root if _lstat_if_present(thread_root / ".git") is not None else None
+            # Claude's read-only Run uses the registered folder itself, never a writable worktree.
+            coding_repo = (thread_root if thread["adapter"] != CLAUDE
+                           and _lstat_if_present(thread_root / ".git") is not None else None)
         is_coding = coding_repo is not None
         selected = external_adapter(brief) if self._worker_argv_override is None else None
         adapter = selected[1] if selected else None
@@ -1650,7 +1666,7 @@ class WorkerRunner(ScriptRunner):
                     "resource_key": worktree_info.resource_key,
                 }
             permissions = brief.permissions if thread is None else Permissions(**thread_permissions(thread["role"]))
-            if thread is not None and thread["adapter"] == CODEX:
+            if thread is not None and thread["adapter"] in LIVE_THREAD_BACKENDS:
                 permissions = Permissions(**thread_permissions("reviewer"))
             if not is_bg and thread is None:
                 shared_state = self._capture_shared_baseline(task, run)
@@ -1708,8 +1724,8 @@ class WorkerRunner(ScriptRunner):
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, pi_state, original_context,
                                       archive=run_dir / "previous-pi-session", thread=thread)
-            elif thread is not None and thread["adapter"] == CODEX:
-                dispatch = CodexDispatch(self.repo, task, run, brief, thread)
+            elif thread is not None and thread["adapter"] in LIVE_THREAD_BACKENDS:
+                dispatch = LiveThreadDispatch(self.repo, task, run, brief, thread)
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             if (fresh or approved or planning) and dispatch is None:
@@ -1755,9 +1771,9 @@ class WorkerRunner(ScriptRunner):
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
             if kind in {"external", "pi_rpc", CODEX}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
-            if kind == CODEX:
-                if thread is None or thread["adapter"] != CODEX:
-                    raise ValueError("Codex app-server is reserved for registered threads")
+            if kind in LIVE_THREAD_BACKENDS:
+                if thread is None or thread["adapter"] != kind:
+                    raise ValueError(f"{kind} is reserved for registered threads")
                 control = self._thread_controls[task.id] = _PiControl(run_dir, run_id=run.id)
             elif kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(pi_state, run_id=run.id)
@@ -1795,7 +1811,7 @@ class WorkerRunner(ScriptRunner):
                 launched = True
                 if adapter_usage is not None:
                     adapter_usage.owner_gone = False
-                if is_pi or kind == CODEX:
+                if is_pi or kind in LIVE_THREAD_BACKENDS:
                     self._pi_owners.add(run.id)
                 self._processes[run.id] = process
                 if meter is not None:
@@ -1809,8 +1825,8 @@ class WorkerRunner(ScriptRunner):
                 if adapter_usage is not None:
                     model_options.update(adapter_usage=adapter_usage,
                                          planning_draft_changed=draft_changed if planning else None)
-                if kind == CODEX:
-                    model_options["codex_dispatch"] = dispatch
+                if kind in LIVE_THREAD_BACKENDS:
+                    model_options["live_thread_dispatch"] = dispatch
                 elif thread is not None:
                     model_options["observe_thread_session"] = dispatch.observe_thread_session
                 try:
@@ -2004,7 +2020,7 @@ class WorkerRunner(ScriptRunner):
             except ValueError as exc:
                 outcome.error = f"invalid delivered artifact: {exc}"
                 outcome.retryable = False
-        if dispatch is not None and not isinstance(dispatch, CodexDispatch) and outcome.error is None and isinstance(
+        if dispatch is not None and not isinstance(dispatch, LiveThreadDispatch) and outcome.error is None and isinstance(
                 outcome.report, (DeliveredReport, StuckReport)):
             try:
                 checkpoint = dispatch.checkpoint(control, self._now())
@@ -2140,7 +2156,7 @@ class WorkerRunner(ScriptRunner):
                             adapter_usage: AdapterUsage | None = None,
                             planning_draft_changed: Callable[[], bool] | None = None,
                             observe_thread_session: Callable[[], None] | None = None,
-                            codex_dispatch: CodexDispatch | None = None) -> _Outcome:
+                            live_thread_dispatch: LiveThreadDispatch | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -2148,7 +2164,7 @@ class WorkerRunner(ScriptRunner):
         usage = (meter.usage or Usage()) if meter is not None else self.repo.get(Run, run.id).usage
         outcome.usage = usage
         report: DeliveredReport | StuckReport | FailedReport | None = None
-        watchdog = PiWatchdog(self._monotonic) if control is not None and codex_dispatch is None else None
+        watchdog = PiWatchdog(self._monotonic) if control is not None and live_thread_dispatch is None else None
 
         def observing() -> bool:
             return (watchdog is not None and control.stop_deadline is None and control.policy_kill is None
@@ -2223,12 +2239,13 @@ class WorkerRunner(ScriptRunner):
                     outcome.retryable = True
                     await self._kill_tree(process)
                     break
-                if codex_dispatch is not None:
+                if live_thread_dispatch is not None:
                     try:
-                        if codex_dispatch.handle(json.loads(line), control):
+                        if live_thread_dispatch.handle(json.loads(line), control):
                             continue
                     except (ValueError, OSError, KeyError) as exc:
-                        outcome.error, outcome.retryable = f"Codex control exchange: {exc}", False
+                        outcome.error = f"{live_thread_dispatch.label} control exchange: {exc}"
+                        outcome.retryable = False
                         await self._kill_tree(process)
                         break
                 private_delta = None
@@ -2808,7 +2825,8 @@ class WorkerRunner(ScriptRunner):
                 return stored
             if not owner_gone or not stored.snapshot_ref:
                 if not owner_gone:
-                    reason += "; Pi process ownership unconfirmed" if is_pi else "; Codex process ownership unconfirmed"
+                    name = "Pi" if is_pi else "Claude" if thread["adapter"] == CLAUDE else "Codex"
+                    reason += f"; {name} process ownership unconfirmed"
                 reason = redact(reason)
                 try:
                     if thread is None:
@@ -3085,6 +3103,8 @@ class WorkerRunner(ScriptRunner):
             allowed.update({"LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"})
         elif kind == CODEX:
             allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
+        elif kind == CLAUDE and credentials:
+            allowed.update(claude_agent_sdk.CREDENTIAL_ENV)
         elif kind == "pi_rpc":
             allowed.update({"LAVENDER_PI_RPC_ARGV", "LAVENDER_PI_PROVIDER", "LAVENDER_PI_MODEL",
                             "LAVENDER_PI_PRICES", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "LAVENDER_EXTERNAL_SANDBOX",
@@ -3110,6 +3130,8 @@ class WorkerRunner(ScriptRunner):
             value = [sys.executable, "-I", "-m", "lavender.worker.external", str(brief.context["worker"].get("cli"))]
         elif value is None and kind == CODEX:
             value = [sys.executable, "-I", "-m", "lavender.worker.codex_app_server"]
+        elif value is None and kind == CLAUDE:
+            value = [sys.executable, "-I", "-m", "lavender.worker.claude_agent_sdk"]
         elif value is None and kind == "pi_rpc":
             value = [sys.executable, "-I", "-m", "lavender.worker.pi_rpc"]
         elif self._worker_argv_override is None and is_paid(brief):
