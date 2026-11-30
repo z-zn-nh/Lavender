@@ -1455,8 +1455,7 @@ class Repository:
 
     def _approval_authorization_binding(self, approval: Approval) -> tuple[str, int]:
         from lavender.router.security import THREAD_PROXY_READ_TOOLS, user_only
-        from lavender.tasks.thread_backends import CLAUDE
-
+        from lavender.tasks.thread_backends import LIVE_SESSIONLESS_APPROVALS
         if approval.status != "pending":
             raise ValueError("Approval is not pending")
         if approval.tool_name not in THREAD_PROXY_READ_TOOLS or user_only(approval):
@@ -1465,8 +1464,7 @@ class Repository:
         if thread is None:
             raise ValueError("Approval has no active thread session")
         live_adapter = approval.arguments.get("live_adapter")
-        # Claude live approvals belong to the owning Run even before its transcript exists.
-        binding_id = approval.arguments.get("run_id") if live_adapter == CLAUDE else thread["session_id"]
+        binding_id = approval.arguments.get("run_id") if live_adapter in LIVE_SESSIONLESS_APPROVALS else thread["session_id"]
         if not binding_id:
             raise ValueError("Approval has no active thread session")
         if self.get(Task, thread["task_id"]).conversation_id != approval.conversation_id:
@@ -2028,7 +2026,7 @@ class Repository:
                 raise ValueError("Pi process ownership is unconfirmed")
             runs = self.list(Run, task_id=task_id)
             if after_run_id is not None:
-                if (thread["adapter"] != CLAUDE or task.status != "running"
+                if (thread["adapter"] not in {CLAUDE, "gemini_acp"} or task.status != "running"
                         or [r.id for r in runs if r.status == "running"] != [after_run_id]
                         or any(r.status == "pending" for r in runs)):
                     raise ValueError("Cannot queue a prompt behind this Run")
@@ -3111,14 +3109,36 @@ class Repository:
                 "task_id": task.id, "run_id": run.id, "thread_id": thread["id"],
                 "generation": thread["generation"],
             })
+    def clear_missing_thread_session(self, run_id: str, session_id: str, *, adapter: str) -> None:
+        """Forget a Gemini binding rejected by ACP before starting a fresh session."""
+        from lavender.tasks.thread_backends import GEMINI
+        if adapter != GEMINI:
+            raise ValueError("Unsupported missing-session adapter")
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            if run.status != "running":
+                raise ValueError("Only an active Run can clear a missing session")
+            changed = self.connection.execute(
+                "UPDATE threads SET session_id = NULL, checkpoint = NULL"
+                " WHERE task_id = ? AND adapter = ? AND session_id = ?",
+                (run.task_id, adapter, session_id),
+            ).rowcount
+            if not changed:
+                raise ValueError("The missing session no longer belongs to this thread")
+            thread = self.thread_for_task(run.task_id)
+            task = self.get(Task, run.task_id)
+            self._event(task.conversation_id, "thread.session_lost", {
+                "task_id": task.id, "run_id": run.id, "thread_id": thread["id"],
+                "generation": thread["generation"],
+            })
 
     def _live_thread_approval(self, approval: Approval, thread: dict) -> bool:
-        from lavender.tasks.thread_backends import CLAUDE
+        from lavender.tasks.thread_backends import LIVE_SESSIONLESS_APPROVALS
 
         args = approval.arguments
         if (args.get("live_adapter") != thread["adapter"] or args.get("thread_id") != thread["id"]
                 or args.get("generation") != thread["generation"]
-                or (thread["adapter"] != CLAUDE and not thread["session_id"])
+                or (thread["adapter"] not in LIVE_SESSIONLESS_APPROVALS and not thread["session_id"])
                 or not isinstance(args.get("run_id"), str)):
             return False
         try:
@@ -3129,15 +3149,14 @@ class Repository:
                 and self.get(Task, run.task_id).status == "running")
 
     def create_live_thread_approval(self, run_id: str, report: StuckReport) -> Approval:
-        from lavender.tasks.thread_backends import CLAUDE, LIVE_THREAD_BACKENDS
-
+        from lavender.tasks.thread_backends import LIVE_SESSIONLESS_APPROVALS, LIVE_THREAD_BACKENDS
         with self.task_creation_transaction():
             run = self.get(Run, run_id)
             task = self.get(Task, run.task_id)
             thread = self.thread_for_task(task.id)
             if (run.status != "running" or task.status != "running" or thread is None
                     or thread["adapter"] not in LIVE_THREAD_BACKENDS
-                    or (thread["adapter"] != CLAUDE and not thread["session_id"])):
+                    or (thread["adapter"] not in LIVE_SESSIONLESS_APPROVALS and not thread["session_id"])):
                 raise ValueError("Cannot create a live approval outside its owning Run")
             return self._forward_thread_approval(run, task, report, live_adapter=thread["adapter"])
 

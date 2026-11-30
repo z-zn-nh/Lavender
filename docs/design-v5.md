@@ -106,7 +106,8 @@
    - Pi RPC threads start from a revalidated local folder or a dedicated worktree of its Git repository. The default Windows Low-integrity sandbox labels only Core-managed worktrees. Plain Windows folders require the existing explicit Pi sandbox opt-out (`LAVENDER_EXTERNAL_SANDBOX=0` and `LAVENDER_PI_RPC_ALLOW_UNSANDBOXED=1`); Core does not relabel the user's folder or opt out on their behalf.
    - Registered threads restrict the native Pi tool set (no shell; reviewer tools are read-only). Pi RPC has no pre-tool hook, so cwd and tool selection do not provide an OS filesystem sandbox for reads or for unsandboxed writes.
 4. 验证审批断线恢复、撤回、重启去重、旧历史可读之后，再切换侧栏默认入口，隐藏旧 Task 列表。
-5. 接入 Codex app-server，然后是 Claude Agent SDK、Gemini ACP；之后做 diff 查看和 worktree 管理界面。
+5. 接入 Codex app-server、Claude Agent SDK、Gemini ACP（V5-5a/5b/5c 实现完成）；Gemini 真实账号冒烟待用户确认登录后进行。之后做 diff 查看和 worktree 管理界面。
+- V5-5c 约束/限制：线程只从已复验文件夹或 Core 管理 worktree 启动；Gemini 固定 `--sandbox --approval-mode default`，权限审批映射到现有审批链，未映射权限拒绝；认证错误不重试、不触发登录。假 ACP 已覆盖核心生命周期，真实 CLI/账号行为与 Windows sandbox 效果仍待用户登录确认后冒烟。
 
 ## 9. 待定
 

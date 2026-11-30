@@ -37,7 +37,7 @@ from .delegate import (
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import EXTERNAL_SOURCE_FACT, pi_brief, unread_facts
-from .thread_backends import CLAUDE, THREAD_BACKENDS
+from .thread_backends import CLAUDE, GEMINI, THREAD_BACKENDS
 from .worker_registry import worker_for_task
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
@@ -609,7 +609,7 @@ class Scheduler:
             raise ValueError("This thread already has a pending Run")
         running = self.repo.list(Run, task_id=task_id, status="running")
         if running:
-            if thread["adapter"] == CLAUDE:
+            if thread["adapter"] in {CLAUDE, GEMINI}:
                 active = self.worker_runner.active_thread_run_id(task_id)
                 if active != running[-1].id:
                     raise ValueError("The active Run cannot accept a queued prompt")

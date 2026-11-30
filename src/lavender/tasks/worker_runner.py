@@ -45,9 +45,10 @@ from lavender.models.common import Permissions, utcnow
 from lavender.models.worker import (
     AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
-from lavender.tasks.thread_backends import CLAUDE, CODEX, LIVE_THREAD_BACKENDS, THREAD_BACKENDS
+from lavender.tasks.thread_backends import CLAUDE, CODEX, GEMINI, LIVE_THREAD_BACKENDS, THREAD_BACKENDS
 from lavender.worker import claude_agent_sdk
 from lavender.worker import codex_app_server
+from lavender.worker import gemini_acp
 from lavender.worker import external, pi_rpc
 from lavender.worker.cli import load_model
 from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
@@ -620,6 +621,8 @@ def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
     if kind == CLAUDE:
         return claude_agent_sdk.CAPABILITIES
+    if kind == GEMINI:
+        return gemini_acp.CAPABILITIES
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
 
 
@@ -628,8 +631,10 @@ class LiveThreadDispatch:
 
     def __init__(self, repo, task, run, brief, thread):
         self.repo, self.run = repo, run
-        self.claude = thread["adapter"] == CLAUDE
-        self.label = "Claude" if self.claude else "Codex"
+        self.adapter = thread["adapter"]
+        self.claude = self.adapter == CLAUDE
+        self.gemini = self.adapter == GEMINI
+        self.label = {CLAUDE: "Claude", CODEX: "Codex", GEMINI: "Gemini"}[self.adapter]
         self.prefix = self.label.lower() + "_"
         self.session_id = thread["session_id"]
         _, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
@@ -637,7 +642,7 @@ class LiveThreadDispatch:
         if facts:
             prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
                       + json.dumps(facts, ensure_ascii=False))
-        if self.claude:
+        if self.claude or self.gemini:
             queued = next((event.payload["text"] for event in repo.events(conversation_id=task.conversation_id)
                            if event.kind == "thread.prompt_queued" and event.trust == "user_typed"
                            and event.payload.get("task_id") == task.id and event.payload.get("run_id") == run.id), None)
@@ -662,8 +667,12 @@ class LiveThreadDispatch:
                     self.session_id is not None and self.session_id != session):
                 raise ValueError("Unexpected session binding")
             if control.stop_deadline is None:
-                if not self.claude:
+                if self.adapter == CODEX:
                     self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
+                    self.session_confirmed = True
+                elif self.gemini:
+                    if frame.get("session_confirmed") is not True:
+                        raise ValueError("Gemini session was not confirmed before submission")
                     self.session_confirmed = True
                 self.reserved_id = session
                 self.repo.record_thread_submission(self.run.id, self.cursor, self.feedback_ids)
@@ -676,14 +685,20 @@ class LiveThreadDispatch:
             if not self.submitted or self.session_confirmed or session != self.reserved_id:
                 raise ValueError("Unexpected Claude session confirmation")
             self.session_confirmed = True
-        elif kind == "session_persisted" and self.claude:
+        elif kind == "session_persisted" and (self.claude or self.gemini):
             if control.stop_deadline is not None:
                 return True
             session = frame.get("session_id")
             if not self.session_confirmed or self.session_id is not None or session != self.reserved_id:
-                raise ValueError("Unexpected Claude transcript binding")
+                raise ValueError(f"Unexpected {self.label} persisted session")
             self.repo.record_thread_session(self.run.id, session, fresh=True)
             self.session_id = session
+        elif kind == "session_missing" and self.gemini:
+            session = frame.get("session_id")
+            if self.session_confirmed or not self.session_id or session != self.session_id:
+                raise ValueError("Unexpected Gemini session loss")
+            self.repo.clear_missing_thread_session(self.run.id, session, adapter=GEMINI)
+            self.session_id = None
         elif kind == "session_missing" and self.claude:
             session = frame.get("session_id")
             if self.session_confirmed or not self.session_id or session != self.session_id:
@@ -3132,6 +3147,10 @@ class WorkerRunner(ScriptRunner):
             allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
         elif kind == CLAUDE and credentials:
             allowed.update(claude_agent_sdk.CREDENTIAL_ENV)
+        elif kind == GEMINI:
+            allowed.add(gemini_acp.ARGV_ENV)
+            if credentials:
+                allowed.update(gemini_acp.CREDENTIAL_ENV)
         elif kind == "pi_rpc":
             allowed.update({"LAVENDER_PI_RPC_ARGV", "LAVENDER_PI_PROVIDER", "LAVENDER_PI_MODEL",
                             "LAVENDER_PI_PRICES", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "LAVENDER_EXTERNAL_SANDBOX",
@@ -3159,6 +3178,8 @@ class WorkerRunner(ScriptRunner):
             value = [sys.executable, "-I", "-m", "lavender.worker.codex_app_server"]
         elif value is None and kind == CLAUDE:
             value = [sys.executable, "-I", "-m", "lavender.worker.claude_agent_sdk"]
+        elif value is None and kind == GEMINI:
+            value = [sys.executable, "-I", "-m", "lavender.worker.gemini_acp"]
         elif value is None and kind == "pi_rpc":
             value = [sys.executable, "-I", "-m", "lavender.worker.pi_rpc"]
         elif self._worker_argv_override is None and is_paid(brief):

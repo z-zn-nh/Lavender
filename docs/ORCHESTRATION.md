@@ -22,5 +22,8 @@
 - V5-5b 遗留：侧栏「新建线程」仍固定使用 Pi，Claude 线程暂由 Core API 创建。
 - V5-5b 已知限制：Claude Read 审批复验与 CLI 自行打开路径之间存在 TOCTOU；登记目录可被并发修改时，审批不保证实际读取的是批准对象。彻底解决需由 Core 代理读取。
 - V5-5a：Codex app-server 已接入 Core thread Run/approval lifecycle，fake stdio 测试覆盖提交、审批/拒绝、断连恢复与异常退出。
+- V5-5c：Gemini CLI ACP 线程适配器已实现；假 ACP 子进程覆盖 session new/load、提交栅栏、审批、取消/断连/认证失败及 Windows Node 入口解析。真实账号冒烟待用户确认登录后进行，不在实现中登录或刷新。
+- V5-5c 已知限制：未做真实账号/网络冒烟；Gemini CLI ACP 版本差异、真实认证失败文案及 Windows 实际 sandbox 效果仍待用户确认登录后实机验证。Gemini 线程始终启动 `--sandbox --approval-mode default`，未提供 opt-out。
+- V5-5a/5b/5c 已有 Core API 创建线程；侧栏「新建线程」接入仍遗留。
 - V5-4b/4c：复审-10 通过，2026-11-30 收尾（HEAD 0fabc6c6）。
 - 下一阶段：待定。建议优先回复层（何时说话、多条消息、语气）与客户端可见可改的记忆。
