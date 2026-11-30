@@ -3097,6 +3097,17 @@ class Repository:
                 raise ValueError("Cannot create a live approval outside its owning Run")
             return self._forward_thread_approval(run, task, report, live_adapter=CODEX)
 
+    def withdraw_live_thread_approval(self, run_id: str, approval_id: str) -> None:
+        with self.task_creation_transaction():
+            approval = self.get(Approval, approval_id)
+            thread = self.thread_for_task(approval.task_id) if approval.task_id is not None else None
+            if (approval.status != "pending" or approval.arguments.get("run_id") != run_id
+                    or thread is None or not self._live_thread_approval(approval, thread)):
+                return
+            self._decide_approval_in_transaction(approval, "denied", "core", receipt={
+                "approval_id": approval.id, "reason": "Adapter resolved the request before a decision",
+            })
+
     def record_thread_submission(self, run_id: str, cursor: int, feedback_ids: list[str]) -> None:
         """Reserve inputs before a transport sends a non-idempotent turn."""
         with self.task_creation_transaction():

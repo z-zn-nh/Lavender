@@ -3,13 +3,16 @@
 import asyncio
 from datetime import timedelta
 import json
+import os
 import sys
 from unittest.mock import patch
 
 import pytest
 
+from lavender.models import Approval
 from lavender.models.common import utcnow
 from lavender.tasks import Scheduler
+from lavender.worker import codex_app_server
 from test_v5_3b import api, create, local_app, roots, run_next
 from test_v5_3d import propose, submit
 from test_v5_4a_readiness import approvals, assert_receipt, paths, post, run_ids
@@ -19,6 +22,7 @@ FAKE_CODEX = r'''
 import json
 from pathlib import Path
 import sys
+import time
 
 mode, log = sys.argv[1:]
 cwd = Path.cwd().resolve()
@@ -65,10 +69,22 @@ for line in sys.stdin:
             sys.exit(17)
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": turn,
                                                       "itemId": "item-1", "delta": "Streamed text"})
-        if mode == "command":
+        if mode in {"command", "resolved"}:
             send(id="ask", method="item/commandExecution/requestApproval", params={
                 "threadId": thread, "turnId": turn, "itemId": "cmd-1", "cwd": str(cwd), "startedAtMs": 0,
                 "command": "echo hello", "availableDecisions": ["accept", "decline"]})
+            if mode == "resolved":
+                send(id=77, method="item/commandExecution/requestApproval", params={
+                    "threadId": thread, "turnId": turn, "itemId": "cmd-2", "cwd": str(cwd), "startedAtMs": 0,
+                    "command": "echo other", "availableDecisions": ["accept", "decline"]})
+                gate = Path(log).with_suffix(".resolve")
+                deadline = time.monotonic() + 20
+                while not gate.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert gate.exists()
+                send(method="serverRequest/resolved", params={"threadId": "other", "requestId": 77})
+                send(method="serverRequest/resolved", params={"threadId": thread, "requestId": "77"})
+                send(method="serverRequest/resolved", params={"threadId": thread, "requestId": "ask"})
         elif mode == "permission":
             send(id="ask", method="item/permissions/requestApproval", params={
                 "threadId": thread, "turnId": turn, "itemId": "perm-1", "cwd": str(cwd), "startedAtMs": 0,
@@ -79,7 +95,7 @@ for line in sys.stdin:
         assert p == {"threadId": thread, "turnId": turn}
         send(id=key, result={})
         done("interrupted")
-    elif key == "ask":
+    elif key == 77 or (key == "ask" and mode != "resolved"):
         done()
     else:
         raise AssertionError(frame)
@@ -240,3 +256,73 @@ def test_codex_expired_run_with_unknown_owner_blocks_new_prompt(api):
     assert "Codex process ownership unconfirmed" in summary["summary"]
     assert client.post(path + "/prompt", json={"text": "do not start"}).status_code == 409
     assert run_ids(app, client, thread["task_id"]) == [run_id]
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "hoisted"])
+def test_codex_windows_npm_native_discovery(tmp_path, monkeypatch, nested):
+    cwd = tmp_path / "task"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    (cwd / "codex.exe").touch()  # task-local binaries and relative PATH entries are not trusted
+    prefix = tmp_path / "npm prefix"
+    scope = prefix / "node_modules" / "@openai"
+    package = scope / "codex"
+    (package / "bin").mkdir(parents=True)
+    (package / "bin" / "codex.js").touch()
+    (prefix / "codex.cmd").write_text("not executed", encoding="utf-8")
+    path = os.pathsep.join((".", str(cwd), f'"{prefix}"'))
+    with pytest.raises(ValueError, match="expected codex.exe on PATH or in the @openai/codex"):
+        codex_app_server.windows_executable(path, "AMD64")
+    root = package / "node_modules" / "@openai" if nested else scope
+    binary = root / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    assert codex_app_server.windows_executable(path, "AMD64") == str(binary.resolve())
+    if os.name == "nt":
+        monkeypatch.delenv(codex_app_server.ARGV_ENV, raising=False)
+        monkeypatch.setenv("PATH", path)
+        assert codex_app_server.argv() == [str(binary.resolve()), "app-server", "--listen", "stdio://"]
+
+
+def test_codex_missing_default_executable_fails_run_with_receipt(api, monkeypatch, tmp_path):
+    app, client, _, folder = api
+    monkeypatch.delenv(codex_app_server.ARGV_ENV, raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    run_next(client, app)
+    assert client.get(path).json()["latest_run"]["status"] == "failed"
+    failed, = events(client, path, "run.failed")
+    assert failed["will_retry"] is False
+    assert "Codex executable not found" in failed["reason"]
+    if os.name == "nt":
+        assert "@openai/codex npm platform package" in failed["reason"]
+    summary, = events(client, path, "thread.turn_summary")
+    assert summary["run_id"] == failed["run_id"] and failed["reason"] in summary["summary"]
+
+
+def test_codex_server_resolved_withdraws_only_matching_approval(api, monkeypatch):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "resolved")
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    scheduler = app.state.scheduler
+    client.portal.call(scheduler.tick)
+    repo = app.state.repo
+    wait_until(client, lambda: len(repo.list(Approval, task_id=thread["task_id"], status="pending")) == 2)
+    pending = {a["arguments"]["command"]: a for a in approvals(client, thread)}
+    assert all(a["status"] == "pending" for a in pending.values())
+    withdrawn, other = pending["echo hello"], pending["echo other"]
+    (core.parent / "codex.resolve").touch()
+
+    wait_until(client, lambda: repo.get(Approval, withdrawn["id"]).status == "denied")
+    after = {a["id"]: a for a in approvals(client, thread)}
+    assert after[withdrawn["id"]]["decided_by"] is None and after[withdrawn["id"]]["resume_run_id"] is None
+    assert client.get(path).json()["latest_run"]["status"] == "running"
+    assert after[other["id"]]["status"] == "pending"
+    assert client.post(paths(thread, withdrawn)[1], json={"action": "approve"}).status_code == 409
+    assert client.post(paths(thread, other)[1], json={"action": "approve"}).status_code == 200
+    drain(client, scheduler)
+    assert [r for r in records() if r.get("id") == "ask"] == []
+    assert [r["result"] for r in records() if r.get("id") == 77] == [{"decision": "accept"}]
+    assert client.get(path).json()["latest_run"]["status"] == "delivered"

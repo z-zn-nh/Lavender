@@ -661,6 +661,10 @@ class CodexDispatch:
                 arguments=frame["arguments"],
             ))
             self.pending[token] = approval.id
+        elif kind == "codex_approval_resolved":
+            token = frame.get("token")
+            if isinstance(token, str) and (approval_id := self.pending.pop(token, None)) is not None:
+                self.repo.withdraw_live_thread_approval(self.run.id, approval_id)
         elif kind == "codex_poll":
             if control.stop_deadline is None:
                 for token, approval_id in list(self.pending.items()):
