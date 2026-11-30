@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import time
+from threading import Lock
 import urllib.parse
 import uuid
 
@@ -168,6 +169,7 @@ class ActivityBus:
         self._items: deque[dict] = deque(maxlen=capacity or constants.ACTIVITY_BUFFER)
         self._listeners: set[asyncio.Event] = set()
         self._seq = 0
+        self._lock = Lock()
 
     def subscribe(self) -> asyncio.Event:
         event = asyncio.Event()
@@ -179,18 +181,26 @@ class ActivityBus:
 
     @property
     def last_seq(self) -> int:
-        return self._seq
+        with self._lock:
+            return self._seq
 
     def publish(self, kind: str, payload: dict) -> dict:
-        self._seq += 1
-        record = {"seq": self._seq, "kind": kind, **payload, "created_at": utcnow().isoformat()}
-        self._items.append(record)
+        with self._lock:
+            self._seq += 1
+            record = {"seq": self._seq, "kind": kind, **payload, "created_at": utcnow().isoformat()}
+            self._items.append(record)
         for listener in self._listeners:
             listener.set()
         return record
 
     def snapshot(self, after: int = 0, limit: int = 500) -> list[dict]:
-        return [record for record in self._items if record["seq"] > after][:limit]
+        records, _ = self.snapshot_with_cursor(after)
+        return records[:limit]
+
+    def snapshot_with_cursor(self, after: int) -> tuple[list[dict], int]:
+        """Return all retained records after the cursor and their snapshot's high-water mark."""
+        with self._lock:
+            return [record for record in self._items if record["seq"] > after], self._seq
 
 
 class ActivityStream:

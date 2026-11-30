@@ -1,3 +1,5 @@
+from threading import Event
+
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket
 
@@ -119,3 +121,57 @@ def test_websocket_replay_boundary_across_pages(tmp_path, monkeypatch):
                 frame = ws.receive_json()
                 assert frame["type"] == "event" and frame["event"]["id"] == event_id
             assert ws.receive_json() == {"type": "activity", "activity": live_activity[0]}
+
+
+def test_websocket_activity_published_after_snapshot_is_live_once(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "core.db", FakeModelClient([]), workspace=tmp_path)
+    with TestClient(app) as client:
+        repo = app.state.repo
+        bus = app.state.router.activity.bus
+
+        def seed():
+            history_id = repo.append_event("chat", "test.history", {}).id
+            activity_cursor = bus.publish("test.before", {})["seq"]
+            history_activity = bus.publish("test.history", {})
+            return history_id, activity_cursor, history_activity
+
+        history_id, activity_cursor, history_activity = client.portal.call(seed)
+        snapshot = bus.snapshot
+        take_snapshot = bus.snapshot_with_cursor
+        send_json = WebSocket.send_json
+        live = {}
+        sent = []
+        drained = Event()
+
+        def snapshot_with_racing_publish(after):
+            result = take_snapshot(after)
+            if not live:
+                # Interleave a publish after capturing history but before returning to /ws.
+                live["activity"] = bus.publish("test.live", {})
+                live["event_id"] = repo.append_event("chat", "test.live", {}).id
+            return result
+
+        def observe_live_snapshot(after):
+            records = snapshot(after)
+            if not records:
+                drained.set()
+            return records
+
+        async def record_send(ws, frame):
+            await send_json(ws, frame)
+            sent.append(frame)
+
+        monkeypatch.setattr(bus, "snapshot_with_cursor", snapshot_with_racing_publish)
+        monkeypatch.setattr(bus, "snapshot", observe_live_snapshot)
+        monkeypatch.setattr(WebSocket, "send_json", record_send)
+        with client.websocket_connect(f"/ws?activity_after={activity_cursor}"):
+            assert drained.wait(timeout=5), "WebSocket did not drain its live activity"
+
+        assert [frame["type"] for frame in sent] == [
+            "activity", "event", "replay_complete", "event", "activity",
+        ]
+        assert sent[0]["activity"] == history_activity
+        assert sent[1]["event"]["id"] == history_id
+        assert sent[2] == {"type": "replay_complete", "cursor": history_id, "count": 1}
+        assert sent[3]["event"]["id"] == live["event_id"]
+        assert sent[4]["activity"] == live["activity"]

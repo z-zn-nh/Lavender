@@ -2259,8 +2259,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         # Freeze both replay sources before accepting the connection. New entries
         # stay in the ledger/bus until the live loop reads them after the marker.
         replay_through = repo.latest_event_id()
-        replay_activity = activity.snapshot(activity_after) if activity_after > 0 else []
-        activity_after = max(activity_after, activity.last_seq)
+        if activity_after > 0:
+            replay_activity, activity_through = activity.snapshot_with_cursor(activity_after)
+            activity_after = max(activity_after, activity_through)
+        else:
+            # A fresh connection starts at the current activity cursor, without history.
+            replay_activity, activity_after = [], activity.last_seq
         await websocket.accept()
         listener = repo.subscribe()
         activity_listener = activity.subscribe()
