@@ -26,7 +26,6 @@ CAPABILITIES = MappingProxyType({"supports_resume": True, "supports_steer": "que
 POLL_S = 0.1
 MAX_FRAME = 4 * 1024 * 1024
 MAX_TEXT = 16_000
-PERMISSION_TIMEOUT_S = 300.0
 AUTH_WORDS = ("auth", "login", "credential", "unauthorized", "unauthenticated", "token expired")
 
 
@@ -140,7 +139,7 @@ class Bridge:
         pending = self.pending.pop(token, None)
         if pending is None:
             return
-        request_id, allow_option, deny_option, _deadline = pending
+        request_id, allow_option, deny_option = pending
         option = allow_option if approved else deny_option
         await self.send({"jsonrpc": "2.0", "id": request_id, "result": {
             "outcome": "selected", "optionId": option}})
@@ -159,10 +158,6 @@ class Bridge:
                 self.submitted = True
             elif command.get("cmd") == "approval":
                 await self._resolve_permission(command.get("token"), approved=command.get("approved") is True)
-        now = asyncio.get_running_loop().time()
-        for token, pending in list(self.pending.items()):
-            if now >= pending[3]:
-                await self._resolve_permission(token, approved=False)
         if self.pending:
             emit({"type": "gemini_poll"})
 
@@ -239,8 +234,7 @@ class Bridge:
                 await self.send({"jsonrpc": "2.0", "id": frame["id"], "result": response})
                 return
             token = uuid4().hex
-            deadline = asyncio.get_running_loop().time() + PERMISSION_TIMEOUT_S
-            self.pending[token] = (frame["id"], *options, deadline)
+            self.pending[token] = (frame["id"], *options)
             emit({"type": "gemini_approval", "token": token, "question": question,
                   "tool_name": name, "arguments": arguments})
             return

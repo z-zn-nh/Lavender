@@ -58,7 +58,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         if mode == "crash": sys.exit(17)
         assert params["sessionId"] == session
-        if mode in {"approval", "timeout", "disconnect", "cancel", "unknown_permission"}:
+        if mode in {"approval", "disconnect", "cancel", "unknown_permission"}:
             if mode == "unknown_permission":
                 send({"jsonrpc":"2.0","method":"session/request_permission","id":"permission-unknown",
                     "params":{"sessionId":session,"toolCall":{"toolCallId":"call-x","title":"write_file",
@@ -104,8 +104,6 @@ import sys
 from lavender.worker import gemini_acp
 mode, log, server = sys.argv[1:4]
 gemini_acp.launcher = lambda: [sys.executable, server, mode, log]
-if mode == "timeout":
-    gemini_acp.PERMISSION_TIMEOUT_S = 0.05
 sys.argv = [sys.argv[0], sys.argv[-1]]
 asyncio.run(gemini_acp.main())
 '''
@@ -223,17 +221,20 @@ def test_gemini_approval_uses_existing_approval_chain(api, monkeypatch):
     assert log.with_suffix(".executed").is_file()
 
 
-def test_gemini_approval_timeout_rejects_without_executing_tool(api, monkeypatch):
-    app, client, core, folder = api
-    log, records = configure(core, monkeypatch, "timeout")
-    thread = create(client, folder, adapter="gemini_acp")
-    path = f"/threads/{thread['id']}"
-    run_next(client, app)
+def test_gemini_approval_remains_pending_until_user_decides(api, monkeypatch):
+    app, client, core, _folder = api
+    log, records = configure(core, monkeypatch, "approval")
+    thread = create(client, _folder, adapter="gemini_acp", conversation_id="main")
+    scheduler, path, approval = start_approval(app, client, thread)
+    assert approval["status"] == "pending"
+    assert client.get(path).json()["latest_run"]["status"] == "running"
+    # No adapter-side timer: the permission remains pending until this explicit decision.
+    response = client.post(paths(thread, approval)[1], json={"action": "approve"})
+    assert response.status_code == 200
+    drain(client, scheduler)
     assert client.get(path).json()["latest_run"]["status"] == "delivered"
-    approval, = approvals(client, thread)
-    assert approval["status"] == "denied"
-    assert [frame["result"]["optionId"] for frame in records() if frame.get("id") == "permission-1"] == ["reject-once"]
-    assert not log.with_suffix(".executed").exists()
+    assert [frame["result"]["optionId"] for frame in records() if frame.get("id") == "permission-1"] == ["allow-once"]
+    assert log.with_suffix(".executed").is_file()
 
 
 def test_gemini_disconnect_during_approval_fails_and_does_not_execute(api, monkeypatch):
