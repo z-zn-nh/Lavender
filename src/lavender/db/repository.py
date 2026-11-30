@@ -1360,6 +1360,8 @@ class Repository:
             thread = self.thread_for_task(approval.task_id) if approval.task_id is not None else None
             if thread is not None and trust != "user_typed":
                 raise ValueError("Thread approvals require a direct user decision")
+            if thread is not None and approval.arguments.get("live_adapter") and not self._live_thread_approval(approval, thread):
+                raise ValueError("The live thread approval is no longer active")
             receipt = None
             resumed = None
             if thread_resume is not None:
@@ -1467,6 +1469,8 @@ class Repository:
         if (approval.arguments.get("thread_id", thread["id"]) != thread["id"]
                 or approval.arguments.get("generation", generation) != generation):
             raise ValueError("Approval belongs to a different thread or session generation")
+        if approval.arguments.get("live_adapter") and not self._live_thread_approval(approval, thread):
+            raise ValueError("The live thread approval is no longer active")
         payload = [workspace_delivery_binding(approval), thread["id"], thread["adapter"], thread["session_id"]]
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest(), generation
 
@@ -1904,25 +1908,33 @@ class Repository:
                 raise ValueError("Folder still has registered threads")
             self.connection.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
 
-    def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str) -> str:
+    def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str,
+                      adapter: str = "pi_rpc") -> str:
         from lavender.tasks.pi_lifecycle import thread_permissions
+        from lavender.tasks.thread_backends import CODEX, THREAD_BACKENDS
+
+        if adapter not in THREAD_BACKENDS:
+            raise ValueError("Unsupported thread adapter")
+        permissions = thread_permissions(role)
+        if adapter == CODEX:
+            permissions = thread_permissions("reviewer")
 
         task = Task(conversation_id=conversation_id, goal=goal, kind="single_step", one_shot=True)
         brief = Brief(task_id=task.id, version=1, goal=goal, created_by="user_typed",
-                      permissions=Permissions(**thread_permissions(role)),
-                      context={"worker": {"kind": "pi_rpc"}, "thread": {"folder_id": folder_id, "role": role}})
+                      permissions=Permissions(**permissions),
+                      context={"worker": {"kind": adapter}, "thread": {"folder_id": folder_id, "role": role}})
         thread_id = new_id()
         with self.task_creation_transaction():
             self.registered_folder(folder_id)
             self._add_in_transaction(task)
             self._add_in_transaction(brief)
             self.connection.execute(
-                "INSERT INTO threads(id, folder_id, task_id, adapter, role) VALUES (?, ?, ?, 'pi_rpc', ?)",
-                (thread_id, folder_id, task.id, role),
+                "INSERT INTO threads(id, folder_id, task_id, adapter, role) VALUES (?, ?, ?, ?, ?)",
+                (thread_id, folder_id, task.id, adapter, role),
             )
             self._event(conversation_id, "threads.created", {
                 "id": thread_id, "folder_id": folder_id, "task_id": task.id,
-                "adapter": "pi_rpc", "role": role, "generation": 0,
+                "adapter": adapter, "role": role, "generation": 0,
             }, "user_typed")
             self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
         return thread_id
@@ -2003,7 +2015,7 @@ class Repository:
         with self.task_creation_transaction():
             task = self.get(Task, task_id)
             thread = self.thread_for_task(task_id)
-            if thread is None or thread["adapter"] != "pi_rpc" or task.status == "cancelled":
+            if thread is None or task.status == "cancelled":
                 raise ValueError("Thread cannot accept prompts")
             if pi_owner_unconfirmed(self, task):
                 raise ValueError("Pi process ownership is unconfirmed")
@@ -3060,7 +3072,47 @@ class Repository:
                     "generation": thread["generation"],
                 })
 
-    def _forward_thread_approval(self, run: Run, task: Task, report: StuckReport) -> None:
+    def _live_thread_approval(self, approval: Approval, thread: dict) -> bool:
+        args = approval.arguments
+        if (args.get("live_adapter") != thread["adapter"] or args.get("thread_id") != thread["id"]
+                or args.get("generation") != thread["generation"] or not thread["session_id"]
+                or not isinstance(args.get("run_id"), str)):
+            return False
+        try:
+            run = self.get(Run, args["run_id"])
+        except KeyError:
+            return False
+        return (run.task_id == thread["task_id"] and run.status == "running"
+                and self.get(Task, run.task_id).status == "running")
+
+    def create_live_thread_approval(self, run_id: str, report: StuckReport) -> Approval:
+        from lavender.tasks.thread_backends import CODEX
+
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            task = self.get(Task, run.task_id)
+            thread = self.thread_for_task(task.id)
+            if (run.status != "running" or task.status != "running" or thread is None
+                    or thread["adapter"] != CODEX or not thread["session_id"]):
+                raise ValueError("Cannot create a live approval outside its owning Run")
+            return self._forward_thread_approval(run, task, report, live_adapter=CODEX)
+
+    def record_thread_submission(self, run_id: str, cursor: int, feedback_ids: list[str]) -> None:
+        """Reserve inputs before a transport sends a non-idempotent turn."""
+        with self.task_creation_transaction():
+            run = self.get(Run, run_id)
+            if run.status != "running":
+                raise ValueError("Cannot submit a turn outside its active Run")
+            task = self.get(Task, run.task_id)
+            for feedback in self.unconsumed_feedback(task.id):
+                if feedback.id in feedback_ids:
+                    self._update(feedback.model_copy(update={"consumed_by_run_id": run_id}))
+            self._event(task.conversation_id, "dossier.inbox_checkpoint", {
+                "task_id": task.id, "run_id": run_id, "read_through": cursor,
+            })
+
+    def _forward_thread_approval(self, run: Run, task: Task, report: StuckReport, *,
+                                 live_adapter: str | None = None) -> Approval:
         from lavender.redaction import redact, redact_line
         from lavender.router.security import user_only
 
@@ -3070,6 +3122,9 @@ class Repository:
         # Worker arguments are descriptive data. Only Core supplies the binding fields.
         arguments = json.loads(redact_line(json.dumps(report.arguments)))
         arguments.pop("user_only", None)
+        arguments.pop("live_adapter", None)
+        if live_adapter is not None:
+            arguments["live_adapter"] = live_adapter
         arguments.update(thread_id=thread["id"], folder_id=thread["folder_id"], role=thread["role"],
                          generation=thread["generation"], run_id=run.id, need=report.need,
                          question=redact(report.question))
@@ -3083,7 +3138,9 @@ class Repository:
             "generation": thread["generation"], "run_id": run.id, "question": arguments["question"],
             "user_only": user_only(approval),
         }, "untrusted")
-        self._update_task_in_transaction(task.id, status="waiting_user")
+        if live_adapter is None:
+            self._update_task_in_transaction(task.id, status="waiting_user")
+        return approval
 
     def finish_run(self, run_id: str, status: str, *, pi_checkpoint: dict | None = None,
                    inbox_cursor: int | None = None,
@@ -3118,6 +3175,12 @@ class Repository:
                 raise ValueError(f"Invalid run transition {run.status} -> {status}")
             finished = Run.model_validate({**run.model_dump(), "status": status, "lease_until": None})
             self._update(finished)
+            if run.status == "running":
+                for approval in self.list(Approval, task_id=run.task_id, status="pending"):
+                    if approval.arguments.get("live_adapter") and approval.arguments.get("run_id") == run.id:
+                        self._decide_approval_in_transaction(approval, "denied", "core", receipt={
+                            "approval_id": approval.id, "reason": "Owning Run ended before a decision",
+                        })
             if pi_owner_lost:
                 task = self.get(Task, run.task_id)
                 self._event(task.conversation_id, "pi.owner_unconfirmed", {"task_id": task.id, "run_id": run.id})

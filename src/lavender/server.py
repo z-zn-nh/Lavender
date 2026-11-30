@@ -1600,7 +1600,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             folder = repo.registered_folder(body.folder_id)
             checked_folder_root(folder["root_path"])
             thread_id = repo.create_thread(body.folder_id, goal=body.goal, role=body.role,
-                                           conversation_id=body.conversation_id)
+                                           conversation_id=body.conversation_id, adapter=body.adapter)
         except KeyError:
             raise HTTPException(status_code=404, detail="Folder not found") from None
         return thread_detail(thread_id)

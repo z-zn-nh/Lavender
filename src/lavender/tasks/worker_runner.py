@@ -45,6 +45,8 @@ from lavender.models.common import Permissions, utcnow
 from lavender.models.worker import (
     AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
+from lavender.tasks.thread_backends import CODEX, THREAD_BACKENDS
+from lavender.worker import codex_app_server
 from lavender.worker import external, pi_rpc
 from lavender.worker.cli import load_model
 from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
@@ -618,6 +620,64 @@ def worker_capabilities(kind: str):
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
 
 
+class CodexDispatch:
+    """Bind bridge requests to Core's owning Run; never replay a submitted turn."""
+
+    def __init__(self, repo, task, run, brief, thread):
+        self.repo, self.run = repo, run
+        self.session_id = thread["session_id"]
+        _, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
+        prompt = brief.goal
+        if facts:
+            prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
+                      + json.dumps(facts, ensure_ascii=False))
+        self.context = {"codex_session_id": self.session_id, "codex_prompt": prompt}
+        self.submitted = False
+        self.pending: dict[str, str] = {}
+
+    def handle(self, frame, control):
+        kind = frame.get("type") if isinstance(frame, dict) else None
+        if kind == "codex_ready":
+            control.mark_ready()
+        elif kind == "codex_submit":
+            session = frame.get("session_id")
+            if self.submitted or not isinstance(session, str) or not session or (
+                    self.session_id is not None and self.session_id != session):
+                raise ValueError("Unexpected session binding")
+            if control.stop_deadline is None:
+                self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
+                self.repo.record_thread_submission(self.run.id, self.cursor, self.feedback_ids)
+                self.submitted = True
+                control.append({"cmd": "submitted"})
+        elif kind == "codex_approval":
+            if control.stop_deadline is not None:
+                return True
+            token = frame.get("token")
+            if (not self.submitted or not isinstance(token, str) or token in self.pending
+                    or frame.get("tool_name") not in {"read_file", "run_command"}):
+                raise ValueError("Invalid live approval request")
+            approval = self.repo.create_live_thread_approval(self.run.id, StuckReport(
+                question=frame["question"], need="permission", tool_name=frame["tool_name"],
+                arguments=frame["arguments"],
+            ))
+            self.pending[token] = approval.id
+        elif kind == "codex_poll":
+            if control.stop_deadline is None:
+                for token, approval_id in list(self.pending.items()):
+                    approval = self.repo.get(Approval, approval_id)
+                    if approval.status == "pending":
+                        continue
+                    receipt = self.repo.approval_decision_metadata(approval_id)
+                    trusted = receipt["decided_by"] == "user" or (
+                        receipt["decided_by"] == "router_on_behalf" and receipt["consumed_at"] is not None)
+                    control.append({"cmd": "approval", "token": token,
+                                    "approved": trusted and approval.status == "approved"})
+                    del self.pending[token]
+        else:
+            return False
+        return True
+
+
 class _PiControl:
     def __init__(self, workdir: Path, *, run_id: str | None = None):
         self.run_id = run_id
@@ -830,6 +890,7 @@ class WorkerRunner(ScriptRunner):
         self.subscriptions = SubscriptionLedger(repo, now, monotonic)
         self._subscription_runs = {}
         self._pi_controls: dict[str, _PiControl] = {}
+        self._thread_controls: dict[str, _PiControl] = {}
         self._pi_owners: set[str] = set()  # Retained until tree drain succeeds.
         self.usage_guard: TaskUsageGuard | None = None
         self._model_drains: set[asyncio.Task] = set()
@@ -895,8 +956,12 @@ class WorkerRunner(ScriptRunner):
         control = self._pi_controls.get(task_id)
         return control.run_id if control is not None else None
 
+    def active_thread_run_id(self, task_id: str) -> str | None:
+        control = self._pi_controls.get(task_id) or self._thread_controls.get(task_id)
+        return control.run_id if control is not None else None
+
     def request_stop(self, task_id: str) -> bool:
-        control = self._pi_controls.get(task_id)
+        control = self._pi_controls.get(task_id) or self._thread_controls.get(task_id)
         if control is None:
             return False
         control.stop()
@@ -1050,7 +1115,7 @@ class WorkerRunner(ScriptRunner):
                         options["execution_budget"] = limits
                     outcome = await self._attempt(current, task, brief, **options)
             except Exception as exc:
-                if worker is not None or not self.is_pi_run(current):
+                if worker is not None or not self.requires_confirmed_owner(current):
                     raise
                 # Retries have their own Run IDs, not the scheduler's original ID.
                 return self.expire(current, task, str(exc), owner_gone=self.local_pi_owner_gone(current.id))
@@ -1112,7 +1177,8 @@ class WorkerRunner(ScriptRunner):
             correct_outline = (outcome.outline_invalid and outline_error is None
                                and current.retry_count < MAX_RETRIES)
             outcome.retryable |= correct_outline
-            retryable = outcome.retryable and not is_paid(brief) and not (
+            codex_thread = thread is not None and thread["adapter"] == CODEX
+            retryable = outcome.retryable and not codex_thread and not is_paid(brief) and not (
                 meter and (meter.failure_seen or meter.started.payload["probe"])
             )
             will_retry = retryable and current.retry_count < MAX_RETRIES
@@ -1450,8 +1516,10 @@ class WorkerRunner(ScriptRunner):
         thread_root = None
         if thread is not None:
             try:
-                if thread["adapter"] != "pi_rpc" or not pi_brief(brief) or self._worker_argv_override is not None:
-                    raise ValueError("Registered thread requires the Pi RPC adapter")
+                kind = _worker_kind(brief)
+                if (thread["adapter"] not in THREAD_BACKENDS or kind != thread["adapter"]
+                        or self._worker_argv_override is not None):
+                    raise ValueError("Registered thread adapter is unavailable")
                 thread_root = self._thread_root(thread)
             except (ValueError, OSError, RuntimeError) as exc:
                 return _Outcome(error=f"Registered folder cannot launch: {exc}", retryable=False)
@@ -1549,7 +1617,7 @@ class WorkerRunner(ScriptRunner):
         feedback_ids = []
         meter = self._subscription_runs.get(run.id)
         model_session = None
-        known_builtin = self._worker_argv_override is None and _worker_kind(brief) not in {"pi_rpc", "external"}
+        known_builtin = self._worker_argv_override is None and _worker_kind(brief) not in {*THREAD_BACKENDS, "external"}
         began = time.monotonic()
         deadline = began + max_seconds if max_seconds is not None else None
         launched = False
@@ -1578,6 +1646,8 @@ class WorkerRunner(ScriptRunner):
                     "resource_key": worktree_info.resource_key,
                 }
             permissions = brief.permissions if thread is None else Permissions(**thread_permissions(thread["role"]))
+            if thread is not None and thread["adapter"] == CODEX:
+                permissions = Permissions(**thread_permissions("reviewer"))
             if not is_bg and thread is None:
                 shared_state = self._capture_shared_baseline(task, run)
                 shared_dir, shared_present, shared_hashes, _, _ = shared_state
@@ -1634,6 +1704,8 @@ class WorkerRunner(ScriptRunner):
             if is_pi:
                 dispatch = PiDispatch(self.repo, task, run, brief, pi_state, original_context,
                                       archive=run_dir / "previous-pi-session", thread=thread)
+            elif thread is not None and thread["adapter"] == CODEX:
+                dispatch = CodexDispatch(self.repo, task, run, brief, thread)
             elif self._worker_argv_override is None:
                 dispatch = handoff_from_pi(self.repo, task, run, brief, workdir, original_context)
             if (fresh or approved or planning) and dispatch is None:
@@ -1677,9 +1749,13 @@ class WorkerRunner(ScriptRunner):
             if model_session is not None or (adapter_usage is not None and adapter_usage.controlled):
                 options.update(stdin=asyncio.subprocess.PIPE, limit=WORKER_MODEL_FRAME_LIMIT)
             kind = _worker_kind(brief) if self._worker_argv_override is None else None
-            if kind in {"external", "pi_rpc"}:
+            if kind in {"external", "pi_rpc", CODEX}:
                 options["env"]["LAVENDER_TASKS_ROOT"] = str(self.workspace / "tasks")
-            if kind == "pi_rpc":
+            if kind == CODEX:
+                if thread is None or thread["adapter"] != CODEX:
+                    raise ValueError("Codex app-server is reserved for registered threads")
+                control = self._thread_controls[task.id] = _PiControl(run_dir, run_id=run.id)
+            elif kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(pi_state, run_id=run.id)
                 if thread is not None:
                     ticket.context["pi_thread_role"] = thread["role"]
@@ -1715,7 +1791,7 @@ class WorkerRunner(ScriptRunner):
                 launched = True
                 if adapter_usage is not None:
                     adapter_usage.owner_gone = False
-                if is_pi:
+                if is_pi or kind == CODEX:
                     self._pi_owners.add(run.id)
                 self._processes[run.id] = process
                 if meter is not None:
@@ -1729,7 +1805,9 @@ class WorkerRunner(ScriptRunner):
                 if adapter_usage is not None:
                     model_options.update(adapter_usage=adapter_usage,
                                          planning_draft_changed=draft_changed if planning else None)
-                if thread is not None:
+                if kind == CODEX:
+                    model_options["codex_dispatch"] = dispatch
+                elif thread is not None:
                     model_options["observe_thread_session"] = dispatch.observe_thread_session
                 try:
                     current = await self._read_process(*args, **model_options)
@@ -1775,7 +1853,7 @@ class WorkerRunner(ScriptRunner):
             outcome.retryable = False
             # A failed Job drain can close its handle. Let _drain_owner check
             # that state before another kill can incorrectly mark it reaped.
-            if process is not None and not is_pi and not run_buckets and execution_budget is None:
+            if process is not None and thread is None and not is_pi and not run_buckets and execution_budget is None:
                 await self._kill_tree(process)
         finally:
             if control is not None:
@@ -1812,6 +1890,8 @@ class WorkerRunner(ScriptRunner):
                         }, "core")
                 if control is not None and self._pi_controls.get(task.id) is control:
                     self._pi_controls.pop(task.id)
+                if control is not None and self._thread_controls.get(task.id) is control:
+                    self._thread_controls.pop(task.id)
 
         if control is not None and control.stop_deadline is not None:
             outcome.stopped = True
@@ -1820,7 +1900,8 @@ class WorkerRunner(ScriptRunner):
             outcome.retryable = False
             if not (isinstance(outcome.report, FailedReport) and not outcome.report.retryable
                     and outcome.error is None):
-                outcome.error = ("aborted by core: Pi RPC stop grace expired"
+                outcome.error = (("aborted by core: Pi RPC stop grace expired" if is_pi
+                                  else "aborted by core: stop grace expired")
                                  if outcome.timed_out else "aborted by core")
         if control is not None and control.policy_kill is not None:
             outcome.error = control.policy_kill
@@ -1919,7 +2000,7 @@ class WorkerRunner(ScriptRunner):
             except ValueError as exc:
                 outcome.error = f"invalid delivered artifact: {exc}"
                 outcome.retryable = False
-        if dispatch is not None and outcome.error is None and isinstance(
+        if dispatch is not None and not isinstance(dispatch, CodexDispatch) and outcome.error is None and isinstance(
                 outcome.report, (DeliveredReport, StuckReport)):
             try:
                 checkpoint = dispatch.checkpoint(control, self._now())
@@ -2054,7 +2135,8 @@ class WorkerRunner(ScriptRunner):
                             model_session: _WorkerModelSession | None = None,
                             adapter_usage: AdapterUsage | None = None,
                             planning_draft_changed: Callable[[], bool] | None = None,
-                            observe_thread_session: Callable[[], None] | None = None) -> _Outcome:
+                            observe_thread_session: Callable[[], None] | None = None,
+                            codex_dispatch: CodexDispatch | None = None) -> _Outcome:
         outcome = _Outcome()
         stderr_task = (asyncio.create_task(process.stderr.read())
                        if process.stderr is not None else None)
@@ -2062,7 +2144,7 @@ class WorkerRunner(ScriptRunner):
         usage = (meter.usage or Usage()) if meter is not None else self.repo.get(Run, run.id).usage
         outcome.usage = usage
         report: DeliveredReport | StuckReport | FailedReport | None = None
-        watchdog = PiWatchdog(self._monotonic) if control is not None else None
+        watchdog = PiWatchdog(self._monotonic) if control is not None and codex_dispatch is None else None
 
         def observing() -> bool:
             return (watchdog is not None and control.stop_deadline is None and control.policy_kill is None
@@ -2137,6 +2219,14 @@ class WorkerRunner(ScriptRunner):
                     outcome.retryable = True
                     await self._kill_tree(process)
                     break
+                if codex_dispatch is not None:
+                    try:
+                        if codex_dispatch.handle(json.loads(line), control):
+                            continue
+                    except (ValueError, OSError, KeyError) as exc:
+                        outcome.error, outcome.retryable = f"Codex control exchange: {exc}", False
+                        await self._kill_tree(process)
+                        break
                 private_delta = None
                 adapter_frame = False
                 if watchdog is not None or model_session is not None or adapter_usage is not None:
@@ -2223,7 +2313,7 @@ class WorkerRunner(ScriptRunner):
                 if observe_thread_session is not None:
                     observe_thread_session()
                 if isinstance(event, ProgressEvent):
-                    if control is not None and not control.ready and event.message == pi_rpc.CONTROL_READY:
+                    if watchdog is not None and not control.ready and event.message == pi_rpc.CONTROL_READY:
                         control.mark_ready()
                     self.repo.append_event(task.conversation_id, "worker.progress",
                                            {**event.model_dump(mode="json"),
@@ -2680,6 +2770,9 @@ class WorkerRunner(ScriptRunner):
         return (self._worker_argv_override is None and pi_brief(self.repo.get(Brief, run.brief_id))) or (
             (thread := self.repo.thread_for_task(run.task_id)) is not None and thread["adapter"] == "pi_rpc")
 
+    def requires_confirmed_owner(self, run: Run) -> bool:
+        return self.is_pi_run(run) or self.repo.thread_for_task(run.task_id) is not None
+
     async def _drain_owner(self, run_id: str, process, *, confirm_tree: bool = False) -> None:
         is_pi_owner = run_id in self._pi_owners
         if is_pi_owner or confirm_tree:
@@ -2703,26 +2796,29 @@ class WorkerRunner(ScriptRunner):
         return pi_owner_unconfirmed(self.repo, task, events=events)
 
     def expire(self, run: Run, task: Task, reason: str, *, owner_gone: bool = False) -> Run:
-        """Fail an expired Run without touching a draft whose owner is unknown."""
-        if self.is_pi_run(run):
+        is_pi = self.is_pi_run(run)
+        thread = self.repo.thread_for_task(run.task_id)
+        if is_pi or thread is not None:
             stored = self.repo.get(Run, run.id)
             if stored.status not in {"pending", "running"}:
                 return stored
             if not owner_gone or not stored.snapshot_ref:
-                thread_owner_lost = not owner_gone and self.repo.thread_for_task(task.id) is not None
                 if not owner_gone:
-                    reason += "; Pi process ownership unconfirmed"
+                    reason += "; Pi process ownership unconfirmed" if is_pi else "; Codex process ownership unconfirmed"
+                reason = redact(reason)
                 try:
-                    failed = self.repo.finish_run(run.id, "failed", pi_owner_lost=thread_owner_lost,
-                                                  failure_reason=reason)
+                    if thread is None:
+                        failed = self.repo.finish_run(run.id, "failed")
+                    else:
+                        # Reuse the historical Pi ownership marker so all scheduling gates see it.
+                        failed = self.repo.finish_run(run.id, "failed", pi_owner_lost=not owner_gone,
+                                                      failure_reason=reason)
                 except ValueError:
                     return self.repo.get(Run, run.id)
-                if not owner_gone:
-                    if not thread_owner_lost:
-                        self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
-                            "task_id": task.id, "run_id": run.id,
-                        })
-                reason = redact(reason)
+                if not owner_gone and thread is None:
+                    self.repo.append_event(task.conversation_id, "pi.owner_unconfirmed", {
+                        "task_id": task.id, "run_id": run.id,
+                    })
                 self.repo.append_event(task.conversation_id, "run.failed", {
                     "task_id": task.id, "run_id": run.id, "reason": reason,
                     "retryable": False, "will_retry": False,
@@ -2732,8 +2828,8 @@ class WorkerRunner(ScriptRunner):
                 self._notify_delegate_parent(task, failed, status="failed", reason=reason)
                 return failed
             outcome = _Outcome()
-            retry = task.kind != "background" and self.repo.thread_for_task(task.id) is None and run.retry_count < MAX_RETRIES
-            failed = self._fail(run, task, reason, outcome, True, retry)
+            retry = task.kind != "background" and thread is None and run.retry_count < MAX_RETRIES
+            failed = self._fail(run, task, reason, outcome, is_pi, retry)
             if retry and outcome.retryable:
                 self._next_run(run, task)
             return failed
@@ -2983,6 +3079,8 @@ class WorkerRunner(ScriptRunner):
         if selected and credentials:
             allowed.update(selected[1].credential_env)
             allowed.update({"LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"})
+        elif kind == CODEX:
+            allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
         elif kind == "pi_rpc":
             allowed.update({"LAVENDER_PI_RPC_ARGV", "LAVENDER_PI_PROVIDER", "LAVENDER_PI_MODEL",
                             "LAVENDER_PI_PRICES", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "LAVENDER_EXTERNAL_SANDBOX",
@@ -3006,6 +3104,8 @@ class WorkerRunner(ScriptRunner):
         # Task files and PYTHONPATH must never supply code to the trusted adapters.
         if value is None and kind == "external":
             value = [sys.executable, "-I", "-m", "lavender.worker.external", str(brief.context["worker"].get("cli"))]
+        elif value is None and kind == CODEX:
+            value = [sys.executable, "-I", "-m", "lavender.worker.codex_app_server"]
         elif value is None and kind == "pi_rpc":
             value = [sys.executable, "-I", "-m", "lavender.worker.pi_rpc"]
         elif self._worker_argv_override is None and is_paid(brief):

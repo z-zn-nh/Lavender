@@ -1,0 +1,242 @@
+"""Codex thread lifecycle exercised through real subprocess pipes and Core routes."""
+
+import asyncio
+from datetime import timedelta
+import json
+import sys
+from unittest.mock import patch
+
+import pytest
+
+from lavender.models.common import utcnow
+from lavender.tasks import Scheduler
+from test_v5_3b import api, create, local_app, roots, run_next
+from test_v5_3d import propose, submit
+from test_v5_4a_readiness import approvals, assert_receipt, paths, post, run_ids
+
+
+FAKE_CODEX = r'''
+import json
+from pathlib import Path
+import sys
+
+mode, log = sys.argv[1:]
+cwd = Path.cwd().resolve()
+thread, turn = "session-1", "turn-1"
+policy = {"granular": {"rules": True, "sandbox_approval": False,
+                       "mcp_elicitations": False, "request_permissions": True,
+                       "skill_approval": False}}
+sandbox = {"type": "readOnly", "networkAccess": False}
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def done(status="completed"):
+    item = {"type": "agentMessage", "id": "item-1", "text": "Final Codex summary"}
+    send(method="item/completed", params={"threadId": thread, "turnId": turn, "item": item, "completedAtMs": 0})
+    send(method="turn/completed", params={"threadId": thread, "turn": {
+        "id": turn, "items": [], "status": status, "error": None}})
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    with open(log, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(frame) + "\n")
+    method, key = frame.get("method"), frame.get("id")
+    p = frame.get("params", {})
+    if method == "initialize":
+        assert p["capabilities"]["experimentalApi"] is True
+        send(id=key, result={"userAgent": "fake", "codexHome": str(cwd),
+                             "platformFamily": "test", "platformOs": sys.platform})
+    elif method == "initialized":
+        continue
+    elif method in {"thread/start", "thread/resume"}:
+        assert p["sandbox"] == "read-only" and Path(p["cwd"]).resolve() == cwd
+        assert p["approvalPolicy"] == policy and p["approvalsReviewer"] == "user"
+        assert method == "thread/start" or (p["threadId"] == thread and p["excludeTurns"])
+        send(id=key, result={"thread": {"id": thread}, "cwd": str(cwd), "sandbox": sandbox,
+                             "approvalPolicy": policy, "approvalsReviewer": "user"})
+    elif method == "turn/start":
+        assert p["threadId"] == thread and p["sandboxPolicy"] == sandbox
+        assert p["approvalPolicy"] == policy and p["approvalsReviewer"] == "user"
+        if mode == "disconnect":
+            sys.exit(0)  # accepted input, but reply never reaches the bridge
+        send(id=key, result={"turn": {"id": turn, "items": [], "status": "inProgress", "error": None}})
+        if mode == "abnormal":
+            sys.exit(17)
+        send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": turn,
+                                                      "itemId": "item-1", "delta": "Streamed text"})
+        if mode == "command":
+            send(id="ask", method="item/commandExecution/requestApproval", params={
+                "threadId": thread, "turnId": turn, "itemId": "cmd-1", "cwd": str(cwd), "startedAtMs": 0,
+                "command": "echo hello", "availableDecisions": ["accept", "decline"]})
+        elif mode == "permission":
+            send(id="ask", method="item/permissions/requestApproval", params={
+                "threadId": thread, "turnId": turn, "itemId": "perm-1", "cwd": str(cwd), "startedAtMs": 0,
+                "permissions": {"fileSystem": {"read": [str(Path(cwd) / "README.md")]}}})
+        elif mode == "ok":
+            done()
+    elif method == "turn/interrupt":
+        assert p == {"threadId": thread, "turnId": turn}
+        send(id=key, result={})
+        done("interrupted")
+    elif key == "ask":
+        done()
+    else:
+        raise AssertionError(frame)
+'''
+
+
+def configure(core, monkeypatch, mode):
+    fake, log = core.parent / "fake_codex.py", core.parent / "codex.jsonl"
+    fake.write_text(FAKE_CODEX, encoding="utf-8")
+    monkeypatch.setenv("LAVENDER_CODEX_APP_SERVER_ARGV", json.dumps([sys.executable, str(fake), mode, str(log)]))
+    return lambda: [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def events(client, path, kind):
+    response = client.get(path + "/events")
+    assert response.status_code == 200, response.text
+    return [e["payload"] for e in response.json()["events"] if e["kind"] == kind]
+
+
+def wait_until(client, predicate):
+    async def wait():
+        async with asyncio.timeout(20):
+            while not predicate():
+                await asyncio.sleep(0.02)
+    client.portal.call(wait)
+
+
+def drain(client, scheduler):
+    async def wait():
+        await asyncio.wait_for(scheduler.drain(), 20)
+    client.portal.call(wait)
+    assert scheduler.last_error is None
+
+
+def test_codex_normal_turn(api, monkeypatch):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "ok")
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    run_next(client, app)
+    detail = client.get(path).json()
+    assert detail["adapter"] == "codex_app_server" and detail["generation"] == 1, events(client, path, "run.failed")
+    assert detail["latest_run"]["status"] == "delivered" and not detail["active"]
+    assert [r.get("method") for r in records()] == ["initialize", "initialized", "thread/start", "turn/start"]
+    assert events(client, path, "worker.progress")[0]["message"] == "Streamed text"
+    summary, = events(client, path, "thread.turn_summary")
+    assert summary["summary"] == "Final Codex summary"
+
+
+@pytest.mark.parametrize("action, decision", [("approve", "accept"), ("reject", "decline"), ("proxy", None)])
+def test_codex_decision_reaches_only_owning_turn(api, monkeypatch, action, decision):
+    app, client, core, folder = api
+    (folder / "README.md").write_text("test", encoding="utf-8")
+    records = configure(core, monkeypatch, "permission" if action == "proxy" else "command")
+    thread = create(client, folder, adapter="codex_app_server", conversation_id="main")
+    scheduler = app.state.scheduler
+    client.portal.call(scheduler.tick)
+    wait_until(client, lambda: app.state.repo.thread_statuses(thread["id"])[0]["pending_approvals"])
+    pending, = approvals(client, thread)
+    quote = confirmation = None
+    if action == "proxy":
+        assert propose(app, client, pending)["proposed"]
+        quote = "好"
+        confirmation = post(client, quote, "main")
+        assert submit(app, client, pending)["submitted"]
+        expected = {"permissions": {"fileSystem": {"read": [str(folder / "README.md")]}}, "scope": "turn"}
+    else:
+        response = client.post(paths(thread, pending)[1], json={"action": action})
+        assert response.status_code == 200, response.text
+        expected = {"decision": decision}
+    drain(client, scheduler)
+    assert [r["result"] for r in records() if r.get("id") == "ask"] == [expected]
+    assert_receipt(client, thread, pending, who="router_on_behalf" if action == "proxy" else "user",
+                   status="denied" if action == "reject" else "approved", quote=quote,
+                   confirmation=confirmation, resume=False)
+    assert run_ids(app, client, thread["task_id"]) == [thread["latest_run"]["id"]]
+    assert client.get(f"/threads/{thread['id']}").json()["latest_run"]["status"] == "delivered"
+
+
+def test_codex_disconnect_restart_does_not_replay_submission(roots, monkeypatch):
+    core, folder = roots
+    records = configure(core, monkeypatch, "disconnect")
+    app, client = local_app(core)
+    with patch.object(Scheduler, "start"), client:
+        thread = create(client, folder, adapter="codex_app_server")
+        path = f"/threads/{thread['id']}"
+        original_run = thread["latest_run"]["id"]
+        # First submit a successful turn, then lose the reply to an explicit follow-up.
+        configure(core, monkeypatch, "ok")
+        run_next(client, app)
+        configure(core, monkeypatch, "disconnect")
+        reply = client.post(path + "/prompt", json={"text": "do not replay this"})
+        assert reply.status_code == 200, reply.text
+        lost_run = reply.json()["run_id"]
+        run_next(client, app)
+        assert client.get(path).json()["latest_run"]["status"] == "failed"
+    configure(core, monkeypatch, "ok")
+    app, client = local_app(core)
+    with patch.object(Scheduler, "start"), client:
+        run_next(client, app)
+        assert run_ids(app, client, thread["task_id"]) == [original_run, lost_run]
+        reply = client.post(path + "/prompt", json={"text": "new explicit continuation"})
+        assert reply.status_code == 200, reply.text
+        run_next(client, app)
+        detail = client.get(path).json()
+        assert detail["latest_run"]["status"] == "delivered" and detail["generation"] == 1
+        assert len(events(client, path, "thread.turn_summary")) == 3
+    frames = records()
+    prompts = [r["params"]["input"][0]["text"] for r in frames if r.get("method") == "turn/start"]
+    assert len(prompts) == 3 and "do not replay this" in prompts[1]
+    assert "new explicit continuation" in prompts[2] and "do not replay this" not in prompts[2]
+    assert [r["params"]["threadId"] for r in frames if r.get("method") == "thread/resume"] == ["session-1"] * 2
+
+
+def test_codex_abnormal_exit_reports_reason(api, monkeypatch):
+    app, client, core, folder = api
+    configure(core, monkeypatch, "abnormal")
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    run_next(client, app)
+    assert client.get(path).json()["latest_run"]["status"] == "failed"
+    failed, = events(client, path, "run.failed")
+    assert "Codex app-server disconnected (exit 17)" in failed["reason"]
+    assert failed["will_retry"] is False
+    summary, = events(client, path, "thread.turn_summary")
+    assert summary["run_id"] == failed["run_id"] and "exit 17" in summary["summary"]
+
+
+def test_codex_interrupt_closes_pending_approval(api, monkeypatch):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "command")
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    client.portal.call(app.state.scheduler.tick)
+    wait_until(client, lambda: app.state.repo.thread_statuses(thread["id"])[0]["pending_approvals"])
+    pending, = approvals(client, thread)
+    response = client.post(path + "/cancel")
+    assert response.status_code == 200 and response.json()["cancelled"]
+    assert client.get(path).json()["latest_run"]["status"] == "cancelled"
+    closed, = approvals(client, thread)
+    assert closed["status"] == "denied" and not closed["resume_run_id"]
+    assert client.post(paths(thread, pending)[1], json={"action": "approve"}).status_code == 409
+    frames = records()
+    assert sum(r.get("method") == "turn/interrupt" for r in frames) == 1
+    assert not any(r.get("id") == "ask" for r in frames)
+
+
+def test_codex_expired_run_with_unknown_owner_blocks_new_prompt(api):
+    app, client, _, folder = api
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    run_id = thread["latest_run"]["id"]
+    now = utcnow()
+    client.portal.call(app.state.repo.start_run, run_id, now - timedelta(seconds=1))
+    client.portal.call(app.state.scheduler.tick, now)
+    assert client.get(path).json()["latest_run"]["status"] == "failed"
+    summary, = events(client, path, "thread.turn_summary")
+    assert "Codex process ownership unconfirmed" in summary["summary"]
+    assert client.post(path + "/prompt", json={"text": "do not start"}).status_code == 409
+    assert run_ids(app, client, thread["task_id"]) == [run_id]

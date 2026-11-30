@@ -37,6 +37,7 @@ from .delegate import (
 from .dossier import dossier_state
 from .lifecycle import bucket_conversation_events, group_by_task_id, stage, sync_dossier_stages
 from .pi_lifecycle import EXTERNAL_SOURCE_FACT, pi_brief, unread_facts
+from .thread_backends import THREAD_BACKENDS
 from .worker_registry import worker_for_task
 from .worker_runner import PI_STOP_GRACE_S, WorkerRunner, external_queues_tune
 
@@ -517,7 +518,7 @@ class Scheduler:
             if worker_for_task(self.repo, task.id) is not None:
                 continue
             if task.kind in {"single_step", "background"}:
-                if self.worker_runner.is_pi_run(run):
+                if self.worker_runner.requires_confirmed_owner(run):
                     self.worker_runner.expire(run, task, "lease expired", owner_gone=False)
                 else:
                     self.worker_runner.expire(run, task, "lease expired")
@@ -559,7 +560,7 @@ class Scheduler:
         self._worker_slots.clear()
         # A cold Pi lease is not proof that its Job has stopped.
         unknown_owners = {run.task_id for run in self.repo.list(Run, status="running")
-                          if run.task_id not in owned_tasks and self.worker_runner.is_pi_run(run)}
+                          if run.task_id not in owned_tasks and self.worker_runner.requires_confirmed_owner(run)}
         # Shutdown is resumable, unlike explicit user cancellation.
         parked = {e.payload["wait_run_id"] for e in self.repo.subscription_events()
                   if e.kind == "subscription.wait" and e.payload.get("wait_run_id")}
@@ -599,7 +600,7 @@ class Scheduler:
             raise ValueError("text must not be blank")
         task = self.repo.get(Task, task_id)
         thread = self.repo.thread_for_task(task_id)
-        if thread is None or thread["adapter"] != "pi_rpc" or task.status == "cancelled":
+        if thread is None or thread["adapter"] not in THREAD_BACKENDS or task.status == "cancelled":
             raise ValueError("Thread cannot accept prompts")
         self._require_thread_owner(task)
         if task_id in self._stopping_tasks:
@@ -646,13 +647,22 @@ class Scheduler:
                 and self.active_pi_run_id(task.id) is None
                 and not self.worker_runner.pi_owner_unconfirmed(task))
 
+    def _require_live_approval_owner(self, approval: Approval) -> None:
+        if approval.arguments.get("live_adapter") and (
+                self._closing or approval.task_id in self._stopping_tasks
+                or approval.task_id not in self._running
+                or self.worker_runner.active_thread_run_id(approval.task_id) != approval.arguments.get("run_id")):
+            raise ValueError("The live thread approval is no longer active")
+
     def decide_thread_approval(self, approval: Approval, status: str) -> Approval:
         """Commit the user receipt, and queue delivery only while the thread is safe to resume."""
+        self._require_live_approval_owner(approval)
         task = self.repo.get(Task, approval.task_id)
         return self.repo.decide_approval(approval.id, status, trust="user_typed",
                                          thread_resume=self._can_resume_thread_approval(task))
 
     def decide_thread_approval_on_behalf(self, approval: Approval, status: str) -> Approval:
+        self._require_live_approval_owner(approval)
         task = self.repo.get(Task, approval.task_id)
         return self.repo.consume_approval_authorization(
             approval.id, status, thread_resume=self._can_resume_thread_approval(task),
@@ -798,11 +808,11 @@ class Scheduler:
                 self._spawn_pending()
 
     async def _cancel_run_body(self, task_id: str, *, expected_run_id: str | None = None) -> bool:
-        if task_id not in self._running and any(self.worker_runner.is_pi_run(run)
+        if task_id not in self._running and any(self.worker_runner.requires_confirmed_owner(run)
                 for run in self.repo.list(Run, task_id=task_id, status="running")):
             raise ValueError("Cannot replace a Pi Run whose process owner is unconfirmed")
-        if expected_run_id is not None and self.active_pi_run_id(task_id) != expected_run_id:
-            raise ValueError("The targeted Pi Run is no longer active")
+        if expected_run_id is not None and self.worker_runner.active_thread_run_id(task_id) != expected_run_id:
+            raise ValueError("The targeted Run is no longer active")
         existing = self._running.get(task_id)
         had_running = existing is not None and not existing.done()
         cancelled = await self._stop_running(task_id)
