@@ -1807,12 +1807,16 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 	globalThis.WebSocket = MockWebSocket;
 
 	const detailCalls = [];
+	let replayCompleteCount = 0;
 	const scheduler = createCoalescedThreadDetailScheduler({
 		loadDetail: async (threadId) => {
 			detailCalls.push(threadId);
 		},
 		debounceMs: 20,
 		replayQuietMs: 40,
+		onReplayComplete: () => {
+			replayCompleteCount += 1;
+		},
 	});
 	const stream = new EventStream(0);
 	const connectionEvents = [];
@@ -1824,7 +1828,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 			else scheduler.onDisconnected();
 		});
 		stream.on((event) => {
-			scheduler.noteStreamFrame();
+			scheduler.noteStreamFrame(event.created_at);
 			if (
 				event.kind === "approvals.created"
 				|| event.kind === "approval.reassigned"
@@ -1841,6 +1845,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 								? p.approval_id
 								: null,
 					eventKind: event.kind,
+					createdAt: event.created_at,
 				});
 			}
 		});
@@ -1848,6 +1853,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 		await stream.start();
 		assert.equal(sockets.length, 1);
 		const sock = sockets[0];
+		const connectTimeMs = Date.now();
 		sock.onopen?.();
 		assert.deepEqual(connectionEvents, [{ connected: true, catchUpSucceeded: false }]);
 		assert.equal(scheduler.getState().inReplayWindow, true);
@@ -1855,13 +1861,14 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 		// Replay 10 historical already-decided approval pairs for thread t-hist
 		// plus 10 undecided historical approval frames for thread t-open.
 		let evId = 1;
+		const histIso = new Date(connectTimeMs - 60_000).toISOString();
 		for (let i = 0; i < 10; i += 1) {
 			sock.onmessage?.({
 				data: JSON.stringify({
 					type: "event",
 					event: {
 						id: evId++,
-						created_at: "2026-11-30T00:00:00Z",
+						created_at: histIso,
 						kind: "approvals.created",
 						payload: { id: `apr-done-${i}`, thread_id: "t-hist" },
 					},
@@ -1872,7 +1879,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 					type: "event",
 					event: {
 						id: evId++,
-						created_at: "2026-11-30T00:00:01Z",
+						created_at: histIso,
 						kind: "approval.decided",
 						payload: { approval_id: `apr-done-${i}`, thread_id: "t-hist", status: "approved" },
 					},
@@ -1885,7 +1892,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 					type: "event",
 					event: {
 						id: evId++,
-						created_at: "2026-11-30T00:00:02Z",
+						created_at: histIso,
 						kind: "approvals.created",
 						payload: { id: `apr-open-${i}`, thread_id: "t-open" },
 					},
@@ -1896,20 +1903,22 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 		// During replay burst, zero detail fetches fired immediately.
 		assert.equal(detailCalls.length, 0);
 
-		// Wait past replayQuietMs + debounceMs.
+		// Wait past replayQuietMs + debounceMs: historical replay never fans out per-thread
+		// GET /threads/{id}; instead onReplayComplete triggers a single workspace /threads refresh.
 		await new Promise((r) => setTimeout(r, 110));
 		assert.equal(scheduler.getState().inReplayWindow, false);
-		// t-hist had only decided approvals -> 0 calls; t-open had 10 frames -> coalesced to exactly 1 call!
-		assert.deepEqual(detailCalls, ["t-open"]);
+		assert.equal(replayCompleteCount, 1);
+		assert.deepEqual(detailCalls, []);
 
 		// Subsequent live burst of 5 frames on t-live coalesces to exactly 1 call.
+		const liveIso = new Date(Date.now() + 1000).toISOString();
 		for (let i = 0; i < 5; i += 1) {
 			sock.onmessage?.({
 				data: JSON.stringify({
 					type: "event",
 					event: {
 						id: evId++,
-						created_at: "2026-11-30T00:01:00Z",
+						created_at: liveIso,
 						kind: "approvals.created",
 						payload: { id: `apr-live-${i}`, thread_id: "t-live" },
 					},
@@ -1917,7 +1926,7 @@ test("Review-4 Blocker 2: EventStream 503 catchUp + WS historical replay avoids 
 			});
 		}
 		await new Promise((r) => setTimeout(r, 60));
-		assert.deepEqual(detailCalls, ["t-open", "t-live"]);
+		assert.deepEqual(detailCalls, ["t-live"]);
 	} finally {
 		scheduler.dispose();
 		stream.close();
@@ -2228,7 +2237,7 @@ test("Review-5 Blocker 2: WS catch-up-failed replay defers workspace scheduleRef
 			}
 		});
 		stream.on((event) => {
-			scheduler.noteStreamFrame(event.created_at);
+			const isHistoricalReplayFrame = scheduler.noteStreamFrame(event.created_at);
 			if (scheduler.isInReplayWindow()) pausePending();
 			if (
 				event.kind === "approvals.created"
@@ -2246,9 +2255,11 @@ test("Review-5 Blocker 2: WS catch-up-failed replay defers workspace scheduleRef
 			}
 			if (/^approvals?\./.test(event.kind)) {
 				if (scheduler.isInReplayWindow()) deferredAttentionRefresh = true;
-				else attentionRefreshCount += 1;
+				else if (!isHistoricalReplayFrame) attentionRefreshCount += 1;
 			}
-			scheduleStreamRefresh();
+			if (!isHistoricalReplayFrame || scheduler.isInReplayWindow()) {
+				scheduleStreamRefresh();
+			}
 		});
 
 		await stream.start();
@@ -2294,14 +2305,13 @@ test("Review-5 Blocker 2: WS catch-up-failed replay defers workspace scheduleRef
 		assert.equal(detailCalls.length, 0);
 
 		// Now simulate a SLOW historical chunk arriving AFTER replayQuietMs elapsed (> 120ms gap),
-		// still carrying a pre-connect historical timestamp: must re-enter replay window cleanly!
+		// still carrying a pre-connect historical timestamp: silently absorbed with ZERO extra refreshes or detail calls!
 		sock.onmessage?.({
 			data: JSON.stringify({
 				type: "event",
 				event: { id: evId++, created_at: historicalIso, kind: "approvals.created", payload: { id: "apr-slow-hist", thread_id: "t-slow" } },
 			}),
 		});
-		assert.equal(scheduler.isInReplayWindow(), true);
 		sock.onmessage?.({
 			data: JSON.stringify({
 				type: "event",
@@ -2309,8 +2319,9 @@ test("Review-5 Blocker 2: WS catch-up-failed replay defers workspace scheduleRef
 			}),
 		});
 		await new Promise((r) => setTimeout(r, 200));
-		// Paired slow historical approval triggers 0 detail fetches!
 		assert.deepEqual(detailCalls, []);
+		assert.equal(workspaceRefreshCount, 1);
+		assert.equal(attentionRefreshCount, 1);
 
 		// Finally, a genuinely live event (created_at > connectTimeMs) exits historical mode and uses normal debounce.
 		const liveIso = new Date(Date.now() + 1000).toISOString();
@@ -2532,3 +2543,277 @@ test("Review-5 Non-blocking 1: mid-scan 503 preserves fallback cursor progress a
 	assert.match(threadViewSource, /handleRefreshHiddenReconcileApprovals/);
 });
 
+test("Review-6 Blocker 1: stale /threads omitting a thread preserves fresher in-flight rows and syncThreadRowFromDetail inserts missing thread so subsequent 503 preserves pendingGap", () => {
+	const existingRow = {
+		id: "t-new",
+		task_id: "task-new",
+		folder_id: "f-1",
+		adapter: "pi_rpc",
+		role: "writer",
+		goal: "new thread omitted from stale /threads",
+		status: "running",
+		active: true,
+		pending_approvals: 1,
+		generation: 1,
+		latest_run: null,
+		created_at: "2026-11-30T00:00:00Z",
+		updated_at: "2026-11-30T00:00:00Z",
+	};
+
+	// Case A: stale /threads (v1) omits t-new while a fresher loadThreadDetail(t-new) (v2) is in-flight
+	// and t-new is already in currentThreads -> reconcileRefreshedThreads must preserve t-new!
+	const reconciledInFlight = reconcileRefreshedThreads({
+		fetchedThreads: [],
+		threadsFetchVersion: 1,
+		cachedDetails: {},
+		threadDetailVersions: {},
+		inFlightThreadDetailVersions: { "t-new": 2 },
+		trackedThreadIds: new Set(["t-new"]),
+		locallyCancelledThreadIds: new Set(),
+		currentThreads: [existingRow],
+	});
+	assert.equal(reconciledInFlight.inFlightFresherThreadIds.has("t-new"), true);
+	assert.deepEqual(reconciledInFlight.threads.map((t) => t.id), ["t-new"]);
+	assert.equal(reconciledInFlight.threads[0].pending_approvals, 1);
+
+	// Case B: simulate stale /threads omitting t-new before t-new was ever in currentThreads;
+	// then fresher detail inserts t-new into threads; then a later detail fetch returns 503 ->
+	// approval card is suppressed, yet pendingGap still reports totalCount=1 & unresolvedCount=1!
+	const detailForTNew = {
+		...existingRow,
+		root_path: "/repo",
+		has_session: true,
+		capabilities: null,
+		approvals: [
+			{
+				id: "apr-new-1",
+				created_at: "2026-11-30T00:00:01Z",
+				task_id: "task-new",
+				run_id: "run-new",
+				thread_id: "t-new",
+				tool_name: "bash",
+				action_tier: "write",
+				args: {},
+				status: "pending",
+				decided_at: null,
+				decided_by: null,
+				user_only: false,
+				note: null,
+			},
+		],
+	};
+	const failedDetailIds = new Set(["t-new"]);
+	const approvalState = buildApprovalState({
+		events: [],
+		threads: [existingRow],
+		details: [],
+		decisions: {},
+		folders: [],
+		threadDetails: [detailForTNew],
+		threadsLoaded: true,
+		failedThreadDetailIds: failedDetailIds,
+	});
+	// Card is suppressed because detail fetch failed (503).
+	assert.equal(approvalState.pending.length, 0);
+	const gap = computePendingApprovalGap(
+		[existingRow],
+		{ "t-new": detailForTNew },
+		approvalState.pending,
+		failedDetailIds,
+		null,
+		approvalState.cancelledThreadIds,
+		approvalState.cancelledTaskIds,
+	);
+	assert.equal(gap.totalCount, 1);
+	assert.equal(gap.unresolvedCount, 1);
+	assert.equal(gap.hasError, true);
+	assert.deepEqual(gap.unresolvedThreads.map((item) => item.thread.id), ["t-new"]);
+
+	// Contract check: useWorkspace.ts inserts missing thread row in syncThreadRowFromDetail
+	// and passes detailFetchVersion from both loadThreadDetail and refresh background fetches.
+	const hookSource = read("../src/useWorkspace.ts");
+	assert.match(hookSource, /syncThreadRowFromDetail = useCallback\(\(fresh: ThreadDetail, detailFetchVersion\?: number\)/);
+	assert.match(hookSource, /if \(!found\)\s*\{\s*return \[toThreadView\(\), \.\.\.current\];\s*\}/);
+	assert.match(hookSource, /syncThreadRowFromDetail\(detail, fetchVersion\)/);
+	assert.match(hookSource, /syncThreadRowFromDetail\(fresh, detailFetchVersion\)/);
+});
+
+test("Review-6 Blocker 2 & Non-blocking: split slow WS historical replay (510ms > 450ms default) triggers 0 per-thread detail calls, 1 onReplayComplete, and defers feed.setConnected(true)", async () => {
+	const origWindow = globalThis.window;
+	const origFetch = globalThis.fetch;
+	const origWebSocket = globalThis.WebSocket;
+
+	const sockets = [];
+	class MockWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.onopen = null;
+			this.onmessage = null;
+			this.onerror = null;
+			this.onclose = null;
+			sockets.push(this);
+		}
+		close() {}
+	}
+
+	globalThis.window = {
+		setTimeout: globalThis.setTimeout.bind(globalThis),
+		clearTimeout: globalThis.clearTimeout.bind(globalThis),
+		localStorage: { getItem: () => null, setItem: () => {} },
+		location: { protocol: "http:", host: "127.0.0.1:8787" },
+	};
+	globalThis.fetch = async () => new Response("service unavailable", { status: 503 });
+	globalThis.WebSocket = MockWebSocket;
+
+	const detailCalls = [];
+	let replayCompleteCount = 0;
+	let attentionConnectCalls = 0;
+	let attentionRefreshCalls = 0;
+	let workspaceRefreshCalls = 0;
+	let deferredAttentionConnect = false;
+	let deferredStreamRefresh = false;
+
+	// Use PRODUCTION defaults (replayQuietMs=450, debounceMs=100)!
+	const scheduler = createCoalescedThreadDetailScheduler({
+		loadDetail: async (threadId) => {
+			detailCalls.push(threadId);
+		},
+		onReplayComplete: () => {
+			replayCompleteCount += 1;
+			if (deferredAttentionConnect) {
+				deferredAttentionConnect = false;
+				attentionConnectCalls += 1;
+			}
+			if (deferredStreamRefresh) {
+				deferredStreamRefresh = false;
+				workspaceRefreshCalls += 1;
+			}
+		},
+	});
+	const stream = new EventStream(0);
+
+	try {
+		stream.onConnection((connected, meta) => {
+			if (connected) {
+				scheduler.onConnected(meta?.catchUpSucceeded ?? true);
+				if (scheduler.isInReplayWindow()) {
+					deferredStreamRefresh = true;
+					deferredAttentionConnect = true;
+				} else {
+					attentionConnectCalls += 1;
+					workspaceRefreshCalls += 1;
+				}
+			} else {
+				scheduler.onDisconnected();
+			}
+		});
+		stream.on((event) => {
+			const isHistorical = scheduler.noteStreamFrame(event.created_at);
+			if (
+				event.kind === "approvals.created"
+				|| event.kind === "approval.reassigned"
+				|| event.kind === "approval.decided"
+				|| event.kind === "approvals.router_approved"
+			) {
+				const p = event.payload ?? {};
+				scheduler.onApprovalEvent({
+					threadId: typeof p.thread_id === "string" ? p.thread_id : null,
+					approvalId: typeof p.id === "string" ? p.id : typeof p.approval_id === "string" ? p.approval_id : null,
+					eventKind: event.kind,
+					createdAt: event.created_at,
+				});
+			}
+			if (/^approvals?\./.test(event.kind) && !scheduler.isInReplayWindow() && !isHistorical) {
+				attentionRefreshCalls += 1;
+			}
+			if (!isHistorical && !scheduler.isInReplayWindow()) {
+				workspaceRefreshCalls += 1;
+			}
+		});
+
+		await stream.start();
+		const sock = sockets[0];
+		const connectTimeMs = Date.now();
+		sock.onopen?.();
+		assert.equal(scheduler.isInReplayWindow(), true);
+		assert.equal(attentionConnectCalls, 0);
+
+		// Batch 1: 16 historical approvals.created across 16 distinct threads.
+		let evId = 1;
+		const histCreatedIso = new Date(connectTimeMs - 120_000).toISOString();
+		const histDecidedIso = new Date(connectTimeMs - 60_000).toISOString();
+		for (let i = 0; i < 16; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: histCreatedIso,
+						kind: "approvals.created",
+						payload: { id: `apr-split-${i}`, thread_id: `t-split-${i}` },
+					},
+				}),
+			});
+		}
+
+		// Wait 510ms (> default replayQuietMs=450ms) BEFORE Batch 2 decisions arrive!
+		await new Promise((r) => setTimeout(r, 510));
+		assert.equal(detailCalls.length, 0);
+		assert.equal(replayCompleteCount, 1);
+		assert.equal(attentionConnectCalls, 1);
+		assert.equal(workspaceRefreshCalls, 1);
+
+		// Batch 2: 16 corresponding historical approval.decided frames arrive 510ms later.
+		for (let i = 0; i < 16; i += 1) {
+			sock.onmessage?.({
+				data: JSON.stringify({
+					type: "event",
+					event: {
+						id: evId++,
+						created_at: histDecidedIso,
+						kind: "approval.decided",
+						payload: { approval_id: `apr-split-${i}`, thread_id: `t-split-${i}`, status: "approved" },
+					},
+				}),
+			});
+		}
+
+		// Wait another 520ms (> replayQuietMs): STILL 0 per-thread detail calls, STILL exactly 1 onReplayComplete!
+		await new Promise((r) => setTimeout(r, 520));
+		assert.equal(detailCalls.length, 0);
+		assert.equal(replayCompleteCount, 1);
+		assert.equal(workspaceRefreshCalls, 1);
+		assert.equal(attentionRefreshCalls, 0);
+
+		// Genuine live approval event exits historical mode immediately and fetches detail once.
+		const liveIso = new Date(Date.now() + 1000).toISOString();
+		sock.onmessage?.({
+			data: JSON.stringify({
+				type: "event",
+				event: {
+					id: evId++,
+					created_at: liveIso,
+					kind: "approvals.created",
+					payload: { id: "apr-live-after-split", thread_id: "t-live-after-split" },
+				},
+			}),
+		});
+		await new Promise((r) => setTimeout(r, 140));
+		assert.deepEqual(detailCalls, ["t-live-after-split"]);
+		assert.equal(replayCompleteCount, 1);
+		assert.equal(attentionRefreshCalls, 1);
+		assert.equal(workspaceRefreshCalls, 2);
+	} finally {
+		scheduler.dispose();
+		stream.close();
+		globalThis.window = origWindow;
+		globalThis.fetch = origFetch;
+		globalThis.WebSocket = origWebSocket;
+	}
+
+	// Contract check: useWorkspace.ts defers feed.setConnected(true) during replay window
+	// and suppresses post-sync historical frames via currentFrameHistoricalAfterSync.
+	const hookSource = read("../src/useWorkspace.ts");
+	assert.match(hookSource, /deferredAttentionConnect/);
+	assert.match(hookSource, /currentFrameHistoricalAfterSync/);
+});

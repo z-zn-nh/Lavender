@@ -1426,12 +1426,13 @@ export function reconcileRefreshedThreads({
     }
   }
 
-  // Also protect brand-new threads whose detail was loaded after this `/threads` fetch started.
+  // Also protect brand-new threads whose detail was loaded or is in flight after this `/threads` fetch started.
   const currentById = new Map(currentThreads.map(row => [row.id, row]));
   for (const [id, cached] of Object.entries(cachedDetails)) {
     if (seenIds.has(id)) continue;
     const detailVersion = threadDetailVersions[id] ?? 0;
     if (detailVersion <= threadsFetchVersion) continue;
+    seenIds.add(id);
     fresherThreadIds.add(id);
     const locallyCancelled = locallyCancelledThreadIds.has(id);
     const existing = currentById.get(id);
@@ -1460,6 +1461,21 @@ export function reconcileRefreshedThreads({
       });
     }
   }
+  for (const [id, inFlightVersion] of Object.entries(inFlightThreadDetailVersions)) {
+    if (seenIds.has(id)) continue;
+    if ((inFlightVersion ?? 0) <= threadsFetchVersion) continue;
+    inFlightFresherThreadIds.add(id);
+    const existing = currentById.get(id);
+    if (!existing) continue;
+    seenIds.add(id);
+    const locallyCancelled = locallyCancelledThreadIds.has(id);
+    threads.push({
+      ...existing,
+      status: locallyCancelled ? "cancelled" : existing.status,
+      active: locallyCancelled ? false : existing.active,
+      pending_approvals: locallyCancelled ? 0 : existing.pending_approvals,
+    });
+  }
 
   return {
     threads,
@@ -1473,7 +1489,12 @@ export function reconcileRefreshedThreads({
 export interface CoalescedThreadDetailScheduler {
   onConnected: (catchUpSucceeded: boolean) => void;
   onDisconnected: () => void;
-  noteStreamFrame: (createdAt?: string | null) => void;
+  /**
+   * Records an incoming WS frame timestamp.
+   * Returns `true` when the frame belongs to a catch-up-failed historical replay
+   * whose per-frame workspace/attention refresh side effects should be suppressed.
+   */
+  noteStreamFrame: (createdAt?: string | null) => boolean;
   onApprovalEvent: (params: {
     threadId: string | null;
     approvalId: string | null;
@@ -1494,20 +1515,22 @@ export interface CoalescedThreadDetailScheduler {
  * Coalesces per-thread detail refreshes from WS approval events:
  * - Deduplicates rapid bursts per thread via debounce + per-thread single-flight.
  * - When HTTP catch-up failed before WS opened (`catchUpSucceeded === false`),
- *   holds detail fetches (and notifies callers via `isInReplayWindow` / `onReplayComplete`
- *   so workspace-level refreshes also defer) during the WS historical replay burst until
- *   quiescence, then drops approvals already decided within the burst and fires at most one
- *   detail fetch per unique thread still having an undecided approval.
- * - If slow historical replay chunks arrive separated by more than `replayQuietMs`
- *   with timestamps older than `connectedAtMs - historicalSkewMs` (before any live event
- *   is observed), re-enters the replay window so historical frames are never misclassified
- *   as live per-frame triggers.
+ *   suppresses per-thread `GET /threads/{id}` fan-out for historical replay frames
+ *   and holds workspace-level refresh until quiescence (`replayQuietMs`), then invokes
+ *   `onReplayComplete` AT MOST ONCE per connection so a single authoritative `/threads`
+ *   refresh reconciles currently pending threads (avoiding N-thread detail storms even
+ *   when slow historical chunks are separated by more than `replayQuietMs`).
+ * - Any subsequent slow historical chunk (`created_at < connectedAtMs - historicalSkewMs`
+ *   before a live event is observed, within `replayHistoricalGraceMs`) is absorbed silently
+ *   without triggering per-thread detail fetches or duplicate `onReplayComplete` callbacks.
+ * - The first genuinely live event (`created_at >= connectedAtMs - historicalSkewMs`)
+ *   exits historical mode immediately and resumes normal per-thread debounced loading.
  */
 export function createCoalescedThreadDetailScheduler({
   loadDetail,
   debounceMs = 100,
   replayQuietMs = 450,
-  replayHistoricalGraceMs = 15000,
+  replayHistoricalGraceMs = 60_000,
   historicalSkewMs = 0,
   now = () => Date.now(),
   onReplayComplete,
@@ -1524,6 +1547,7 @@ export function createCoalescedThreadDetailScheduler({
   let connected = false;
   let inReplayWindow = false;
   let catchUpFailedOnConnection = false;
+  let replaySyncCompleted = false;
   let connectedAtMs = 0;
   let seenLiveEvent = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1531,12 +1555,6 @@ export function createCoalescedThreadDetailScheduler({
   const pendingIds = new Set<string>();
   const inFlightIds = new Set<string>();
   const requeueAfterInFlight = new Set<string>();
-
-  // Track approvals seen during a catch-up-failed WS replay burst so already-decided
-  // historical approvals do not trigger redundant `GET /threads/{id}` calls.
-  const replayPendingByThread = new Map<string, Set<string>>();
-  const replayIdlessThreads = new Set<string>();
-  const replayDecidedApprovals = new Set<string>();
 
   const clearFlushTimer = () => {
     if (flushTimer !== null) {
@@ -1552,18 +1570,12 @@ export function createCoalescedThreadDetailScheduler({
     }
   };
 
-  const clearReplayBatchState = () => {
+  const clearAllReplayState = () => {
     inReplayWindow = false;
     clearReplayTimer();
-    replayPendingByThread.clear();
-    replayIdlessThreads.clear();
-  };
-
-  const clearAllReplayState = () => {
-    clearReplayBatchState();
     catchUpFailedOnConnection = false;
+    replaySyncCompleted = false;
     seenLiveEvent = false;
-    replayDecidedApprovals.clear();
   };
 
   const parseTimestampMs = (iso?: string | null): number | null => {
@@ -1572,19 +1584,19 @@ export function createCoalescedThreadDetailScheduler({
     return Number.isFinite(parsed) ? parsed : null;
   };
 
-  const maybeReenterHistoricalReplay = (createdAt?: string | null) => {
-    if (inReplayWindow || !catchUpFailedOnConnection || seenLiveEvent) return;
+  const classifyFrame = (createdAt?: string | null): "historical" | "live" => {
+    if (!catchUpFailedOnConnection || seenLiveEvent) return "live";
     const ts = parseTimestampMs(createdAt);
-    if (ts === null) return;
+    if (ts === null) {
+      return inReplayWindow ? "historical" : "live";
+    }
     if (ts >= connectedAtMs - historicalSkewMs) {
-      seenLiveEvent = true;
-      replayDecidedApprovals.clear();
-      return;
+      return "live";
     }
-    if (now() - connectedAtMs <= replayHistoricalGraceMs) {
-      inReplayWindow = true;
-      armReplayTimer();
+    if (inReplayWindow || now() - connectedAtMs <= replayHistoricalGraceMs) {
+      return "historical";
     }
+    return "live";
   };
 
   const flush = () => {
@@ -1624,30 +1636,13 @@ export function createCoalescedThreadDetailScheduler({
   };
 
   const finishReplayWindow = () => {
-    replayTimer = null;
+    clearReplayTimer();
     if (!inReplayWindow || disposed || !connected) return;
-    const threadsToRefresh = new Set<string>(replayIdlessThreads);
-    for (const [threadId, approvalIds] of replayPendingByThread.entries()) {
-      for (const approvalId of approvalIds) {
-        if (!replayDecidedApprovals.has(approvalId)) {
-          threadsToRefresh.add(threadId);
-          break;
-        }
-      }
+    inReplayWindow = false;
+    if (!replaySyncCompleted) {
+      replaySyncCompleted = true;
+      onReplayComplete?.();
     }
-    clearReplayBatchState();
-    for (const threadId of threadsToRefresh) {
-      if (inFlightIds.has(threadId)) {
-        requeueAfterInFlight.add(threadId);
-      } else {
-        pendingIds.add(threadId);
-      }
-    }
-    if (pendingIds.size > 0) {
-      clearFlushTimer();
-      flush();
-    }
-    onReplayComplete?.();
   };
 
   const armReplayTimer = () => {
@@ -1662,6 +1657,7 @@ export function createCoalescedThreadDetailScheduler({
     clearAllReplayState();
     if (!catchUpSucceeded) {
       catchUpFailedOnConnection = true;
+      replaySyncCompleted = false;
       connectedAtMs = now();
       inReplayWindow = true;
       armReplayTimer();
@@ -1676,19 +1672,26 @@ export function createCoalescedThreadDetailScheduler({
     requeueAfterInFlight.clear();
   };
 
-  const noteStreamFrame = (createdAt?: string | null) => {
-    if (disposed || !connected) return;
-    if (!inReplayWindow) {
-      maybeReenterHistoricalReplay(createdAt);
-      return;
+  const noteStreamFrame = (createdAt?: string | null): boolean => {
+    if (disposed || !connected) return false;
+    const kind = classifyFrame(createdAt);
+    if (kind === "historical") {
+      if (inReplayWindow) {
+        armReplayTimer();
+      }
+      return true;
     }
-    armReplayTimer();
+    if (catchUpFailedOnConnection && !seenLiveEvent) {
+      seenLiveEvent = true;
+      if (inReplayWindow) {
+        finishReplayWindow();
+      }
+    }
+    return false;
   };
 
   const onApprovalEvent = ({
     threadId,
-    approvalId,
-    eventKind,
     createdAt,
   }: {
     threadId: string | null;
@@ -1697,30 +1700,18 @@ export function createCoalescedThreadDetailScheduler({
     createdAt?: string | null;
   }) => {
     if (disposed || !connected) return;
-    if (!inReplayWindow) {
-      maybeReenterHistoricalReplay(createdAt);
-    }
-    if (inReplayWindow) {
-      armReplayTimer();
-      if (eventKind === "approval.decided" || eventKind === "approvals.router_approved") {
-        if (approvalId) {
-          replayDecidedApprovals.add(approvalId);
-        }
-        return;
-      }
-      if (!threadId) return;
-      if (approvalId) {
-        if (replayDecidedApprovals.has(approvalId)) return;
-        let ids = replayPendingByThread.get(threadId);
-        if (!ids) {
-          ids = new Set<string>();
-          replayPendingByThread.set(threadId, ids);
-        }
-        ids.add(approvalId);
-      } else {
-        replayIdlessThreads.add(threadId);
+    const kind = classifyFrame(createdAt);
+    if (kind === "historical") {
+      if (inReplayWindow) {
+        armReplayTimer();
       }
       return;
+    }
+    if (catchUpFailedOnConnection && !seenLiveEvent) {
+      seenLiveEvent = true;
+      if (inReplayWindow) {
+        finishReplayWindow();
+      }
     }
     if (threadId) {
       scheduleThread(threadId);
