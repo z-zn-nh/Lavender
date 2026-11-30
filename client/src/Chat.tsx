@@ -1874,7 +1874,17 @@ const MessageList = memo(function MessageList({
 			);
 		}
 		if (approval.tool_name === "propose_soul_edit" && (approval.task_id ?? null) === null) {
-			return <SoulEditCard key={approval.id} approval={approval} decision={decisionFor(approval)} onDecide={onDecide} />;
+			return (
+				<SoulEditCard
+					key={approval.id}
+					approval={approval}
+					decision={decisionFor(approval)}
+					busy={Boolean(busyApprovalIds[approval.id])}
+					reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
+					onRefreshState={onRefreshApprovalState}
+					onDecide={onDecide}
+				/>
+			);
 		}
 		return (
 			<ActionApprovalCard

@@ -26,24 +26,50 @@ function diffLineClass(line: DiffLine): string {
  * grey line; the caller re-derives that state from the event replay, so a
  * refresh or reconnect restores the same collapsed card.
  */
-export default function SoulEditCard({ approval, decision, onDecide }: {
+export default function SoulEditCard({
+	approval,
+	decision,
+	busy: externalBusy = false,
+	reconcileFailed = false,
+	onRefreshState,
+	onDecide,
+}: {
 	approval: Approval;
 	decision: string | null;
+	busy?: boolean;
+	reconcileFailed?: boolean;
+	onRefreshState?: (approval: Approval) => Promise<void> | void;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const reason = text(approval.arguments.reason) || "没有说明原因";
 	const diff = text(approval.arguments.diff);
 	const lines = useMemo(() => parseDiff(diff), [diff]);
 	const [busy, setBusy] = useState(false);
+	const [refreshing, setRefreshing] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [expanded, setExpanded] = useState(false);
 	const long = lines.length > 12 || diff.length > 1200;
+	const effectiveBusy = busy || externalBusy || refreshing;
 
 	async function decide(action: "approve" | "reject") {
+		if (effectiveBusy || reconcileFailed) return;
 		setBusy(true); setError(null);
 		try { await onDecide(approval, action); }
 		catch (exc) { setError(errorText(exc)); }
 		finally { setBusy(false); }
+	}
+
+	async function handleRefresh() {
+		if (!onRefreshState || refreshing) return;
+		setRefreshing(true);
+		setError(null);
+		try {
+			await onRefreshState(approval);
+		} catch (exc) {
+			setError(errorText(exc));
+		} finally {
+			setRefreshing(false);
+		}
 	}
 
 	if (decision === "approved" || decision === "denied") {
@@ -69,10 +95,18 @@ export default function SoulEditCard({ approval, decision, onDecide }: {
 			</button>}
 		</>}
 		<div className="mt-2 flex flex-wrap items-center gap-1.5">
-			<Button size="sm" disabled={busy} className="h-7 rounded-full px-3 text-xs" onClick={() => void decide("approve")}>{busy ? "处理中…" : "同意"}</Button>
-			<Button size="sm" variant="ghost" disabled={busy} className="h-7 rounded-full px-3 text-xs font-normal text-dim hover:text-ink" onClick={() => void decide("reject")}>拒绝</Button>
+			<Button size="sm" disabled={effectiveBusy || reconcileFailed} className="h-7 rounded-full px-3 text-xs" onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
+			<Button size="sm" variant="ghost" disabled={effectiveBusy || reconcileFailed} className="h-7 rounded-full px-3 text-xs font-normal text-dim hover:text-ink" onClick={() => void decide("reject")}>拒绝</Button>
+			{reconcileFailed && onRefreshState && (
+				<Button size="sm" variant="outline" disabled={refreshing} className="h-7 rounded-full px-3 text-xs" onClick={() => void handleRefresh()}>
+					{refreshing ? "刷新中…" : "刷新状态"}
+				</Button>
+			)}
 			<span className="text-[11px] text-dim/80">同意后写入人设，并保留上一版备份。</span>
 		</div>
+		{reconcileFailed && (
+			<p className="mt-2 text-xs text-ink" role="alert">状态同步失败，请刷新确认</p>
+		)}
 		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
 	</div>;
 }

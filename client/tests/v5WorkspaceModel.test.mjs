@@ -7,7 +7,9 @@ import {
 	buildAskRouterApprovalDraft,
 	collectPendingApprovals,
 	computePendingApprovalGap,
+	createThreadEventSyncRunner,
 	fetchThreadEventsPaginated,
+	findApprovalDecisionInEvents,
 	folderDisplayName,
 	formatApprovalReceiptSummary,
 	formatQuotedApprovalMessage,
@@ -17,6 +19,7 @@ import {
 	isThreadCancelled,
 	mergeApprovalRecord,
 	mergeThreadEvents,
+	reconcileApprovalEventsPaginated,
 	resolveApprovalTarget,
 	threadMetaLabel,
 	threadStatusKind,
@@ -783,7 +786,7 @@ test("Blocker 1: cancelled terminal precedence across events, stale snapshots, a
 	);
 });
 
-test("Blocker 2: snapshot pending_approvals=0 suppresses pre-snapshot approvals & computePendingApprovalGap ignores stale details", () => {
+test("Blocker 2: thread pending approvals require authoritative ThreadDetail confirmation & gap ignores stale details", () => {
 	const threads = [
 		{
 			id: "thr-cleared",
@@ -811,41 +814,43 @@ test("Blocker 2: snapshot pending_approvals=0 suppresses pre-snapshot approvals 
 		},
 	];
 
-	// Historical approval <= threadsSnapshotEventId (50) must be suppressed when pending_approvals === 0;
-	// live event > threadsSnapshotEventId (55) must still surface immediately.
-	const pending = collectPendingApprovals(
-		[
-			{
-				id: 45,
-				conversation_id: "default",
-				kind: "approvals.created",
-				trust: "core",
-				created_at: "2026-11-28T10:00:00Z",
-				payload: {
-					id: "apr-old-event",
-					tool_name: "write_file",
-					status: "pending",
-					thread_id: "thr-cleared",
-					task_id: "task-cleared",
-					arguments: {},
-				},
+	const events = [
+		{
+			id: 45,
+			conversation_id: "default",
+			kind: "approvals.created",
+			trust: "core",
+			created_at: "2026-11-28T10:00:00Z",
+			payload: {
+				id: "apr-old-event",
+				tool_name: "write_file",
+				status: "pending",
+				thread_id: "thr-cleared",
+				task_id: "task-cleared",
+				arguments: {},
 			},
-			{
-				id: 55,
-				conversation_id: "default",
-				kind: "approvals.created",
-				trust: "core",
-				created_at: "2026-11-28T10:05:00Z",
-				payload: {
-					id: "apr-live-event",
-					tool_name: "run_command",
-					status: "pending",
-					thread_id: "thr-cleared",
-					task_id: "task-cleared",
-					arguments: {},
-				},
+		},
+		{
+			id: 55,
+			conversation_id: "default",
+			kind: "approvals.created",
+			trust: "core",
+			created_at: "2026-11-28T10:05:00Z",
+			payload: {
+				id: "apr-live-event",
+				tool_name: "run_command",
+				status: "pending",
+				thread_id: "thr-cleared",
+				task_id: "task-cleared",
+				arguments: {},
 			},
-		],
+		},
+	];
+
+	// While /threads still reports pending_approvals === 0 (and before authoritative ThreadDetail
+	// confirms pending), neither stale cache nor unconfirmed event-only approvals surface.
+	const suppressed = collectPendingApprovals(
+		events,
 		threads,
 		[],
 		{},
@@ -871,9 +876,43 @@ test("Blocker 2: snapshot pending_approvals=0 suppresses pre-snapshot approvals 
 		{},
 		{ threadsLoaded: true, threadsSnapshotEventId: 50 },
 	);
+	assert.deepEqual(suppressed, []);
 
+	// Once ThreadDetail confirms apr-live-event as pending and thread row syncs pending_approvals=1,
+	// apr-live-event surfaces immediately while apr-old-event remains suppressed.
+	const confirmedThreads = [
+		{ ...threads[0], status: "waiting_user", active: false, pending_approvals: 1 },
+		threads[1],
+	];
+	const confirmed = collectPendingApprovals(
+		events,
+		confirmedThreads,
+		[],
+		{},
+		[],
+		[
+			{
+				...confirmedThreads[0],
+				approvals: [
+					{
+						id: "apr-live-event",
+						tool_name: "run_command",
+						arguments: {},
+						action_tiers: [],
+						risk: "medium",
+						status: "pending",
+						thread_id: "thr-cleared",
+						task_id: "task-cleared",
+						created_at: "2026-11-28T10:05:00Z",
+					},
+				],
+			},
+		],
+		{},
+		{ threadsLoaded: true },
+	);
 	assert.deepEqual(
-		pending.map((item) => item.approval.id),
+		confirmed.map((item) => item.approval.id),
 		["apr-live-event"],
 	);
 
@@ -1079,7 +1118,7 @@ test("Residual Blocker 1: locallyCancelledThreadIds and approvalThreadHints cove
 	);
 });
 
-test("Residual Blocker 2: end-to-end failed detail excludes stale pending (preserves receipts) and timestamp suppresses reconnect replays", () => {
+test("Residual Blocker 2: failed detail excludes stale pending (preserves receipts) and suppresses unconfirmed historical events", () => {
 	const threads = [
 		{
 			id: "thr-failed-e2e",
@@ -1144,97 +1183,61 @@ test("Residual Blocker 2: end-to-end failed detail excludes stale pending (prese
 	};
 
 	const failedIds = new Set(["thr-failed-e2e"]);
-	const snapshotTimeMs = Date.parse("2026-11-28T10:10:00Z");
 	const state = buildApprovalState({
 		threads,
 		threadDetails: [failedDetail],
 		failedThreadDetailIds: failedIds,
 		threadsLoaded: true,
-		// Simulate /threads completing BEFORE /events reconnect replay (watermark was 0)
-		threadsSnapshotEventId: 0,
-		threadsSnapshotTimeMs: snapshotTimeMs,
 		events: [
+			// Even if historical approvals.created for the failed thread is present in /events,
+			// it must stay suppressed so it never masks the real unresolved pending gap.
+			{
+				id: 98,
+				conversation_id: "default",
+				kind: "approvals.created",
+				trust: "core",
+				created_at: "2026-11-28T10:01:00Z",
+				payload: {
+					id: "apr-stale-pending",
+					thread_id: "thr-failed-e2e",
+					task_id: "task-failed-e2e",
+					tool_name: "write_file",
+					arguments: {},
+					status: "pending",
+					created_at: "2026-11-28T10:01:00Z",
+				},
+			},
+			// Even an approval created <500ms before /threads returned pending_approvals=0
+			// must NOT resurface without authoritative ThreadDetail confirmation.
 			{
 				id: 99,
 				conversation_id: "default",
 				kind: "approvals.created",
 				trust: "core",
-				created_at: "2026-11-28T10:05:00Z",
+				created_at: "2026-11-28T10:09:59.600Z",
 				payload: {
-					id: "apr-replayed-old",
+					id: "apr-replayed-subsecond",
 					thread_id: "thr-zero-reconnect",
 					task_id: "task-zero-reconnect",
 					tool_name: "write_file",
 					arguments: {},
 					status: "pending",
-					created_at: "2026-11-28T10:05:00Z",
-				},
-			},
-			{
-				id: 100,
-				conversation_id: "default",
-				kind: "approvals.created",
-				trust: "core",
-				created_at: "2026-11-28T10:10:05Z",
-				payload: {
-					id: "apr-genuinely-new",
-					thread_id: "thr-zero-reconnect",
-					task_id: "task-zero-reconnect",
-					tool_name: "run_command",
-					arguments: {},
-					status: "pending",
-					created_at: "2026-11-28T10:10:05Z",
+					created_at: "2026-11-28T10:09:59.600Z",
 				},
 			},
 		],
 	});
 
 	assert.equal(state.byId.get("apr-preserved-receipt")?.status, "approved");
-	assert.equal(state.suppressedPendingIds.has("apr-replayed-old"), true);
-	assert.equal(state.suppressedPendingIds.has("apr-genuinely-new"), false);
-	assert.deepEqual(
-		state.pending.map((item) => item.approval.id),
-		["apr-genuinely-new"],
-	);
+	assert.equal(state.suppressedPendingIds.has("apr-stale-pending"), true);
+	assert.equal(state.suppressedPendingIds.has("apr-replayed-subsecond"), true);
+	assert.equal(state.pending.length, 0);
 
-	// End-to-end chain into collectPendingApprovals + computePendingApprovalGap
-	const pendingItems = collectPendingApprovals(
-		[
-			{
-				id: 99,
-				conversation_id: "default",
-				kind: "approvals.created",
-				trust: "core",
-				created_at: "2026-11-28T10:05:00Z",
-				payload: {
-					id: "apr-replayed-old",
-					thread_id: "thr-zero-reconnect",
-					task_id: "task-zero-reconnect",
-					tool_name: "write_file",
-					arguments: {},
-					status: "pending",
-					created_at: "2026-11-28T10:05:00Z",
-				},
-			},
-		],
-		threads,
-		[],
-		{},
-		[],
-		[failedDetail],
-		{},
-		{
-			threadsLoaded: true,
-			threadsSnapshotEventId: 0,
-			threadsSnapshotTimeMs: snapshotTimeMs,
-			failedThreadDetailIds: failedIds,
-		},
-	);
-	assert.equal(pendingItems.length, 0);
+	// End-to-end chain into computePendingApprovalGap must expose unresolved gap + error!
 	const gap = computePendingApprovalGap(
 		threads,
 		{ "thr-failed-e2e": failedDetail },
-		pendingItems,
+		state.pending,
 		failedIds,
 		null,
 	);
@@ -1242,6 +1245,277 @@ test("Residual Blocker 2: end-to-end failed detail excludes stale pending (prese
 	assert.equal(gap.unresolvedCount, 1);
 	assert.equal(gap.totalCount, 1);
 	assert.equal(gap.hasError, true);
+});
+
+test("Review-3 Blocker 1: persistent approvalHints keep ownership and block cancellation bypass after detail cache strip/delete", () => {
+	// Repro: Only cached ThreadDetail linked apr-A -> thr-T; historical approvals.created omitted
+	// thread_id and task_id; user cancelled thr-T (locallyCancelledThreadIds), /threads returned
+	// pending_approvals=0 and refresh stripped/deleted cached detail while detail refetch failed.
+	const threads = [
+		{
+			id: "thr-T",
+			folder_id: "fld-1",
+			task_id: "task-T",
+			adapter: "pi_rpc",
+			role: "writer",
+			goal: "已取消但缓存被清理",
+			status: "running", // stale status in list before cancellation event arrives
+			generation: 1,
+			created_at: "2026-11-28T10:00:00Z",
+			active: true,
+			pending_approvals: 0,
+			latest_run: null,
+		},
+	];
+	const persistedHints = {
+		"apr-A": {
+			thread_id: "thr-T",
+			task_id: "task-T",
+			folder_id: "fld-1",
+			role: "writer",
+			generation: 1,
+		},
+	};
+	const state = buildApprovalState({
+		threads,
+		threadDetails: [], // Detail was stripped & deleted on failed refetch
+		approvalHints: persistedHints,
+		locallyCancelledThreadIds: new Set(["thr-T"]),
+		threadsLoaded: true,
+		events: [
+			{
+				id: 10,
+				conversation_id: "default",
+				kind: "approvals.created",
+				trust: "core",
+				created_at: "2026-11-28T10:01:00Z",
+				payload: {
+					// Both thread_id and task_id omitted!
+					id: "apr-A",
+					conversation_id: "default",
+					tool_name: "run_command",
+					arguments: { command: "rm -rf build" },
+					status: "pending",
+					created_at: "2026-11-28T10:01:00Z",
+				},
+			},
+		],
+	});
+
+	assert.equal(state.pending.length, 0, "cancelled approval must never reappear in pending");
+	assert.equal(state.cancelledThreadIds.has("thr-T"), true);
+	assert.equal(state.cancelledTaskIds.has("task-T"), true);
+	const normalized = state.byId.get("apr-A");
+	assert.ok(normalized);
+	assert.equal(normalized.thread_id, "thr-T");
+	assert.equal(normalized.task_id, "task-T");
+	assert.equal(
+		isApprovalThreadCancelled(normalized, state.cancelledThreadIds, state.cancelledTaskIds, threads),
+		true,
+	);
+	// Must route as thread/conversation (never misrouted as pure-chat ignoring thread ownership)
+	assert.deepEqual(resolveApprovalTarget(normalized, threads, "thread", true), {
+		kind: "thread",
+		threadId: "thr-T",
+		approvalId: "apr-A",
+	});
+});
+
+test("Review-3 Blocker 4: createThreadEventSyncRunner retries queued follow-up from committed cursor on page-2 failure and caps retries", async () => {
+	// Case 1: Page 1 commits 1..2 (cursor=2). Page 2 fails on first try while "incremental" is queued.
+	// Runner MUST consume queued follow-up from cursor=2 (not 0), succeed on retry, clear error, and merge 1..4.
+	const calls = [];
+	const eventsLog = [];
+	const errors = [];
+	let page2FailuresLeft = 1;
+	let runnerRef = null;
+
+	runnerRef = createThreadEventSyncRunner({
+		pageSize: 2,
+		maxPages: 10,
+		maxQueuedRetries: 2,
+		retryDelayMs: 0,
+		fetchPage: async (after, limit) => {
+			calls.push([after, limit]);
+			if (after === 0) {
+				return {
+					events: [
+						{ id: 1, conversation_id: "thread:t1", kind: "worker.report", trust: "core", created_at: "2026-11-28T10:00:00Z", payload: {} },
+						{ id: 2, conversation_id: "thread:t1", kind: "worker.report", trust: "core", created_at: "2026-11-28T10:00:01Z", payload: {} },
+					],
+					last_event_id: 2,
+				};
+			}
+			if (after === 2 && page2FailuresLeft > 0) {
+				page2FailuresLeft -= 1;
+				// Simulate incoming WS event queuing incremental follow-up right before page 2 fails
+				void runnerRef.trigger("incremental");
+				throw new Error("temporary network drop on page 2");
+			}
+			if (after === 2) {
+				return {
+					events: [
+						{ id: 3, conversation_id: "thread:t1", kind: "worker.report", trust: "core", created_at: "2026-11-28T10:00:02Z", payload: {} },
+						{ id: 4, conversation_id: "thread:t1", kind: "pi.turn_completed", trust: "core", created_at: "2026-11-28T10:00:03Z", payload: {} },
+					],
+					last_event_id: 4,
+				};
+			}
+			return { events: [], last_event_id: after };
+		},
+		onReplaceEvents: (list) => {
+			eventsLog.length = 0;
+			eventsLog.push(...list);
+		},
+		onAppendEvents: (list) => {
+			const merged = mergeThreadEvents(eventsLog, list);
+			eventsLog.length = 0;
+			eventsLog.push(...merged);
+		},
+		onErrorChange: (err) => errors.push(err ? String(err.message ?? err) : null),
+	});
+
+	await runnerRef.trigger("full");
+	assert.deepEqual(calls, [
+		[0, 2],
+		[2, 2],
+		[2, 2],
+		[4, 2],
+	]);
+	assert.deepEqual(eventsLog.map((ev) => ev.id), [1, 2, 3, 4]);
+	assert.equal(errors[errors.length - 1], null, "final error must clear after retry succeeds");
+	assert.equal(runnerRef.getState().inFlight, false);
+	assert.equal(runnerRef.getState().pendingMode, null);
+	assert.equal(runnerRef.getState().lastEventId, 4);
+
+	// Case 2: Persistent failure with repeated queued triggers stops at maxQueuedRetries=2 and clears pendingMode.
+	let failCalls = 0;
+	let capRunner = null;
+	let lastCapError = null;
+	capRunner = createThreadEventSyncRunner({
+		pageSize: 2,
+		maxQueuedRetries: 2,
+		retryDelayMs: 0,
+		fetchPage: async () => {
+			failCalls += 1;
+			void capRunner.trigger("incremental");
+			throw new Error("persistent 503");
+		},
+		onReplaceEvents: () => {},
+		onAppendEvents: () => {},
+		onErrorChange: (err) => {
+			lastCapError = err;
+		},
+	});
+	await capRunner.trigger("full");
+	assert.equal(failCalls, 3, "initial attempt + 2 bounded queued retries = 3 total calls");
+	assert.ok(lastCapError instanceof Error);
+	assert.equal(capRunner.getState().inFlight, false);
+	assert.equal(capRunner.getState().pendingMode, null);
+
+	// Case 3: dispose() aborts in-flight fetch cleanly with zero stale callbacks.
+	let callbackAfterDispose = false;
+	const disposeRunner = createThreadEventSyncRunner({
+		pageSize: 2,
+		retryDelayMs: 50,
+		fetchPage: async (_after, _limit, signal) =>
+			await new Promise((resolve, reject) => {
+				signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+			}),
+		onReplaceEvents: () => { callbackAfterDispose = true; },
+		onAppendEvents: () => { callbackAfterDispose = true; },
+		onErrorChange: (err) => { if (err) callbackAfterDispose = true; },
+	});
+	const pendingPromise = disposeRunner.trigger("full");
+	disposeRunner.dispose();
+	await pendingPromise;
+	assert.equal(callbackAfterDispose, false);
+	assert.equal(disposeRunner.getState().disposed, true);
+});
+
+test("Review-3 Non-blocking 1: reconcileApprovalEventsPaginated scans across multiple pages and refuses false unlock", async () => {
+	// Simulate 3 pages of /events where approval.decided for apr-soul sits on page 3 (event id 2501).
+	const pages = new Map([
+		[
+			0,
+			{
+				events: [
+					{ id: 1, conversation_id: "default", kind: "message.created", trust: "user_typed", created_at: "2026-11-28T10:00:00Z", payload: {} },
+					{ id: 1000, conversation_id: "default", kind: "message.created", trust: "core", created_at: "2026-11-28T10:01:00Z", payload: {} },
+				],
+				last_event_id: 1000,
+			},
+		],
+		[
+			1000,
+			{
+				events: [
+					{ id: 1001, conversation_id: "default", kind: "worker.report", trust: "core", created_at: "2026-11-28T10:02:00Z", payload: {} },
+					{ id: 2000, conversation_id: "default", kind: "worker.report", trust: "core", created_at: "2026-11-28T10:03:00Z", payload: {} },
+				],
+				last_event_id: 2000,
+			},
+		],
+		[
+			2000,
+			{
+				events: [
+					{
+						id: 2501,
+						conversation_id: "default",
+						kind: "approval.decided",
+						trust: "core",
+						created_at: "2026-11-28T10:04:00Z",
+						payload: { id: "apr-soul", status: "approved", decided_by: "user" },
+					},
+				],
+				last_event_id: 2501,
+			},
+		],
+		[2501, { events: [], last_event_id: 2501 }],
+	]);
+	const fetchedCursors = [];
+	const fetchEventsPage = async (after) => {
+		fetchedCursors.push(after);
+		return pages.get(after) ?? { events: [], last_event_id: after };
+	};
+
+	const found = await reconcileApprovalEventsPaginated(fetchEventsPage, "apr-soul", {
+		initialAfter: 2501,
+	});
+	assert.equal(found.resolved, true);
+	assert.equal(found.decidedStatus, "approved");
+	assert.equal(found.cancelled, false);
+	assert.equal(found.lastEventId, 2501);
+	// First checked initialAfter (2501 -> empty), then fell back and paginated 0 -> 1000 -> 2000!
+	assert.deepEqual(fetchedCursors, [2501, 0, 1000, 2000]);
+
+	// When no decision exists anywhere across pages, resolved MUST stay false (never unlock blindly).
+	const unresolved = await reconcileApprovalEventsPaginated(fetchEventsPage, "apr-never-decided", {
+		initialAfter: 0,
+	});
+	assert.equal(unresolved.resolved, false);
+	assert.equal(unresolved.decidedStatus, null);
+	assert.equal(unresolved.cancelled, false);
+
+	// Task cancellation on page 2 resolves task-scoped 409 lock.
+	const taskMatch = findApprovalDecisionInEvents(
+		[
+			{
+				id: 42,
+				conversation_id: "default",
+				kind: "task.cancelled",
+				trust: "core",
+				created_at: "2026-11-28T10:05:00Z",
+				payload: { id: "task-legacy-1" },
+			},
+		],
+		"apr-legacy-1",
+		"task-legacy-1",
+		null,
+	);
+	assert.equal(taskMatch.resolved, true);
+	assert.equal(taskMatch.cancelled, true);
 });
 
 test("Residual Blocker 4: fetchThreadEventsPaginated commits pages via onPage and reports hasMore cleanly", async () => {
@@ -1289,6 +1563,7 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	const api = read("../src/api.ts");
 	const app = read("../src/App.tsx");
 	const chat = read("../src/Chat.tsx");
+	const soulCard = read("../src/SoulEditCard.tsx");
 	const sidebar = read("../src/Sidebar.tsx");
 	const workers = read("../src/WorkersDialog.tsx");
 	const panelView = read("../src/PanelView.tsx");
@@ -1303,11 +1578,14 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(api, /supports_steer:\s*"queue_only"\s*\|\s*"realtime"/);
 	assert.match(api, /getThreadEvents[\s\S]*signal\?:\s*AbortSignal/);
 
-	// Blocker 1: decide() pre-POST cancellation guard, locallyCancelledThreadIds & 4-surface checks
+	// Blocker 1: decide() pre-POST cancellation & suppressed guard, persistent approvalHints & 4-surface checks
 	assert.match(hook, /线程已取消，无法再提交审批/);
 	assert.match(hook, /isApprovalThreadCancelled/);
 	assert.match(hook, /locallyCancelledThreadIdsRef/);
+	assert.match(hook, /approvalHintsRef/);
+	assert.match(hook, /suppressedPendingIds\.has\(approval\.id\)/);
 	assert.match(threadView, /cancelledThreadIds|cancelledTaskIds/);
+	assert.match(threadView, /confirmedDetailPendingIds/);
 	assert.match(chat, /isApprovalThreadCancelled/);
 	assert.match(chat, /approvalStateById/);
 	assert.match(chat, /suppressedPendingApprovalIds/);
@@ -1321,11 +1599,9 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(panelView, /hasTopBanner/);
 	assert.match(threadView, /hasTopBanner/);
 
-	// Blocker 4 & 5: ThreadView keyed, single-flight coalesced paginated catchup & load more
+	// Blocker 4 & 5: ThreadView keyed, createThreadEventSyncRunner single-flight coalesced paginated catchup & load more
 	assert.match(app, /<ThreadView\s+key=\{selectedThreadId\}/);
-	assert.match(threadView, /new AbortController\(\)/);
-	assert.match(threadView, /fetchThreadEventsPaginated/);
-	assert.match(threadView, /pendingFetchModeRef/);
+	assert.match(threadView, /createThreadEventSyncRunner/);
 	assert.match(threadView, /hasMoreEvents/);
 	assert.match(threadView, /继续加载/);
 	assert.match(threadView, /prevConnectedRef/);
@@ -1337,14 +1613,18 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(chat, /if \(!visible\)/);
 	assert.match(chat, /savedScrollTopRef/);
 
-	// Non-blocking 1 & 2: 409 reconcile lock in useWorkspace, ThreadApprovalCard, ActionApprovalCard, and App dropdown; quote whitespace
+	// Non-blocking 1 & 2: 409 reconcile lock in useWorkspace, ThreadApprovalCard, ActionApprovalCard, SoulEditCard, and App dropdown; quote whitespace
 	assert.match(hook, /exc instanceof ApiError && exc\.status === 409/);
 	assert.match(hook, /reconcileFailedApprovalIdsRef/);
+	assert.match(hook, /reconcileApprovalEventsPaginated/);
 	assert.match(hook, /reconcileApproval/);
-	assert.match(hook, /getEvents/);
 	assert.match(approvalCard, /状态同步失败，请刷新确认/);
 	assert.match(approvalCard, /刷新状态/);
 	assert.match(approvalCard, /whitespace-pre-wrap/);
+	assert.match(soulCard, /reconcileFailed/);
+	assert.match(soulCard, /状态同步失败，请刷新确认/);
+	assert.match(soulCard, /刷新状态/);
+	assert.match(chat, /<SoulEditCard[\s\S]*?reconcileFailed=/);
 	assert.match(chat, /状态同步失败，请刷新确认/);
 	assert.match(app, /reconcileFailedApprovalIds\.has\(item\.approval\.id\)/);
 	assert.match(app, /handleReconcileApproval/);

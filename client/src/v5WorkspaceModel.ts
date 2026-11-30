@@ -5,6 +5,7 @@ import type {
   LavenderEvent,
   ThreadApprovalView,
   ThreadDetail,
+  ThreadRole,
   ThreadView,
 } from "./api";
 
@@ -15,6 +16,14 @@ export type ApprovalTarget =
   | { kind: "thread"; threadId: string; approvalId: string }
   | { kind: "conversation"; conversationId: string; approvalId: string }
   | { kind: "inbox"; taskId: string; approvalId: string };
+
+export interface ApprovalOwnershipHint {
+  thread_id: string | null;
+  task_id: string | null;
+  folder_id?: string | null;
+  role?: ThreadRole | null;
+  generation?: number | null;
+}
 
 export interface FolderThreadGroup {
   folder: FolderView;
@@ -43,6 +52,7 @@ export interface ApprovalState {
   folderNameById: Map<string, string>;
   cancelledThreadIds: Set<string>;
   cancelledTaskIds: Set<string>;
+  confirmedPendingIds: Set<string>;
   suppressedPendingIds: Set<string>;
   pending: PendingApprovalItem[];
 }
@@ -430,9 +440,10 @@ export function buildApprovalState({
   folders = [],
   threadDetails = [],
   approvalReceipts = {},
+  approvalHints,
   threadsLoaded = false,
-  threadsSnapshotEventId = 0,
-  threadsSnapshotTimeMs,
+  threadsSnapshotEventId: _threadsSnapshotEventId = 0,
+  threadsSnapshotTimeMs: _threadsSnapshotTimeMs,
   locallyCancelledThreadIds,
   failedThreadDetailIds,
 }: {
@@ -443,6 +454,7 @@ export function buildApprovalState({
   folders?: readonly FolderView[];
   threadDetails?: readonly ThreadDetail[];
   approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
+  approvalHints?: Readonly<Record<string, ApprovalOwnershipHint>>;
   threadsLoaded?: boolean;
   threadsSnapshotEventId?: number;
   threadsSnapshotTimeMs?: number;
@@ -456,10 +468,36 @@ export function buildApprovalState({
   const folderNameById = new Map<string, string>();
   const cancelledThreadIds = new Set<string>();
   const cancelledTaskIds = new Set<string>();
+  const confirmedThreadPendingIds = new Set<string>();
+  const confirmedPendingIds = new Set<string>();
   const suppressedPendingIds = new Set<string>();
-  const latestPendingEventId = new Map<string, number>();
-  const latestPendingEventTimeMs = new Map<string, number>();
   const approvalThreadHints = new Map<string, ThreadView | ThreadDetail>();
+  const ownershipById = new Map<string, ApprovalOwnershipHint>();
+  const threadById = new Map<string, ThreadView>();
+
+  const recordOwnership = (
+    approvalId: string | null | undefined,
+    hint: Partial<ApprovalOwnershipHint>,
+  ) => {
+    if (!approvalId) return;
+    const prev = ownershipById.get(approvalId);
+    const thread_id = hint.thread_id ?? prev?.thread_id ?? null;
+    const task_id = hint.task_id ?? prev?.task_id ?? null;
+    const folder_id = hint.folder_id ?? prev?.folder_id ?? null;
+    const role = hint.role ?? prev?.role ?? null;
+    const generation = hint.generation ?? prev?.generation ?? null;
+    if (thread_id || task_id || folder_id || role || generation != null) {
+      ownershipById.set(approvalId, { thread_id, task_id, folder_id, role, generation });
+    }
+  };
+
+  if (approvalHints) {
+    for (const [approvalId, hint] of Object.entries(approvalHints)) {
+      if (hint) {
+        recordOwnership(approvalId, hint);
+      }
+    }
+  }
 
   const recordTaskStatus = (taskId: string | null | undefined, status: unknown) => {
     if (!taskId || typeof status !== "string" || !status) return;
@@ -489,6 +527,7 @@ export function buildApprovalState({
     folderNameById.set(folder.id, folderDisplayName(folder.root_path) || folder.root_path);
   }
   for (const thread of threads) {
+    threadById.set(thread.id, thread);
     recordTaskStatus(thread.task_id, thread.status);
     taskGoals.set(thread.task_id, thread.goal);
     if (thread.status === "cancelled") {
@@ -504,6 +543,13 @@ export function buildApprovalState({
         { thread_id: raw.thread_id, task_id: raw.task_id ?? detail.task.id },
         threads,
       );
+      recordOwnership(raw.id, {
+        thread_id: raw.thread_id ?? matched?.id ?? null,
+        task_id: raw.task_id ?? detail.task.id ?? matched?.task_id ?? null,
+        folder_id: raw.folder_id ?? matched?.folder_id ?? null,
+        role: raw.role ?? matched?.role ?? null,
+        generation: raw.generation ?? matched?.generation ?? null,
+      });
       if (detail.task.status === "cancelled") {
         recordThreadCancelled(raw.thread_id ?? matched?.id, raw.task_id ?? detail.task.id);
       }
@@ -529,17 +575,36 @@ export function buildApprovalState({
       folderNameById.set(td.folder_id, folderDisplayName(td.root_path) || td.root_path);
     }
     const detailFailed = Boolean(failedThreadDetailIds?.has(td.id));
+    const listThread = threadById.get(td.id);
+    const listClearedPending = Boolean(threadsLoaded && listThread && listThread.pending_approvals === 0);
     for (const raw of td.approvals) {
       approvalThreadHints.set(raw.id, td);
-      // When a thread detail refresh failed, its cached pending approvals are stale
-      // and must not mask the unresolved pending gap; monotonic terminal records remain safe.
-      if (detailFailed && !isTerminalStatus(raw.status)) {
+      recordOwnership(raw.id, {
+        thread_id: td.id,
+        task_id: td.task_id,
+        folder_id: td.folder_id,
+        role: td.role,
+        generation: td.generation,
+      });
+      // When a thread detail refresh failed or /threads already cleared pending_approvals=0,
+      // cached pending approvals are stale and must not mask the unresolved pending gap;
+      // monotonic terminal records remain safe.
+      if ((detailFailed || listClearedPending) && !isTerminalStatus(raw.status)) {
         continue;
       }
       const merged = mergeApprovalRecord(byId.get(raw.id), raw, td);
       if (merged) {
         byId.set(merged.id, merged);
-        if (isTerminalStatus(merged.status)) decided[merged.id] = merged.status;
+        if (isTerminalStatus(merged.status)) {
+          decided[merged.id] = merged.status;
+        } else if (
+          !detailFailed
+          && !listClearedPending
+          && td.status !== "cancelled"
+          && raw.status === "pending"
+        ) {
+          confirmedThreadPendingIds.add(merged.id);
+        }
       }
     }
   }
@@ -547,7 +612,9 @@ export function buildApprovalState({
   for (const event of events) {
     const payload = event.payload;
     if (
-      (event.kind === "tasks.created" || event.kind === "task.updated" || event.kind === "task.cancelled")
+      event.kind === "tasks.created"
+      || event.kind === "task.updated"
+      || event.kind === "task.cancelled"
     ) {
       const taskId = typeof payload.id === "string"
         ? payload.id
@@ -589,33 +656,59 @@ export function buildApprovalState({
       && (typeof payload.id === "string" || typeof payload.approval_id === "string")
     ) {
       const approvalId = typeof payload.id === "string" ? payload.id : String(payload.approval_id);
-      if (event.kind === "approvals.created" || event.kind === "approval.reassigned") {
-        const prevEventId = latestPendingEventId.get(approvalId) ?? 0;
-        if (event.id >= prevEventId) {
-          latestPendingEventId.set(approvalId, event.id);
-          const parsedTime = Date.parse(event.created_at);
-          if (Number.isFinite(parsedTime)) {
-            latestPendingEventTimeMs.set(approvalId, parsedTime);
-          }
-        }
-      }
       const prev = byId.get(approvalId);
       const hintThread = approvalThreadHints.get(approvalId);
+      const ownership = ownershipById.get(approvalId);
+      const resolvedThreadId =
+        typeof payload.thread_id === "string"
+          ? payload.thread_id
+          : prev?.thread_id ?? ownership?.thread_id ?? hintThread?.id ?? null;
+      const resolvedTaskId =
+        typeof payload.task_id === "string"
+          ? payload.task_id
+          : prev?.task_id ?? ownership?.task_id ?? hintThread?.task_id ?? null;
       const matched =
         findMatchingThread(
-          {
-            thread_id:
-              typeof payload.thread_id === "string"
-                ? payload.thread_id
-                : prev?.thread_id ?? hintThread?.id ?? null,
-            task_id:
-              typeof payload.task_id === "string"
-                ? payload.task_id
-                : prev?.task_id ?? hintThread?.task_id ?? null,
-          },
+          { thread_id: resolvedThreadId, task_id: resolvedTaskId },
           threads,
         ) ?? hintThread;
-      const merged = mergeApprovalRecord(prev, payload, matched);
+      recordOwnership(approvalId, {
+        thread_id: resolvedThreadId ?? matched?.id ?? null,
+        task_id: resolvedTaskId ?? matched?.task_id ?? null,
+        folder_id:
+          typeof payload.folder_id === "string"
+            ? payload.folder_id
+            : matched?.folder_id ?? ownership?.folder_id ?? null,
+        role:
+          (payload.role === "writer" || payload.role === "reviewer" ? payload.role : null)
+          ?? matched?.role
+          ?? ownership?.role
+          ?? null,
+        generation:
+          typeof payload.generation === "number"
+            ? payload.generation
+            : matched?.generation ?? ownership?.generation ?? null,
+      });
+      const finalOwnership = ownershipById.get(approvalId);
+      const enrichedPayload: Record<string, unknown> = {
+        ...payload,
+        ...(typeof payload.thread_id !== "string" && finalOwnership?.thread_id
+          ? { thread_id: finalOwnership.thread_id }
+          : {}),
+        ...(typeof payload.task_id !== "string" && finalOwnership?.task_id
+          ? { task_id: finalOwnership.task_id }
+          : {}),
+        ...(typeof payload.folder_id !== "string" && finalOwnership?.folder_id
+          ? { folder_id: finalOwnership.folder_id }
+          : {}),
+        ...(payload.role == null && finalOwnership?.role
+          ? { role: finalOwnership.role }
+          : {}),
+        ...(typeof payload.generation !== "number" && finalOwnership?.generation != null
+          ? { generation: finalOwnership.generation }
+          : {}),
+      };
+      const merged = mergeApprovalRecord(prev, enrichedPayload, matched);
       if (merged) {
         byId.set(merged.id, merged);
         if (isTerminalStatus(merged.status)) {
@@ -633,15 +726,31 @@ export function buildApprovalState({
   for (const receipt of Object.values(approvalReceipts)) {
     const prev = byId.get(receipt.id);
     const hintThread = approvalThreadHints.get(receipt.id);
+    const ownership = ownershipById.get(receipt.id);
+    const resolvedThreadId = receipt.thread_id ?? prev?.thread_id ?? ownership?.thread_id ?? hintThread?.id ?? null;
+    const resolvedTaskId = receipt.task_id ?? prev?.task_id ?? ownership?.task_id ?? hintThread?.task_id ?? null;
     const matched =
       findMatchingThread(
-        {
-          thread_id: receipt.thread_id ?? prev?.thread_id ?? hintThread?.id ?? null,
-          task_id: receipt.task_id ?? prev?.task_id ?? hintThread?.task_id ?? null,
-        },
+        { thread_id: resolvedThreadId, task_id: resolvedTaskId },
         threads,
       ) ?? hintThread;
-    const merged = mergeApprovalRecord(prev, receipt, matched);
+    recordOwnership(receipt.id, {
+      thread_id: resolvedThreadId ?? matched?.id ?? null,
+      task_id: resolvedTaskId ?? matched?.task_id ?? null,
+      folder_id: receipt.folder_id ?? matched?.folder_id ?? ownership?.folder_id ?? null,
+      role: receipt.role ?? matched?.role ?? ownership?.role ?? null,
+      generation: receipt.generation ?? matched?.generation ?? ownership?.generation ?? null,
+    });
+    const finalOwnership = ownershipById.get(receipt.id);
+    const enrichedReceipt = {
+      ...receipt,
+      thread_id: receipt.thread_id ?? finalOwnership?.thread_id ?? null,
+      task_id: receipt.task_id ?? finalOwnership?.task_id ?? null,
+      folder_id: receipt.folder_id ?? finalOwnership?.folder_id ?? undefined,
+      role: receipt.role ?? finalOwnership?.role ?? undefined,
+      generation: receipt.generation ?? finalOwnership?.generation ?? undefined,
+    };
+    const merged = mergeApprovalRecord(prev, enrichedReceipt, matched);
     if (merged) {
       byId.set(merged.id, merged);
       if (isTerminalStatus(merged.status)) {
@@ -674,6 +783,11 @@ export function buildApprovalState({
       recordThreadCancelled(td.id, td.task_id);
     }
   }
+  for (const ownership of ownershipById.values()) {
+    if (isThreadCancelled(ownership.thread_id, ownership.task_id, cancelledThreadIds, cancelledTaskIds)) {
+      recordThreadCancelled(ownership.thread_id, ownership.task_id);
+    }
+  }
   for (const approval of byId.values()) {
     if (isThreadCancelled(approval.thread_id, approval.task_id, cancelledThreadIds, cancelledTaskIds)) {
       recordThreadCancelled(approval.thread_id, approval.task_id);
@@ -684,28 +798,35 @@ export function buildApprovalState({
   for (const approval of byId.values()) {
     const effectiveStatus = decisions[approval.id] ?? decided[approval.id] ?? approval.status;
     if (effectiveStatus !== "pending") continue;
-    const matchedThread = findMatchingThread(approval, threads);
-    const taskId = approval.task_id ?? matchedThread?.task_id ?? null;
-    const threadId = approval.thread_id ?? matchedThread?.id ?? null;
+    const ownership = ownershipById.get(approval.id);
+    const matchedThread = findMatchingThread(
+      {
+        thread_id: approval.thread_id ?? ownership?.thread_id ?? null,
+        task_id: approval.task_id ?? ownership?.task_id ?? null,
+      },
+      threads,
+    );
+    const taskId = approval.task_id ?? matchedThread?.task_id ?? ownership?.task_id ?? null;
+    const threadId = approval.thread_id ?? matchedThread?.id ?? ownership?.thread_id ?? null;
     if (isThreadCancelled(threadId, taskId, cancelledThreadIds, cancelledTaskIds)) continue;
     if (taskId && taskStatuses.get(taskId) === "cancelled") continue;
     if (matchedThread && matchedThread.status === "cancelled") continue;
-    if (threadsLoaded && matchedThread && matchedThread.pending_approvals === 0) {
-      const eventId = latestPendingEventId.get(approval.id) ?? 0;
-      const eventTimeMs = latestPendingEventTimeMs.get(approval.id);
-      const createdBeforeSnapshot =
-        typeof threadsSnapshotTimeMs === "number"
-        && typeof eventTimeMs === "number"
-        && Number.isFinite(eventTimeMs)
-        && eventTimeMs < threadsSnapshotTimeMs - 2000;
-      if (eventId <= threadsSnapshotEventId || createdBeforeSnapshot) {
+
+    // Authoritative reconciliation rule for thread-scoped approvals:
+    // A thread approval is actionable ONLY when explicitly confirmed as pending by a
+    // non-failed, non-zero-cleared ThreadDetail snapshot. Historical approvals.created
+    // events or stale caches during detail failure / disconnect replay stay suppressed
+    // so they never mask unresolved pending gaps or resurrect already-decided approvals.
+    if (threadId !== null) {
+      if (!confirmedThreadPendingIds.has(approval.id)) {
         suppressedPendingIds.add(approval.id);
         continue;
       }
     }
+
     if (!taskId && !threadId && approval.conversation_id !== "default") continue;
 
-    const folderId = approval.folder_id ?? matchedThread?.folder_id ?? null;
+    const folderId = approval.folder_id ?? matchedThread?.folder_id ?? ownership?.folder_id ?? null;
     const folderName = folderId ? folderNameById.get(folderId) ?? null : null;
     const threadGoal = matchedThread?.goal ?? (taskId ? taskGoals.get(taskId) ?? null : null);
     const sourceKind: PendingApprovalItem["sourceKind"] = threadId
@@ -714,15 +835,17 @@ export function buildApprovalState({
         ? "task"
         : "chat";
 
+    confirmedPendingIds.add(approval.id);
     pending.push({
       approval:
-        matchedThread && (!approval.thread_id || !approval.folder_id)
+        (threadId && !approval.thread_id) || (taskId && !approval.task_id) || (folderId && !approval.folder_id)
           ? {
               ...approval,
               thread_id: threadId,
+              task_id: taskId,
               folder_id: folderId,
-              role: approval.role ?? matchedThread.role,
-              generation: approval.generation ?? matchedThread.generation,
+              role: approval.role ?? matchedThread?.role ?? ownership?.role ?? undefined,
+              generation: approval.generation ?? matchedThread?.generation ?? ownership?.generation ?? undefined,
             }
           : approval,
       threadId,
@@ -743,6 +866,7 @@ export function buildApprovalState({
     folderNameById,
     cancelledThreadIds,
     cancelledTaskIds,
+    confirmedPendingIds,
     suppressedPendingIds,
     pending,
   };
@@ -757,6 +881,7 @@ export function collectPendingApprovals(
   threadDetails: readonly ThreadDetail[] = [],
   approvalReceipts: Record<string, Approval | ThreadApprovalView> = {},
   options: {
+    approvalHints?: Readonly<Record<string, ApprovalOwnershipHint>>;
     threadsLoaded?: boolean;
     threadsSnapshotEventId?: number;
     threadsSnapshotTimeMs?: number;
@@ -772,6 +897,7 @@ export function collectPendingApprovals(
     folders,
     threadDetails,
     approvalReceipts,
+    approvalHints: options.approvalHints,
     threadsLoaded: options.threadsLoaded,
     threadsSnapshotEventId: options.threadsSnapshotEventId,
     threadsSnapshotTimeMs: options.threadsSnapshotTimeMs,
@@ -987,6 +1113,339 @@ export async function fetchThreadEventsPaginated(
     lastEventId: cursor,
     pagesFetched,
     hasMore,
+  };
+}
+
+export interface ApprovalEventReconcileMatch {
+  resolved: boolean;
+  decidedStatus: string | null;
+  cancelled: boolean;
+}
+
+export function findApprovalDecisionInEvents(
+  events: readonly LavenderEvent[],
+  approvalId: string,
+  relatedTaskId?: string | null,
+  relatedThreadId?: string | null,
+): ApprovalEventReconcileMatch {
+  let decidedStatus: string | null = null;
+  let cancelled = false;
+  for (const ev of events) {
+    const p = ev.payload ?? {};
+    const evApprovalId =
+      typeof p.id === "string"
+        ? p.id
+        : typeof p.approval_id === "string"
+          ? p.approval_id
+          : "";
+    if (ev.kind === "approval.decided" && evApprovalId === approvalId) {
+      if (p.status === "approved" || p.status === "denied") {
+        decidedStatus = p.status;
+      }
+    } else if (ev.kind === "approvals.router_approved" && p.approval_id === approvalId) {
+      if (decidedStatus !== "approved" && decidedStatus !== "denied") {
+        decidedStatus = "router_approved";
+      }
+    }
+    if (
+      relatedThreadId
+      && ((ev.kind === "thread.cancelled" && (p.thread_id === relatedThreadId || p.id === relatedThreadId))
+        || ((ev.kind === "threads.updated" || ev.kind === "threads.created")
+          && (p.thread_id === relatedThreadId || p.id === relatedThreadId)
+          && p.status === "cancelled"))
+    ) {
+      cancelled = true;
+    }
+    if (
+      relatedTaskId
+      && ((ev.kind === "task.cancelled" && (p.id === relatedTaskId || p.task_id === relatedTaskId))
+        || (ev.kind === "task.updated"
+          && (p.id === relatedTaskId || p.task_id === relatedTaskId)
+          && p.status === "cancelled"))
+    ) {
+      cancelled = true;
+    }
+  }
+  return {
+    resolved: decidedStatus !== null || cancelled,
+    decidedStatus,
+    cancelled,
+  };
+}
+
+export interface PaginatedEventReconcileResult extends ApprovalEventReconcileMatch {
+  events: LavenderEvent[];
+  lastEventId: number;
+  pagesFetched: number;
+}
+
+export async function reconcileApprovalEventsPaginated(
+  fetchEventsPage: (after: number) => Promise<{ events: LavenderEvent[]; last_event_id?: number }>,
+  approvalId: string,
+  options: {
+    initialAfter?: number;
+    relatedTaskId?: string | null;
+    relatedThreadId?: string | null;
+    maxPages?: number;
+  } = {},
+): Promise<PaginatedEventReconcileResult> {
+  const maxPages = Math.max(1, options.maxPages ?? 50);
+  const collected: LavenderEvent[] = [];
+  let pagesFetched = 0;
+  let maxEventId = Math.max(0, options.initialAfter ?? 0);
+
+  const scanFrom = async (startAfter: number): Promise<ApprovalEventReconcileMatch> => {
+    let cursor = Math.max(0, startAfter);
+    while (pagesFetched < maxPages) {
+      const page = await fetchEventsPage(cursor);
+      pagesFetched += 1;
+      const pageEvents = Array.isArray(page.events) ? page.events : [];
+      if (pageEvents.length > 0) {
+        collected.push(...pageEvents);
+      }
+      let maxInPage = cursor;
+      for (const ev of pageEvents) {
+        if (ev.id > maxInPage) maxInPage = ev.id;
+        if (ev.id > maxEventId) maxEventId = ev.id;
+      }
+      const nextCursor = Math.max(
+        cursor,
+        typeof page.last_event_id === "number" ? page.last_event_id : 0,
+        maxInPage,
+      );
+      if (nextCursor > maxEventId) {
+        maxEventId = nextCursor;
+      }
+      const match = findApprovalDecisionInEvents(
+        pageEvents,
+        approvalId,
+        options.relatedTaskId,
+        options.relatedThreadId,
+      );
+      if (match.resolved) {
+        return match;
+      }
+      if (pageEvents.length === 0 || nextCursor <= cursor) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    return { resolved: false, decidedStatus: null, cancelled: false };
+  };
+
+  const initialAfter = Math.max(0, options.initialAfter ?? 0);
+  let match = await scanFrom(initialAfter);
+  if (!match.resolved && initialAfter > 0 && pagesFetched < maxPages) {
+    match = await scanFrom(0);
+  }
+  const mergedEvents = mergeThreadEvents([], collected);
+  const finalMatch = match.resolved
+    ? match
+    : findApprovalDecisionInEvents(
+        mergedEvents,
+        approvalId,
+        options.relatedTaskId,
+        options.relatedThreadId,
+      );
+  return {
+    ...finalMatch,
+    events: mergedEvents,
+    lastEventId: maxEventId,
+    pagesFetched,
+  };
+}
+
+export type ThreadEventSyncMode = "full" | "incremental";
+
+export interface ThreadEventSyncRunner {
+  trigger: (mode?: ThreadEventSyncMode) => Promise<void>;
+  dispose: () => void;
+  getState: () => {
+    inFlight: boolean;
+    pendingMode: ThreadEventSyncMode | null;
+    lastEventId: number;
+    disposed: boolean;
+  };
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function createThreadEventSyncRunner({
+  fetchPage,
+  pageSize = 500,
+  maxPages = 20,
+  maxQueuedRetries = 2,
+  retryDelayMs = 150,
+  onReplaceEvents,
+  onAppendEvents,
+  onHasMoreChange,
+  onLoadingChange,
+  onErrorChange,
+}: {
+  fetchPage: (
+    after: number,
+    limit: number,
+    signal: AbortSignal,
+  ) => Promise<{ events: LavenderEvent[]; last_event_id?: number }>;
+  pageSize?: number;
+  maxPages?: number;
+  maxQueuedRetries?: number;
+  retryDelayMs?: number;
+  onReplaceEvents: (events: LavenderEvent[]) => void;
+  onAppendEvents: (events: LavenderEvent[]) => void;
+  onHasMoreChange?: (hasMore: boolean) => void;
+  onLoadingChange?: (loading: boolean) => void;
+  onErrorChange?: (error: unknown | null) => void;
+}): ThreadEventSyncRunner {
+  let disposed = false;
+  let inFlight = false;
+  let pendingMode: ThreadEventSyncMode | null = null;
+  let lastEventId = 0;
+  let controller: AbortController | null = null;
+  let activePromise: Promise<void> | null = null;
+
+  const isAbortedError = (exc: unknown, signal: AbortSignal): boolean =>
+    disposed
+    || signal.aborted
+    || (exc instanceof DOMException && exc.name === "AbortError")
+    || (exc instanceof Error && exc.name === "AbortError");
+
+  const dispose = () => {
+    disposed = true;
+    pendingMode = null;
+    inFlight = false;
+    controller?.abort();
+    controller = null;
+  };
+
+  const trigger = (mode: ThreadEventSyncMode = "full"): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    if (inFlight) {
+      pendingMode = mode === "full" || pendingMode === "full" ? "full" : "incremental";
+      return activePromise ?? Promise.resolve();
+    }
+
+    inFlight = true;
+    pendingMode = null;
+    const runController = new AbortController();
+    controller = runController;
+    const signal = runController.signal;
+
+    onLoadingChange?.(true);
+    onErrorChange?.(null);
+
+    const task = (async () => {
+      let nextMode: ThreadEventSyncMode | null = mode;
+      let queuedRetries = 0;
+
+      try {
+        while (nextMode !== null && !disposed && !signal.aborted) {
+          const currentMode: ThreadEventSyncMode = nextMode;
+          nextMode = null;
+
+          const startAfter =
+            currentMode === "incremental" && lastEventId > 0
+              ? lastEventId
+              : 0;
+          let committedFirstFullPage = false;
+
+          try {
+            const res = await fetchThreadEventsPaginated(
+              (after, limit) => fetchPage(after, limit, signal),
+              startAfter,
+              {
+                pageSize,
+                maxPages,
+                shouldContinue: () => !disposed && !signal.aborted,
+                onPage: (pageEvents, pageLastEventId) => {
+                  if (disposed || signal.aborted) return;
+                  if (pageLastEventId > lastEventId) {
+                    lastEventId = pageLastEventId;
+                  }
+                  if (startAfter === 0 && !committedFirstFullPage) {
+                    committedFirstFullPage = true;
+                    onReplaceEvents(mergeThreadEvents([], pageEvents));
+                  } else if (pageEvents.length > 0) {
+                    onAppendEvents(pageEvents);
+                  }
+                },
+              },
+            );
+            if (disposed || signal.aborted) return;
+
+            if (res.lastEventId > lastEventId) {
+              lastEventId = res.lastEventId;
+            }
+            if (startAfter === 0 && !committedFirstFullPage) {
+              onReplaceEvents(res.events);
+            }
+            onHasMoreChange?.(res.hasMore);
+            onErrorChange?.(null);
+            queuedRetries = 0;
+
+            const queued: ThreadEventSyncMode | null = pendingMode;
+            if (queued) {
+              pendingMode = null;
+              nextMode = queued === "full" && lastEventId === 0 ? "full" : "incremental";
+            }
+          } catch (exc) {
+            if (isAbortedError(exc, signal)) {
+              return;
+            }
+            onErrorChange?.(exc);
+
+            const queued: ThreadEventSyncMode | null = pendingMode;
+            if (queued && queuedRetries < maxQueuedRetries) {
+              pendingMode = null;
+              queuedRetries += 1;
+              nextMode = queued === "full" && lastEventId === 0 ? "full" : "incremental";
+              await waitAbortable(retryDelayMs, signal);
+              if (disposed || signal.aborted) return;
+              continue;
+            }
+            // Retry budget exhausted or no follow-up queued: clear stale pending flag cleanly.
+            pendingMode = null;
+            break;
+          }
+        }
+      } finally {
+        if (controller === runController) {
+          controller = null;
+        }
+        if (!disposed) {
+          inFlight = false;
+          activePromise = null;
+          onLoadingChange?.(false);
+        }
+      }
+    })();
+
+    activePromise = task;
+    return task;
+  };
+
+  return {
+    trigger,
+    dispose,
+    getState: () => ({
+      inFlight,
+      pendingMode,
+      lastEventId,
+      disposed,
+    }),
   };
 }
 

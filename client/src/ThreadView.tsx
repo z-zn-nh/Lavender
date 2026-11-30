@@ -24,7 +24,7 @@ import ThreadApprovalCard from "./ThreadApprovalCard";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
-  fetchThreadEventsPaginated,
+  createThreadEventSyncRunner,
   folderDisplayName,
   formatThreadEventSummary,
   isThreadCancelled,
@@ -34,7 +34,7 @@ import {
   threadStatusKind,
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
-import type { ApprovalSurface } from "./v5WorkspaceModel";
+import type { ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
 import { Button } from "@/components/ui/button";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
@@ -131,11 +131,7 @@ export default function ThreadView({
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
-  const eventsSeqRef = useRef(0);
-  const eventsAbortRef = useRef<AbortController | null>(null);
-  const inFlightFetchRef = useRef(false);
-  const pendingFetchModeRef = useRef<"full" | "incremental" | null>(null);
-  const lastEventIdRef = useRef(0);
+  const syncRunnerRef = useRef<ThreadEventSyncRunner | null>(null);
   const wsSyncTimerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
   const activeThreadIdRef = useRef(threadId);
@@ -151,16 +147,15 @@ export default function ThreadView({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const stickySeenIdsRef = useRef<Set<string>>(new Set());
+  const requestedApprovalDetailIdsRef = useRef<Set<string>>(new Set());
   const isComposingRef = useRef(false);
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      eventsAbortRef.current?.abort();
-      eventsAbortRef.current = null;
-      inFlightFetchRef.current = false;
-      pendingFetchModeRef.current = null;
+      syncRunnerRef.current?.dispose();
+      syncRunnerRef.current = null;
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
@@ -168,18 +163,20 @@ export default function ThreadView({
     };
   }, []);
 
+  const fetchEvents = useCallback(async (mode: "full" | "incremental" = "full") => {
+    const runner = syncRunnerRef.current;
+    if (!runner) return;
+    await runner.trigger(mode);
+  }, []);
+
   useEffect(() => {
-    eventsAbortRef.current?.abort();
-    eventsAbortRef.current = null;
-    inFlightFetchRef.current = false;
-    pendingFetchModeRef.current = null;
     if (wsSyncTimerRef.current !== null) {
       window.clearTimeout(wsSyncTimerRef.current);
       wsSyncTimerRef.current = null;
     }
     activeThreadIdRef.current = threadId;
-    lastEventIdRef.current = 0;
     stickySeenIdsRef.current = new Set();
+    requestedApprovalDetailIdsRef.current = new Set();
     setThreadEvents([]);
     setHasMoreEvents(false);
     setEventsError(null);
@@ -188,121 +185,50 @@ export default function ThreadView({
     setPromptFeedback(null);
     setPromptError(null);
     setActionError(null);
-  }, [threadId]);
 
-  const fetchEvents = useCallback(async (mode: "full" | "incremental" = "full") => {
     const requestThreadId = threadId;
-    if (inFlightFetchRef.current && activeThreadIdRef.current === requestThreadId) {
-      // Single-flight catch-up: never abort an active pagination pass for the same thread;
-      // coalesce incoming WS/manual triggers into a follow-up pass once this one settles.
-      pendingFetchModeRef.current =
-        mode === "full" || pendingFetchModeRef.current === "full" ? "full" : "incremental";
-      return;
-    }
+    const runner = createThreadEventSyncRunner({
+      fetchPage: (after, limit, signal) => getThreadEvents(requestThreadId, after, limit, signal),
+      pageSize: 500,
+      maxPages: 20,
+      maxQueuedRetries: 2,
+      retryDelayMs: 150,
+      onReplaceEvents: (nextEvents) => {
+        if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        setThreadEvents(nextEvents);
+      },
+      onAppendEvents: (pageEvents) => {
+        if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        setThreadEvents(current => mergeThreadEvents(current, pageEvents));
+      },
+      onHasMoreChange: (nextHasMore) => {
+        if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        setHasMoreEvents(nextHasMore);
+      },
+      onLoadingChange: (nextLoading) => {
+        if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        setEventsLoading(nextLoading);
+      },
+      onErrorChange: (exc) => {
+        if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        setEventsError(exc ? errorText(exc) : null);
+      },
+    });
+    syncRunnerRef.current = runner;
+    void onLoadDetail(requestThreadId).catch(() => {});
+    void runner.trigger("full");
 
-    inFlightFetchRef.current = true;
-    pendingFetchModeRef.current = null;
-    const seq = ++eventsSeqRef.current;
-    const controller = new AbortController();
-    eventsAbortRef.current = controller;
-
-    setEventsLoading(true);
-    setEventsError(null);
-
-    let nextMode: "full" | "incremental" | null = mode;
-    try {
-      while (nextMode !== null) {
-        const currentMode: "full" | "incremental" = nextMode;
-        nextMode = null;
-
-        const startAfter =
-          currentMode === "incremental" && lastEventIdRef.current > 0
-            ? lastEventIdRef.current
-            : 0;
-        let committedFirstFullPage = false;
-
-        const res = await fetchThreadEventsPaginated(
-          (after, limit) => getThreadEvents(requestThreadId, after, limit, controller.signal),
-          startAfter,
-          {
-            pageSize: 500,
-            shouldContinue: () =>
-              aliveRef.current
-              && activeThreadIdRef.current === requestThreadId
-              && eventsSeqRef.current === seq
-              && !controller.signal.aborted,
-            onPage: (pageEvents, pageLastEventId) => {
-              if (
-                !aliveRef.current
-                || activeThreadIdRef.current !== requestThreadId
-                || eventsSeqRef.current !== seq
-                || controller.signal.aborted
-              ) {
-                return;
-              }
-              if (pageLastEventId > lastEventIdRef.current) {
-                lastEventIdRef.current = pageLastEventId;
-              }
-              if (startAfter === 0 && !committedFirstFullPage) {
-                committedFirstFullPage = true;
-                setThreadEvents(mergeThreadEvents([], pageEvents));
-              } else if (pageEvents.length > 0) {
-                setThreadEvents(current => mergeThreadEvents(current, pageEvents));
-              }
-            },
-          },
-        );
-        if (
-          !aliveRef.current
-          || activeThreadIdRef.current !== requestThreadId
-          || eventsSeqRef.current !== seq
-          || controller.signal.aborted
-        ) {
-          return;
-        }
-        if (res.lastEventId > lastEventIdRef.current) {
-          lastEventIdRef.current = res.lastEventId;
-        }
-        if (startAfter === 0 && !committedFirstFullPage) {
-          setThreadEvents(res.events);
-        }
-        setHasMoreEvents(res.hasMore);
-
-        const queued = pendingFetchModeRef.current;
-        if (queued) {
-          pendingFetchModeRef.current = null;
-          // If we already advanced lastEventId during this pass, follow up incrementally
-          // unless a full reset was explicitly queued while cursor was still 0.
-          nextMode = queued === "full" && lastEventIdRef.current === 0 ? "full" : "incremental";
-        }
+    return () => {
+      runner.dispose();
+      if (syncRunnerRef.current === runner) {
+        syncRunnerRef.current = null;
       }
-    } catch (exc) {
-      if (
-        !aliveRef.current
-        || activeThreadIdRef.current !== requestThreadId
-        || eventsSeqRef.current !== seq
-        || controller.signal.aborted
-        || (exc instanceof DOMException && exc.name === "AbortError")
-      ) {
-        return;
+      if (wsSyncTimerRef.current !== null) {
+        window.clearTimeout(wsSyncTimerRef.current);
+        wsSyncTimerRef.current = null;
       }
-      setEventsError(errorText(exc));
-    } finally {
-      if (
-        aliveRef.current
-        && activeThreadIdRef.current === requestThreadId
-        && eventsSeqRef.current === seq
-      ) {
-        inFlightFetchRef.current = false;
-        setEventsLoading(false);
-      }
-    }
-  }, [threadId]);
-
-  useEffect(() => {
-    void onLoadDetail(threadId).catch(() => {});
-    void fetchEvents("full");
-  }, [fetchEvents, onLoadDetail, threadId]);
+    };
+  }, [onLoadDetail, threadId]);
 
   // Reconcile missed events when WS connection drops and reconnects.
   useEffect(() => {
@@ -450,17 +376,53 @@ export default function ThreadView({
     return [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
   }, [approvalReceipts, approvalStateById, detail, detailError, events, thread, threadEvents, threadId]);
 
-  // Sticky approvals include: all active pending approvals (excluding those suppressed by
-  // /threads pending_approvals === 0), any seen pending during this visit (unless suppressed),
-  // any approval present in approvalReceipts, plus the latest decided approval from current generation.
+  const confirmedDetailPendingIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!detail || detailError || detail.status === "cancelled") {
+      return ids;
+    }
+    if (threadSummary && threadSummary.pending_approvals === 0) {
+      return ids;
+    }
+    for (const apr of detail.approvals) {
+      if (apr.status === "pending") {
+        ids.add(apr.id);
+      }
+    }
+    return ids;
+  }, [detail, detailError, threadSummary]);
+
+  // If threadEvents exposes an approval not yet reflected in ThreadDetail, trigger a one-shot
+  // authoritative detail refresh instead of rendering unconfirmed pending buttons.
+  useEffect(() => {
+    const detailKnownIds = new Set(detail?.approvals.map(a => a.id) ?? []);
+    let needsRefresh = false;
+    for (const item of threadApprovals) {
+      const effectiveStatus = decisions[item.id] ?? approvalStateDecided[item.id] ?? item.status;
+      if (effectiveStatus !== "pending") continue;
+      if (!detailKnownIds.has(item.id) && !requestedApprovalDetailIdsRef.current.has(item.id)) {
+        requestedApprovalDetailIdsRef.current.add(item.id);
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh) {
+      void onLoadDetail(threadId).catch(() => {});
+    }
+  }, [approvalStateDecided, decisions, detail, onLoadDetail, threadApprovals, threadId]);
+
+  // Sticky approvals include: pending approvals authoritatively confirmed by a fresh ThreadDetail
+  // (never unconfirmed threadEvents-only records), any approval seen pending during this visit
+  // (once decided), any approval present in approvalReceipts, plus the latest decided approval
+  // from the current generation.
   const stickyApprovals = useMemo(() => {
     const currentGen = thread?.generation;
     let latestDecidedId: string | null = null;
     for (const item of threadApprovals) {
       const effectiveStatus = decisions[item.id] ?? approvalStateDecided[item.id] ?? item.status;
-      const suppressed = effectiveStatus === "pending" && suppressedPendingApprovalIds.has(item.id);
-      if (suppressed) continue;
       if (effectiveStatus === "pending") {
+        if (suppressedPendingApprovalIds.has(item.id) || !confirmedDetailPendingIds.has(item.id)) {
+          continue;
+        }
         stickySeenIdsRef.current.add(item.id);
       } else if (
         latestDecidedId === null
@@ -471,16 +433,15 @@ export default function ThreadView({
     }
     return threadApprovals.filter((item) => {
       const effectiveStatus = decisions[item.id] ?? approvalStateDecided[item.id] ?? item.status;
-      if (effectiveStatus === "pending" && suppressedPendingApprovalIds.has(item.id)) {
-        return false;
+      if (effectiveStatus === "pending") {
+        return !suppressedPendingApprovalIds.has(item.id) && confirmedDetailPendingIds.has(item.id);
       }
-      if (effectiveStatus === "pending") return true;
       if (stickySeenIdsRef.current.has(item.id)) return true;
       if (approvalReceipts[item.id]) return true;
       if (latestDecidedId === item.id) return true;
       return false;
     });
-  }, [approvalReceipts, approvalStateDecided, decisions, suppressedPendingApprovalIds, thread?.generation, threadApprovals]);
+  }, [approvalReceipts, approvalStateDecided, confirmedDetailPendingIds, decisions, suppressedPendingApprovalIds, thread?.generation, threadApprovals]);
 
   const cancelledByEvents = useMemo(() => {
     const knownTaskId = thread?.task_id ?? null;

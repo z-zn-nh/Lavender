@@ -57,9 +57,10 @@ import {
   buildApprovalState,
   computePendingApprovalGap,
   isApprovalThreadCancelled,
+  reconcileApprovalEventsPaginated,
   resolveApprovalTarget,
 } from "./v5WorkspaceModel";
-import type { ApprovalSurface } from "./v5WorkspaceModel";
+import type { ApprovalOwnershipHint, ApprovalSurface } from "./v5WorkspaceModel";
 
 export type WorkspaceResourceKey = "folders" | "threads" | "workers" | "panels";
 
@@ -137,6 +138,7 @@ export function useWorkspace() {
   const [read, setRead] = useState(readReviewed);
   const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [approvalReceipts, setApprovalReceipts] = useState<Record<string, Approval | ThreadApprovalView>>({});
+  const [approvalHints, setApprovalHints] = useState<Record<string, ApprovalOwnershipHint>>({});
   const [busyApprovalIds, setBusyApprovalIds] = useState<Record<string, boolean>>({});
   const [demoCancelled, setDemoCancelled] = useState<Set<string>>(() => new Set());
   const [demoFeedback, setDemoFeedback] = useState<Record<string, Feedback[]>>({});
@@ -196,7 +198,99 @@ export function useWorkspace() {
   decisionsRef.current = decisions;
   const approvalReceiptsRef = useRef(approvalReceipts);
   approvalReceiptsRef.current = approvalReceipts;
+  const approvalHintsRef = useRef(approvalHints);
+  approvalHintsRef.current = approvalHints;
   const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+
+  const recordApprovalHints = useCallback(
+    (entries: ReadonlyArray<{ id: string; hint: Partial<ApprovalOwnershipHint> }>) => {
+      if (entries.length === 0) return;
+      const mergeInto = (current: Record<string, ApprovalOwnershipHint>) => {
+        let next: Record<string, ApprovalOwnershipHint> | null = null;
+        for (const { id, hint } of entries) {
+          if (!id) continue;
+          const base = next ?? current;
+          const prev = base[id];
+          const thread_id = hint.thread_id ?? prev?.thread_id ?? null;
+          const task_id = hint.task_id ?? prev?.task_id ?? null;
+          const folder_id = hint.folder_id ?? prev?.folder_id ?? null;
+          const role = hint.role ?? prev?.role ?? null;
+          const generation = hint.generation ?? prev?.generation ?? null;
+          if (!thread_id && !task_id && !folder_id && !role && generation == null) continue;
+          if (
+            prev
+            && prev.thread_id === thread_id
+            && prev.task_id === task_id
+            && prev.folder_id === folder_id
+            && prev.role === role
+            && prev.generation === generation
+          ) {
+            continue;
+          }
+          if (!next) next = { ...current };
+          next[id] = { thread_id, task_id, folder_id, role, generation };
+        }
+        return next ?? current;
+      };
+      const updatedRef = mergeInto(approvalHintsRef.current);
+      if (updatedRef !== approvalHintsRef.current) {
+        approvalHintsRef.current = updatedRef;
+      }
+      setApprovalHints(mergeInto);
+    },
+    [],
+  );
+
+  const syncThreadRowFromDetail = useCallback((fresh: ThreadDetail) => {
+    const locallyCancelled = locallyCancelledThreadIdsRef.current.has(fresh.id);
+    const effectiveStatus = locallyCancelled ? "cancelled" : fresh.status;
+    const effectiveActive = locallyCancelled ? false : fresh.active;
+    const effectivePending = locallyCancelled ? 0 : fresh.pending_approvals;
+    const updateRows = (current: ThreadView[]) => {
+      let changed = false;
+      const next = current.map(item => {
+        if (item.id !== fresh.id) return item;
+        const alreadySame =
+          item.status === effectiveStatus
+          && item.active === effectiveActive
+          && item.pending_approvals === effectivePending
+          && item.generation === fresh.generation
+          && item.latest_run?.id === fresh.latest_run?.id
+          && item.latest_run?.status === fresh.latest_run?.status;
+        if (alreadySame) return item;
+        changed = true;
+        return {
+          ...item,
+          status: effectiveStatus,
+          active: effectiveActive,
+          pending_approvals: effectivePending,
+          generation: fresh.generation,
+          latest_run: fresh.latest_run,
+        };
+      });
+      return changed ? next : current;
+    };
+    const nextRef = updateRows(threadsRef.current);
+    if (nextRef !== threadsRef.current) {
+      threadsRef.current = nextRef;
+    }
+    setThreads(updateRows);
+  }, []);
+
+  const mergeFetchedEvents = useCallback((incoming: readonly LavenderEvent[]) => {
+    if (incoming.length === 0) return;
+    for (const ev of incoming) {
+      if (ev.id > maxSeenEventIdRef.current) {
+        maxSeenEventIdRef.current = ev.id;
+      }
+    }
+    setEvents(current => {
+      const byId = new Map<number, LavenderEvent>();
+      for (const ev of current) byId.set(ev.id, ev);
+      for (const ev of incoming) byId.set(ev.id, ev);
+      return [...byId.values()].sort((a, b) => a.id - b.id);
+    });
+  }, []);
 
   const markReconcileFailed = useCallback((approvalId: string) => {
     if (!approvalId) return;
@@ -243,13 +337,25 @@ export function useWorkspace() {
         fallbackThreadId && !receipt.thread_id
           ? { ...receipt, thread_id: fallbackThreadId }
           : receipt;
+      recordApprovalHints([
+        {
+          id: normalized.id,
+          hint: {
+            thread_id: normalized.thread_id ?? null,
+            task_id: normalized.task_id ?? null,
+            folder_id: normalized.folder_id ?? null,
+            role: normalized.role ?? null,
+            generation: normalized.generation ?? null,
+          },
+        },
+      ]);
       setApprovalReceipts(current => ({ ...current, [normalized.id]: normalized }));
       if (normalized.status === "approved" || normalized.status === "denied") {
         setDecisions(current => ({ ...current, [normalized.id]: normalized.status }));
         clearReconcileFailures([normalized.id]);
       }
     },
-    [clearReconcileFailures],
+    [clearReconcileFailures, recordApprovalHints],
   );
 
   const loadTaskDetail = useCallback(async (taskId: string) => {
@@ -257,6 +363,18 @@ export function useWorkspace() {
     trackedTaskIds.current.add(taskId);
     const detail = await getInboxDetail(taskId);
     setExtraDetails(current => ({ ...current, [taskId]: detail }));
+    recordApprovalHints(
+      detail.approvals.map(apr => ({
+        id: apr.id,
+        hint: {
+          thread_id: apr.thread_id ?? null,
+          task_id: apr.task_id ?? detail.task.id,
+          folder_id: apr.folder_id ?? null,
+          role: apr.role ?? null,
+          generation: apr.generation ?? null,
+        },
+      })),
+    );
     const resolvedIds: string[] = [];
     for (const apr of detail.approvals) {
       if (apr.status === "approved" || apr.status === "denied") {
@@ -269,7 +387,7 @@ export function useWorkspace() {
     }
     clearReconcileFailures(resolvedIds);
     return detail;
-  }, [clearReconcileFailures]);
+  }, [clearReconcileFailures, recordApprovalHints]);
 
   const loadThreadDetail = useCallback(async (threadId: string) => {
     if (!threadId) return null;
@@ -279,7 +397,20 @@ export function useWorkspace() {
     try {
       const detail = await getThread(threadId);
       if (threadDetailSeqRef.current[threadId] !== seq) return null;
+      recordApprovalHints(
+        detail.approvals.map(apr => ({
+          id: apr.id,
+          hint: {
+            thread_id: detail.id,
+            task_id: detail.task_id,
+            folder_id: detail.folder_id,
+            role: detail.role,
+            generation: detail.generation,
+          },
+        })),
+      );
       setThreadDetails(current => ({ ...current, [threadId]: detail }));
+      syncThreadRowFromDetail(detail);
       setFailedThreadDetailIds(current => {
         if (!current.has(threadId)) return current;
         const next = new Set(current);
@@ -309,7 +440,7 @@ export function useWorkspace() {
       }
       throw exc;
     }
-  }, [clearReconcileFailures]);
+  }, [clearReconcileFailures, recordApprovalHints, syncThreadRowFromDetail]);
 
   const refresh = useCallback(async (): Promise<boolean> => {
     const request = ++generation.current;
@@ -405,6 +536,24 @@ export function useWorkspace() {
           ]);
           if (request !== generation.current) return;
 
+          const inboxHintEntries: Array<{ id: string; hint: Partial<ApprovalOwnershipHint> }> = [];
+          for (const res of [...nextDetailResults, ...fetchedExtras]) {
+            if (res?.status !== "fulfilled") continue;
+            for (const apr of res.value.approvals) {
+              inboxHintEntries.push({
+                id: apr.id,
+                hint: {
+                  thread_id: apr.thread_id ?? null,
+                  task_id: apr.task_id ?? res.value.task.id,
+                  folder_id: apr.folder_id ?? null,
+                  role: apr.role ?? null,
+                  generation: apr.generation ?? null,
+                },
+              });
+            }
+          }
+          recordApprovalHints(inboxHintEntries);
+
           if (inboxResult.status === "fulfilled") {
             setDetails(currentDetails => {
               const prevByTaskId = new Map(currentDetails.map(d => [d.task.id, d]));
@@ -435,6 +584,25 @@ export function useWorkspace() {
       }
 
       const cachedDetailsSnapshot = threadDetailsRef.current;
+      // Persist ownership hints before any pending cache stripping or deletion so
+      // ID-less approval events keep their thread/task ownership monotonically.
+      const cachedHintEntries: Array<{ id: string; hint: Partial<ApprovalOwnershipHint> }> = [];
+      for (const cached of Object.values(cachedDetailsSnapshot)) {
+        for (const apr of cached.approvals) {
+          cachedHintEntries.push({
+            id: apr.id,
+            hint: {
+              thread_id: cached.id,
+              task_id: cached.task_id,
+              folder_id: cached.folder_id,
+              role: cached.role,
+              generation: cached.generation,
+            },
+          });
+        }
+      }
+      recordApprovalHints(cachedHintEntries);
+
       const threadIdsToFetch = new Set<string>();
       const staleZeroPendingIds = new Set<string>();
       if (nextThreads) {
@@ -502,7 +670,20 @@ export function useWorkspace() {
         void getThread(id).then(
           fresh => {
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
+            recordApprovalHints(
+              fresh.approvals.map(apr => ({
+                id: apr.id,
+                hint: {
+                  thread_id: fresh.id,
+                  task_id: fresh.task_id,
+                  folder_id: fresh.folder_id,
+                  role: fresh.role,
+                  generation: fresh.generation,
+                },
+              })),
+            );
             setThreadDetails(current => ({ ...current, [id]: fresh }));
+            syncThreadRowFromDetail(fresh);
             setFailedThreadDetailIds(current => {
               if (!current.has(id)) return current;
               const next = new Set(current);
@@ -548,7 +729,7 @@ export function useWorkspace() {
       }
       return false;
     }
-  }, [clearReconcileFailures]);
+  }, [clearReconcileFailures, recordApprovalHints, syncThreadRowFromDetail]);
 
   useEffect(() => {
     // The UI is held in memory, so every mount needs history, not only a saved cursor.
@@ -561,6 +742,7 @@ export function useWorkspace() {
     };
     let timer: number | undefined;
     let disposed = false;
+    let liveConnected = false;
     const scheduleRefresh = () => {
       if (timer !== undefined) return;
       timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
@@ -571,6 +753,56 @@ export function useWorkspace() {
         maxSeenEventIdRef.current = event.id;
       }
       setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
+      if (
+        event.kind === "approvals.created"
+        || event.kind === "approval.reassigned"
+        || event.kind === "approval.decided"
+      ) {
+        const p = event.payload ?? {};
+        const approvalId =
+          typeof p.id === "string"
+            ? p.id
+            : typeof p.approval_id === "string"
+              ? p.approval_id
+              : "";
+        const payloadThreadId = typeof p.thread_id === "string" ? p.thread_id : null;
+        const payloadTaskId = typeof p.task_id === "string" ? p.task_id : null;
+        const matchedThread = payloadThreadId
+          ? threadsRef.current.find(t => t.id === payloadThreadId)
+          : payloadTaskId
+            ? threadsRef.current.find(t => t.task_id === payloadTaskId)
+            : undefined;
+        const resolvedThreadId =
+          payloadThreadId
+          ?? matchedThread?.id
+          ?? (approvalId ? approvalHintsRef.current[approvalId]?.thread_id ?? null : null);
+        if (approvalId) {
+          recordApprovalHints([
+            {
+              id: approvalId,
+              hint: {
+                thread_id: resolvedThreadId,
+                task_id: payloadTaskId ?? matchedThread?.task_id ?? null,
+                folder_id:
+                  typeof p.folder_id === "string"
+                    ? p.folder_id
+                    : matchedThread?.folder_id ?? null,
+                role:
+                  (p.role === "writer" || p.role === "reviewer" ? p.role : null)
+                  ?? matchedThread?.role
+                  ?? null,
+                generation:
+                  typeof p.generation === "number"
+                    ? p.generation
+                    : matchedThread?.generation ?? null,
+              },
+            },
+          ]);
+        }
+        if (liveConnected && resolvedThreadId) {
+          void loadThreadDetail(resolvedThreadId).catch(() => {});
+        }
+      }
       if (/^approvals?\./.test(event.kind)) feed.refresh();
       if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
     });
@@ -583,6 +815,7 @@ export function useWorkspace() {
     });
     stream.onConnection(value => {
       if (disposed) return;
+      liveConnected = value;
       setConnected(value);
       heartbeat.setConnected(value);
       feed.setConnected(value);
@@ -606,14 +839,41 @@ export function useWorkspace() {
       unsubscribeProviderWaits();
       stream.close();
     };
-  }, [refresh]);
+  }, [loadThreadDetail, recordApprovalHints, refresh]);
 
   const ingest = useCallback((event: LavenderEvent) => {
     if (event.id > maxSeenEventIdRef.current) {
       maxSeenEventIdRef.current = event.id;
     }
+    if (
+      event.kind === "approvals.created"
+      || event.kind === "approval.reassigned"
+      || event.kind === "approval.decided"
+    ) {
+      const p = event.payload ?? {};
+      const approvalId =
+        typeof p.id === "string"
+          ? p.id
+          : typeof p.approval_id === "string"
+            ? p.approval_id
+            : "";
+      if (approvalId) {
+        recordApprovalHints([
+          {
+            id: approvalId,
+            hint: {
+              thread_id: typeof p.thread_id === "string" ? p.thread_id : null,
+              task_id: typeof p.task_id === "string" ? p.task_id : null,
+              folder_id: typeof p.folder_id === "string" ? p.folder_id : null,
+              role: p.role === "writer" || p.role === "reviewer" ? p.role : null,
+              generation: typeof p.generation === "number" ? p.generation : null,
+            },
+          },
+        ]);
+      }
+    }
     setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
-  }, []);
+  }, [recordApprovalHints]);
   const visibleTasks = useMemo(
     () => (demo ? [...demo.tasks.filter(item => !demoCancelled.has(item.task.id)), ...tasks] : tasks),
     [demo, demoCancelled, tasks],
@@ -650,6 +910,7 @@ export function useWorkspace() {
         folders,
         threadDetails: threadDetailValues,
         approvalReceipts,
+        approvalHints,
         threadsLoaded,
         threadsSnapshotEventId,
         threadsSnapshotTimeMs,
@@ -657,6 +918,7 @@ export function useWorkspace() {
         failedThreadDetailIds,
       }),
     [
+      approvalHints,
       approvalReceipts,
       decisions,
       failedThreadDetailIds,
@@ -774,7 +1036,7 @@ export function useWorkspace() {
       }
 
       // Build unified approval state BEFORE target resolution and cancellation checks so
-      // raw approvals missing thread_id/task_id are normalized via threadDetails/byId first.
+      // raw approvals missing thread_id/task_id are normalized via persistent hints/details/byId first.
       const combinedDetailsMap = new Map<string, InboxDetail>();
       for (const item of detailsRef.current) combinedDetailsMap.set(item.task.id, item);
       for (const [id, item] of Object.entries(extraDetailsRef.current)) {
@@ -788,13 +1050,26 @@ export function useWorkspace() {
         folders: foldersRef.current,
         threadDetails: Object.values(threadDetailsRef.current),
         approvalReceipts: approvalReceiptsRef.current,
+        approvalHints: approvalHintsRef.current,
         threadsLoaded: knownThreadsLoaded,
         threadsSnapshotEventId: liveSnapshotEventId,
         threadsSnapshotTimeMs: liveSnapshotTimeMs,
         locallyCancelledThreadIds: locallyCancelledThreadIdsRef.current,
         failedThreadDetailIds: failedThreadDetailIdsRef.current,
       });
-      const normalizedApproval = liveState.byId.get(approval.id) ?? approval;
+      const baseNormalized = liveState.byId.get(approval.id) ?? approval;
+      const persistedHint = approvalHintsRef.current[approval.id];
+      const normalizedApproval: Approval =
+        persistedHint && (!baseNormalized.thread_id || !baseNormalized.task_id || !baseNormalized.folder_id)
+          ? {
+              ...baseNormalized,
+              thread_id: baseNormalized.thread_id ?? persistedHint.thread_id ?? null,
+              task_id: baseNormalized.task_id ?? persistedHint.task_id ?? null,
+              folder_id: baseNormalized.folder_id ?? persistedHint.folder_id ?? undefined,
+              role: baseNormalized.role ?? persistedHint.role ?? undefined,
+              generation: baseNormalized.generation ?? persistedHint.generation ?? undefined,
+            }
+          : baseNormalized;
 
       const target = resolveApprovalTarget(
         normalizedApproval,
@@ -828,6 +1103,20 @@ export function useWorkspace() {
         throw new Error("线程已取消，无法再提交审批");
       }
 
+      const effectiveStatus =
+        decisionsRef.current[approval.id] ?? liveState.decided[approval.id] ?? normalizedApproval.status;
+      if (
+        effectiveStatus === "approved"
+        || effectiveStatus === "denied"
+        || effectiveStatus === "router_approved"
+      ) {
+        throw new ApiError(409, "该审批已在其他位置处理。");
+      }
+
+      if (liveState.suppressedPendingIds.has(approval.id)) {
+        throw new ApiError(409, "审批状态尚未同步确认，请刷新后再试。");
+      }
+
       try {
         if (target.kind === "thread") {
           const receipt = await postThreadApproval(target.threadId, target.approvalId, action);
@@ -854,6 +1143,7 @@ export function useWorkspace() {
         if (exc instanceof ApiError && exc.status === 409) {
           let reconciledReceipt: Approval | ThreadApprovalView | null = null;
           let reconciledCancelled = false;
+          let reconciledByEvents = false;
           if (relatedThreadId) {
             const detail = await loadThreadDetail(relatedThreadId).catch(() => null);
             if (detail?.status === "cancelled") {
@@ -875,9 +1165,30 @@ export function useWorkspace() {
               applyApprovalReceipt(found);
             }
           }
+
+          if (!reconciledReceipt && !reconciledCancelled) {
+            try {
+              const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
+                initialAfter: maxSeenEventIdRef.current,
+                relatedTaskId: normalizedApproval.task_id,
+                relatedThreadId,
+              });
+              mergeFetchedEvents(evRes.events);
+              if (evRes.cancelled) {
+                reconciledCancelled = true;
+              }
+              if (evRes.decidedStatus) {
+                reconciledByEvents = true;
+                setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));
+              }
+            } catch {
+              // Keep lock engaged when paginated event sync fails.
+            }
+          }
+
           attentionFeed.current?.refresh();
           await syncAfterMutation();
-          if (reconciledReceipt || reconciledCancelled) {
+          if (reconciledReceipt || reconciledCancelled || reconciledByEvents) {
             clearReconcileFailures([approval.id]);
             throw new ApiError(409, reconciledCancelled ? "线程已取消，已同步最新状态。" : "该审批已在其他位置处理，已同步最新回执。");
           }
@@ -895,14 +1206,23 @@ export function useWorkspace() {
         return next;
       });
     }
-  }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, markReconcileFailed, syncAfterMutation]);
+  }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, markReconcileFailed, mergeFetchedEvents, syncAfterMutation]);
 
   const reconcileApproval = useCallback(async (approval: Approval) => {
     if (approval.id.startsWith("demo-")) {
       clearReconcileFailures([approval.id]);
       return;
     }
-    const normalized = approvalStateRef.current.byId.get(approval.id) ?? approval;
+    const persistedHint = approvalHintsRef.current[approval.id];
+    const baseNormalized = approvalStateRef.current.byId.get(approval.id) ?? approval;
+    const normalized: Approval =
+      persistedHint && (!baseNormalized.thread_id || !baseNormalized.task_id)
+        ? {
+            ...baseNormalized,
+            thread_id: baseNormalized.thread_id ?? persistedHint.thread_id ?? null,
+            task_id: baseNormalized.task_id ?? persistedHint.task_id ?? null,
+          }
+        : baseNormalized;
     const matchedThread = normalized.thread_id
       ? threadsRef.current.find(t => t.id === normalized.thread_id)
       : normalized.task_id
@@ -913,60 +1233,57 @@ export function useWorkspace() {
     if (relatedThreadId) {
       const detail = await loadThreadDetail(relatedThreadId);
       const found = detail?.approvals.find(item => item.id === approval.id);
-      if (detail && (found || detail.status === "cancelled")) {
+      if (
+        detail
+        && (detail.status === "cancelled"
+          || (found && (found.status === "approved" || found.status === "denied" || found.status === "pending")))
+      ) {
         clearReconcileFailures([approval.id]);
       } else {
         throw new Error("未能确认该线程审批的最新状态，请稍后重试。");
       }
     } else if (normalized.task_id) {
-      const detail = await loadTaskDetail(normalized.task_id);
+      const detail = await loadTaskDetail(normalized.task_id).catch(() => null);
       const found = detail?.approvals.find(item => item.id === approval.id);
-      if (detail && (found || detail.task.status === "cancelled")) {
+      if (
+        detail
+        && (detail.task.status === "cancelled"
+          || (found && (found.status === "approved" || found.status === "denied")))
+      ) {
         clearReconcileFailures([approval.id]);
       } else {
-        throw new Error("未能确认该任务审批的最新状态，请稍后重试。");
+        const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
+          initialAfter: maxSeenEventIdRef.current,
+          relatedTaskId: normalized.task_id,
+        });
+        mergeFetchedEvents(evRes.events);
+        if (evRes.decidedStatus) {
+          setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));
+        }
+        if (evRes.resolved || (detail && found?.status === "pending")) {
+          clearReconcileFailures([approval.id]);
+        } else {
+          throw new Error("未能确认该任务审批的最新状态，请稍后重试。");
+        }
       }
     } else {
-      const delta = await getEvents(maxSeenEventIdRef.current);
-      const fetchedEvents = [...delta.events];
-      const hasDecisionInEvents = (list: readonly LavenderEvent[]) =>
-        list.some(ev => {
-          const p = ev.payload;
-          const id = typeof p.id === "string" ? p.id : typeof p.approval_id === "string" ? p.approval_id : "";
-          return (
-            id === approval.id
-            && (ev.kind === "approval.decided" || ev.kind === "approvals.router_approved")
-          );
-        });
-      let resolvedInStream = hasDecisionInEvents(fetchedEvents);
-      if (!resolvedInStream) {
-        const full = await getEvents(0);
-        fetchedEvents.push(...full.events);
-        resolvedInStream = hasDecisionInEvents(full.events);
+      const evRes = await reconcileApprovalEventsPaginated(getEvents, approval.id, {
+        initialAfter: maxSeenEventIdRef.current,
+      });
+      mergeFetchedEvents(evRes.events);
+      if (evRes.decidedStatus) {
+        setDecisions(current => ({ ...current, [approval.id]: evRes.decidedStatus! }));
       }
-      if (fetchedEvents.length > 0) {
-        for (const ev of fetchedEvents) {
-          if (ev.id > maxSeenEventIdRef.current) {
-            maxSeenEventIdRef.current = ev.id;
-          }
-        }
-        setEvents(current => {
-          const byId = new Map<number, LavenderEvent>();
-          for (const ev of current) byId.set(ev.id, ev);
-          for (const ev of fetchedEvents) byId.set(ev.id, ev);
-          return [...byId.values()].sort((a, b) => a.id - b.id);
-        });
-      }
-      const refreshed = await refresh();
-      if (resolvedInStream || refreshed) {
+      await refresh();
+      if (evRes.resolved || Boolean(approvalStateRef.current.decided[approval.id])) {
         clearReconcileFailures([approval.id]);
       } else {
-        throw new Error("状态同步失败，请稍后重试。");
+        throw new Error("未能确认该审批的最新状态，请稍后重试。");
       }
       return;
     }
     await syncAfterMutation();
-  }, [clearReconcileFailures, loadTaskDetail, loadThreadDetail, refresh, syncAfterMutation]);
+  }, [clearReconcileFailures, loadTaskDetail, loadThreadDetail, mergeFetchedEvents, refresh, syncAfterMutation]);
 
   const act = useCallback(async (taskId: string, request: InboxActionRequest) => {
     if (taskId.startsWith("demo-")) {
@@ -1043,6 +1360,21 @@ export function useWorkspace() {
   const cancelThread = useCallback(async (threadId: string, cancelWholeThread = false): Promise<ThreadCancelResponse> => {
     const res = await apiCancelThread(threadId, cancelWholeThread);
     if (cancelWholeThread) {
+      const existingDetail = threadDetailsRef.current[threadId];
+      if (existingDetail) {
+        recordApprovalHints(
+          existingDetail.approvals.map(apr => ({
+            id: apr.id,
+            hint: {
+              thread_id: existingDetail.id,
+              task_id: existingDetail.task_id,
+              folder_id: existingDetail.folder_id,
+              role: existingDetail.role,
+              generation: existingDetail.generation,
+            },
+          })),
+        );
+      }
       if (!locallyCancelledThreadIdsRef.current.has(threadId)) {
         const nextCancelled = new Set(locallyCancelledThreadIdsRef.current);
         nextCancelled.add(threadId);
@@ -1055,20 +1387,22 @@ export function useWorkspace() {
         return next;
       });
       setThreads(current =>
-        current.map(item => (item.id === threadId ? { ...item, status: "cancelled", active: false } : item)),
+        current.map(item =>
+          item.id === threadId ? { ...item, status: "cancelled", active: false, pending_approvals: 0 } : item,
+        ),
       );
       setThreadDetails(current => {
         const existing = current[threadId];
         if (!existing) return current;
         return {
           ...current,
-          [threadId]: { ...existing, status: "cancelled", active: false },
+          [threadId]: { ...existing, status: "cancelled", active: false, pending_approvals: 0 },
         };
       });
     }
     await syncAfterMutation(() => loadThreadDetail(threadId));
     return res;
-  }, [loadThreadDetail, syncAfterMutation]);
+  }, [loadThreadDetail, recordApprovalHints, syncAfterMutation]);
 
   const pauseWorker = useCallback(async (workerId: string) => {
     const updated = await apiPauseWorker(workerId);
