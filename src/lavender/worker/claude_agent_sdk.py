@@ -1,4 +1,9 @@
-"""Claude Agent SDK adapter over the shared Worker protocol."""
+"""Claude Agent SDK adapter over the shared Worker protocol.
+
+Known TOCTOU limitation: the CLI opens the path after approval revalidation.
+If the registered directory can be modified concurrently, approval does not
+guarantee which file is read. Closing this gap requires Core to broker reads.
+"""
 
 import asyncio
 import json
@@ -158,7 +163,7 @@ class Bridge:
         if session_id != self.session_id:
             raise ValueError("Claude confirmed an unexpected session ID")
         if not self.session_confirmed.is_set():
-            emit({"type": "claude_session", "session_id": session_id})
+            emit({"type": "claude_live_session", "session_id": session_id})
             self.session_confirmed.set()
 
     def forget_missing_resume(self, errors):
@@ -223,18 +228,24 @@ class Bridge:
         emit({"type": "claude_ready"})
         try:
             async with client_factory(options=self.options(sdk)) as client:
-                # Fence prompt delivery first; keep the UUID in memory until the CLI confirms it.
+                # Fence prompt delivery first. Init identifies this live turn, not a resumable transcript.
                 emit({"type": "claude_submit", "session_id": self.session_id})
                 controls = asyncio.create_task(self.controls(client))
                 turn = asyncio.create_task(self.turn(client, sdk))
                 try:
                     await asyncio.wait({controls, turn}, return_when=asyncio.FIRST_COMPLETED)
-                    return await (controls if controls.done() or self.stopping else turn)
+                    report = await (controls if controls.done() or self.stopping else turn)
                 finally:
                     for task in (turn, controls):
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(turn, controls, return_exceptions=True)
+            # Check after disconnect so the CLI has had a chance to flush the first transcript.
+            # A fresh UUID suffices for the SDK lookup; no project/worktree discovery is needed.
+            if (self.resume is None and isinstance(report, DeliveredReport)
+                    and sdk.get_session_info(self.session_id) is not None):
+                emit({"type": "claude_session_persisted", "session_id": self.session_id})
+            return report
         except sdk.ResultError as exc:
             self.forget_missing_resume((*exc.errors, exc.result))
             raise

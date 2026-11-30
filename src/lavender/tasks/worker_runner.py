@@ -669,14 +669,21 @@ class LiveThreadDispatch:
                 self.repo.record_thread_submission(self.run.id, self.cursor, self.feedback_ids)
                 self.submitted = True
                 control.append({"cmd": "submitted"})
-        elif kind == "session" and self.claude:
+        elif kind == "live_session" and self.claude:
             if control.stop_deadline is not None:
                 return True
             session = frame.get("session_id")
             if not self.submitted or self.session_confirmed or session != self.reserved_id:
                 raise ValueError("Unexpected Claude session confirmation")
-            self.repo.record_thread_session(self.run.id, session, fresh=self.session_id is None)
             self.session_confirmed = True
+        elif kind == "session_persisted" and self.claude:
+            if control.stop_deadline is not None:
+                return True
+            session = frame.get("session_id")
+            if not self.session_confirmed or self.session_id is not None or session != self.reserved_id:
+                raise ValueError("Unexpected Claude transcript binding")
+            self.repo.record_thread_session(self.run.id, session, fresh=True)
+            self.session_id = session
         elif kind == "session_missing" and self.claude:
             session = frame.get("session_id")
             if self.session_confirmed or not self.session_id or session != self.session_id:

@@ -26,6 +26,7 @@ from test_v5_5a_codex import drain, events, wait_until
 FAKE_TRANSPORT = r'''
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -33,6 +34,8 @@ from lavender.worker import claude_agent_sdk as bridge
 
 mode, log = sys.argv[1:3]
 log = Path(log)
+config = log.parent / "claude-config"
+os.environ["CLAUDE_CONFIG_DIR"] = str(config)
 del sys.argv[1:3]
 if mode == "missing_sdk":
     sys.modules["claude_agent_sdk"] = None
@@ -45,6 +48,8 @@ class FakeTransport(Transport):
     def __init__(self, options):
         self.options = options
         self.session = options.session_id or options.resume
+        self.transcript = config / "projects" / "test-project" / f"{self.session}.jsonl"
+        self.completed = False
         self.inbox = asyncio.Queue()
         self.requests = {}
         self.done = False
@@ -67,6 +72,7 @@ class FakeTransport(Transport):
 
     def result(self, *, error=False):
         if not error:
+            self.completed = True
             self.send(type="assistant", session_id=self.session,
                       message={"model": "fake", "content": [{"type": "text", "text": "Claude response."}]})
         self.send(type="result", subtype="success" if not error else "error_during_execution",
@@ -96,7 +102,7 @@ class FakeTransport(Transport):
             request = frame["request"]
             if request["subtype"] == "initialize":
                 self.hook, = request["hooks"]["PreToolUse"][0]["hookCallbackIds"]
-                if mode == "missing_resume":
+                if mode == "missing_resume" or (self.options.resume and not self.transcript.is_file()):
                     assert self.options.resume
                     raise ResultError("Cannot resume", data={
                         "errors": [f"No conversation found with session ID: {self.session}"],
@@ -121,9 +127,12 @@ class FakeTransport(Transport):
             self.send(type="system", subtype="init", session_id=self.session if mode != "wrong_id" else "other")
             if mode == "wrong_id":
                 return
+            if mode == "disconnect_after_init":
+                self.inbox.put_nowait(None)
+                return
             self.send(type="stream_event", uuid="fake", session_id=self.session,
                       event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Claude response."}})
-            if mode == "ok":
+            if mode in {"ok", "result_no_transcript"}:
                 self.result()
             elif mode in {"approval", "withdraw"}:
                 self.hook_request("read", "Read", self.options.cwd / "README.md")
@@ -173,7 +182,12 @@ class FakeTransport(Transport):
             yield frame
 
     async def close(self):
-        pass
+        if self.completed and mode != "result_no_transcript":
+            self.transcript.parent.mkdir(parents=True, exist_ok=True)
+            self.transcript.write_text(json.dumps({
+                "type": "user", "message": {"role": "user", "content": "Persisted test turn"},
+                "sessionId": self.session, "cwd": str(self.options.cwd),
+            }) + "\n", encoding="utf-8")
 
     async def end_input(self):
         pass
@@ -241,6 +255,7 @@ def test_claude_permission_decision_at_most_once(api, monkeypatch, action):
     records = configure(core, monkeypatch, "approval")
     thread = create(client, folder, adapter=CLAUDE, conversation_id="main")
     scheduler, path, (pending,) = start_approval(app, client, thread)
+    assert not client.get(path).json()["has_session"]  # live approvals precede transcript persistence
     quote = confirmation = None
     if action == "proxy":
         assert propose(app, client, pending)["proposed"]
@@ -410,9 +425,12 @@ def test_claude_denies_network_bash_write_and_out_of_root_reads(api, monkeypatch
     assert denied["behavior"] == "deny"
 
 
-def test_claude_first_unconfirmed_turn_is_not_resumed_or_replayed(roots, monkeypatch):
+@pytest.mark.parametrize("mode, status", [
+    ("disconnect", "failed"), ("disconnect_after_init", "failed"), ("result_no_transcript", "delivered"),
+])
+def test_claude_turn_without_transcript_is_not_resumed_or_replayed(roots, monkeypatch, mode, status):
     core, folder = roots
-    records = configure(core, monkeypatch, "disconnect")
+    records = configure(core, monkeypatch, mode)
     app, client = local_app(core)
     with patch.object(Scheduler, "start"), client:
         thread = create(client, folder, adapter=CLAUDE)
@@ -422,7 +440,7 @@ def test_claude_first_unconfirmed_turn_is_not_resumed_or_replayed(roots, monkeyp
                                                        trust="user_typed"))
         run_next(client, app)
         detail = client.get(path).json()
-        assert detail["latest_run"]["status"] == "failed" and not detail["has_session"]
+        assert detail["latest_run"]["status"] == status and not detail["has_session"]
         assert detail["generation"] == 0 and not events(client, path, "thread.session_established")
 
     configure(core, monkeypatch, "ok")

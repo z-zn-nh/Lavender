@@ -1455,13 +1455,19 @@ class Repository:
 
     def _approval_authorization_binding(self, approval: Approval) -> tuple[str, int]:
         from lavender.router.security import THREAD_PROXY_READ_TOOLS, user_only
+        from lavender.tasks.thread_backends import CLAUDE
 
         if approval.status != "pending":
             raise ValueError("Approval is not pending")
         if approval.tool_name not in THREAD_PROXY_READ_TOOLS or user_only(approval):
             raise ValueError("This approval requires a direct user decision")
         thread = self.thread_for_task(approval.task_id) if approval.task_id is not None else None
-        if thread is None or not thread["session_id"]:
+        if thread is None:
+            raise ValueError("Approval has no active thread session")
+        live_adapter = approval.arguments.get("live_adapter")
+        # Claude live approvals belong to the owning Run even before its transcript exists.
+        binding_id = approval.arguments.get("run_id") if live_adapter == CLAUDE else thread["session_id"]
+        if not binding_id:
             raise ValueError("Approval has no active thread session")
         if self.get(Task, thread["task_id"]).conversation_id != approval.conversation_id:
             raise ValueError("Approval does not belong to this conversation")
@@ -1469,9 +1475,9 @@ class Repository:
         if (approval.arguments.get("thread_id", thread["id"]) != thread["id"]
                 or approval.arguments.get("generation", generation) != generation):
             raise ValueError("Approval belongs to a different thread or session generation")
-        if approval.arguments.get("live_adapter") and not self._live_thread_approval(approval, thread):
+        if live_adapter and not self._live_thread_approval(approval, thread):
             raise ValueError("The live thread approval is no longer active")
-        payload = [workspace_delivery_binding(approval), thread["id"], thread["adapter"], thread["session_id"]]
+        payload = [workspace_delivery_binding(approval), thread["id"], thread["adapter"], binding_id]
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest(), generation
 
     def approval_authorization_binding(self, approval_id: str) -> tuple[str, int]:
@@ -3107,9 +3113,12 @@ class Repository:
             })
 
     def _live_thread_approval(self, approval: Approval, thread: dict) -> bool:
+        from lavender.tasks.thread_backends import CLAUDE
+
         args = approval.arguments
         if (args.get("live_adapter") != thread["adapter"] or args.get("thread_id") != thread["id"]
-                or args.get("generation") != thread["generation"] or not thread["session_id"]
+                or args.get("generation") != thread["generation"]
+                or (thread["adapter"] != CLAUDE and not thread["session_id"])
                 or not isinstance(args.get("run_id"), str)):
             return False
         try:
@@ -3120,14 +3129,15 @@ class Repository:
                 and self.get(Task, run.task_id).status == "running")
 
     def create_live_thread_approval(self, run_id: str, report: StuckReport) -> Approval:
-        from lavender.tasks.thread_backends import LIVE_THREAD_BACKENDS
+        from lavender.tasks.thread_backends import CLAUDE, LIVE_THREAD_BACKENDS
 
         with self.task_creation_transaction():
             run = self.get(Run, run_id)
             task = self.get(Task, run.task_id)
             thread = self.thread_for_task(task.id)
             if (run.status != "running" or task.status != "running" or thread is None
-                    or thread["adapter"] not in LIVE_THREAD_BACKENDS or not thread["session_id"]):
+                    or thread["adapter"] not in LIVE_THREAD_BACKENDS
+                    or (thread["adapter"] != CLAUDE and not thread["session_id"])):
                 raise ValueError("Cannot create a live approval outside its owning Run")
             return self._forward_thread_approval(run, task, report, live_adapter=thread["adapter"])
 
