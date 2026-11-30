@@ -19,7 +19,6 @@ from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket
 from lavender.tasks.snapshots import safe_task_path
 from lavender.worker.pi_rpc import _ControlFile
 
-ARGV_ENV = "LAVENDER_GEMINI_ACP_ARGV"
 CREDENTIAL_ENV = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT",
                             "GOOGLE_GENAI_USE_VERTEXAI"})
 CAPABILITIES = MappingProxyType({"supports_resume": True, "supports_steer": "queue_only",
@@ -27,6 +26,7 @@ CAPABILITIES = MappingProxyType({"supports_resume": True, "supports_steer": "que
 POLL_S = 0.1
 MAX_FRAME = 4 * 1024 * 1024
 MAX_TEXT = 16_000
+PERMISSION_TIMEOUT_S = 300.0
 AUTH_WORDS = ("auth", "login", "credential", "unauthorized", "unauthenticated", "token expired")
 
 
@@ -81,22 +81,22 @@ def windows_node_entry(path: str | None = None, *, cwd: Path | None = None) -> P
     raise ValueError("Gemini CLI Node entry not found: expected @google/gemini-cli on PATH; install Gemini CLI")
 
 
-def argv() -> list[str]:
-    raw = os.environ.get(ARGV_ENV)
-    if raw is not None:
-        value = json.loads(raw)
-        if not isinstance(value, list) or not value or any(not isinstance(arg, str) or not arg for arg in value):
-            raise ValueError(f"{ARGV_ENV} must be a non-empty JSON argv array")
-        return value
+def launcher() -> list[str]:
+    """Return only the trusted executable/script prefix; never consult user argv env."""
     if os.name == "nt":
         node = shutil.which("node")
         if not node:
             raise ValueError("Gemini ACP requires node.exe on PATH")
-        return [node, str(windows_node_entry()), "--acp", "--sandbox", "--approval-mode", "default"]
+        return [node, str(windows_node_entry())]
     executable = shutil.which("gemini")
     if not executable:
         raise ValueError("Gemini CLI executable not found on PATH")
-    return [executable, "--acp", "--sandbox", "--approval-mode", "default"]
+    return [executable]
+
+
+def launch_argv() -> list[str]:
+    """Keep ACP, sandbox and approval policy fixed regardless of launcher injection."""
+    return [*launcher(), "--acp", "--sandbox", "--approval-mode", "default"]
 
 
 def _auth_error(value) -> bool:
@@ -136,22 +136,33 @@ class Bridge:
             raise ValueError("Invalid Gemini ACP JSON-RPC frame")
         return frame
 
+    async def _resolve_permission(self, token, *, approved: bool) -> None:
+        pending = self.pending.pop(token, None)
+        if pending is None:
+            return
+        request_id, allow_option, deny_option, _deadline = pending
+        option = allow_option if approved else deny_option
+        await self.send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "outcome": "selected", "optionId": option}})
+        emit({"type": "gemini_approval_resolved", "token": token})
+
     async def controls(self):
         for command in self.control.commands():
             if command.get("cmd") == "stop" and not self.stopping:
                 self.stopping = True
-                if self.submitted and self.session_id:
+                for token in list(self.pending):
+                    await self._resolve_permission(token, approved=False)
+                if self.session_id:
                     await self.send({"jsonrpc": "2.0", "method": "session/cancel",
                                      "params": {"sessionId": self.session_id}})
             elif command.get("cmd") == "submitted":
                 self.submitted = True
             elif command.get("cmd") == "approval":
-                pending = self.pending.pop(command.get("token"), None)
-                if pending is not None:
-                    request_id, allow_option, deny_option = pending
-                    option = allow_option if command.get("approved") is True else deny_option
-                    await self.send({"jsonrpc": "2.0", "id": request_id, "result": {
-                        "outcome": "selected", "optionId": option}})
+                await self._resolve_permission(command.get("token"), approved=command.get("approved") is True)
+        now = asyncio.get_running_loop().time()
+        for token, pending in list(self.pending.items()):
+            if now >= pending[3]:
+                await self._resolve_permission(token, approved=False)
         if self.pending:
             emit({"type": "gemini_poll"})
 
@@ -228,7 +239,8 @@ class Bridge:
                 await self.send({"jsonrpc": "2.0", "id": frame["id"], "result": response})
                 return
             token = uuid4().hex
-            self.pending[token] = (frame["id"], *options)
+            deadline = asyncio.get_running_loop().time() + PERMISSION_TIMEOUT_S
+            self.pending[token] = (frame["id"], *options, deadline)
             emit({"type": "gemini_approval", "token": token, "question": question,
                   "tool_name": name, "arguments": arguments})
             return
@@ -326,8 +338,9 @@ async def main():
     try:
         path = Path(sys.argv[1]).resolve(strict=True)
         ticket = Ticket.model_validate_json(path.read_bytes())
-        command = argv()
-        env = {key: value for key, value in os.environ.items() if key.upper() != ARGV_ENV}
+        command = launch_argv()
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() != "LAVENDER_GEMINI_ACP_ARGV"}
         try:
             process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME, env=env)

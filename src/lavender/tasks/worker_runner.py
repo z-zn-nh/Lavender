@@ -3147,10 +3147,8 @@ class WorkerRunner(ScriptRunner):
             allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
         elif kind == CLAUDE and credentials:
             allowed.update(claude_agent_sdk.CREDENTIAL_ENV)
-        elif kind == GEMINI:
-            allowed.add(gemini_acp.ARGV_ENV)
-            if credentials:
-                allowed.update(gemini_acp.CREDENTIAL_ENV)
+        elif kind == GEMINI and credentials:
+            allowed.update(gemini_acp.CREDENTIAL_ENV)
         elif kind == "pi_rpc":
             allowed.update({"LAVENDER_PI_RPC_ARGV", "LAVENDER_PI_PROVIDER", "LAVENDER_PI_MODEL",
                             "LAVENDER_PI_PRICES", "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "LAVENDER_EXTERNAL_SANDBOX",
