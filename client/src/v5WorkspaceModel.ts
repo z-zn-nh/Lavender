@@ -1487,20 +1487,10 @@ export function reconcileRefreshedThreads({
 }
 
 export interface CoalescedThreadDetailScheduler {
-  onConnected: (catchUpSucceeded: boolean) => void;
+  onConnected: () => void;
   onDisconnected: () => void;
-  /**
-   * Records an incoming WS frame timestamp.
-   * Returns `true` when the frame belongs to a catch-up-failed historical replay
-   * whose per-frame workspace/attention refresh side effects should be suppressed.
-   */
-  noteStreamFrame: (createdAt?: string | null) => boolean;
-  onApprovalEvent: (params: {
-    threadId: string | null;
-    approvalId: string | null;
-    eventKind: string;
-    createdAt?: string | null;
-  }) => void;
+  onReplayComplete: () => void;
+  onApprovalEvent: (threadId: string | null) => void;
   isInReplayWindow: () => boolean;
   dispose: () => void;
   getState: () => {
@@ -1513,52 +1503,24 @@ export interface CoalescedThreadDetailScheduler {
 
 export const REPLAY_REFRESH_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000, 4000, 8000];
 
-/**
- * Coalesces per-thread detail refreshes from WS approval events:
- * - Deduplicates rapid bursts per thread via debounce + per-thread single-flight.
- * - When HTTP catch-up failed before WS opened (`catchUpSucceeded === false`),
- *   suppresses per-thread `GET /threads/{id}` fan-out for all frames arriving during the
- *   initial replay quiescence window (`replayQuietMs`, bounded by `replayMaxWaitMs`)
- *   regardless of server-vs-browser clock skew, then invokes `onReplayComplete` AT MOST
- *   ONCE per connection so a single authoritative `/threads` refresh reconciles currently
- *   pending threads.
- * - Any subsequent slow historical chunk arriving within `replayHistoricalGraceMs`
- *   (before a live event is observed, anchored to `connectedAtMs` plus any positive
- *   server clock skew observed during the replay window) is absorbed silently without
- *   triggering per-thread detail fetches or duplicate `onReplayComplete` callbacks.
- * - The first genuinely live event after the replay window exits historical mode
- *   immediately and resumes normal per-thread debounced loading.
- */
+/** Debounces live detail reads per thread. Each socket starts in replay mode;
+ * the server marker ends it, with a fixed timeout for older servers. */
 export function createCoalescedThreadDetailScheduler({
   loadDetail,
   debounceMs = 100,
-  replayQuietMs = 450,
-  replayMaxWaitMs = Math.max(replayQuietMs * 4, 2_000),
-  replayHistoricalGraceMs = 60_000,
-  historicalSkewMs = 0,
-  now = () => Date.now(),
+  replayMaxWaitMs = 2_000,
   onReplayComplete,
 }: {
   loadDetail: (threadId: string) => Promise<unknown>;
   debounceMs?: number;
-  replayQuietMs?: number;
   replayMaxWaitMs?: number;
-  replayHistoricalGraceMs?: number;
-  historicalSkewMs?: number;
-  now?: () => number;
   onReplayComplete?: () => void;
 }): CoalescedThreadDetailScheduler {
   let disposed = false;
   let connected = false;
   let inReplayWindow = false;
-  let catchUpFailedOnConnection = false;
-  let replaySyncCompleted = false;
-  let connectedAtMs = 0;
-  let maxObservedServerSkewMs = 0;
-  let seenLiveEvent = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  let replayTimer: ReturnType<typeof setTimeout> | null = null;
-  let replayMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let replayFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingIds = new Set<string>();
   const inFlightIds = new Set<string>();
   const requeueAfterInFlight = new Set<string>();
@@ -1570,62 +1532,11 @@ export function createCoalescedThreadDetailScheduler({
     }
   };
 
-  const clearQuietTimer = () => {
-    if (replayTimer !== null) {
-      clearTimeout(replayTimer);
-      replayTimer = null;
+  const clearReplayFallback = () => {
+    if (replayFallbackTimer !== null) {
+      clearTimeout(replayFallbackTimer);
+      replayFallbackTimer = null;
     }
-  };
-
-  const clearReplayTimers = () => {
-    clearQuietTimer();
-    if (replayMaxTimer !== null) {
-      clearTimeout(replayMaxTimer);
-      replayMaxTimer = null;
-    }
-  };
-
-  const clearAllReplayState = () => {
-    inReplayWindow = false;
-    clearReplayTimers();
-    catchUpFailedOnConnection = false;
-    replaySyncCompleted = false;
-    maxObservedServerSkewMs = 0;
-    seenLiveEvent = false;
-  };
-
-  const parseTimestampMs = (iso?: string | null): number | null => {
-    if (!iso) return null;
-    const parsed = Date.parse(iso);
-    return Number.isFinite(parsed) ? parsed : null;
-  };
-
-  const observeReplaySkew = (ts: number | null) => {
-    if (ts === null) return;
-    const skew = ts - now();
-    if (skew > maxObservedServerSkewMs) {
-      maxObservedServerSkewMs = skew;
-    }
-  };
-
-  const classifyFrame = (createdAt?: string | null): "historical" | "live" => {
-    if (!catchUpFailedOnConnection || seenLiveEvent) return "live";
-    const ts = parseTimestampMs(createdAt);
-    if (inReplayWindow) {
-      observeReplaySkew(ts);
-      return "historical";
-    }
-    if (ts === null) {
-      return "live";
-    }
-    if (now() - connectedAtMs > replayHistoricalGraceMs) {
-      return "live";
-    }
-    const isBeforeConnect =
-      maxObservedServerSkewMs > 0
-        ? ts <= connectedAtMs + maxObservedServerSkewMs - historicalSkewMs
-        : ts < connectedAtMs - historicalSkewMs;
-    return isBeforeConnect ? "historical" : "live";
   };
 
   const flush = () => {
@@ -1664,103 +1575,43 @@ export function createCoalescedThreadDetailScheduler({
     }
   };
 
-  const finishReplayWindow = () => {
-    clearReplayTimers();
+  const finishReplay = () => {
     if (!inReplayWindow || disposed || !connected) return;
     inReplayWindow = false;
-    if (!replaySyncCompleted) {
-      replaySyncCompleted = true;
-      onReplayComplete?.();
-    }
+    clearReplayFallback();
+    onReplayComplete?.();
   };
 
-  const armReplayTimer = () => {
-    clearQuietTimer();
-    if (!inReplayWindow || disposed || !connected) return;
-    replayTimer = setTimeout(finishReplayWindow, replayQuietMs);
-  };
-
-  const onConnected = (catchUpSucceeded: boolean) => {
+  const onConnected = () => {
     if (disposed) return;
     connected = true;
-    clearAllReplayState();
-    if (!catchUpSucceeded) {
-      catchUpFailedOnConnection = true;
-      replaySyncCompleted = false;
-      connectedAtMs = now();
-      inReplayWindow = true;
-      armReplayTimer();
-      replayMaxTimer = setTimeout(finishReplayWindow, replayMaxWaitMs);
-    }
+    inReplayWindow = true;
+    clearReplayFallback();
+    replayFallbackTimer = setTimeout(finishReplay, replayMaxWaitMs);
   };
 
   const onDisconnected = () => {
     connected = false;
-    clearAllReplayState();
+    inReplayWindow = false;
+    clearReplayFallback();
     clearFlushTimer();
     pendingIds.clear();
     requeueAfterInFlight.clear();
   };
 
-  const noteStreamFrame = (createdAt?: string | null): boolean => {
-    if (disposed || !connected) return false;
-    const kind = classifyFrame(createdAt);
-    if (kind === "historical") {
-      if (inReplayWindow) {
-        armReplayTimer();
-      }
-      return true;
-    }
-    if (catchUpFailedOnConnection && !seenLiveEvent) {
-      seenLiveEvent = true;
-      if (inReplayWindow) {
-        finishReplayWindow();
-      }
-    }
-    return false;
-  };
-
-  const onApprovalEvent = ({
-    threadId,
-    createdAt,
-  }: {
-    threadId: string | null;
-    approvalId: string | null;
-    eventKind: string;
-    createdAt?: string | null;
-  }) => {
-    if (disposed || !connected) return;
-    const kind = classifyFrame(createdAt);
-    if (kind === "historical") {
-      if (inReplayWindow) {
-        armReplayTimer();
-      }
-      return;
-    }
-    if (catchUpFailedOnConnection && !seenLiveEvent) {
-      seenLiveEvent = true;
-      if (inReplayWindow) {
-        finishReplayWindow();
-      }
-    }
-    if (threadId) {
-      scheduleThread(threadId);
-    }
+  const onApprovalEvent = (threadId: string | null) => {
+    if (!inReplayWindow && threadId) scheduleThread(threadId);
   };
 
   const dispose = () => {
     disposed = true;
-    connected = false;
-    clearAllReplayState();
-    clearFlushTimer();
-    pendingIds.clear();
-    requeueAfterInFlight.clear();
+    onDisconnected();
   };
 
   return {
     onConnected,
     onDisconnected,
-    noteStreamFrame,
+    onReplayComplete: finishReplay,
     onApprovalEvent,
     isInReplayWindow: () => inReplayWindow,
     dispose,

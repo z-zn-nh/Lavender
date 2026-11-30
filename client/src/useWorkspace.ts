@@ -836,10 +836,6 @@ export function useWorkspace() {
     let replayRetryTimer: number | undefined;
     let disposed = false;
     let streamConnected = false;
-    let deferredStreamRefresh = false;
-    let deferredAttentionRefresh = false;
-    let deferredAttentionConnect = false;
-    let currentFrameHistoricalAfterSync = false;
     let replaySyncPending = false;
     let replaySyncMinGen = 0;
     let replayRetryAttempt = 0;
@@ -858,33 +854,18 @@ export function useWorkspace() {
       if (timer !== undefined) return;
       timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 180);
     };
-    const pausePendingStreamRefreshForReplay = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-        timer = undefined;
-        deferredStreamRefresh = true;
-      }
+    const clearPendingRefresh = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
     };
     const detailScheduler = createCoalescedThreadDetailScheduler({
       loadDetail: loadThreadDetail,
       onReplayComplete: () => {
         if (disposed) return;
-        if (deferredAttentionConnect) {
-          deferredAttentionConnect = false;
-          deferredAttentionRefresh = false;
-          feed.setConnected(true);
-        } else if (deferredAttentionRefresh) {
-          deferredAttentionRefresh = false;
-          feed.refresh();
-        }
-        if (deferredStreamRefresh) {
-          deferredStreamRefresh = false;
-          clearReplayRetryTimer();
-          replaySyncPending = true;
-          replaySyncMinGen = generation.current;
-          replayRetryAttempt = 0;
-          enqueueRefresh();
-        }
+        feed.setConnected(true);
+        replaySyncPending = true;
+        replaySyncMinGen = generation.current;
+        enqueueRefresh();
       },
     });
     onRefreshSettledRef.current = (threadsOk, requestGen) => {
@@ -910,102 +891,70 @@ export function useWorkspace() {
       }, delayMs);
     };
     const scheduleRefresh = () => {
-      if (detailScheduler.isInReplayWindow()) {
-        pausePendingStreamRefreshForReplay();
-        deferredStreamRefresh = true;
-        return;
-      }
-      if (currentFrameHistoricalAfterSync) {
-        return;
-      }
-      enqueueRefresh();
+      if (streamConnected && !detailScheduler.isInReplayWindow()) enqueueRefresh();
     };
     attentionFeed.current = feed;
     const refreshVisibleAttention = () => {
-      if (document.visibilityState !== "visible") return;
-      if (detailScheduler.isInReplayWindow()) {
-        deferredAttentionRefresh = true;
-        return;
-      }
-      feed.refresh();
+      if (document.visibilityState === "visible" && !detailScheduler.isInReplayWindow()) feed.refresh();
     };
     stream.on(event => {
       if (disposed) return;
       if (event.id > maxSeenEventIdRef.current) {
         maxSeenEventIdRef.current = event.id;
       }
-      const isHistoricalReplayFrame = detailScheduler.noteStreamFrame(event.created_at);
-      if (detailScheduler.isInReplayWindow()) {
-        pausePendingStreamRefreshForReplay();
-      }
-      currentFrameHistoricalAfterSync = isHistoricalReplayFrame && !detailScheduler.isInReplayWindow();
-      try {
-        setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
-        if (
-          event.kind === "approvals.created"
-          || event.kind === "approval.reassigned"
-          || event.kind === "approval.decided"
-          || event.kind === "approvals.router_approved"
-        ) {
-          const p = event.payload ?? {};
-          const approvalId =
-            typeof p.id === "string"
-              ? p.id
-              : typeof p.approval_id === "string"
-                ? p.approval_id
-                : "";
-          const payloadThreadId = typeof p.thread_id === "string" ? p.thread_id : null;
-          const payloadTaskId = typeof p.task_id === "string" ? p.task_id : null;
-          const matchedThread = payloadThreadId
-            ? threadsRef.current.find(t => t.id === payloadThreadId)
-            : payloadTaskId
-              ? threadsRef.current.find(t => t.task_id === payloadTaskId)
-              : undefined;
-          const resolvedThreadId =
-            payloadThreadId
-            ?? matchedThread?.id
-            ?? (approvalId ? approvalHintsRef.current[approvalId]?.thread_id ?? null : null);
-          if (approvalId) {
-            recordApprovalHints([
-              {
-                id: approvalId,
-                hint: {
-                  thread_id: resolvedThreadId,
-                  task_id: payloadTaskId ?? matchedThread?.task_id ?? null,
-                  folder_id:
-                    typeof p.folder_id === "string"
-                      ? p.folder_id
-                      : matchedThread?.folder_id ?? null,
-                  role:
-                    (p.role === "writer" || p.role === "reviewer" ? p.role : null)
-                    ?? matchedThread?.role
-                    ?? null,
-                  generation:
-                    typeof p.generation === "number"
-                      ? p.generation
-                      : matchedThread?.generation ?? null,
-                },
+      setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
+      if (
+        event.kind === "approvals.created"
+        || event.kind === "approval.reassigned"
+        || event.kind === "approval.decided"
+        || event.kind === "approvals.router_approved"
+      ) {
+        const p = event.payload ?? {};
+        const approvalId =
+          typeof p.id === "string"
+            ? p.id
+            : typeof p.approval_id === "string"
+              ? p.approval_id
+              : "";
+        const payloadThreadId = typeof p.thread_id === "string" ? p.thread_id : null;
+        const payloadTaskId = typeof p.task_id === "string" ? p.task_id : null;
+        const matchedThread = payloadThreadId
+          ? threadsRef.current.find(t => t.id === payloadThreadId)
+          : payloadTaskId
+            ? threadsRef.current.find(t => t.task_id === payloadTaskId)
+            : undefined;
+        const resolvedThreadId =
+          payloadThreadId
+          ?? matchedThread?.id
+          ?? (approvalId ? approvalHintsRef.current[approvalId]?.thread_id ?? null : null);
+        if (approvalId) {
+          recordApprovalHints([
+            {
+              id: approvalId,
+              hint: {
+                thread_id: resolvedThreadId,
+                task_id: payloadTaskId ?? matchedThread?.task_id ?? null,
+                folder_id:
+                  typeof p.folder_id === "string"
+                    ? p.folder_id
+                    : matchedThread?.folder_id ?? null,
+                role:
+                  (p.role === "writer" || p.role === "reviewer" ? p.role : null)
+                  ?? matchedThread?.role
+                  ?? null,
+                generation:
+                  typeof p.generation === "number"
+                    ? p.generation
+                    : matchedThread?.generation ?? null,
               },
-            ]);
-          }
-          detailScheduler.onApprovalEvent({
-            threadId: resolvedThreadId,
-            approvalId: approvalId || null,
-            eventKind: event.kind,
-            createdAt: event.created_at,
-          });
+            },
+          ]);
         }
-        if (/^approvals?\./.test(event.kind)) {
-          if (detailScheduler.isInReplayWindow()) {
-            deferredAttentionRefresh = true;
-          } else if (!isHistoricalReplayFrame) {
-            feed.refresh();
-          }
-        }
-        if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
-      } finally {
-        currentFrameHistoricalAfterSync = false;
+        detailScheduler.onApprovalEvent(resolvedThreadId);
       }
+      if (!streamConnected || detailScheduler.isInReplayWindow()) return;
+      if (/^approvals?\./.test(event.kind)) feed.refresh();
+      if (/^(task|run|result|approval|approvals|card|schedule|feedback|coordinator|adapter|subscription|usage_guard|automation\.|dossier\.stage|external\.inbox_|folder\.|thread\.|threads\.|worker\.|panel\.|pi\.)/.test(event.kind)) scheduleRefresh();
     });
     stream.onActivity(frame => {
       if (disposed) return;
@@ -1014,31 +963,20 @@ export function useWorkspace() {
     const unsubscribeProviderWaits = stream.onProviderWaits(waits => {
       if (!disposed) setProviderWaits(waits);
     });
-    stream.onConnection((value, meta) => {
+    stream.onReplayComplete(detailScheduler.onReplayComplete);
+    stream.onConnection(value => {
       if (disposed) return;
       streamConnected = value;
       resetReplayRetry();
+      clearPendingRefresh();
       if (value) {
-        detailScheduler.onConnected(meta?.catchUpSucceeded ?? true);
-        if (detailScheduler.isInReplayWindow()) {
-          pausePendingStreamRefreshForReplay();
-          deferredStreamRefresh = true;
-          deferredAttentionConnect = true;
-          deferredAttentionRefresh = true;
-        } else {
-          deferredAttentionConnect = false;
-          feed.setConnected(value);
-        }
+        detailScheduler.onConnected();
       } else {
-        deferredStreamRefresh = false;
-        deferredAttentionRefresh = false;
-        deferredAttentionConnect = false;
         detailScheduler.onDisconnected();
-        feed.setConnected(value);
+        feed.setConnected(false);
       }
       setConnected(value);
       heartbeat.setConnected(value);
-      if (value) scheduleRefresh();
     });
     void refresh();
     void stream.start();
@@ -1048,7 +986,7 @@ export function useWorkspace() {
     return () => {
       disposed = true;
       generation.current += 1;
-      window.clearTimeout(timer);
+      clearPendingRefresh();
       resetReplayRetry();
       onRefreshSettledRef.current = null;
       window.removeEventListener("focus", enqueueRefresh);
