@@ -31,12 +31,13 @@ function triggerSummary(item: AutomationItem): string {
 
 /** Generic main-area page (TASK-26 / TASK-31): aligned title, centered filter
     tabs with a sliding pill, lightweight borderless list rows, and 16px bottom margin. */
-export default function PageView({ kind, tasks, archivedTasks, automations, onTask, onToggleAutomation,
+export default function PageView({ kind, tasks, archivedTasks, automations, hasTopBanner = false, onTask, onToggleAutomation,
     onReanchorAutomation, onConvertAutomationToReminder, onDeterministicRule }: {
 	kind: PageKind;
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
 	automations: AutomationItem[];
+	hasTopBanner?: boolean;
 	onTask: (taskId: string) => void;
 	onToggleAutomation?: (item: AutomationItem) => void;
 	onReanchorAutomation?: (item: AutomationItem) => void;
@@ -327,7 +328,10 @@ export default function PageView({ kind, tasks, archivedTasks, automations, onTa
 	}
 
 	return <section className="pageview view-enter relative flex h-full min-h-0 min-w-0 flex-col" aria-label={title}>
-		<div className="mx-auto flex w-full max-w-[760px] justify-center px-6 pb-3 pt-[calc(var(--titlebar-h)+8px)]">
+		<div
+			className="mx-auto flex w-full max-w-[760px] justify-center px-6 pb-3 pt-[calc(var(--titlebar-h)+8px)]"
+			style={hasTopBanner ? { paddingTop: 8 } : undefined}
+		>
 			<div className="pageview-filters relative flex w-fit items-center gap-1 rounded-full border border-border bg-foreground/[0.03] p-0.5" role="tablist">
 				{pill && <span aria-hidden="true"
 					className="pageview-chip-indicator pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-full bg-foreground/[0.09] transition-[transform,width] duration-200 ease-out"

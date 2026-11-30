@@ -27,6 +27,7 @@ import {
   createThread as apiCreateThread,
   getAttention,
   getAutomations,
+  getEvents,
   getFolders,
   getInbox,
   getInboxDetail,
@@ -124,6 +125,8 @@ export function useWorkspace() {
   const [threads, setThreads] = useState<ThreadView[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsSnapshotEventId, setThreadsSnapshotEventId] = useState(0);
+  const [threadsSnapshotTimeMs, setThreadsSnapshotTimeMs] = useState<number | undefined>(undefined);
+  const [locallyCancelledThreadIds, setLocallyCancelledThreadIds] = useState<Set<string>>(() => new Set());
   const [threadDetails, setThreadDetails] = useState<Record<string, ThreadDetail>>({});
   const [failedThreadDetailIds, setFailedThreadDetailIds] = useState<Set<string>>(() => new Set());
   const [reconcileFailedApprovalIds, setReconcileFailedApprovalIds] = useState<Set<string>>(() => new Set());
@@ -163,6 +166,16 @@ export function useWorkspace() {
   threadsRef.current = threads;
   const threadsLoadedRef = useRef(threadsLoaded);
   threadsLoadedRef.current = threadsLoaded;
+  const threadsSnapshotEventIdRef = useRef(threadsSnapshotEventId);
+  threadsSnapshotEventIdRef.current = threadsSnapshotEventId;
+  const threadsSnapshotTimeMsRef = useRef(threadsSnapshotTimeMs);
+  threadsSnapshotTimeMsRef.current = threadsSnapshotTimeMs;
+  const locallyCancelledThreadIdsRef = useRef(locallyCancelledThreadIds);
+  locallyCancelledThreadIdsRef.current = locallyCancelledThreadIds;
+  const failedThreadDetailIdsRef = useRef(failedThreadDetailIds);
+  failedThreadDetailIdsRef.current = failedThreadDetailIds;
+  const reconcileFailedApprovalIdsRef = useRef(reconcileFailedApprovalIds);
+  reconcileFailedApprovalIdsRef.current = reconcileFailedApprovalIds;
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const detailsRef = useRef(details);
@@ -185,9 +198,34 @@ export function useWorkspace() {
   approvalReceiptsRef.current = approvalReceipts;
   const inFlightApprovalsRef = useRef<Set<string>>(new Set());
 
+  const markReconcileFailed = useCallback((approvalId: string) => {
+    if (!approvalId) return;
+    if (!reconcileFailedApprovalIdsRef.current.has(approvalId)) {
+      const next = new Set(reconcileFailedApprovalIdsRef.current);
+      next.add(approvalId);
+      reconcileFailedApprovalIdsRef.current = next;
+    }
+    setReconcileFailedApprovalIds(current => {
+      if (current.has(approvalId)) return current;
+      const next = new Set(current);
+      next.add(approvalId);
+      return next;
+    });
+  }, []);
+
   const clearReconcileFailures = useCallback((ids: Iterable<string>) => {
     const idList = [...ids].filter(Boolean);
     if (idList.length === 0) return;
+    if (reconcileFailedApprovalIdsRef.current.size > 0) {
+      const nextRef = new Set(reconcileFailedApprovalIdsRef.current);
+      let refChanged = false;
+      for (const id of idList) {
+        if (nextRef.delete(id)) refChanged = true;
+      }
+      if (refChanged) {
+        reconcileFailedApprovalIdsRef.current = nextRef;
+      }
+    }
     setReconcileFailedApprovalIds(current => {
       if (current.size === 0) return current;
       let changed = false;
@@ -273,8 +311,14 @@ export function useWorkspace() {
     }
   }, [clearReconcileFailures]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<boolean> => {
     const request = ++generation.current;
+    const threadsFetchStartedEventId = Math.max(
+      maxSeenEventIdRef.current,
+      ...eventsRef.current.map(ev => ev.id),
+      0,
+    );
+    const threadsFetchStartedAtMs = Date.now();
     try {
       const [
         tasksResult,
@@ -295,7 +339,7 @@ export function useWorkspace() {
         getWorkers(),
         getPanels(),
       ]);
-      if (request !== generation.current) return;
+      if (request !== generation.current) return false;
 
       if (tasksResult.status === "fulfilled") {
         setTasks(tasksResult.value.tasks);
@@ -315,14 +359,12 @@ export function useWorkspace() {
 
       const nextThreads = threadsResult.status === "fulfilled" ? threadsResult.value : null;
       if (nextThreads) {
-        const snapshotId = Math.max(
-          maxSeenEventIdRef.current,
-          ...eventsRef.current.map(ev => ev.id),
-          0,
-        );
         setThreads(nextThreads.threads);
         setThreadsLoaded(true);
-        setThreadsSnapshotEventId(snapshotId);
+        threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
+        threadsSnapshotTimeMsRef.current = threadsFetchStartedAtMs;
+        setThreadsSnapshotEventId(threadsFetchStartedEventId);
+        setThreadsSnapshotTimeMs(threadsFetchStartedAtMs);
       }
       if (workersResult.status === "fulfilled") {
         setWorkers(workersResult.value.workers);
@@ -392,38 +434,6 @@ export function useWorkspace() {
         })();
       }
 
-      const validThreadIds = nextThreads ? new Set(nextThreads.threads.map(t => t.id)) : null;
-      if (validThreadIds) {
-        for (const id of [...trackedThreadIds.current]) {
-          if (!validThreadIds.has(id)) {
-            trackedThreadIds.current.delete(id);
-          }
-        }
-        setThreadDetails(current => {
-          let changed = false;
-          const next: Record<string, ThreadDetail> = {};
-          for (const [id, item] of Object.entries(current)) {
-            if (!validThreadIds.has(id)) {
-              changed = true;
-              continue;
-            }
-            next[id] = item;
-          }
-          return changed ? next : current;
-        });
-        setFailedThreadDetailIds(current => {
-          let changed = false;
-          const next = new Set(current);
-          for (const id of [...next]) {
-            if (!validThreadIds.has(id)) {
-              next.delete(id);
-              changed = true;
-            }
-          }
-          return changed ? next : current;
-        });
-      }
-
       const cachedDetailsSnapshot = threadDetailsRef.current;
       const threadIdsToFetch = new Set<string>();
       const staleZeroPendingIds = new Set<string>();
@@ -444,6 +454,46 @@ export function useWorkspace() {
             threadIdsToFetch.add(item.id);
           }
         }
+      }
+
+      const validThreadIds = nextThreads ? new Set(nextThreads.threads.map(t => t.id)) : null;
+      if (validThreadIds) {
+        for (const id of [...trackedThreadIds.current]) {
+          if (!validThreadIds.has(id)) {
+            trackedThreadIds.current.delete(id);
+          }
+        }
+        setThreadDetails(current => {
+          let changed = false;
+          const next: Record<string, ThreadDetail> = {};
+          for (const [id, item] of Object.entries(current)) {
+            if (!validThreadIds.has(id)) {
+              changed = true;
+              continue;
+            }
+            if (staleZeroPendingIds.has(id)) {
+              const nonPending = item.approvals.filter(a => a.status !== "pending");
+              if (item.pending_approvals !== 0 || nonPending.length !== item.approvals.length) {
+                changed = true;
+                next[id] = { ...item, pending_approvals: 0, approvals: nonPending };
+                continue;
+              }
+            }
+            next[id] = item;
+          }
+          return changed ? next : current;
+        });
+        setFailedThreadDetailIds(current => {
+          let changed = false;
+          const next = new Set(current);
+          for (const id of [...next]) {
+            if (!validThreadIds.has(id)) {
+              next.delete(id);
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
       }
 
       for (const id of threadIdsToFetch) {
@@ -474,8 +524,6 @@ export function useWorkspace() {
           () => {
             if (request !== generation.current || threadDetailSeqRef.current[id] !== nextSeq) return;
             if (staleZeroPendingIds.has(id)) {
-              // Re-fetch failed after /threads reported pending_approvals === 0:
-              // drop stale pending items so expired cache never resurrects old approvals.
               setThreadDetails(current => {
                 if (!current[id]) return current;
                 const next = { ...current };
@@ -492,11 +540,13 @@ export function useWorkspace() {
           },
         );
       }
+      return legacyErrors.length === 0 && threadsResult.status === "fulfilled";
     } catch (exc) {
       if (request === generation.current) {
         setError(errorText(exc));
         setLoading(false);
       }
+      return false;
     }
   }, [clearReconcileFailures]);
 
@@ -602,19 +652,27 @@ export function useWorkspace() {
         approvalReceipts,
         threadsLoaded,
         threadsSnapshotEventId,
+        threadsSnapshotTimeMs,
+        locallyCancelledThreadIds,
+        failedThreadDetailIds,
       }),
     [
       approvalReceipts,
       decisions,
+      failedThreadDetailIds,
       folders,
+      locallyCancelledThreadIds,
       threadDetailValues,
       threads,
       threadsLoaded,
       threadsSnapshotEventId,
+      threadsSnapshotTimeMs,
       visibleDetails,
       visibleEvents,
     ],
   );
+  const approvalStateRef = useRef(approvalState);
+  approvalStateRef.current = approvalState;
   const pendingApprovals = approvalState.pending;
   const cancelledThreadIds = approvalState.cancelledThreadIds;
   const cancelledTaskIds = approvalState.cancelledTaskIds;
@@ -675,6 +733,9 @@ export function useWorkspace() {
       setDecisions(current => ({ ...current, [approval.id]: action === "approve" ? "approved" : "denied" }));
       return;
     }
+    if (reconcileFailedApprovalIdsRef.current.has(approval.id)) {
+      throw new ApiError(409, "状态同步失败，请刷新确认");
+    }
     if (inFlightApprovalsRef.current.has(approval.id)) {
       return;
     }
@@ -683,42 +744,37 @@ export function useWorkspace() {
 
     let knownThreads = threadsRef.current;
     let knownThreadsLoaded = threadsLoadedRef.current;
+    let liveSnapshotEventId = threadsSnapshotEventIdRef.current;
+    let liveSnapshotTimeMs = threadsSnapshotTimeMsRef.current;
 
     try {
       if (!knownThreadsLoaded && approval.task_id && !approval.thread_id) {
+        const threadsFetchStartedEventId = Math.max(
+          maxSeenEventIdRef.current,
+          ...eventsRef.current.map(ev => ev.id),
+          0,
+        );
+        const threadsFetchStartedAtMs = Date.now();
         try {
           const fresh = await getThreads();
-          const snapshotId = Math.max(
-            maxSeenEventIdRef.current,
-            ...eventsRef.current.map(ev => ev.id),
-            0,
-          );
           knownThreads = fresh.threads;
           knownThreadsLoaded = true;
+          liveSnapshotEventId = threadsFetchStartedEventId;
+          liveSnapshotTimeMs = threadsFetchStartedAtMs;
+          threadsSnapshotEventIdRef.current = threadsFetchStartedEventId;
+          threadsSnapshotTimeMsRef.current = threadsFetchStartedAtMs;
           setThreads(fresh.threads);
           setThreadsLoaded(true);
-          setThreadsSnapshotEventId(snapshotId);
+          setThreadsSnapshotEventId(threadsFetchStartedEventId);
+          setThreadsSnapshotTimeMs(threadsFetchStartedAtMs);
           setResourceErrors(current => ({ ...current, threads: null }));
         } catch (exc) {
           setResourceErrors(current => ({ ...current, threads: classifyResourceError(exc) }));
         }
       }
 
-      const target = resolveApprovalTarget(
-        approval,
-        knownThreads,
-        options?.surface ?? "chat",
-        knownThreadsLoaded,
-      );
-      const matchedThread = approval.thread_id
-        ? knownThreads.find(t => t.id === approval.thread_id)
-        : approval.task_id
-          ? knownThreads.find(t => t.task_id === approval.task_id)
-          : undefined;
-      const relatedThreadId =
-        target.kind === "thread" ? target.threadId : approval.thread_id ?? matchedThread?.id ?? null;
-
-      // Pre-POST terminal cancellation guard across all authoritative sources.
+      // Build unified approval state BEFORE target resolution and cancellation checks so
+      // raw approvals missing thread_id/task_id are normalized via threadDetails/byId first.
       const combinedDetailsMap = new Map<string, InboxDetail>();
       for (const item of detailsRef.current) combinedDetailsMap.set(item.task.id, item);
       for (const [id, item] of Object.entries(extraDetailsRef.current)) {
@@ -733,19 +789,41 @@ export function useWorkspace() {
         threadDetails: Object.values(threadDetailsRef.current),
         approvalReceipts: approvalReceiptsRef.current,
         threadsLoaded: knownThreadsLoaded,
+        threadsSnapshotEventId: liveSnapshotEventId,
+        threadsSnapshotTimeMs: liveSnapshotTimeMs,
+        locallyCancelledThreadIds: locallyCancelledThreadIdsRef.current,
+        failedThreadDetailIds: failedThreadDetailIdsRef.current,
       });
+      const normalizedApproval = liveState.byId.get(approval.id) ?? approval;
+
+      const target = resolveApprovalTarget(
+        normalizedApproval,
+        knownThreads,
+        options?.surface ?? "chat",
+        knownThreadsLoaded,
+      );
+      const matchedThread = normalizedApproval.thread_id
+        ? knownThreads.find(t => t.id === normalizedApproval.thread_id)
+        : normalizedApproval.task_id
+          ? knownThreads.find(t => t.task_id === normalizedApproval.task_id)
+          : undefined;
+      const relatedThreadId =
+        target.kind === "thread" ? target.threadId : normalizedApproval.thread_id ?? matchedThread?.id ?? null;
+
       const cancelledByDetail = Boolean(
-        relatedThreadId && threadDetailsRef.current[relatedThreadId]?.status === "cancelled",
+        relatedThreadId
+        && (threadDetailsRef.current[relatedThreadId]?.status === "cancelled"
+          || locallyCancelledThreadIdsRef.current.has(relatedThreadId)),
       );
       const cancelledByTaskList = Boolean(
-        approval.task_id
-        && (liveState.taskStatuses.get(approval.task_id) === "cancelled"
-          || tasksRef.current.find(t => t.task.id === approval.task_id)?.task.status === "cancelled"),
+        normalizedApproval.task_id
+        && (liveState.taskStatuses.get(normalizedApproval.task_id) === "cancelled"
+          || tasksRef.current.find(t => t.task.id === normalizedApproval.task_id)?.task.status === "cancelled"),
       );
       if (
         cancelledByDetail
         || cancelledByTaskList
-        || isApprovalThreadCancelled(approval, liveState.cancelledThreadIds, liveState.cancelledTaskIds, knownThreads)
+        || isApprovalThreadCancelled(normalizedApproval, liveState.cancelledThreadIds, liveState.cancelledTaskIds, knownThreads)
       ) {
         throw new Error("线程已取消，无法再提交审批");
       }
@@ -786,8 +864,8 @@ export function useWorkspace() {
               reconciledReceipt = found;
               applyApprovalReceipt(found, relatedThreadId);
             }
-          } else if (approval.task_id) {
-            const detail = await loadTaskDetail(approval.task_id).catch(() => null);
+          } else if (normalizedApproval.task_id) {
+            const detail = await loadTaskDetail(normalizedApproval.task_id).catch(() => null);
             if (detail?.task.status === "cancelled") {
               reconciledCancelled = true;
             }
@@ -803,7 +881,7 @@ export function useWorkspace() {
             clearReconcileFailures([approval.id]);
             throw new ApiError(409, reconciledCancelled ? "线程已取消，已同步最新状态。" : "该审批已在其他位置处理，已同步最新回执。");
           }
-          setReconcileFailedApprovalIds(current => new Set(current).add(approval.id));
+          markReconcileFailed(approval.id);
           throw new ApiError(409, "状态同步失败，请刷新确认");
         }
         throw exc;
@@ -817,35 +895,75 @@ export function useWorkspace() {
         return next;
       });
     }
-  }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, syncAfterMutation]);
+  }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, markReconcileFailed, syncAfterMutation]);
 
   const reconcileApproval = useCallback(async (approval: Approval) => {
     if (approval.id.startsWith("demo-")) {
       clearReconcileFailures([approval.id]);
       return;
     }
-    const matchedThread = approval.thread_id
-      ? threadsRef.current.find(t => t.id === approval.thread_id)
-      : approval.task_id
-        ? threadsRef.current.find(t => t.task_id === approval.task_id)
+    const normalized = approvalStateRef.current.byId.get(approval.id) ?? approval;
+    const matchedThread = normalized.thread_id
+      ? threadsRef.current.find(t => t.id === normalized.thread_id)
+      : normalized.task_id
+        ? threadsRef.current.find(t => t.task_id === normalized.task_id)
         : undefined;
-    const relatedThreadId = approval.thread_id ?? matchedThread?.id ?? null;
+    const relatedThreadId = normalized.thread_id ?? matchedThread?.id ?? null;
 
     if (relatedThreadId) {
       const detail = await loadThreadDetail(relatedThreadId);
       const found = detail?.approvals.find(item => item.id === approval.id);
       if (detail && (found || detail.status === "cancelled")) {
         clearReconcileFailures([approval.id]);
+      } else {
+        throw new Error("未能确认该线程审批的最新状态，请稍后重试。");
       }
-    } else if (approval.task_id) {
-      const detail = await loadTaskDetail(approval.task_id);
+    } else if (normalized.task_id) {
+      const detail = await loadTaskDetail(normalized.task_id);
       const found = detail?.approvals.find(item => item.id === approval.id);
       if (detail && (found || detail.task.status === "cancelled")) {
         clearReconcileFailures([approval.id]);
+      } else {
+        throw new Error("未能确认该任务审批的最新状态，请稍后重试。");
       }
     } else {
-      await refresh();
-      clearReconcileFailures([approval.id]);
+      const delta = await getEvents(maxSeenEventIdRef.current);
+      const fetchedEvents = [...delta.events];
+      const hasDecisionInEvents = (list: readonly LavenderEvent[]) =>
+        list.some(ev => {
+          const p = ev.payload;
+          const id = typeof p.id === "string" ? p.id : typeof p.approval_id === "string" ? p.approval_id : "";
+          return (
+            id === approval.id
+            && (ev.kind === "approval.decided" || ev.kind === "approvals.router_approved")
+          );
+        });
+      let resolvedInStream = hasDecisionInEvents(fetchedEvents);
+      if (!resolvedInStream) {
+        const full = await getEvents(0);
+        fetchedEvents.push(...full.events);
+        resolvedInStream = hasDecisionInEvents(full.events);
+      }
+      if (fetchedEvents.length > 0) {
+        for (const ev of fetchedEvents) {
+          if (ev.id > maxSeenEventIdRef.current) {
+            maxSeenEventIdRef.current = ev.id;
+          }
+        }
+        setEvents(current => {
+          const byId = new Map<number, LavenderEvent>();
+          for (const ev of current) byId.set(ev.id, ev);
+          for (const ev of fetchedEvents) byId.set(ev.id, ev);
+          return [...byId.values()].sort((a, b) => a.id - b.id);
+        });
+      }
+      const refreshed = await refresh();
+      if (resolvedInStream || refreshed) {
+        clearReconcileFailures([approval.id]);
+      } else {
+        throw new Error("状态同步失败，请稍后重试。");
+      }
+      return;
     }
     await syncAfterMutation();
   }, [clearReconcileFailures, loadTaskDetail, loadThreadDetail, refresh, syncAfterMutation]);
@@ -925,7 +1043,28 @@ export function useWorkspace() {
   const cancelThread = useCallback(async (threadId: string, cancelWholeThread = false): Promise<ThreadCancelResponse> => {
     const res = await apiCancelThread(threadId, cancelWholeThread);
     if (cancelWholeThread) {
-      setThreads(current => current.map(item => (item.id === threadId ? { ...item, status: "cancelled", active: false } : item)));
+      if (!locallyCancelledThreadIdsRef.current.has(threadId)) {
+        const nextCancelled = new Set(locallyCancelledThreadIdsRef.current);
+        nextCancelled.add(threadId);
+        locallyCancelledThreadIdsRef.current = nextCancelled;
+      }
+      setLocallyCancelledThreadIds(current => {
+        if (current.has(threadId)) return current;
+        const next = new Set(current);
+        next.add(threadId);
+        return next;
+      });
+      setThreads(current =>
+        current.map(item => (item.id === threadId ? { ...item, status: "cancelled", active: false } : item)),
+      );
+      setThreadDetails(current => {
+        const existing = current[threadId];
+        if (!existing) return current;
+        return {
+          ...current,
+          [threadId]: { ...existing, status: "cancelled", active: false },
+        };
+      });
     }
     await syncAfterMutation(() => loadThreadDetail(threadId));
     return res;
@@ -964,6 +1103,7 @@ export function useWorkspace() {
     resourceErrors,
     cards,
     pending,
+    approvalState,
     pendingApprovals,
     pendingApprovalGap,
     approvalAttention,

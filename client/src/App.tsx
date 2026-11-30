@@ -420,6 +420,15 @@ export default function App() {
 	const foregroundTask = running && background !== running.task.id ? running : null;
 	const hasWorkContent = Boolean(running || state !== "idle");
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
+	const hasNonChatBanner = view !== "chat" && Boolean(data.coreUnresponsive || showChatConnectionStatus || actionError);
+	async function handleReconcileApproval(approval: Approval) {
+		setActionError(null);
+		try {
+			await data.reconcileApproval(approval);
+		} catch (exc) {
+			setActionError(errorText(exc));
+		}
+	}
 
 	return <div
 		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
@@ -709,7 +718,7 @@ export default function App() {
 														<span>状态同步失败，请刷新确认</span>
 														<button
 															type="button"
-															onClick={() => void data.reconcileApproval(item.approval)}
+															onClick={() => void handleReconcileApproval(item.approval)}
 															className="shrink-0 font-medium underline underline-offset-2"
 														>
 															刷新状态
@@ -781,12 +790,10 @@ export default function App() {
 				</button>
 			</div>}
 
-			{showChatConnectionStatus && (
+			{view === "chat" && showChatConnectionStatus && (
 				<div
 					className={`pointer-events-none absolute inset-x-0 z-[68] flex justify-center px-4 ${
-						view === "chat"
-							? (data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]")
-							: "top-[calc(var(--titlebar-h)+0.25rem)]"
+						data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"
 					}`}
 				>
 					<span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
@@ -796,12 +803,10 @@ export default function App() {
 				</div>
 			)}
 
-			{actionError && (
+			{view === "chat" && actionError && (
 				<div
 					className={`pointer-events-none absolute inset-x-0 z-[70] flex justify-center px-4 ${
-						view === "chat"
-							? (data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]")
-							: (data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--titlebar-h)+2.25rem)]" : "top-[calc(var(--titlebar-h)+0.25rem)]")
+						data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]"
 					}`}
 				>
 					<div
@@ -820,9 +825,43 @@ export default function App() {
 				</div>
 			)}
 
-			<div className={`grid h-full min-h-0 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
+			<div className="flex h-full min-h-0 min-w-0 flex-col">
+			{hasNonChatBanner && (
+				<div
+					data-slot="non-chat-banners"
+					className="shrink-0 flex flex-col items-center gap-1.5 border-b border-border/60 bg-background/95 px-4 pb-2 pt-[calc(var(--titlebar-h)+6px)]"
+				>
+					{data.coreUnresponsive && (
+						<div aria-hidden="true" className="h-7 shrink-0" />
+					)}
+					{showChatConnectionStatus && (
+						<span className="flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-sm" role="status">
+							<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+							{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
+						</span>
+					)}
+					{actionError && (
+						<div
+							role="alert"
+							className="flex max-w-full items-center gap-2 rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-sm"
+						>
+							<span className="min-w-0 truncate">{actionError}</span>
+							<button
+								type="button"
+								onClick={() => setActionError(null)}
+								className="shrink-0 text-dim underline underline-offset-2 hover:text-ink"
+							>
+								关闭
+							</button>
+						</div>
+					)}
+				</div>
+			)}
+
+			<div className={`grid min-h-0 flex-1 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
 				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
 					archivedTasks={data.archivedTasks} automations={data.automations}
+					hasTopBanner={hasNonChatBanner}
 					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
 					onReanchorAutomation={item => void reanchorAutomationRule(item)}
 					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)}
@@ -832,6 +871,7 @@ export default function App() {
 						panelId={selectedPanelId}
 						cachedPanel={selectedPanel}
 						listError={data.resourceErrors.panels}
+						hasTopBanner={hasNonChatBanner}
 						onRetryList={() => void data.refresh()}
 						onAskRouter={startPrompt}
 					/>
@@ -849,8 +889,12 @@ export default function App() {
 						busyApprovalIds={data.busyApprovalIds}
 						reconcileFailedApprovalIds={data.reconcileFailedApprovalIds}
 						approvalReceipts={data.approvalReceipts}
+						approvalStateById={data.approvalState.byId}
+						approvalStateDecided={data.approvalState.decided}
+						suppressedPendingApprovalIds={data.approvalState.suppressedPendingIds}
 						cancelledThreadIds={data.cancelledThreadIds}
 						cancelledTaskIds={data.cancelledTaskIds}
+						hasTopBanner={hasNonChatBanner}
 						detailError={
 							data.failedThreadDetailIds.has(selectedThreadId)
 								? (data.resourceErrors.threads ?? {
@@ -869,15 +913,15 @@ export default function App() {
 						onAskAboutApproval={handleAskAboutApproval}
 					/>
 				)}
-				{view === "plugins" && <section className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]">
+				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
 					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
 						<p className="text-sm font-medium text-foreground">插件</p>
 						<p className="mt-1 text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
 					</div>
 				</section>}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
-					<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
-						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />
+					{!hasNonChatBanner && <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
+						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />}
 					<TaskDetail taskId={selectedTaskId} detail={selectedTaskDetail} taskView={selectedTaskView}
 						liveEvents={data.events} decisions={data.decisions}
 						onDecide={data.decide} onOpenArtifact={openArtifact}
@@ -935,6 +979,9 @@ export default function App() {
 						busyApprovalIds={data.busyApprovalIds}
 						reconcileFailedApprovalIds={data.reconcileFailedApprovalIds}
 						approvalReceipts={data.approvalReceipts}
+						approvalStateById={data.approvalState.byId}
+						approvalStateDecided={data.approvalState.decided}
+						suppressedPendingApprovalIds={data.approvalState.suppressedPendingIds}
 						cancelledThreadIds={data.cancelledThreadIds}
 						cancelledTaskIds={data.cancelledTaskIds}
 						onDecide={data.decide}
@@ -956,11 +1003,12 @@ export default function App() {
 					maximized={panelMaximized} onToggleMaximize={() => setPanelMaximized(value => !value)}
 					onClose={closePanel} />}
 			</div>
+			</div>
 		</main>
 		{data.coreUnresponsive && <div className={`pointer-events-none absolute inset-x-0 z-[80] col-start-2 row-start-1 flex justify-center px-3 ${view === "chat" ? "top-[var(--chat-header-h)]" : "top-[var(--titlebar-h)]"}`}>
 			<span className="rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">核心无响应，请重启</span>
 		</div>}
-		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={data.refresh}
+		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={async () => { await data.refresh(); }}
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<WorkersDialog open={workersOpen} onOpenChange={setWorkersOpen}

@@ -58,6 +58,9 @@ function formatTime(iso: string): string {
   });
 }
 
+const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
+const EMPTY_DECISIONS: Record<string, string> = {};
+
 export default function ThreadView({
   threadId,
   threadSummary,
@@ -67,8 +70,12 @@ export default function ThreadView({
   decisions,
   busyApprovalIds,
   approvalReceipts,
+  approvalStateById = EMPTY_APPROVAL_MAP,
+  approvalStateDecided = EMPTY_DECISIONS,
+  suppressedPendingApprovalIds = EMPTY_ID_SET,
   detailError = null,
   connected = true,
+  hasTopBanner = false,
   cancelledThreadIds = EMPTY_ID_SET,
   cancelledTaskIds = EMPTY_ID_SET,
   reconcileFailedApprovalIds = EMPTY_ID_SET,
@@ -88,8 +95,12 @@ export default function ThreadView({
   decisions: Record<string, string>;
   busyApprovalIds: Record<string, boolean>;
   approvalReceipts: Record<string, Approval | ThreadApprovalView>;
+  approvalStateById?: ReadonlyMap<string, Approval>;
+  approvalStateDecided?: Record<string, string>;
+  suppressedPendingApprovalIds?: ReadonlySet<string>;
   detailError?: ResourceErrorInfo | null;
   connected?: boolean;
+  hasTopBanner?: boolean;
   cancelledThreadIds?: ReadonlySet<string>;
   cancelledTaskIds?: ReadonlySet<string>;
   reconcileFailedApprovalIds?: ReadonlySet<string>;
@@ -119,8 +130,11 @@ export default function ThreadView({
   const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
+  const [hasMoreEvents, setHasMoreEvents] = useState(false);
   const eventsSeqRef = useRef(0);
   const eventsAbortRef = useRef<AbortController | null>(null);
+  const inFlightFetchRef = useRef(false);
+  const pendingFetchModeRef = useRef<"full" | "incremental" | null>(null);
   const lastEventIdRef = useRef(0);
   const wsSyncTimerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
@@ -145,6 +159,8 @@ export default function ThreadView({
       aliveRef.current = false;
       eventsAbortRef.current?.abort();
       eventsAbortRef.current = null;
+      inFlightFetchRef.current = false;
+      pendingFetchModeRef.current = null;
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
@@ -155,6 +171,8 @@ export default function ThreadView({
   useEffect(() => {
     eventsAbortRef.current?.abort();
     eventsAbortRef.current = null;
+    inFlightFetchRef.current = false;
+    pendingFetchModeRef.current = null;
     if (wsSyncTimerRef.current !== null) {
       window.clearTimeout(wsSyncTimerRef.current);
       wsSyncTimerRef.current = null;
@@ -163,6 +181,7 @@ export default function ThreadView({
     lastEventIdRef.current = 0;
     stickySeenIdsRef.current = new Set();
     setThreadEvents([]);
+    setHasMoreEvents(false);
     setEventsError(null);
     setPromptBusy(false);
     setCancelBusy(null);
@@ -173,44 +192,90 @@ export default function ThreadView({
 
   const fetchEvents = useCallback(async (mode: "full" | "incremental" = "full") => {
     const requestThreadId = threadId;
+    if (inFlightFetchRef.current && activeThreadIdRef.current === requestThreadId) {
+      // Single-flight catch-up: never abort an active pagination pass for the same thread;
+      // coalesce incoming WS/manual triggers into a follow-up pass once this one settles.
+      pendingFetchModeRef.current =
+        mode === "full" || pendingFetchModeRef.current === "full" ? "full" : "incremental";
+      return;
+    }
+
+    inFlightFetchRef.current = true;
+    pendingFetchModeRef.current = null;
     const seq = ++eventsSeqRef.current;
-    eventsAbortRef.current?.abort();
     const controller = new AbortController();
     eventsAbortRef.current = controller;
 
-    const startAfter = mode === "incremental" && lastEventIdRef.current > 0
-      ? lastEventIdRef.current
-      : 0;
-
     setEventsLoading(true);
     setEventsError(null);
+
+    let nextMode: "full" | "incremental" | null = mode;
     try {
-      const res = await fetchThreadEventsPaginated(
-        (after, limit) => getThreadEvents(requestThreadId, after, limit, controller.signal),
-        startAfter,
-        {
-          pageSize: 500,
-          shouldContinue: () =>
-            aliveRef.current
-            && activeThreadIdRef.current === requestThreadId
-            && eventsSeqRef.current === seq
-            && !controller.signal.aborted,
-        },
-      );
-      if (
-        !aliveRef.current
-        || activeThreadIdRef.current !== requestThreadId
-        || eventsSeqRef.current !== seq
-        || controller.signal.aborted
-      ) {
-        return;
+      while (nextMode !== null) {
+        const currentMode: "full" | "incremental" = nextMode;
+        nextMode = null;
+
+        const startAfter =
+          currentMode === "incremental" && lastEventIdRef.current > 0
+            ? lastEventIdRef.current
+            : 0;
+        let committedFirstFullPage = false;
+
+        const res = await fetchThreadEventsPaginated(
+          (after, limit) => getThreadEvents(requestThreadId, after, limit, controller.signal),
+          startAfter,
+          {
+            pageSize: 500,
+            shouldContinue: () =>
+              aliveRef.current
+              && activeThreadIdRef.current === requestThreadId
+              && eventsSeqRef.current === seq
+              && !controller.signal.aborted,
+            onPage: (pageEvents, pageLastEventId) => {
+              if (
+                !aliveRef.current
+                || activeThreadIdRef.current !== requestThreadId
+                || eventsSeqRef.current !== seq
+                || controller.signal.aborted
+              ) {
+                return;
+              }
+              if (pageLastEventId > lastEventIdRef.current) {
+                lastEventIdRef.current = pageLastEventId;
+              }
+              if (startAfter === 0 && !committedFirstFullPage) {
+                committedFirstFullPage = true;
+                setThreadEvents(mergeThreadEvents([], pageEvents));
+              } else if (pageEvents.length > 0) {
+                setThreadEvents(current => mergeThreadEvents(current, pageEvents));
+              }
+            },
+          },
+        );
+        if (
+          !aliveRef.current
+          || activeThreadIdRef.current !== requestThreadId
+          || eventsSeqRef.current !== seq
+          || controller.signal.aborted
+        ) {
+          return;
+        }
+        if (res.lastEventId > lastEventIdRef.current) {
+          lastEventIdRef.current = res.lastEventId;
+        }
+        if (startAfter === 0 && !committedFirstFullPage) {
+          setThreadEvents(res.events);
+        }
+        setHasMoreEvents(res.hasMore);
+
+        const queued = pendingFetchModeRef.current;
+        if (queued) {
+          pendingFetchModeRef.current = null;
+          // If we already advanced lastEventId during this pass, follow up incrementally
+          // unless a full reset was explicitly queued while cursor was still 0.
+          nextMode = queued === "full" && lastEventIdRef.current === 0 ? "full" : "incremental";
+        }
       }
-      if (res.lastEventId > lastEventIdRef.current) {
-        lastEventIdRef.current = res.lastEventId;
-      }
-      setThreadEvents(current =>
-        startAfter > 0 ? mergeThreadEvents(current, res.events) : res.events,
-      );
     } catch (exc) {
       if (
         !aliveRef.current
@@ -228,6 +293,7 @@ export default function ThreadView({
         && activeThreadIdRef.current === requestThreadId
         && eventsSeqRef.current === seq
       ) {
+        inFlightFetchRef.current = false;
         setEventsLoading(false);
       }
     }
@@ -248,33 +314,68 @@ export default function ThreadView({
     }
   }, [connected, fetchEvents, onLoadDetail, threadId]);
 
-  // React to live WS events that could belong to this thread.
+  // React strictly to live WS events belonging to THIS thread (never trigger from unrelated threads).
   const latestRelevantWsId = useMemo(() => {
     const knownRunIds = new Set<string>();
+    const knownApprovalIds = new Set<string>();
     if (thread?.latest_run?.id) knownRunIds.add(thread.latest_run.id);
+    if (detail) {
+      for (const apr of detail.approvals) {
+        knownApprovalIds.add(apr.id);
+      }
+    }
+    for (const apr of approvalStateById.values()) {
+      if (apr.thread_id === threadId || (thread?.task_id && apr.task_id === thread.task_id)) {
+        knownApprovalIds.add(apr.id);
+      }
+    }
     for (const ev of threadEvents) {
       if (typeof ev.payload.run_id === "string") knownRunIds.add(ev.payload.run_id);
       if (ev.kind === "runs.created" && typeof ev.payload.id === "string") {
         knownRunIds.add(ev.payload.id);
       }
+      if (
+        (ev.kind === "approvals.created" || ev.kind === "approval.reassigned" || ev.kind === "approval.decided")
+        && (typeof ev.payload.id === "string" || typeof ev.payload.approval_id === "string")
+      ) {
+        knownApprovalIds.add(
+          typeof ev.payload.id === "string" ? ev.payload.id : String(ev.payload.approval_id),
+        );
+      }
     }
     let maxId = 0;
     for (const ev of events) {
       const p = ev.payload;
+      if (typeof p.thread_id === "string" && p.thread_id !== threadId) {
+        continue;
+      }
+      if (
+        thread?.task_id
+        && typeof p.task_id === "string"
+        && p.task_id !== thread.task_id
+        && p.thread_id !== threadId
+      ) {
+        continue;
+      }
       const matchesThread =
         p.thread_id === threadId
-        || (thread?.task_id && p.task_id === thread.task_id)
-        || (thread?.task_id && (ev.kind === "tasks.created" || ev.kind === "task.updated") && p.id === thread.task_id)
-        || (typeof p.run_id === "string" && knownRunIds.has(p.run_id));
-      const isApprovalOrThreadKind = /^(approvals?\.|thread\.|threads\.|pi\.|run\.|runs\.|worker\.report|feedback\.created|result\.created)/.test(
-        ev.kind,
-      );
-      if ((matchesThread || isApprovalOrThreadKind) && ev.id > maxId) {
+        || ((ev.kind === "thread.cancelled" || ev.kind === "threads.updated" || ev.kind === "threads.created")
+          && p.id === threadId)
+        || Boolean(thread?.task_id && p.task_id === thread.task_id)
+        || Boolean(
+          thread?.task_id
+          && (ev.kind === "tasks.created" || ev.kind === "task.updated" || ev.kind === "task.cancelled")
+          && p.id === thread.task_id,
+        )
+        || (typeof p.run_id === "string" && knownRunIds.has(p.run_id))
+        || (typeof p.id === "string" && knownApprovalIds.has(p.id))
+        || (typeof p.approval_id === "string" && knownApprovalIds.has(p.approval_id));
+      if (matchesThread && ev.id > maxId) {
         maxId = ev.id;
       }
     }
     return maxId;
-  }, [events, thread?.latest_run?.id, thread?.task_id, threadEvents, threadId]);
+  }, [approvalStateById, detail, events, thread?.latest_run?.id, thread?.task_id, threadEvents, threadId]);
 
   const lastHandledWsIdRef = useRef(0);
   useEffect(() => {
@@ -294,14 +395,27 @@ export default function ThreadView({
     }, 150);
   }, [fetchEvents, latestRelevantWsId, onLoadDetail, threadId]);
 
-  // Merge all known approvals for this thread (detail, timeline events, receipt cache, optimistic decisions).
+  // Merge all known approvals for this thread (unified approvalState, detail, timeline events, receipt cache).
   const threadApprovals = useMemo(() => {
     const byId = new Map<string, Approval>();
     if (detail) {
       for (const raw of detail.approvals) {
+        // When detail refresh failed, skip stale pending records (terminal receipts stay safe).
+        if (detailError && raw.status !== "approved" && raw.status !== "denied") {
+          continue;
+        }
         const merged = mergeApprovalRecord(byId.get(raw.id), raw, detail);
         if (merged) byId.set(merged.id, merged);
       }
+    }
+    for (const apr of approvalStateById.values()) {
+      const matches =
+        apr.thread_id === threadId
+        || (thread?.task_id && apr.task_id === thread.task_id)
+        || byId.has(apr.id);
+      if (!matches) continue;
+      const merged = mergeApprovalRecord(byId.get(apr.id), apr, thread ?? undefined);
+      if (merged) byId.set(merged.id, merged);
     }
     for (const ev of [...threadEvents, ...events]) {
       if (!["approvals.created", "approval.reassigned", "approval.decided"].includes(ev.kind)) {
@@ -334,15 +448,18 @@ export default function ThreadView({
       if (merged) byId.set(merged.id, merged);
     }
     return [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [approvalReceipts, detail, events, thread, threadEvents, threadId]);
+  }, [approvalReceipts, approvalStateById, detail, detailError, events, thread, threadEvents, threadId]);
 
-  // Sticky approvals include: all pending approvals, any seen pending during this visit,
+  // Sticky approvals include: all active pending approvals (excluding those suppressed by
+  // /threads pending_approvals === 0), any seen pending during this visit (unless suppressed),
   // any approval present in approvalReceipts, plus the latest decided approval from current generation.
   const stickyApprovals = useMemo(() => {
     const currentGen = thread?.generation;
     let latestDecidedId: string | null = null;
     for (const item of threadApprovals) {
-      const effectiveStatus = decisions[item.id] ?? item.status;
+      const effectiveStatus = decisions[item.id] ?? approvalStateDecided[item.id] ?? item.status;
+      const suppressed = effectiveStatus === "pending" && suppressedPendingApprovalIds.has(item.id);
+      if (suppressed) continue;
       if (effectiveStatus === "pending") {
         stickySeenIdsRef.current.add(item.id);
       } else if (
@@ -353,14 +470,17 @@ export default function ThreadView({
       }
     }
     return threadApprovals.filter((item) => {
-      const effectiveStatus = decisions[item.id] ?? item.status;
+      const effectiveStatus = decisions[item.id] ?? approvalStateDecided[item.id] ?? item.status;
+      if (effectiveStatus === "pending" && suppressedPendingApprovalIds.has(item.id)) {
+        return false;
+      }
       if (effectiveStatus === "pending") return true;
       if (stickySeenIdsRef.current.has(item.id)) return true;
       if (approvalReceipts[item.id]) return true;
       if (latestDecidedId === item.id) return true;
       return false;
     });
-  }, [approvalReceipts, decisions, thread?.generation, threadApprovals]);
+  }, [approvalReceipts, approvalStateDecided, decisions, suppressedPendingApprovalIds, thread?.generation, threadApprovals]);
 
   const cancelledByEvents = useMemo(() => {
     const knownTaskId = thread?.task_id ?? null;
@@ -500,7 +620,7 @@ export default function ThreadView({
   return (
     <section
       aria-label="线程视图"
-      className="view-enter flex min-h-0 min-w-0 flex-1 flex-col pt-[var(--titlebar-h)]"
+      className={`view-enter flex min-h-0 min-w-0 flex-1 flex-col ${hasTopBanner ? "pt-2" : "pt-[var(--titlebar-h)]"}`}
     >
       <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-3">
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
@@ -661,7 +781,7 @@ export default function ThreadView({
                   busy={Boolean(busyApprovalIds[approval.id])}
                   reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
                   receipt={approvalReceipts[approval.id] ?? null}
-                  optimisticDecision={decisions[approval.id] ?? null}
+                  optimisticDecision={decisions[approval.id] ?? approvalStateDecided[approval.id] ?? null}
                   onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
                   onRefreshState={onRefreshApprovalState}
                   onAskRouter={onAskAboutApproval}
@@ -674,7 +794,7 @@ export default function ThreadView({
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-foreground">线程事件流水</h3>
               <span className="text-[11px] text-muted-foreground tabular-nums">
-                {eventsLoading ? "同步中…" : `${threadEvents.length} 条`}
+                {eventsLoading ? "同步中…" : `${threadEvents.length} 条${hasMoreEvents ? "+" : ""}`}
               </span>
             </div>
 
@@ -699,59 +819,79 @@ export default function ThreadView({
                 {eventsLoading ? "正在读取线程事件…" : eventsError ? "无法读取线程事件" : "暂无线程事件记录"}
               </p>
             ) : (
-              <ul className="flex flex-col gap-2">
-                {threadEvents.map((ev) => {
-                  const display = formatThreadEventSummary(ev);
-                  const dotColor =
-                    display.tone === "running"
-                      ? "var(--status-running)"
-                      : display.tone === "attention"
-                        ? "var(--status-attention)"
-                        : display.tone === "error"
-                          ? "var(--status-error)"
-                          : display.tone === "success"
-                            ? "var(--status-running)"
-                            : "var(--status-idle)";
-                  return (
-                    <li
-                      key={ev.id}
-                      className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
-                    >
-                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                        <span
-                          aria-hidden="true"
-                          className="mt-1.5 size-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: dotColor }}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-medium text-foreground">{display.title}</span>
-                            <span className="font-mono text-[10.5px] text-muted-foreground">
-                              {ev.kind}
-                            </span>
-                            {ev.trust === "untrusted" && (
-                              <span className="rounded bg-[var(--status-attention-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-attention)]">
-                                untrusted
+              <>
+                <ul className="flex flex-col gap-2">
+                  {threadEvents.map((ev) => {
+                    const display = formatThreadEventSummary(ev);
+                    const dotColor =
+                      display.tone === "running"
+                        ? "var(--status-running)"
+                        : display.tone === "attention"
+                          ? "var(--status-attention)"
+                          : display.tone === "error"
+                            ? "var(--status-error)"
+                            : display.tone === "success"
+                              ? "var(--status-running)"
+                              : "var(--status-idle)";
+                    return (
+                      <li
+                        key={ev.id}
+                        className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
+                      >
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <span
+                            aria-hidden="true"
+                            className="mt-1.5 size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-foreground">{display.title}</span>
+                              <span className="font-mono text-[10.5px] text-muted-foreground">
+                                {ev.kind}
                               </span>
+                              {ev.trust === "untrusted" && (
+                                <span className="rounded bg-[var(--status-attention-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-attention)]">
+                                  untrusted
+                                </span>
+                              )}
+                            </div>
+                            {display.detail && (
+                              <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
+                                {display.detail}
+                              </p>
                             )}
                           </div>
-                          {display.detail && (
-                            <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
-                              {display.detail}
-                            </p>
-                          )}
                         </div>
-                      </div>
-                      <time
-                        dateTime={ev.created_at}
-                        className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
-                      >
-                        {formatTime(ev.created_at)}
-                      </time>
-                    </li>
-                  );
-                })}
-              </ul>
+                        <time
+                          dateTime={ev.created_at}
+                          className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
+                        >
+                          {formatTime(ev.created_at)}
+                        </time>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {hasMoreEvents && (
+                  <div
+                    role="status"
+                    className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                  >
+                    <span>已加载 {threadEvents.length} 条事件，还有后续事件未加载完。</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={eventsLoading}
+                      onClick={() => void fetchEvents("incremental")}
+                      className="h-7 shrink-0 px-2.5 text-xs"
+                    >
+                      {eventsLoading ? "加载中…" : "继续加载"}
+                    </Button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

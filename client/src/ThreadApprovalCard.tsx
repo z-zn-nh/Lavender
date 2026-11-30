@@ -198,7 +198,7 @@ export default function ThreadApprovalCard({
               />
             </button>
             {quoteExpanded && (
-              <blockquote className="mt-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-foreground">
+              <blockquote className="mt-1.5 whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-foreground">
                 “{summary.proxyQuote}”
               </blockquote>
             )}

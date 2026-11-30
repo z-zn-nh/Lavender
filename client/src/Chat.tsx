@@ -671,17 +671,34 @@ function enrichChatApprovals(
 	base: { approvals: Approval[]; decided: Record<string, string> },
 	threads: readonly ThreadView[],
 	approvalReceipts: Record<string, Approval | ThreadApprovalView>,
+	approvalStateById?: ReadonlyMap<string, Approval>,
+	approvalStateDecided?: Record<string, string>,
+	suppressedPendingApprovalIds?: ReadonlySet<string>,
 ): { approvals: Approval[]; decided: Record<string, string> } {
 	const decided: Record<string, string> = { ...base.decided };
-	const approvals = base.approvals.map((item) => {
-		const matched = findMatchingThread(item, threads);
+	if (approvalStateDecided) {
+		for (const [id, status] of Object.entries(approvalStateDecided)) {
+			if (status === "approved" || status === "denied" || (!decided[id] && status === "router_approved")) {
+				decided[id] = status;
+			}
+		}
+	}
+	const approvals: Approval[] = [];
+	for (const item of base.approvals) {
+		const fromState = approvalStateById?.get(item.id);
+		const withState = fromState ? mergeApprovalRecord(item, fromState) ?? item : item;
+		const matched = findMatchingThread(withState, threads);
 		const receipt = approvalReceipts[item.id];
-		const merged = mergeApprovalRecord(item, receipt ?? item, matched) ?? item;
+		const merged = mergeApprovalRecord(withState, receipt ?? withState, matched) ?? withState;
 		if (merged.status === "approved" || merged.status === "denied") {
 			decided[merged.id] = merged.status;
 		}
-		return merged;
-	});
+		const effectiveStatus = decided[merged.id] ?? merged.status;
+		if (effectiveStatus === "pending" && suppressedPendingApprovalIds?.has(merged.id)) {
+			continue;
+		}
+		approvals.push(merged);
+	}
 	return { approvals, decided };
 }
 
@@ -1531,24 +1548,48 @@ function ChatBubbleRow({
 	);
 }
 
-export function ActionApprovalCard({ approval, decision, busy: externalBusy = false, cancelled = false, onDecide }: {
+export function ActionApprovalCard({
+	approval,
+	decision,
+	busy: externalBusy = false,
+	cancelled = false,
+	reconcileFailed = false,
+	onRefreshState,
+	onDecide,
+}: {
 	approval: Approval;
 	decision: string | null;
 	busy?: boolean;
 	cancelled?: boolean;
+	reconcileFailed?: boolean;
+	onRefreshState?: (approval: Approval) => Promise<void> | void;
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const [busy, setBusy] = useState(false);
+	const [refreshing, setRefreshing] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const diff = parseDiff(String(approval.arguments.diff ?? ""));
-	const effectiveBusy = busy || externalBusy;
+	const effectiveBusy = busy || externalBusy || refreshing;
 
 	async function decide(action: "approve" | "reject") {
-		if (effectiveBusy || cancelled) return;
+		if (effectiveBusy || cancelled || reconcileFailed) return;
 		setBusy(true); setError(null);
 		try { await onDecide(approval, action); }
 		catch (exc) { setError(errorText(exc)); }
 		finally { setBusy(false); }
+	}
+
+	async function handleRefresh() {
+		if (!onRefreshState || refreshing) return;
+		setRefreshing(true);
+		setError(null);
+		try {
+			await onRefreshState(approval);
+		} catch (exc) {
+			setError(errorText(exc));
+		} finally {
+			setRefreshing(false);
+		}
 	}
 
 	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
@@ -1576,9 +1617,17 @@ export function ActionApprovalCard({ approval, decision, busy: externalBusy = fa
 			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-dim">{line.text || " "}</div>)}
 		</pre>}
 		<div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-			<Button size="sm" disabled={effectiveBusy} onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
-			<Button size="sm" variant="ghost" disabled={effectiveBusy} onClick={() => void decide("reject")}>拒绝</Button>
+			<Button size="sm" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
+			<Button size="sm" variant="ghost" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("reject")}>拒绝</Button>
+			{reconcileFailed && onRefreshState && (
+				<Button size="sm" variant="outline" disabled={refreshing} onClick={() => void handleRefresh()}>
+					{refreshing ? "刷新中…" : "刷新状态"}
+				</Button>
+			)}
 		</div>
+		{reconcileFailed && (
+			<p className="mt-2 text-xs text-ink" role="alert">状态同步失败，请刷新确认</p>
+		)}
 		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
 	</div>;
 }
@@ -1834,6 +1883,8 @@ const MessageList = memo(function MessageList({
 				decision={decisionFor(approval)}
 				busy={Boolean(busyApprovalIds[approval.id])}
 				cancelled={threadCancelled}
+				reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
+				onRefreshState={onRefreshApprovalState}
 				onDecide={onDecide}
 			/>
 		);
@@ -2131,6 +2182,9 @@ const MessageList = memo(function MessageList({
 	);
 });
 
+const EMPTY_CHAT_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
+const EMPTY_CHAT_DECISIONS: Record<string, string> = {};
+
 export default function Chat({
 	events,
 	activities,
@@ -2148,6 +2202,9 @@ export default function Chat({
 	reconcileFailedApprovalIds = EMPTY_ID_SET,
 	busyApprovalIds = {},
 	approvalReceipts = {},
+	approvalStateById = EMPTY_CHAT_APPROVAL_MAP,
+	approvalStateDecided = EMPTY_CHAT_DECISIONS,
+	suppressedPendingApprovalIds = EMPTY_ID_SET,
 	onDecide,
 	onRefreshApprovalState,
 	onSelectTask,
@@ -2175,6 +2232,9 @@ export default function Chat({
 	reconcileFailedApprovalIds?: ReadonlySet<string>;
 	busyApprovalIds?: Record<string, boolean>;
 	approvalReceipts?: Record<string, Approval | ThreadApprovalView>;
+	approvalStateById?: ReadonlyMap<string, Approval>;
+	approvalStateDecided?: Record<string, string>;
+	suppressedPendingApprovalIds?: ReadonlySet<string>;
 	onDecide: (approval: Approval, action: "approve" | "reject", options?: { surface?: ApprovalSurface }) => Promise<void>;
 	onRefreshApprovalState?: (approval: Approval) => Promise<void> | void;
 	onSelectTask?: (taskId: string) => void;
@@ -2231,8 +2291,16 @@ export default function Chat({
 	}, [entries]);
 
 	const chatApprovalState = useMemo(
-		() => enrichChatApprovals(chatApprovals(events), threads, approvalReceipts),
-		[approvalReceipts, events, threads],
+		() =>
+			enrichChatApprovals(
+				chatApprovals(events),
+				threads,
+				approvalReceipts,
+				approvalStateById,
+				approvalStateDecided,
+				suppressedPendingApprovalIds,
+			),
+		[approvalReceipts, approvalStateById, approvalStateDecided, events, suppressedPendingApprovalIds, threads],
 	);
 	const promotableHandles = useMemo(() => chatHandles(events), [events]);
 	const [interactedHandles, setInteractedHandles] = useState<Record<string, boolean>>({});
@@ -2291,6 +2359,10 @@ export default function Chat({
 	const imageInputRef = useRef<HTMLInputElement>(null);
 	const mentionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 	const tasksFetchSeqRef = useRef(0);
+	const visibleRef = useRef(visible);
+	visibleRef.current = visible;
+	const prevVisibleRef = useRef(visible);
+	const savedScrollTopRef = useRef<number | null>(null);
 	const nearBottom = useRef(true);
 	const programmaticScrollRef = useRef(false);
 	const smoothScrollingRef = useRef(false);
@@ -2693,13 +2765,14 @@ export default function Chat({
 		if (!smoothScrollingRef.current) return;
 		clearSmoothScroll();
 		const currentLog = logRef.current;
-		if (!currentLog) return;
+		if (!currentLog || !visibleRef.current || currentLog.clientHeight <= 0 || currentLog.scrollHeight <= 0) return;
 		const next = reduceChatAutoFollow(
 			{ autoFollow: nearBottom.current, showScrollToBottom: !nearBottom.current },
 			currentLog,
 			"scroll",
 		);
 		nearBottom.current = next.autoFollow;
+		savedScrollTopRef.current = currentLog.scrollTop;
 		setShowScrollToBottom(next.showScrollToBottom);
 		if (next.autoFollow) {
 			setHasUnreadBelow(false);
@@ -2708,7 +2781,7 @@ export default function Chat({
 
 	const snapLogToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
 		const log = logRef.current;
-		if (!log) return;
+		if (!log || !visibleRef.current || log.clientHeight <= 0 || log.scrollHeight <= 0) return;
 		nearBottom.current = true;
 		setShowScrollToBottom(false);
 		setHasUnreadBelow(false);
@@ -2727,12 +2800,14 @@ export default function Chat({
 		}
 		programmaticScrollRef.current = true;
 		log.scrollTop = log.scrollHeight;
+		savedScrollTopRef.current = log.scrollTop;
 		programmaticRafRef.current = window.requestAnimationFrame(() => {
 			programmaticScrollRef.current = false;
 			programmaticRafRef.current = null;
 			const currentLog = logRef.current;
-			if (currentLog && nearBottom.current) {
+			if (currentLog && visibleRef.current && currentLog.clientHeight > 0 && nearBottom.current) {
 				currentLog.scrollTop = currentLog.scrollHeight;
+				savedScrollTopRef.current = currentLog.scrollTop;
 			}
 		});
 	}, [clearSmoothScroll, settleSmoothScroll]);
@@ -2768,10 +2843,45 @@ export default function Chat({
 	}, [approvalQuote, visible]);
 
 	useLayoutEffect(() => {
+		const wasVisible = prevVisibleRef.current;
+		prevVisibleRef.current = visible;
+		const log = logRef.current;
+		if (!visible || wasVisible || !log) return;
+		if (log.clientHeight <= 0 || log.scrollHeight <= 0) return;
+		if (nearBottom.current) {
+			snapLogToBottom("auto");
+			return;
+		}
+		if (savedScrollTopRef.current !== null) {
+			const targetTop = savedScrollTopRef.current;
+			if (programmaticRafRef.current !== null) {
+				window.cancelAnimationFrame(programmaticRafRef.current);
+				programmaticRafRef.current = null;
+			}
+			programmaticScrollRef.current = true;
+			log.scrollTop = targetTop;
+			programmaticRafRef.current = window.requestAnimationFrame(() => {
+				programmaticScrollRef.current = false;
+				programmaticRafRef.current = null;
+				const currentLog = logRef.current;
+				if (currentLog && visibleRef.current && !nearBottom.current) {
+					currentLog.scrollTop = targetTop;
+				}
+			});
+		}
+	}, [visible, snapLogToBottom]);
+
+	useLayoutEffect(() => {
 		const log = logRef.current;
 		const signatureChanged = prevTailSignatureRef.current !== tailSignature;
 		prevTailSignatureRef.current = tailSignature;
 		if (!log) return;
+		if (!visibleRef.current || log.clientHeight <= 0 || log.scrollHeight <= 0) {
+			if (signatureChanged && !nearBottom.current) {
+				setHasUnreadBelow(true);
+			}
+			return;
+		}
 
 		if (!mountedScrollRef.current) {
 			mountedScrollRef.current = true;
@@ -2822,6 +2932,7 @@ export default function Chat({
 		const handleResize = () => {
 			const currentLog = logRef.current;
 			if (!currentLog) return;
+			if (!visibleRef.current || currentLog.clientHeight <= 0 || currentLog.scrollHeight <= 0) return;
 			if (smoothScrollingRef.current) return;
 			if (nearBottom.current) {
 				snapLogToBottom("auto");
@@ -3420,9 +3531,13 @@ export default function Chat({
 					setSelectionPopup(null);
 					const log = logRef.current;
 					if (!log) return;
+					if (!visibleRef.current || log.clientHeight <= 0 || log.scrollHeight <= 0) {
+						return;
+					}
 					if (programmaticScrollRef.current) {
 						return;
 					}
+					savedScrollTopRef.current = log.scrollTop;
 					if (smoothScrollingRef.current) {
 						if (chatDistanceFromBottom(log) <= 24) {
 							clearSmoothScroll();

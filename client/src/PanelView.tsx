@@ -21,12 +21,14 @@ export default function PanelView({
   panelId,
   cachedPanel,
   listError = null,
+  hasTopBanner = false,
   onRetryList,
   onAskRouter,
 }: {
   panelId: string;
   cachedPanel: RssPanelResponse | null;
   listError?: ResourceErrorInfo | null;
+  hasTopBanner?: boolean;
   onRetryList?: () => void;
   onAskRouter: (draftText: string) => void;
 }) {
@@ -74,7 +76,7 @@ export default function PanelView({
   return (
     <section
       aria-label="R 的产出现在面板"
-      className="view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 pt-[calc(var(--titlebar-h)+16px)]"
+      className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasTopBanner ? "pt-3" : "pt-[calc(var(--titlebar-h)+16px)]"}`}
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-border bg-card px-4 py-3">
