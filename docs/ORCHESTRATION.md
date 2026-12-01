@@ -44,3 +44,27 @@
 - **右侧栏**：按当前聊天块或线程呈现上下文，默认关闭；显示线程身份、当前 Run、待确认与产物，复用现有审批、文档和 diff 预览。左栏保留 v5 的「文件夹与线程」「R 的产出」及「后台 · N」；右栏只给相关后台状态摘要和查看入口，不加常驻 Task/Worker 列表。记忆是 R 内部数据，不展示内容、不加读取接口。
 - **数据与布局**：复用 `useWorkspace.ts` 的 `/events`、`/ws` 回放与 activity 独立游标；详情按需用 `/threads/{id}`、`/threads/{id}/events`、现有任务与产物接口，后台状态沿用 `/workers`。不加订阅、不改 Ledger。`App.tsx` 与 `RightPanel.tsx` 管选中和关闭：宽屏沿用 320px 分栏，窄屏使用可关闭抽屉并将焦点还给入口；`index.css` 保证聊天栏可收缩，不重挂载聊天或清空草稿。
 - **实施拆分（每步 15 分钟内）**：① 抽取 `chatBlocks.ts` 和纯投影测试，先不换界面；② 在 `Chat.tsx` 接文本、卡片和摘要块，复用现有组件，回归附件、引用与双处审批；③ 扩展 `App.tsx`、`RightPanel.tsx`、`index.css`，接上下文联动和窄屏焦点；④ 跑客户端 `pnpm test`、`pnpm typecheck`，用隔离 Core 和 Edge Playwright 验证桌面/窄屏、回放重连不重复、审批回执同步、关闭右栏后草稿与滚动不丢，并留截图。
+
+## 后续模块：右栏补全与 Worker 面板（设计）
+
+- **界面约束**：只组合已选定、已安装的 shadcn/Radix 组件和现有设计变量（如 `--background`、`--border`、`--muted-foreground`）；使用组件现成变体与现有布局，不手写组件样式（含内联样式）、内联 SVG、绘图或自造 HTML。图标仅复用项目已有 Lucide 组件。运行时 AI 回复中的 UI 只接受白名单 `CardSpec`，走 `validateCardSpec` → `CardRenderer`；失败走现有纯文本文案，禁止 HTML/SVG 或模型定义的动作。右栏、Worker 面板都是应用固定 UI，不由模型生成。
+- **右栏数据**：从聊天线程通知或线程页按 `threadId` 打开，沿用 `useWorkspace` 缓存、`/events` 与 `/ws` 回放。`/threads` 提供名称、状态与 `latest_run`（已结束时标为最近 Run，不冒充正在运行）；按需用 `/threads/{id}` 的审批列表、共享审批状态（`approval_id`）与现有 `decide` / `reconcileApproval`，保留本人确认限制与 409 对账。分页读取 `/threads/{id}/events` 中 `result.created` 的结构化产物引用，按 `task_id` / `run_id` 校验归属并去重。只展示 Core 已公开授权的产物名；经现有 `getWorkspaceFile` / `workspaceRawUrl` 只读预览，缺有效引用显示空态，不从摘要、原始输出或任意路径猜取文件。
+- **Worker 数据**：底栏「后台 · N」保留为全量列表的主入口，沿用 `WorkersDialog`、`/workers` 的 `active_count`、类型、执行器、状态、最近 Run、公开输出目标及现有 pause/resume API。仅展示可用字段，不估算用量、不加删除或执行入口；仅在现有公开结构化 ID 明确关联时展示右栏后台摘要，否则只给打开同一个面板的「查看后台」按钮，不拿名称或 `output_target` 猜归属。
+- **隐私与布局**：传入右栏和 Worker 面板的投影只取所需公开字段；不读取或展示 PROFILE、Dreaming、记忆文件、私有摘要、转录与原始工具输出，不增记忆 API、Ledger 表或订阅。宽屏保留默认关闭的 320px 分栏，窄屏用右侧抽屉；关闭或返回产物预览后恢复入口焦点，不重挂载聊天、不丢草稿或滚动位置。
+
+| 界面元素 | 现有组件（`client/src/components/ui`，另注除外） |
+| --- | --- |
+| 聊天／线程页入口、宽屏右栏、标题、关闭 | `Button`；现有分栏 + Radix `Dialog.Root` / `Dialog.Content` / `Dialog.Title` / `Dialog.Close` |
+| 窄屏抽屉、标题、说明、关闭 | `Sheet` / `SheetContent`（`side="right"`，自带遮罩）/ `SheetHeader` / `SheetTitle` / `SheetDescription` / `SheetClose`；入口用 `Button` |
+| 滚动、区段分隔、线程与 Run 标题、状态、时间／无 Run | `ScrollArea` / `Separator`；`Card` / `CardHeader` / `CardTitle` / `CardDescription` / `CardContent`；`Badge` |
+| 审批请求、回执／授权展开、批准／拒绝／问 R／刷新 | 复用 `ThreadApprovalCard` / `ApprovalBody` 的内容和逻辑；容器用 `Card` / `CardHeader` / `CardTitle` / `CardContent` / `CardFooter`，状态用 `Badge`，回执展开用 `Collapsible` / `CollapsibleTrigger` / `CollapsibleContent`，操作用 `Button` |
+| 产物列表、文件名／类型、打开／返回、只读预览 | `ItemGroup` / `Item` / `ItemContent` / `ItemTitle` / `ItemActions`、`Badge`、`Button`；预览复用既有 `DocumentPanel` / `DiffBlock`，不新建渲染器 |
+| 后台入口、相关状态、Worker 面板及列表 | `Button` / `Badge`；复用 `WorkersDialog`：`Dialog` / `DialogContent` / `DialogHeader` / `DialogTitle` / `DialogDescription` / `DialogClose`、`ScrollArea`；行用 `ItemGroup` / `Item` / `ItemContent` / `ItemTitle` / `ItemDescription` / `ItemActions`，暂停／恢复用 `Button` |
+| 加载、无条目、错误、重试 | `Skeleton`；空态用 `CardDescription` 或 `DialogDescription`；错误用 `Alert` / `AlertTitle` / `AlertDescription`，重试用 `Button` |
+| AI 回复卡片 | 既有 `CardRenderer` 中 `CardSpec` 白名单组件；不可借此生成右栏或 Worker 控件 |
+
+**实施与测试（4 步，各步单独提交）：**
+1. **数据投影**：纯函数测试线程／Run／产物归属、缺字段、重放去重、乱序回复不回退状态、私密字段不进入投影；Worker 关联缺失不得猜配。
+2. **右栏**：组件测试默认关闭、Run 空态/更新、审批从右栏或其他视图处理后三处同步、409 对账与本人确认、产物预览/返回与非法引用拒绝；已有 `CardSpec` 校验失败降级回归。
+3. **Worker 面板**：组件与 API 契约测试计数、空态/错误重试、暂停/恢复忙态及失败回退、选中线程无关联时不展示全量列表。
+4. **集成验收**：客户端测试与 typecheck；隔离 Core + Edge Playwright 验证桌面/窄屏、焦点和草稿/滚动保持、重连不重复、三处审批回执同步、产物与暂停/恢复；用私密哨兵断言界面及新增数据请求不泄露记忆，保留截图。
