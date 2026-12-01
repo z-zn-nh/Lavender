@@ -36,3 +36,5 @@
 ## Dreaming 线程摘要
 - 从登记的 Pi/Codex/Claude 线程读取 Ledger 的意图、审批决定/需处理事项和完成摘要，不打开 CLI 转录、工作区或工具输出。每条有来源事件 ID，脱敏、限长，作为不可信事实供 Dreaming 整理，不形成授权或 PROFILE 用户原话。
 - 每线程用事件 ID 增量处理，和有界私有摘要一起走原有记忆原子写入；失败不推进，重启不重放。已删除线程不新增摄入，坏记录或缺失原始转录不挡其他线程。摘要仅进 R 内部上下文，不进入聊天、Inbox 或新增 API。
+- 发送闸门：所有 R 面向用户的回复/通知经 Repository `send_gate`，在同一 Ledger 事务中决定发送或静默；合并后的 source event IDs 随回执入账，按用户消息、来源事件及 send key 幂等。用户消息不能静默；无关事件可写 `reply.suppressed` 但不外发。审批、handle、提醒、线程/Worker 批次不得旁路写 `reply.created`。
+- 语气例集中维护于 Router system prompt：像朋友发消息，先结论、短句、不汇报过程；后台只在有用时顺带一提。
