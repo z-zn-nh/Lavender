@@ -144,6 +144,26 @@ def test_worker_env_keeps_runtime_and_scopes_claude_git_bash(repo, tmp_path, mon
         assert ("CLAUDE_CODE_GIT_BASH_PATH" in env) == (name == "claude")
 
 
+def test_claude_gateway_env_is_scoped_to_credentialed_threads(repo, tmp_path, monkeypatch):
+    from lavender.tasks.thread_backends import CLAUDE, CODEX
+
+    key, url = "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"
+    monkeypatch.setenv(key, "fixture-key")
+    monkeypatch.setenv(url, "https://anthropic-gateway.invalid")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "fixture-token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fixture-oauth")
+    runner = WorkerRunner(repo, tmp_path)
+    _, claude = dossier(repo, worker={"kind": CLAUDE})
+    _, codex = dossier(repo, worker={"kind": CODEX})
+    env = runner._worker_env(claude)
+    assert (env[key], env[url]) == ("fixture-key", "https://anthropic-gateway.invalid")
+    assert not {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & env.keys()
+    assert not {key, url} & runner._worker_env(claude, credentials=False).keys()
+    assert not {key, url} & runner._worker_env(codex).keys()
+    monkeypatch.delenv(key)
+    assert url not in runner._worker_env(claude)
+
+
 def fixture_worker(repo, tmp_path, monkeypatch, source):
     script = tmp_path / "fixture.py"
     script.write_text(source, encoding="utf-8")

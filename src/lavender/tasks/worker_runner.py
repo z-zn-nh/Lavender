@@ -3148,6 +3148,8 @@ class WorkerRunner(ScriptRunner):
             allowed.update({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"})
             if credentials:
                 allowed.add("ANTHROPIC_API_KEY")
+                if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                    allowed.add("ANTHROPIC_BASE_URL")
         elif kind == GEMINI and credentials:
             allowed.update(gemini_acp.CREDENTIAL_ENV)
         elif kind == "pi_rpc":
