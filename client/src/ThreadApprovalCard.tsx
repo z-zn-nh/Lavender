@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ReactNode } from "react";
 import {
   Check,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
 import type { Approval, ThreadApprovalView } from "./api";
 import { ApprovalBody } from "./Attention";
 import { parseDiff } from "./panel";
+import type { DiffLine } from "./panel";
 import { Avatar } from "./ui";
 import { errorText } from "./workspaceModel";
 import {
@@ -19,10 +21,16 @@ import {
   mergeApprovalRecord,
 } from "./v5WorkspaceModel";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 
 export interface ThreadApprovalCardProps {
   approval: Approval | ThreadApprovalView;
   surface: "thread" | "chat";
+  compact?: boolean;
+  renderDiff?: (diff: DiffLine[]) => ReactNode;
   folderName?: string | null;
   threadGoal?: string | null;
   threadCancelled?: boolean;
@@ -67,6 +75,8 @@ function formatDecisionTime(iso: string | null): string | null {
 export default function ThreadApprovalCard({
   approval,
   surface,
+  compact = false,
+  renderDiff,
   folderName = null,
   threadGoal = null,
   threadCancelled = false,
@@ -122,6 +132,37 @@ export default function ThreadApprovalCard({
     } finally {
       setRefreshing(false);
     }
+  }
+
+  if (compact) {
+    const summary = isTerminal ? formatApprovalReceiptSummary(effective) : null;
+    return <Card data-approval-id={effective.id} data-approval-surface="right-panel">
+      <CardHeader>
+        <CardTitle>{summary?.headline ?? (threadCancelled ? "线程审批已失效" : "需要你的确认")}</CardTitle>
+        <CardDescription>{effective.tool_name}</CardDescription>
+        {!isTerminal && effective.action_tiers.map(tier => <Badge key={tier} variant="outline">{TIER_LABELS[tier] ?? tier}</Badge>)}
+        {effective.user_only && <Badge variant="secondary">仅限本人亲手确认</Badge>}
+      </CardHeader>
+      {summary ? <CardContent role="status">
+        {summary.continuationText && <CardDescription>{summary.continuationText}</CardDescription>}
+        {summary.isProxy && summary.proxyQuote && <Collapsible>
+          <CollapsibleTrigger asChild><Button type="button" variant="outline">查看授权原话</Button></CollapsibleTrigger>
+          <CollapsibleContent><CardDescription>{summary.proxyQuote}</CardDescription></CollapsibleContent>
+        </Collapsible>}
+      </CardContent> : <>
+        <CardContent><ApprovalBody approval={effective} />{renderDiff?.(diff)}</CardContent>
+        {!threadCancelled && <CardFooter>
+          <Button type="button" size="sm" disabled={busy || reconcileFailed} onClick={() => void handleAction("approve")}>{busy ? "处理中…" : "批准"}</Button>
+          <Button type="button" size="sm" variant="outline" disabled={busy || reconcileFailed} onClick={() => void handleAction("reject")}>拒绝</Button>
+          {!effective.user_only && onAskRouter && <Button type="button" size="sm" variant="ghost" onClick={() => onAskRouter(effective, { folderName, threadGoal })}>问 R</Button>}
+        </CardFooter>}
+        {!threadCancelled && reconcileFailed && <Alert variant="destructive"><AlertDescription>
+          状态同步失败，请刷新确认
+          {onRefreshState && <Button type="button" variant="outline" disabled={refreshing} onClick={() => void handleRefreshState()}>刷新状态</Button>}
+        </AlertDescription></Alert>}
+        {localError && <Alert variant="destructive"><AlertDescription>{localError}</AlertDescription></Alert>}
+      </>}
+    </Card>;
   }
 
   if (isTerminal) {

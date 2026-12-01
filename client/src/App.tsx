@@ -12,8 +12,11 @@ import WorkersDialog from "./WorkersDialog";
 import { Bell, Check, Inbox, Lock, Moon, PanelRight, Sun, X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import RightPanel, { THREAD_CONTEXT_DRAWER_QUERY, ThreadContextPanel } from "./RightPanel";
+import RightPanel from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
+import ThreadContextPanel, { THREAD_CONTEXT_DRAWER_QUERY } from "./ThreadContextPanel";
+import { projectThreadContext } from "./threadContextModel";
+import { useThreadContextEvents } from "./useThreadContextEvents";
 import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
@@ -23,7 +26,7 @@ import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
 import { Avatar, Icon, TaskBall } from "./ui";
 import { patchAutomation, reanchorAutomation } from "./api";
-import type { Approval, AutomationItem } from "./api";
+import type { Approval, AutomationItem, ThreadApprovalView } from "./api";
 import { taskBallColor } from "./demoTasks";
 import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
 import { buildApprovalQuoteContext, buildHiddenReconcileApprovals, folderDisplayName } from "./v5WorkspaceModel";
@@ -315,24 +318,43 @@ export default function App() {
 				: { kind: view === "task" || view === "thread" || view === "panel" ? "chat" : view };
 
 	const mailCard = mailCardId ? data.cards.find(card => card.id === mailCardId) ?? null : null;
-	const contextThread = threadContextId
+	const threadContextEvents = useThreadContextEvents(threadContextId, data.events[data.events.length - 1]?.id ?? 0, data.connected);
+	const selectedContextThread = threadContextId
 		? data.threads.find(thread => thread.id === threadContextId) ?? data.threadDetails[threadContextId]
 		: null;
-	const panelContent: PanelContent | null = threadContextId ? {
-		kind: "thread",
-		name: contextThread?.goal?.trim() || (contextThread ? "未命名线程" : "线程不可用"),
-		status: data.cancelledThreadIds.has(threadContextId) ? "cancelled" : contextThread?.status ?? "",
-	} : docPath ? { kind: "document", path: docPath }
-		: mailCard ? { kind: "mail", card: mailCard }
-			: browserActive && !browserClosed ? { kind: "browser" }
-				: route.kind === "task" ? { kind: "task", taskId: route.taskId } : null;
+	const selectedContextDetail = threadContextId ? data.threadDetails[threadContextId] : null;
+	const contextApprovalLinks = useMemo(() => [...data.approvalState.byId.values(), ...(selectedContextDetail?.approvals ?? [])]
+		.flatMap(approval => typeof approval.thread_id === "string" && typeof approval.task_id === "string"
+			? [{ id: approval.id, thread_id: approval.thread_id, task_id: approval.task_id }] : []),
+	[data.approvalState.byId, selectedContextDetail]);
+	const threadContext = useMemo(() => threadContextId ? projectThreadContext({
+		threadId: threadContextId,
+		snapshots: selectedContextThread ? [{ version: 1, thread: selectedContextThread }] : [],
+		events: threadContextEvents.events,
+		approvals: contextApprovalLinks,
+		cancelled: data.cancelledThreadIds.has(threadContextId),
+	}) : null, [threadContextId, selectedContextThread, threadContextEvents.events, contextApprovalLinks, data.cancelledThreadIds]);
+	const threadApprovals = useMemo(() => {
+		if (!threadContext) return [];
+		const byId = new Map<string, Approval | ThreadApprovalView>();
+		const ids = new Set(threadContext.approvalIds);
+		for (const approval of selectedContextDetail?.approvals ?? []) if (ids.has(approval.id)) byId.set(approval.id, approval);
+		for (const approval of data.approvalState.byId.values()) if (ids.has(approval.id)) byId.set(approval.id, approval);
+		return [...byId.values()];
+	}, [threadContext, data.approvalState.byId, selectedContextDetail]);
+	const panelContent: PanelContent | null = threadContextId ? { kind: "thread", threadId: threadContextId }
+		: docPath ? { kind: "document", path: docPath }
+			: mailCard ? { kind: "mail", card: mailCard }
+				: browserActive && !browserClosed ? { kind: "browser" }
+					: route.kind === "task" ? { kind: "task", taskId: route.taskId } : null;
 
 	const openThreadContext = useCallback((threadId: string, opener: HTMLButtonElement) => {
 		threadContextReturnFocus.current = null;
 		threadContextOpener.current = opener;
 		setPanelMaximized(false);
 		setThreadContextId(threadId);
-	}, []);
+		void data.loadThreadDetail(threadId);
+	}, [data.loadThreadDetail]);
 	function closeThreadContext() {
 		threadContextReturnFocus.current = threadContextOpener.current;
 		threadContextOpener.current = null;
@@ -1098,10 +1120,16 @@ export default function App() {
 						onEvent={data.ingest}
 					/>
 				</section>
-				{panelContent?.kind === "thread" ? <ThreadContextPanel
-					content={panelContent} drawer={threadContextDrawer} headerRightReserve={rightPanelHeaderReserve}
-					onClose={closeThreadContext} onRestoreFocus={restoreThreadContextFocus} />
-					: panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
+				{panelContent?.kind === "thread" && threadContextId ? <ThreadContextPanel
+					context={threadContext} drawer={threadContextDrawer} approvals={threadApprovals}
+					receipts={data.approvalReceipts} decisions={data.decisions} busy={data.busyApprovalIds}
+					reconcileFailed={data.reconcileFailedApprovalIds} loading={threadContextEvents.loading}
+					loadFailed={threadContextEvents.failed || data.failedThreadDetailIds.has(threadContextId)}
+					hasMore={threadContextEvents.hasMore} onMore={threadContextEvents.refresh} onRetry={() => { void data.loadThreadDetail(threadContextId); threadContextEvents.refresh(); }}
+					onDecide={(approval, action, surface) => data.decide(approval, action, { surface })}
+					onRefresh={data.reconcileApproval} onAskRouter={handleAskAboutApproval}
+					onOpenWorkers={() => setWorkersOpen(true)} onClose={closeThreadContext} onRestoreFocus={restoreThreadContextFocus} />
+					: panelContent && panelContent.kind !== "thread" && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
 					liveEvents={data.events} decisions={data.decisions}
 					headerRightReserve={rightPanelHeaderReserve}
 					onDecide={data.decide} onConnect={() => switchView("connectors")} onOpenArtifact={openArtifact}

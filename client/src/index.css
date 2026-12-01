@@ -775,21 +775,6 @@
 		pointer-events: none;
 	}
 
-	.thread-context-scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 90;
-		background: rgb(0 0 0 / 45%);
-	}
-
-	.thread-context-drawer {
-		position: fixed;
-		inset: 0 0 0 auto;
-		z-index: 91;
-		width: min(320px, 100%);
-		box-shadow: var(--popover-shadow);
-	}
-
 	.router-avatar-enter {
 		animation: lav-pop-in 180ms ease-out both;
 	}

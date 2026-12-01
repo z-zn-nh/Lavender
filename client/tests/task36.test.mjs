@@ -25,8 +25,8 @@ test("explicit route state mounts RightPanel Task progress only on task route, n
 	assert.deepEqual(taskPanelForRoute({ kind: "task", taskId: "demo-task-1" }), { kind: "task", taskId: "demo-task-1" });
 
 	// Existing task/document/mail/browser panel is mounted only when present; thread context has its own safe surface.
-	assert.match(app, /: panelContent && <RightPanel\b/);
-	assert.match(app, /panelContent\?\.kind === "thread" \? <ThreadContextPanel/);
+	assert.match(app, /: panelContent && panelContent\.kind !== "thread" && <RightPanel\b/);
+	assert.match(app, /panelContent\?\.kind === "thread" && threadContextId \? <ThreadContextPanel/);
 	assert.doesNotMatch(app, /panelTasks/);
 });
 
