@@ -472,7 +472,7 @@ def test_w5n_legacy_owner_and_rss_binding_are_zero_token_flash_is_exactly_once(t
         assert api.portal.call(lambda: all(record.stage == "routed" for record in repo.source_events()))
 
 
-async def test_parked_router_turn_does_not_hold_other_conversations(repo, tmp_path, monkeypatch):
+async def test_user_revocation_preempts_a_notification_parked_at_provider(repo, tmp_path, monkeypatch):
     guard, _, _ = managed(repo)
     parked_model = client(guard)
     other = compat.OpenAICompatClient("https://other.test/v1", "test-key", "other", usage_guard=guard)
@@ -488,17 +488,16 @@ async def test_parked_router_turn_does_not_hold_other_conversations(repo, tmp_pa
     holder.mark_sent()
     router.start()
     try:
-        repo.receive_message("parked", "Hello")
-        parked, = await wait_for_queue(guard.limiter, lambda waits: bool(waits))
+        completion = repo.append_event("parked", "background.completed", {"summary": "Done"})
+        await wait_for_queue(guard.limiter, lambda waits: bool(waits))
         existing, _ = repo.receive_message("other", revocation)
         # The core generated the message ID; ensure the fake classifier uses that exact ID.
         wire(monkeypatch, reply(call=(compat.CLASSIFY_TOOL, {"classifications": [
             {"message_id": existing.id, "kind": "revoke", "revoke_scope": "send"},
         ]})))
         await until(repo, lambda: repo.revoked_scopes("other") == {"send"})
-        assert guard.limiter.waits() == [parked]
-        assert guard.limiter.cancel_wait(parked.id)
-        await until(repo, lambda: any(e.payload.get("code") == "provider_wait_cancelled" for e in repo.events()))
+        assert repo.pending_completions("parked") == [completion]
+        assert not any(e.payload.get("code") == "provider_wait_cancelled" for e in repo.events())
         assert len(rows(repo)) == 1 and rows(repo)[0]["provider"] == "other.test"
     finally:
         await router.close()

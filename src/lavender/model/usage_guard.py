@@ -70,13 +70,15 @@ class TaskUsageGuard:
         if task.status == "cancelled":
             raise ProviderWaitCancelled("Task was cancelled before dispatch")
 
-    async def acquire(self, provider: str, *, source: Origin = "core", task_id: str | None = None) -> ProviderPermit:
+    async def acquire(self, provider: str, *, source: Origin = "core", task_id: str | None = None,
+                      foreground: bool = False) -> ProviderPermit:
         """Common admission for W5t/u/v; record a receipt only for an actual send."""
         before_send = None
         if task_id is not None:
             self._check_not_cancelled(task_id)
             before_send = lambda: self._check_not_cancelled(task_id)
-        return await self.limiter.acquire(provider, source=source, task_id=task_id, before_send=before_send)
+        return await self.limiter.acquire(provider, source=source, task_id=task_id, before_send=before_send,
+                                          foreground=foreground)
 
     def _observe_receipt(self, task_id: str | None, at: datetime) -> Callable[[], None] | None:
         # Runs inside the receipt transaction. Events and their claims commit together.

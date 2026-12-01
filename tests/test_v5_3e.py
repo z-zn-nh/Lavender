@@ -227,7 +227,8 @@ async def test_review_is_quiet_unless_explicit_conflict_and_does_not_replay(core
     replies = ledger(repo, "reply.created")
     if outcome == "conflict":
         assert len(replies) == 2 and replies[-1].id == review.payload["reply_event_id"]
-        assert replies[-1].payload == {"text": note, "message_ids": [], "waiting_user": False}
+        assert replies[-1].payload == {"text": note, "message_ids": [], "waiting_user": False,
+                                       "source_event_ids": [summary.id]}
     else:
         assert len(replies) == 1 and "reply_event_id" not in review.payload
     assert not router.has_work(CHAT) and not await router.run_turn(CHAT)

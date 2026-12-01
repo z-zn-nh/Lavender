@@ -2718,7 +2718,7 @@ class WorkerRunner(ScriptRunner):
 
     def _deliver_background(self, run: Run, task: Task, result: Result, **finish_options) -> Run:
         self.repo.record_result(result, "background.completed", {
-            "task_id": task.id, "run_id": run.id,
+            "task_id": task.id, "run_id": run.id, "result_id": result.id,
             "summary": result.summary, "artifacts": result.artifacts,
         }, "untrusted")
         try:

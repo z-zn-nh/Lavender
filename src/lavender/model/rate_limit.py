@@ -84,6 +84,7 @@ class _Pending:
     source: Origin
     ready: asyncio.Future[None]
     task_id: str | None
+    foreground: bool = False
 
 
 class ProviderPermit:
@@ -248,7 +249,7 @@ class ProviderRateLimiter:
                    clock=clock, schedule=schedule)
 
     async def acquire(self, provider: str, *, source: Origin = "core", task_id: str | None = None,
-                      before_send: Callable[[], None] | None = None) -> ProviderPermit:
+                      before_send: Callable[[], None] | None = None, foreground: bool = False) -> ProviderPermit:
         """Reserve both caps without counting a start. Canonical aliases are resolved by adapters.
 
         Do not hold a scheduler/Router lock or serial dispatcher while awaiting this.
@@ -265,7 +266,7 @@ class ProviderRateLimiter:
 
         wait_id = uuid4().hex
         loop = asyncio.get_running_loop()
-        pending = _Pending(bucket, key, source, loop.create_future(), task_id)
+        pending = _Pending(bucket, key, source, loop.create_future(), task_id, foreground)
         bucket.pending[wait_id] = self._pending[wait_id] = pending
         self._notify()
         try:
@@ -332,7 +333,8 @@ class ProviderRateLimiter:
         return asyncio.get_running_loop().call_later(delay, callback)
 
     def _head(self, bucket: _Bucket) -> _Pending | None:
-        return next((pending for pending in bucket.pending.values() if not self._paused(pending.task_id)), None)
+        pending = [item for item in bucket.pending.values() if not self._paused(item.task_id)]
+        return next((item for item in pending if item.foreground), pending[0] if pending else None)
 
     def _wake(self, bucket: _Bucket) -> None:
         if self._closed:

@@ -140,12 +140,12 @@ class Router:
                     worker_runner.handles = value.handles
                 worker_runner.workspace_delivery = self.workspace_delivery
 
-    def _epoch_events(self, conversation_id: str) -> list[Event]:
-        # Keep thread internals out of main chat, but relay the explicit cross-chat events.
+    def _epoch_events(self, conversation_id: str, *, selected: list[Event] | None = None) -> list[Event]:
         thread_tasks = self.repo.thread_task_ids()
         thread_runs = self.repo.thread_run_ids()
         visible = []
-        for event in self.repo.events(self.repo.epoch_start(conversation_id), conversation_id):
+        for event in (self.repo.events(self.repo.epoch_start(conversation_id), conversation_id)
+                      if selected is None else selected):
             payload = event.payload
             if event.kind in APPROVAL_CONTEXT_EVENTS:
                 fields = {key: value for key, value in payload.items() if key in APPROVAL_CONTEXT_FIELDS}
@@ -395,6 +395,8 @@ class Router:
         if phase == "act" and self._plugins.index:
             context["router_plugin_index"] = list(self._plugins.index)
             context["router_plugin_tool_count"] = plugin_count
+        if messages and self._turns and asyncio.current_task() in self._turns.values():
+            context["foreground_chat"] = True
         return ChatRequest(
             phase=phase, conversation_id=conversation_id, messages=messages,
             handles=handles, events=events,
@@ -1229,15 +1231,22 @@ class Router:
         if code is not None:
             finished["abort"] = {"code": code, "reply_event_id": reply.id}
 
-    async def _review_thread_summaries(self, conversation_id: str, summaries: list[Event]) -> None:
+    async def _review_thread_summaries(self, conversation_id: str, summaries: list[Event],
+                                       completions: list[Event] = ()) -> None:
         instructions = self.repo.prior_chat_instructions(conversation_id)
         # Only genuine main-chat text and this batch of untrusted summaries reach the reviewer.
         instructions = [event.model_copy(update={"payload": {"message": {"content": redact_summary(
             (event.payload.get("message") or {}).get("content") or "", 1400,
         )}}}) for event in instructions]
         summary_ids = [event.id for event in summaries]
-        request = ChatRequest(phase="review_threads", conversation_id=conversation_id, messages=[], background=True,
-                              events=sorted([*instructions, *summaries], key=lambda event: event.id))
+        if completions:
+            request = ChatRequest(phase="act", conversation_id=conversation_id, messages=[], background=True,
+                                  events=[*instructions, *self._epoch_events(conversation_id, selected=sorted(
+                                      [*summaries, *completions], key=lambda event: event.id))],
+                                  context={"event_batch": True, "memory": self._memory_context(conversation_id)})
+        else:
+            request = ChatRequest(phase="review_threads", conversation_id=conversation_id, messages=[], background=True,
+                                  events=sorted([*instructions, *summaries], key=lambda event: event.id))
         conflict = ""
         outcome = "silent"
         try:
@@ -1245,6 +1254,9 @@ class Router:
             text = (response.text or "").strip()
             if response.tool_calls or response.classifications or response.waiting_user or response.message_ids:
                 outcome = "invalid_response"
+            elif completions and text.upper() not in {"", "SILENT", "NO_CONFLICT"}:
+                conflict = plain_reply(redact(text)[:1000], self._user_text(conversation_id))
+                outcome = "notified"
             elif text.upper() not in {"", "SILENT", "NO_CONFLICT"}:
                 match = re.fullmatch(r"CONFLICT #([0-9]{1,19}) #([0-9]{1,19}):\s*(.+)", text, flags=re.S)
                 if (match and int(match[1]) in summary_ids
@@ -1256,30 +1268,37 @@ class Router:
         except Exception:
             outcome = "model_error"
         self.repo.review_thread_summaries(conversation_id, summary_ids, outcome=outcome,
-                                          conflict=conflict, standalone=True)
+                                          conflict=conflict, standalone=True,
+                                          completion_ids=[event.id for event in completions])
 
     async def run_turn(self, conversation_id: str, *, _served: bool = False) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
         async with self._turn_lock:
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
             summaries = self.repo.pending_thread_summaries(conversation_id)
-            if summaries and not messages:
-                await self._review_thread_summaries(conversation_id, summaries)
-                return True
             completions = self.repo.pending_completions(conversation_id)
+            if not messages and not any(e.kind.startswith("handle.") for e in completions):
+                if not summaries and not completions:
+                    return False
+                if _served:
+                    batch, _ = self._result_window([*summaries, *completions])
+                    ids = {e.id for e in batch}
+                    summaries = [e for e in summaries if e.id in ids]
+                    completions = [e for e in completions if e.id in ids]
+                await self._review_thread_summaries(conversation_id, summaries, completions)
+                return True
             if not messages and not completions:
                 return False
             results = []
             prepared = False
             needs_act = False
+            handed_off = False
             finished = {"message_ids": [m.id for m in messages],
                         "completion_event_ids": [event.id for event in completions]}
             classifying = True
             try:
                 await self._classify_turn(conversation_id)
                 classifying = False
-                completions = self.repo.pending_completions(conversation_id)
-                finished["completion_event_ids"] = [event.id for event in completions]
                 stopped = self.handles.notify_stopped(completions)
                 messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
                 # Only ordinary clarifications resume with a new message.
@@ -1296,10 +1315,9 @@ class Router:
                 prepared = True
                 needs_act = bool(messages or any(event.id not in stopped for event in completions))
                 if needs_act:
-                    if messages:
-                        summaries = self.repo.pending_thread_summaries(conversation_id)
-                    await self._act(conversation_id, messages, results, TurnState(),
-                                    completion_only=not messages)
+                    handed_off = await self._act(conversation_id, messages, results, TurnState(),
+                                                 completion_only=not messages,
+                                                 source_ids=[e.id for e in [*summaries, *completions]])
                     if summaries and messages:
                         self.repo.review_thread_summaries(conversation_id, [event.id for event in summaries],
                                                           outcome="chat_turn")
@@ -1333,7 +1351,7 @@ class Router:
             finally:
                 if prepared:
                     self.repo.append_event(conversation_id, "turn.finished", {**finished, "tool_results": len(results)})
-            if needs_act and "abort" not in finished:
+            if needs_act and not handed_off and "abort" not in finished:
                 try:
                     await self.maybe_roll_epoch(conversation_id)
                 except Exception as exc:
@@ -1343,7 +1361,8 @@ class Router:
             return True
 
     async def _act(self, conversation_id: str, messages: list[Message],
-                   results: list[ToolResult], turn: TurnState, *, completion_only: bool = False) -> None:
+                   results: list[ToolResult], turn: TurnState, *, completion_only: bool = False,
+                   source_ids: list[int] = ()) -> bool:
         forwarded_ids = self._forwarded_correction_ids(conversation_id, messages)
         routed_targets = self._routed_correction_targets(conversation_id, messages)
         if forwarded_ids:
@@ -1361,6 +1380,7 @@ class Router:
         applied_routed: set[str] = set()
         watchdog = TurnWatchdog()
         while True:
+            dispatched: set[str] = set()
             # Snapshot the exact advertised tools before calling the model. A
             # load and a guessed action in the same response cannot expand it.
             visible_tools = self.tools.copy()
@@ -1389,14 +1409,15 @@ class Router:
                     updates = self._task_status_updates(request, results)
                     if updates:
                         text += "\n\n" + updates
-                    self.repo.reply(conversation_id, text, reply_ids, waiting_user=response.waiting_user)
+                    self.repo.reply(conversation_id, text, reply_ids, waiting_user=response.waiting_user,
+                                    source_event_ids=source_ids)
                     available.difference_update(reply_ids)
                 # Keep omitted or unapplied newly-routed messages waiting without overwriting prior waits.
                 follow_up_ids = [mid for mid in available if mid not in prior_waiting_routed]
                 if follow_up_ids:
                     self.repo.reply(conversation_id, self._say(conversation_id, "还差一点信息，能再说具体些吗？", "Could you give me a little more detail?"),
                                     follow_up_ids, waiting_user=True, trust="core")
-                return
+                return False
             for call in response.tool_calls:
                 if call.message_ids:
                     ids = call.message_ids
@@ -1510,12 +1531,24 @@ class Router:
                 else:
                     watchdog.observe(Observation(signature, state=context.result_fingerprint))
                     results.append(ToolResult(name=call.name, value=value))
+                    if ((call.name == "run_background" or (
+                            call.name == "create_worker_task" and response.text and not routed_targets))
+                            and isinstance(value, dict) and isinstance(value.get("run_id"), str)):
+                        dispatched.update(ids)
                     if (call.name == "propose_approval_on_behalf" and isinstance(value, dict)
                             and value.get("proposed") is True):
                         # The Core reply already presents the proposal. End the turn before any more model calls.
                         return
                     if call.name == "give_feedback":
                         applied_routed.update(mid for mid in ids if mid in routed_targets)
+            if dispatched:
+                reply_ids = [m.id for m in messages if m.id in dispatched or (
+                    m.id not in routed_targets and m.classification == "question" and m.id in available)]
+                fallback = self._say(conversation_id, "我已交给后台处理，有结果再告诉你。",
+                                     "I’ve handed that off. I’ll let you know when there’s a result.")
+                text = plain_reply(response.text or fallback, "\n".join(m.content for m in messages))
+                self.repo.reply(conversation_id, text, reply_ids, source_event_ids=source_ids)
+                return True
             watchdog.finish_response()
 
     async def _run_served_turn(self, conversation_id: str, listener: asyncio.Event) -> None:
@@ -1590,6 +1623,19 @@ class Router:
         ready.sort(key=lambda batch: batch[0].id)
         return immediate, ready, next_due
 
+    @staticmethod
+    def _result_window(events: list[Event]) -> tuple[list[Event], datetime | None]:
+        batch = []
+        due = None
+        quiet = timedelta(seconds=constants.ROUTER_RESULT_QUIET_S)
+        cap = timedelta(seconds=constants.ROUTER_RESULT_MAX_WAIT_S)
+        for event in sorted(events, key=lambda e: e.id):
+            if due is not None and event.created_at >= due:
+                break
+            batch.append(event)
+            due = min(event.created_at + quiet, batch[0].created_at + cap)
+        return batch, due
+
     async def _wait_for_work(self, listener: asyncio.Event, deadline: datetime | None) -> None:
         if deadline is None:
             await listener.wait()
@@ -1626,8 +1672,19 @@ class Router:
                         foreground.append(conversation_id)
                     elif not self._turns and (next_due is None or chat_due < next_due):
                         next_due = chat_due
-                elif not self._turns and self._has_chat_work(conversation_id):
-                    background.append(conversation_id)
+                elif not self._turns:
+                    completions = self.repo.pending_completions(conversation_id)
+                    if (self.repo.list(Message, conversation_id=conversation_id, state="open")
+                            or any(e.kind.startswith("handle.") for e in completions)):
+                        background.append(conversation_id)
+                    else:
+                        _, result_due = self._result_window([
+                            *completions, *self.repo.pending_thread_summaries(conversation_id)])
+                        if result_due is not None:
+                            if result_due <= now:
+                                background.append(conversation_id)
+                            elif next_due is None or result_due < next_due:
+                                next_due = result_due
                 ready.extend(batches)
                 if due is not None and (next_due is None or due < next_due):
                     next_due = due

@@ -3550,14 +3550,15 @@ class Repository:
 
     def reply(self, conversation_id: str, text: str, message_ids: list[str],
               *, waiting_user: bool = False, preserve_wait: bool = False,
-              trust: Trust = "untrusted") -> Event:
+              trust: Trust = "untrusted", source_event_ids: Sequence[int] = ()) -> Event:
         messages = [self.get(Message, mid) for mid in dict.fromkeys(message_ids)]
         if any(message.conversation_id != conversation_id for message in messages):
             raise ValueError("Reply cannot cover another conversation")
+        payload = {"text": text, "message_ids": [m.id for m in messages], "waiting_user": waiting_user}
+        if source_event_ids:
+            payload["source_event_ids"] = sorted(set(source_event_ids))
         with self.connection:
-            event = self._event(conversation_id, "reply.created",
-                                {"text": text, "message_ids": [m.id for m in messages],
-                                 "waiting_user": waiting_user}, trust)
+            event = self._event(conversation_id, "reply.created", payload, trust)
             for message in messages:
                 state = (message.state if preserve_wait and message.state == "waiting_handle"
                          else "waiting_user" if waiting_user else "answered")
@@ -3603,7 +3604,12 @@ class Repository:
         events = self.events(conversation_id=conversation_id)
         consumed = {event_id for event in events if event.kind == "turn.finished"
                     for event_id in event.payload.get("completion_event_ids", [])}
-        return [event for event in events if event.kind in TERMINAL_EVENTS and event.id not in consumed]
+        thread_tasks = self.thread_task_ids()
+        return [event for event in events if event.id not in consumed and (
+            event.kind in TERMINAL_EVENTS
+            or (event.kind == "result.created" and event.payload.get("task_id") not in thread_tasks)
+            or (event.kind in {"approvals.created", "approval.decided"} and event.payload.get("thread_id"))
+        )]
 
     def pending_thread_summaries(self, conversation_id: str) -> list[Event]:
         rows = self.connection.execute("""
@@ -3627,22 +3633,36 @@ class Repository:
         return [Event.model_validate({**dict(row), "payload": json.loads(row["payload"])}) for row in reversed(rows)]
 
     def review_thread_summaries(self, conversation_id: str, summary_ids: Sequence[int], *,
-                                outcome: str, conflict: str = "", standalone: bool = False) -> None:
-        """Commit any alert with its receipt; concurrent reviewers cannot send the same alert twice."""
+                                outcome: str, conflict: str = "", standalone: bool = False,
+                                completion_ids: Sequence[int] = ()) -> None:
+        """Settle the read-only notification batch and any reply in one Ledger transaction."""
+        if not summary_ids and not completion_ids:
+            return
         with self.task_creation_transaction():
             if standalone and self.list(Message, conversation_id=conversation_id, state="open"):
                 return  # A user turn arrived during review; let it take precedence.
             pending = {event.id for event in self.pending_thread_summaries(conversation_id)}
             ids = sorted(pending.intersection(summary_ids))
-            if not ids or (conflict and len(ids) != len(summary_ids)):
-                return  # A stale alert may refer to a summary another reviewer already handled.
+            completion_set = set(completion_ids)
+            if completion_set and not completion_set <= {e.id for e in self.pending_completions(conversation_id)}:
+                return
+            if (not ids and not completion_set) or (conflict and len(ids) != len(summary_ids)):
+                return
             receipt = {"summary_event_ids": ids, "spoke": bool(conflict), "outcome": outcome}
             if conflict:
                 reply = self._event(conversation_id, "reply.created", {
                     "text": conflict, "message_ids": [], "waiting_user": False,
+                    "source_event_ids": sorted(set(ids) | completion_set),
                 }, "untrusted")
                 receipt["reply_event_id"] = reply.id
-            self._event(conversation_id, "thread.summary_reviewed", receipt)
+            if ids:
+                self._event(conversation_id, "thread.summary_reviewed", receipt)
+            if completion_set:
+                self._event(conversation_id, "turn.finished", {
+                    "message_ids": [], "completion_event_ids": sorted(completion_set),
+                    "summary_event_ids": ids, "tool_results": 0,
+                    "notification_outcome": outcome,
+                })
 
     # Memory aliases (managed by the local operator, not by Router tools).
 
