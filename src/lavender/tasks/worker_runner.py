@@ -3156,6 +3156,11 @@ class WorkerRunner(ScriptRunner):
                             "LAVENDER_PI_SEED_HOME", "PI_CODING_AGENT_DIR",
                             "LAVENDER_PI_SESSION_SOFT_TOKENS", "LAVENDER_PI_SESSION_LONG_HISTORY_TOKENS",
                             "LAVENDER_PI_SESSION_IDLE_S", "LAVENDER_PI_COMPACT_TIMEOUT_S"})
+            if credentials:
+                from lavender.worker.pi_thread_auth import API_KEY_ENV, PI_API_KEY_PREFIX
+                allowed.update(API_KEY_ENV)
+                allowed.update(key.upper() for key in os.environ if key.upper().startswith(PI_API_KEY_PREFIX))
+            allowed.add("LAVENDER_PI_SUBSCRIPTION_PROFILE")
         elif self._worker_argv_override is None and credentials:
             allowed.add("LAVENDER_WORKER_MODEL")
             if not os.environ.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):

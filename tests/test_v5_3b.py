@@ -295,6 +295,8 @@ def fake_thread_pi(tmp, monkeypatch, mode, *, sandbox=True):
                             '    Path("settled-exit").touch()  # stdin closed after agent_settled\n'
                             'if mode == "nonzero":')
     configure(tmp, monkeypatch, mode, source=source)
+    monkeypatch.setenv("LAVENDER_PI_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-key")
     if not sandbox:
         # Fake-Pi lifecycle tests are not Low-IL tests. Production stays fail-closed.
         monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")

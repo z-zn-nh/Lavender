@@ -41,10 +41,10 @@ def test_pi_auth_locations_and_minimal_config(tmp_path, monkeypatch, source_kind
     put(source / "sessions/private.json", {"ignored": True})
     cli_state.seed_pi(target, env)
     assert env["PI_CODING_AGENT_DIR"] == str(target)
-    assert cli_state.read_object(target / "auth.json") == auth
+    assert not (target / "auth.json").exists()
     assert cli_state.read_object(target / "models.json") == models
     assert cli_state.read_object(target / "settings.json") == {"defaultProvider": "fixture", "defaultModel": "test"}
-    assert {p.name for p in target.iterdir()} == {"auth.json", "models.json", "settings.json"}
+    assert {p.name for p in target.iterdir()} == {"models.json", "settings.json"}
     assert cli_state.read_object(source / "auth.json") == auth
 
 
@@ -107,7 +107,7 @@ async def test_cli_seed_copy_and_cleanup_inside_sandbox(tmp_path, monkeypatch, n
         "import os,pathlib,sys\nsys.stdin.read()\n"
         f"state=pathlib.Path(os.environ[{variable!r}])\n"
         f"assert state == pathlib.Path.cwd()/'.lavender-cli-tmp'/{name!r}\n"
-        f"assert (state/{auth_file!r}).is_file()\n"
+        f"assert not (state/{auth_file!r}).exists()\n"
         "(state/'local-state').write_text('working')\n"
         f"try: pathlib.Path({str(seed / auth_file)!r}).write_text('changed')\n"
         "except PermissionError: pass\n"

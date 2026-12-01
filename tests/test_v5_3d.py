@@ -100,6 +100,8 @@ def fake_read_approval(tmp_path, monkeypatch, tool):
                             f'            turn({("LAVENDER_REPORT " + json.dumps(report))!r})\n'
                             '        elif mode == "incomplete-events":')
     configure(tmp_path, monkeypatch, "proxy-approval", source=source)
+    monkeypatch.setenv("LAVENDER_PI_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-key")
     monkeypatch.setenv("LAVENDER_EXTERNAL_SANDBOX", "0")
     monkeypatch.setenv("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "1")
 

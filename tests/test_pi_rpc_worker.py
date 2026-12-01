@@ -234,7 +234,7 @@ for line in sys.stdin:
         elif mode.startswith("seed-"):
             local = Path(os.environ["PI_CODING_AGENT_DIR"])
             assert local == Path.cwd() / ".lavender-cli-tmp" / "pi-agent"
-            expected = {"settings.json", "models.json", "auth.json", "models-store.json"}
+            expected = {"settings.json", "models.json", "models-store.json"}
             assert {p.name for p in local.iterdir()} == expected
             for name in expected:
                 assert json.loads((local / name).read_bytes()) == {"test": "fixture-" + name}

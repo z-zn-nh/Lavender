@@ -29,16 +29,11 @@ def seed_pi(target: Path, environment: dict[str, str]) -> None:
         raise ValueError("Pi seed directory must be absolute and outside the task workspace")
     target.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copyfile(source / "auth.json", target / "auth.json")
+        shutil.copyfile(source / "models.json", target / "models.json")
     except FileNotFoundError:
-        (target / "auth.json").unlink(missing_ok=True)
-    for name in ("models.json",):
-        try:
-            shutil.copyfile(source / name, target / name)
-        except FileNotFoundError:
-            if (source / name).exists():
-                raise
-            (target / name).unlink(missing_ok=True)
+        if (source / "models.json").exists():
+            raise
+        (target / "models.json").unlink(missing_ok=True)
     settings = read_object(source / "settings.json")
     write_object(target / "settings.json", {key: settings[key] for key in (
         "defaultProvider", "defaultModel", "defaultThinkingLevel",

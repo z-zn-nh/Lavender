@@ -11,8 +11,8 @@ import subprocess
 import sys
 
 AGENT_SUBDIR = Path(".lavender-cli-tmp") / "pi-agent"
-SEED_FILES = ("settings.json", "models.json", "auth.json", "models-store.json")
-SEED_FAILED = "Lavender: cannot seed task-local Pi RPC config/auth; check seed access"
+SEED_FILES = ("settings.json", "models.json", "models-store.json")
+SEED_FAILED = "Lavender: cannot seed task-local Pi RPC configuration; check seed access"
 
 
 def seed_agent(workspace: Path, environment: dict[str, str]) -> None:

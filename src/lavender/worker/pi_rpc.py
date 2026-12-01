@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 from types import MappingProxyType
 
@@ -48,6 +49,7 @@ from .loop import emit_event
 from .pi_rotation import context_tokens, rotation_policy, token_estimate
 from .pi_subscription import model_selection_from_env, provider_failure, subscription_from_env
 from .pi_state import AGENT_SUBDIR, SEED_FAILED
+from .pi_thread_auth import PiThreadAuthError, agent_source, validate_api_key_route
 from .watchdog import PiToolTrace, PiWatchdogFrame
 
 CAPABILITIES = MappingProxyType({
@@ -170,6 +172,8 @@ def _argv(workspace: Path, env, *, sandboxed=False, write=None, session_ref: str
         if any(arg.partition("=")[0] in {"--tools", "--tool", "--no-tools", "--extension", "-e",
                                          "--mcp", "--skill", "--prompt-template"} for arg in base[1:]):
             raise ValueError("Pi tools and discovery flags are managed by Core for registered threads")
+        if any(arg.partition("=")[0] == "--api-key" for arg in base[1:]):
+            raise PiThreadAuthError("Configure the Pi thread API key in the environment or model configuration")
         permissions = thread_permissions(thread_role)
         argv.extend(flag for flag in DEFAULT_PI_ARGV
                     if (flag.startswith("--no-") or flag == "--offline") and flag not in argv)
@@ -947,7 +951,7 @@ async def _run(argv, workspace: Path, control: _ControlFile, prompt: str, prices
     sandboxed = "sandbox_workspace" in options
     if os.name == "nt":
         # Also exclude cwd from commands run by the native Pi batch shim.
-        child_env = {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+        child_env = {**options.get("env", os.environ), "NoDefaultCurrentDirectoryInExePath": "1"}
         if sandboxed:
             for key in ("LAVENDER_PI_SEED_HOME", "PI_CODING_AGENT_DIR"):
                 child_env.pop(key, None)
@@ -1111,6 +1115,7 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
         preparing_sandbox = False
         gated = False
+        private_agent = None
         try:
             ticket = Ticket.model_validate_json(Path(args[0]).read_text(encoding="utf-8"))
             gated = ticket.context.get("pi_usage_mode") == "gate_v1"
@@ -1126,6 +1131,15 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             if role is not None:
                 if workspace != Path(ticket.context["pi_thread_cwd"]):
                     raise ValueError("Pi thread cwd changed before launch")
+                source = agent_source(values)
+                if not source.is_absolute() or source.resolve().is_relative_to(workspace):
+                    raise PiThreadAuthError("Pi thread configuration must be outside the registered folder")
+                if ticket.context.get("pi_subscription"):
+                    raise PiThreadAuthError("Pi threads do not support subscription OAuth; configure an API-key provider")
+                provider, model = model_selection_from_env(values)
+                selected_provider = validate_api_key_route(source, values, provider, model)
+                if not provider:
+                    values = {**values, "LAVENDER_PI_PROVIDER": selected_provider}
                 if private_state := ticket.context.get("pi_thread_state"):
                     tasks_root = Path(values["LAVENDER_TASKS_ROOT"])
                     state_root = Path(private_state)
@@ -1143,6 +1157,16 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             thread_options = {} if role is None else {"state_root": state_root, "thread_role": role}
             argv = _argv(workspace, values, sandboxed="sandbox_workspace" in options, write=write,
                          session_ref=ticket.context.get("pi_session_ref"), **thread_options)
+            if role is not None:
+                child_env = {key: value for key, value in values.items()
+                             if key.upper() not in {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN",
+                                                    "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "CODEX_API_KEY"}}
+                if "sandbox_workspace" not in options:
+                    private_agent = TemporaryDirectory(prefix="lavender-pi-")
+                    agent = Path(private_agent.name)
+                    from .cli_state import seed_pi
+                    seed_pi(agent, child_env)
+                options["env"] = child_env
             policy = rotation_policy(values) if raw_rotation else None
             rotation = (policy, raw_rotation) if policy is not None and policy.enabled else None
             kwargs = {"subscription": True} if ticket.context.get("pi_subscription") is True else {}
@@ -1153,8 +1177,10 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
             report = await _run(argv, workspace, control, _prompt(ticket), prices, write, options, values, rotation, **kwargs)
         except Exception as exc:
             report = FailedReport(reason=redact(f"Pi RPC could not run: {exc}"),
-                                  retryable=not preparing_sandbox and not gated)
+                                  retryable=not preparing_sandbox and not gated and not isinstance(exc, PiThreadAuthError))
         finally:
+            if private_agent is not None:
+                private_agent.cleanup()
             if os.name != "nt":
                 loop.remove_signal_handler(signal.SIGTERM)
     if not isinstance(report, PiSessionEvent):
