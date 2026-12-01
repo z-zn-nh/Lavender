@@ -45,6 +45,7 @@ from lavender.memory.tools import memory_tools
 from lavender.model import ChatRequest, ChatResponse, Classification, ModelClient
 from lavender.model.budget import BudgetBlocked, UsdLimits
 from lavender.model.openai_compat import OpenAICompatClient
+from lavender.remote_listener import TOKEN_ENV, RequireBearer, listener_config
 from lavender.model.rate_limit import ProviderRateLimiter, ProviderWaitCancelled, TaskUsagePaused
 from lavender.model.usage_guard import PAUSED, TaskUsageGuard, UsageGuardLimits
 from lavender.models import (
@@ -2361,12 +2362,15 @@ app = create_app()
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(
-        "lavender.server:app",
-        host=os.environ.get("LAVENDER_HOST", "127.0.0.1"),
-        port=int(os.environ.get("LAVENDER_PORT", "8000")),
-        workers=1,
-    )
+    try:
+        host, token = listener_config(os.environ)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    # The listener token belongs to Core, not subprocesses launched by jobs.
+    os.environ.pop(TOKEN_ENV, None)
+    application = RequireBearer(app, token=token) if token else app
+    uvicorn.run(application, host=host, port=int(os.environ.get("LAVENDER_PORT", "8000")),
+                workers=1, proxy_headers=token is None)
 
 
 if __name__ == "__main__":
