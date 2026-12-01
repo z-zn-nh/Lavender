@@ -3143,7 +3143,7 @@ class WorkerRunner(ScriptRunner):
             allowed.update(selected[1].credential_env)
             allowed.update({"LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"})
         elif kind == CODEX:
-            allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
+            allowed.add("CODEX_HOME")
         elif kind == CLAUDE:
             allowed.update({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"})
             if credentials:

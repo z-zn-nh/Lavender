@@ -96,8 +96,8 @@ def test_runtime_probe_reads_local_version_without_launching_cli(monkeypatch, tm
     (package / "package.json").write_text(
         '{"name":"@openai/codex","version":"0.167.0"}', encoding="utf-8",
     )
-    monkeypatch.setattr(runtime_probe.shutil, "which", lambda _name: str(executable))
-    monkeypatch.delenv("LAVENDER_CODEX_APP_SERVER_ARGV", raising=False)
+    monkeypatch.setattr(runtime_probe.codex_app_server, "executable", lambda: str(executable))
+    monkeypatch.setenv("LAVENDER_CODEX_APP_SERVER_ARGV", '["arbitrary.exe"]')
     runtime_probe.clear_probe_cache()
     result = runtime_probe.probe_runtime("codex_app_server")
     assert result["available"] is True

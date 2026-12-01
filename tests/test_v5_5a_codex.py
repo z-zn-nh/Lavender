@@ -11,7 +11,7 @@ import pytest
 
 from lavender.models import Approval
 from lavender.models.common import utcnow
-from lavender.tasks import Scheduler
+from lavender.tasks import Scheduler, WorkerRunner, runtime_probe
 from lavender.worker import codex_app_server
 from test_v5_3b import api, create, local_app, roots, run_next
 from test_v5_3d import propose, submit
@@ -105,7 +105,20 @@ for line in sys.stdin:
 def configure(core, monkeypatch, mode):
     fake, log = core.parent / "fake_codex.py", core.parent / "codex.jsonl"
     fake.write_text(FAKE_CODEX, encoding="utf-8")
-    monkeypatch.setenv("LAVENDER_CODEX_APP_SERVER_ARGV", json.dumps([sys.executable, str(fake), mode, str(log)]))
+    bridge = core.parent / "bridge_codex.py"
+    command = [sys.executable, str(fake), mode, str(log)]
+    bridge.write_text("import asyncio\nfrom lavender.worker import codex_app_server\n"
+                      f"codex_app_server.argv = lambda: {command!r}\n"
+                      "asyncio.run(codex_app_server.main())\n", encoding="utf-8")
+    original = WorkerRunner._worker_argv
+
+    def argv(runner, brief=None):
+        if brief and brief.context.get("worker", {}).get("kind") == "codex_app_server":
+            return [sys.executable, "-I", str(bridge)]
+        return original(runner, brief)
+
+    monkeypatch.setattr(WorkerRunner, "_worker_argv", argv)
+    monkeypatch.setattr(runtime_probe, "runtime_available", lambda _: True)
     return lambda: [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
@@ -279,14 +292,14 @@ def test_codex_windows_npm_native_discovery(tmp_path, monkeypatch, nested):
     binary.touch()
     assert codex_app_server.windows_executable(path, "AMD64") == str(binary.resolve())
     if os.name == "nt":
-        monkeypatch.delenv(codex_app_server.ARGV_ENV, raising=False)
+        monkeypatch.setenv("LAVENDER_CODEX_APP_SERVER_ARGV", '["not-codex.exe"]')
         monkeypatch.setenv("PATH", path)
         assert codex_app_server.argv() == [str(binary.resolve()), "app-server", "--listen", "stdio://"]
 
 
 def test_codex_missing_default_executable_is_rejected_before_thread_creation(api, monkeypatch, tmp_path):
     _, client, _, folder = api
-    monkeypatch.delenv(codex_app_server.ARGV_ENV, raising=False)
+    monkeypatch.setenv("LAVENDER_CODEX_APP_SERVER_ARGV", json.dumps([sys.executable]))
     monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
     registration = client.post("/folders", json={"root_path": str(folder)})
     assert registration.status_code == 200, registration.text

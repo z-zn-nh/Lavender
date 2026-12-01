@@ -21,7 +21,6 @@ from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket
 from lavender.tasks.snapshots import safe_task_path
 from lavender.worker.pi_rpc import _ControlFile
 
-ARGV_ENV = "LAVENDER_CODEX_APP_SERVER_ARGV"
 APPROVAL_POLICY = {"granular": {"rules": True, "sandbox_approval": False,
                                "mcp_elicitations": False, "request_permissions": True,
                                "skill_approval": False}}
@@ -44,10 +43,10 @@ def windows_executable(path: str, machine: str) -> str:
     cwd = Path.cwd().resolve()
     for entry in path.split(os.pathsep):
         directory = Path(entry.strip('"'))
-        if not directory.is_absolute() or (directory := directory.resolve()) == cwd:
+        if not directory.is_absolute() or (directory := directory.resolve()).is_relative_to(cwd):
             continue
-        native = directory / "codex.exe"
-        if native.is_file():
+        native = (directory / "codex.exe").resolve()
+        if native.is_file() and native.suffix.lower() == ".exe" and not native.is_relative_to(cwd):
             return str(native)
         scope = directory / "node_modules" / "@openai"
         package = scope / "codex"
@@ -56,25 +55,28 @@ def windows_executable(path: str, machine: str) -> str:
         dependency = f"codex-win32-{arch}"
         target = f"{'x86_64' if arch == 'x64' else 'aarch64'}-pc-windows-msvc"
         for root in (package / "node_modules" / "@openai" / dependency, scope / dependency, package):
-            native = root / "vendor" / target / "bin" / "codex.exe"
-            if native.is_file():
-                return str(native.resolve())
-    raise ValueError(f"Codex executable not found: expected codex.exe on PATH or in the @openai/codex "
-                     f"npm platform package; install Codex or set {ARGV_ENV}")
+            native = (root / "vendor" / target / "bin" / "codex.exe").resolve()
+            if native.is_file() and native.suffix.lower() == ".exe" and not native.is_relative_to(cwd):
+                return str(native)
+    raise ValueError("Codex executable not found: expected codex.exe on PATH or in the @openai/codex npm package")
 
 
-def argv():
-    raw = os.environ.get(ARGV_ENV)
-    if raw is None:
-        executable = (windows_executable(os.environ.get("PATH", ""), platform.machine()) if os.name == "nt"
-                      else shutil.which("codex"))
-        if executable is None:
-            raise ValueError(f"Codex executable not found: expected codex on PATH; install Codex or set {ARGV_ENV}")
-        return [executable, "app-server", "--listen", "stdio://"]
-    value = json.loads(raw)
-    if not isinstance(value, list) or not value or any(not isinstance(arg, str) or not arg for arg in value):
-        raise ValueError(f"{ARGV_ENV} must be a non-empty JSON argv array")
-    return value
+def executable(path: str | None = None) -> str:
+    path = os.environ.get("PATH", "") if path is None else path
+    if os.name == "nt":
+        return windows_executable(path, platform.machine())
+    cwd = Path.cwd().resolve()
+    for entry in path.split(os.pathsep):
+        directory = Path(entry)
+        if directory.is_absolute() and not directory.resolve().is_relative_to(cwd):
+            found = shutil.which(str(directory / "codex"))
+            if found and not Path(found).resolve().is_relative_to(cwd):
+                return str(Path(found).resolve())
+    raise ValueError("Codex executable not found: expected codex on PATH")
+
+
+def argv() -> list[str]:
+    return [executable(), "app-server", "--listen", "stdio://"]
 
 
 def read_grant(params, cwd):
@@ -330,13 +332,12 @@ async def main():
         path = Path(sys.argv[1]).resolve(strict=True)
         ticket = Ticket.model_validate_json(path.read_bytes())
         bridge_argv = argv()
-        env = {key: value for key, value in os.environ.items() if key.upper() != ARGV_ENV}
         try:
             process = await asyncio.create_subprocess_exec(*bridge_argv, stdin=asyncio.subprocess.PIPE,
                                                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                                                           limit=MAX_FRAME, env=env)
+                                                           limit=MAX_FRAME)
         except FileNotFoundError:
-            raise ValueError(f"Codex app-server executable not found: {bridge_argv[0]} (check PATH or {ARGV_ENV})") from None
+            raise ValueError("Codex app-server executable not found; check PATH") from None
         report = await Bridge(process, ticket, path.parent).run()
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__

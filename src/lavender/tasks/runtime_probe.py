@@ -10,6 +10,7 @@ import threading
 import time
 
 from lavender.tasks.thread_backends import CLAUDE, CODEX
+from lavender.worker import codex_app_server
 
 PI = "pi_rpc"
 RUNTIME_LABELS = {PI: "Pi", CODEX: "Codex", CLAUDE: "Claude"}
@@ -25,7 +26,7 @@ _CACHE_LOCK = threading.Lock()
 
 
 def _configured_executable(adapter: str) -> str | None:
-    variable = {PI: "LAVENDER_PI_RPC_ARGV", CODEX: "LAVENDER_CODEX_APP_SERVER_ARGV"}.get(adapter)
+    variable = "LAVENDER_PI_RPC_ARGV" if adapter == PI else None
     if variable is None or not os.environ.get(variable):
         return None
     try:
@@ -64,7 +65,13 @@ def _version(adapter: str, executable: str) -> str | None:
 def _probe(adapter: str) -> dict:
     configured = _configured_executable(adapter)
     executable_name = configured if configured is not None else {PI: "pi", CODEX: "codex", CLAUDE: "claude"}[adapter]
-    executable = _resolve(executable_name)
+    if adapter == CODEX:
+        try:
+            executable = codex_app_server.executable()
+        except (OSError, ValueError):
+            executable = None
+    else:
+        executable = _resolve(executable_name)
     if not executable:
         reason = ("运行时 CLI 配置无效。" if configured is not None else
                   f"未找到 {RUNTIME_LABELS[adapter]} CLI，请安装并加入 PATH。")
