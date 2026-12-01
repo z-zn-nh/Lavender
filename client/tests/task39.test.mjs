@@ -17,7 +17,7 @@ const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 
 test("Task view stays centered in full-width grid without 320px squeeze (TASK-39 #1)", () => {
-	assert.match(app, /const splitRightPanel = Boolean\(panelContent && panelContent\.kind !== "task"\);/);
+	assert.match(app, /const splitRightPanel = Boolean\(panelContent && panelContent\.kind !== "task" && !threadContextDrawer\);/);
 	assert.match(app, /splitRightPanel\s*\?\s*panelMaximized\s*\?\s*"grid-cols-\[minmax\(0,1fr\)_minmax\(0,1\.6fr\)\]"\s*:\s*"grid-cols-\[minmax\(0,1fr\)_320px\]"\s*:\s*"grid-cols-\[minmax\(0,1fr\)\]"/);
 	assert.match(app, /const topBarRightReserve = splitRightPanel\s*\?/);
 });

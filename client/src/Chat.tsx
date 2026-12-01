@@ -1,4 +1,4 @@
-import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -1423,6 +1423,7 @@ const MessageList = memo(function MessageList({
 	onCardSubmit,
 	onSelectTask,
 	onOpenThread,
+	onOpenThreadContext,
 	onAskAboutApproval,
 	onRefreshApprovalState,
 	onDecide,
@@ -1457,6 +1458,7 @@ const MessageList = memo(function MessageList({
 	onCardSubmit: (entry: ChatEntry, submission: CardSubmission) => Promise<boolean>;
 	onSelectTask?: (taskId: string) => void;
 	onOpenThread?: (threadId: string) => void;
+	onOpenThreadContext?: (threadId: string, opener: HTMLButtonElement) => void;
 	onAskAboutApproval?: (
 		approval: Approval,
 		context: { folderName?: string | null; threadGoal?: string | null },
@@ -1603,7 +1605,7 @@ const MessageList = memo(function MessageList({
 		);
 	};
 
-	const renderSingleEntry = (entry: ChatEntry) => {
+	const renderEntryContent = (entry: ChatEntry) => {
 		if (entry.cooldown) {
 			return (
 				<div key={entry.id} ref={node => registerRef(entry.id, node)} className="scroll-mt-24">
@@ -1681,6 +1683,22 @@ const MessageList = memo(function MessageList({
 				}
 			/>
 		);
+	};
+
+	const threadNames = useMemo(() => new Map(threads.map(thread => [thread.id, thread.goal])), [threads]);
+	const renderSingleEntry = (entry: ChatEntry) => {
+		const threadIds = onOpenThreadContext && entry.threadIds?.filter(id => threadNames.has(id));
+		if (!threadIds || threadIds.length === 0) return renderEntryContent(entry);
+		return <Fragment key={entry.id}>
+			{renderEntryContent(entry)}
+			<div className="flex flex-wrap gap-1.5 pl-1">
+				{threadIds.map(id => <Button key={id} type="button" variant="outline" size="sm" aria-haspopup="dialog"
+					className="min-w-0 max-w-full text-xs text-dim"
+					onClick={event => onOpenThreadContext?.(id, event.currentTarget)}>
+					<span className="truncate">查看线程状态 · {threadNames.get(id)?.trim() || "未命名线程"}</span>
+				</Button>)}
+			</div>
+		</Fragment>;
 	};
 
 	const showOptimistic =
@@ -1846,6 +1864,7 @@ export default function Chat({
 	onRefreshApprovalState,
 	onSelectTask,
 	onOpenThread,
+	onOpenThreadContext,
 	onAskAboutApproval,
 	onApprovalQuoteChange,
 	onOpenArtifact,
@@ -1876,6 +1895,7 @@ export default function Chat({
 	onRefreshApprovalState?: (approval: Approval) => Promise<void> | void;
 	onSelectTask?: (taskId: string) => void;
 	onOpenThread?: (threadId: string) => void;
+	onOpenThreadContext?: (threadId: string, opener: HTMLButtonElement) => void;
 	onAskAboutApproval?: (
 		approval: Approval,
 		context: { folderName?: string | null; threadGoal?: string | null },
@@ -3254,6 +3274,7 @@ export default function Chat({
 								onCardSubmit={handleCardSubmit}
 								onSelectTask={onSelectTask}
 								onOpenThread={onOpenThread}
+								onOpenThreadContext={onOpenThreadContext}
 								onAskAboutApproval={onAskAboutApproval}
 								onRefreshApprovalState={onRefreshApprovalState}
 								onDecide={onDecide}

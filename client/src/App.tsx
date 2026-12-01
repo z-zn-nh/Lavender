@@ -9,10 +9,10 @@ import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import InboxDialog from "./InboxDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Bell, Check, Inbox, Lock, Moon, Sun, X } from "lucide-react";
+import { Bell, Check, Inbox, Lock, Moon, PanelRight, Sun, X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import RightPanel from "./RightPanel";
+import RightPanel, { THREAD_CONTEXT_DRAWER_QUERY, ThreadContextPanel } from "./RightPanel";
 import type { PanelContent } from "./RightPanel";
 import SearchDialog from "./SearchDialog";
 import TaskBallMenu from "./TaskBallMenu";
@@ -89,6 +89,10 @@ export default function App() {
 	const [view, setView] = useState<SidebarView>("chat");
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 	const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+	const [threadContextId, setThreadContextId] = useState<string | null>(null);
+	const [narrowThreadContext, setNarrowThreadContext] = useState(() => window.matchMedia(THREAD_CONTEXT_DRAWER_QUERY).matches);
+	const threadContextOpener = useRef<HTMLButtonElement | null>(null);
+	const threadContextReturnFocus = useRef<HTMLButtonElement | null>(null);
 	const [selectedPanelId, setSelectedPanelId] = useState<string | null>(null);
 	const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
 		readSidebarWidth(undefined, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
@@ -114,6 +118,14 @@ export default function App() {
 		setColorTheme(resolved.colorTheme);
 		setTheme(resolved.theme);
 	}, [theme]);
+
+	useEffect(() => {
+		const query = window.matchMedia(THREAD_CONTEXT_DRAWER_QUERY);
+		const sync = () => setNarrowThreadContext(query.matches);
+		query.addEventListener("change", sync);
+		sync();
+		return () => query.removeEventListener("change", sync);
+	}, []);
 
 	const avatarRef = useRef<HTMLDivElement>(null);
 	const prevAvatarRect = useRef<DOMRect | null>(null);
@@ -158,6 +170,9 @@ export default function App() {
 
 	const switchView = useCallback((next: SidebarView) => {
 		if (next === view) return;
+		setThreadContextId(null);
+		threadContextOpener.current = null;
+		threadContextReturnFocus.current = null;
 		prevAvatarRect.current = avatarRef.current?.getBoundingClientRect() ?? null;
 		setView(next);
 	}, [view]);
@@ -300,10 +315,34 @@ export default function App() {
 				: { kind: view === "task" || view === "thread" || view === "panel" ? "chat" : view };
 
 	const mailCard = mailCardId ? data.cards.find(card => card.id === mailCardId) ?? null : null;
-	const panelContent: PanelContent | null = docPath ? { kind: "document", path: docPath }
+	const contextThread = threadContextId
+		? data.threads.find(thread => thread.id === threadContextId) ?? data.threadDetails[threadContextId]
+		: null;
+	const panelContent: PanelContent | null = threadContextId ? {
+		kind: "thread",
+		name: contextThread?.goal?.trim() || (contextThread ? "未命名线程" : "线程不可用"),
+		status: data.cancelledThreadIds.has(threadContextId) ? "cancelled" : contextThread?.status ?? "",
+	} : docPath ? { kind: "document", path: docPath }
 		: mailCard ? { kind: "mail", card: mailCard }
 			: browserActive && !browserClosed ? { kind: "browser" }
 				: route.kind === "task" ? { kind: "task", taskId: route.taskId } : null;
+
+	const openThreadContext = useCallback((threadId: string, opener: HTMLButtonElement) => {
+		threadContextReturnFocus.current = null;
+		threadContextOpener.current = opener;
+		setPanelMaximized(false);
+		setThreadContextId(threadId);
+	}, []);
+	function closeThreadContext() {
+		threadContextReturnFocus.current = threadContextOpener.current;
+		threadContextOpener.current = null;
+		setThreadContextId(null);
+	}
+	const restoreThreadContextFocus = useCallback(() => {
+		const opener = threadContextReturnFocus.current;
+		threadContextReturnFocus.current = null;
+		if (opener?.isConnected) opener.focus({ preventScroll: true });
+	}, []);
 
 	function openTask(taskId: string) {
 		setSelectedTaskId(taskId);
@@ -311,6 +350,9 @@ export default function App() {
 		void data.loadTaskDetail(taskId);
 	}
 	function openThread(threadId: string) {
+		setThreadContextId(null);
+		threadContextOpener.current = null;
+		threadContextReturnFocus.current = null;
 		setSelectedThreadId(threadId);
 		switchView("thread");
 		void data.loadThreadDetail(threadId);
@@ -319,7 +361,13 @@ export default function App() {
 		setSelectedPanelId(panelId);
 		switchView("panel");
 	}
-	const openArtifact = useCallback((path: string) => { setDocPath(path); setPanelMaximized(false); }, []);
+	const openArtifact = useCallback((path: string) => {
+		setThreadContextId(null);
+		threadContextOpener.current = null;
+		threadContextReturnFocus.current = null;
+		setDocPath(path);
+		setPanelMaximized(false);
+	}, []);
 	function closePanel() { setDocPath(null); setMailCardId(null); setBrowserClosed(true); setPanelMaximized(false); }
 
 	function startPrompt(template: string) {
@@ -402,7 +450,8 @@ export default function App() {
 	// Center x of the chat column within <main> so the single Router avatar
 	// tracks the chat column cleanly even when a split RightPanel is open.
 	// Single-Task progress floats cleanly on the right without splitting the grid.
-	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task");
+	const threadContextDrawer = panelContent?.kind === "thread" && narrowThreadContext;
+	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task" && !threadContextDrawer);
 	const chatCenterLeft = splitRightPanel
 		? panelMaximized
 			? "calc(19.2308% - 22px)"
@@ -552,6 +601,10 @@ export default function App() {
 						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
 							{selectedThread?.goal ?? "线程"}
 						</h1>
+						<button ref={threadContextOpener} type="button" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
+							className="flex size-8 shrink-0 items-center justify-center rounded-md text-dim hover:bg-foreground/[0.07] hover:text-ink">
+							<PanelRight size={15} aria-hidden="true" />
+						</button>
 					</div>}
 					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
 						<button type="button" onClick={() => switchView("chat")}
@@ -987,31 +1040,31 @@ export default function App() {
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
 						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
 						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
-						<div className="chat-status-capsule pointer-events-auto mt-1.5 inline-flex min-h-[30px] max-w-[min(460px,calc(100%-32px))] items-center justify-center gap-2 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 py-1 text-[12.5px] shadow-[var(--capsule-shadow)] transition-all duration-150">
-							{!hasWorkContent ? <>
-								<span className="font-medium leading-tight tracking-[-0.01em] text-ink">Lavender</span>
-								<span className="text-dim/55" aria-hidden="true">·</span>
-								<span className="text-dim" role="status">{stateLabels[state]}</span>
-							</> : <>
-								<span className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
-								{foregroundTask ? <button type="button" onClick={() => openTask(foregroundTask.task.id)}
-									className="min-w-0 max-w-[240px] truncate font-medium leading-tight text-ink transition-colors hover:text-bot">
-									{foregroundTask.task.goal}
-								</button> : running ? <button type="button" onClick={() => openTask(running.task.id)}
-									className="min-w-0 max-w-[200px] truncate font-medium leading-tight text-ink/90 transition-colors hover:text-bot">
-									{running.task.goal}
-								</button> : null}
-								<span className="shrink-0 text-dim" role="status">
-									{running ? (foregroundTask ? `· ${stateLabels[state]}` : "· 后台中") : stateLabels[state]}
-								</span>
-								{running && <>
-									<span aria-hidden="true" className="shrink-0 text-dim/35">|</span>
-									{foregroundTask && <button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" onClick={() => setBackground(running.task.id)}>转后台</button>}
-									<button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button>
-								</>}
+					<div className="chat-status-capsule pointer-events-auto mt-1.5 inline-flex min-h-[30px] max-w-[min(460px,calc(100%-32px))] items-center justify-center gap-2 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 py-1 text-[12.5px] shadow-[var(--capsule-shadow)] transition-all duration-150">
+						{!hasWorkContent ? <>
+							<span className="font-medium leading-tight tracking-[-0.01em] text-ink">Lavender</span>
+							<span className="text-dim/55" aria-hidden="true">·</span>
+							<span className="text-dim" role="status">{stateLabels[state]}</span>
+						</> : <>
+							<span className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
+							{foregroundTask ? <button type="button" onClick={() => openTask(foregroundTask.task.id)}
+								className="min-w-0 max-w-[240px] truncate font-medium leading-tight text-ink transition-colors hover:text-bot">
+								{foregroundTask.task.goal}
+							</button> : running ? <button type="button" onClick={() => openTask(running.task.id)}
+								className="min-w-0 max-w-[200px] truncate font-medium leading-tight text-ink/90 transition-colors hover:text-bot">
+								{running.task.goal}
+							</button> : null}
+							<span className="shrink-0 text-dim" role="status">
+								{running ? (foregroundTask ? `· ${stateLabels[state]}` : "· 后台中") : stateLabels[state]}
+							</span>
+							{running && <>
+								<span aria-hidden="true" className="shrink-0 text-dim/35">|</span>
+								{foregroundTask && <button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" onClick={() => setBackground(running.task.id)}>转后台</button>}
+								<button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button>
 							</>}
-						</div>
-					</header>
+						</>}
+					</div>
+				</header>
 					<Chat
 						visible={view === "chat"}
 						events={data.events}
@@ -1038,13 +1091,17 @@ export default function App() {
 						onApprovalQuoteChange={setApprovalQuote}
 						onSelectTask={openTask}
 						onOpenThread={openThread}
+						onOpenThreadContext={openThreadContext}
 						onAskAboutApproval={handleAskAboutApproval}
 						onOpenArtifact={openArtifact}
 						onSending={setSending}
 						onEvent={data.ingest}
 					/>
 				</section>
-				{panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
+				{panelContent?.kind === "thread" ? <ThreadContextPanel
+					content={panelContent} drawer={threadContextDrawer} headerRightReserve={rightPanelHeaderReserve}
+					onClose={closeThreadContext} onRestoreFocus={restoreThreadContextFocus} />
+					: panelContent && <RightPanel content={panelContent} task={selectedTaskView} detail={selectedTaskDetail}
 					liveEvents={data.events} decisions={data.decisions}
 					headerRightReserve={rightPanelHeaderReserve}
 					onDecide={data.decide} onConnect={() => switchView("connectors")} onOpenArtifact={openArtifact}

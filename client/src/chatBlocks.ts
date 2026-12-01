@@ -64,6 +64,7 @@ export interface ChatEntry {
 	cardReply?: CardSubmission;
 	sources?: SourceItem[];
 	trace?: HistoricalTrace;
+	threadIds?: string[];
 }
 
 export interface LocalReplyMeta {
@@ -373,7 +374,7 @@ export function projectChatBlocks(events: readonly LavenderEvent[], options: Pro
 export function entriesFromBlocks(blocks: readonly ChatBlock[]): ChatEntry[] {
 	const entries = new Map<string, ChatEntry>();
 	for (const block of blocks) {
-		if (block.kind === "approval" || block.kind === "thread-notice") continue;
+		if (block.kind === "approval") continue;
 		let entry = entries.get(block.entryId);
 		if (!entry) {
 			entry = {
@@ -383,6 +384,10 @@ export function entriesFromBlocks(blocks: readonly ChatBlock[]): ChatEntry[] {
 			entries.set(block.entryId, entry);
 		}
 		switch (block.kind) {
+			case "thread-notice":
+				entry.threadIds ??= [];
+				if (!entry.threadIds.includes(block.threadId)) entry.threadIds.push(block.threadId);
+				break;
 			case "text":
 				entry.text = block.text || undefined;
 				entry.plainTextOnly = block.plainTextOnly;

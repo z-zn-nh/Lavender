@@ -33,7 +33,9 @@ test("Chat materialization hides standalone approvals and thread notices but kee
   const blocks = projectChatBlocks([summary, approval, reply]);
   assert.ok(blocks.some(item => item.kind === "approval"));
   assert.ok(blocks.some(item => item.kind === "thread-notice"));
-  assert.deepEqual(entriesFromBlocks(blocks).map(item => item.text), ["A useful update"]);
+	assert.deepEqual(entriesFromBlocks(blocks).map(item => item.text), ["A useful update"]);
+	assert.deepEqual(entriesFromBlocks(blocks)[0].threadIds, ["thread-1"]);
+	assert.equal(JSON.stringify(entriesFromBlocks(blocks)).includes("private summary"), false);
 });
 
 test("projects one message into ordered blocks with stable anchors across replay", () => {

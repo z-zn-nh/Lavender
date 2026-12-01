@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import type { Approval, InboxDetail, LavenderEvent, TaskView, WorkspaceFile } from "./api";
 import { getWorkspaceFile, workspaceRawUrl } from "./api";
 import type { AttentionCard } from "./workspaceModel";
@@ -78,12 +79,56 @@ function MailDetail({ card, onDecide, onConnect, onOpenArtifact }: {
 		</div>
 	</div>;
 }
+type ThreadContextContent = { kind: "thread"; name: string; status: string };
 
-export type PanelContent =
+export const THREAD_CONTEXT_DRAWER_QUERY = "(max-width: 900px)";
+
+export function ThreadContextPanel({ content, drawer, headerRightReserve, onClose, onRestoreFocus }: {
+	content: ThreadContextContent;
+	drawer: boolean;
+	headerRightReserve: number;
+	onClose: () => void;
+	onRestoreFocus: () => void;
+}) {
+	const closeRef = useRef<HTMLButtonElement>(null);
+	const status = content.status === "waiting_user" ? "待确认"
+		: content.status === "idle" ? "空闲"
+		: Object.prototype.hasOwnProperty.call(taskStatusLabels, content.status) ? taskStatusLabels[content.status] : "状态未知";
+	const panel = <Dialog.Content
+		className={`right-panel-enter flex min-h-0 min-w-0 flex-col border-l border-border bg-background ${drawer ? "thread-context-drawer" : ""}`}
+		aria-describedby={undefined}
+		onOpenAutoFocus={event => { event.preventDefault(); closeRef.current?.focus({ preventScroll: true }); }}
+		onCloseAutoFocus={event => { event.preventDefault(); onRestoreFocus(); }}
+		onInteractOutside={event => { if (!drawer) event.preventDefault(); }}>
+		<header className="mt-2 flex h-8 shrink-0 items-center gap-1.5 pl-3" style={{ paddingRight: drawer ? 12 : headerRightReserve }}>
+			<Dialog.Title className="min-w-0 flex-1 truncate px-1 text-sm font-medium text-ink">线程状态</Dialog.Title>
+			<Dialog.Close ref={closeRef} type="button" aria-label="关闭线程状态"
+				className="flex size-8 shrink-0 items-center justify-center rounded-md text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink">
+				<Icon name="close" size={15} />
+			</Dialog.Close>
+		</header>
+		<div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+			<section className="rounded-[12px] border border-border bg-card/95 p-3">
+				<h3 className="break-words text-sm font-medium leading-snug text-ink">{content.name}</h3>
+				<div className="mt-3 flex items-center justify-between gap-2 text-xs">
+					<span className="text-dim">状态</span><span role="status" className="text-ink">{status}</span>
+				</div>
+			</section>
+		</div>
+	</Dialog.Content>;
+	return <Dialog.Root open modal={drawer} onOpenChange={open => { if (!open) onClose(); }}>
+		{drawer ? <Dialog.Portal><Dialog.Overlay className="thread-context-scrim" />{panel}</Dialog.Portal> : panel}
+	</Dialog.Root>;
+}
+
+
+type ExistingPanelContent =
 	| { kind: "task"; taskId: string }
 	| { kind: "document"; path: string }
 	| { kind: "mail"; card: AttentionCard }
 	| { kind: "browser" };
+
+export type PanelContent = ExistingPanelContent | ThreadContextContent;
 
 const runStepLabels: Record<string, string> = {
 	pending: "等待中", running: "进行中", delivered: "已完成",
@@ -290,7 +335,7 @@ function DocumentPanel({ path }: { path: string }) {
 	</div>;
 }
 
-function PanelTitle({ content }: { content: PanelContent }) {
+function PanelTitle({ content }: { content: ExistingPanelContent }) {
 	if (content.kind === "task") return <div className="flex min-w-0 flex-1 items-center gap-1.5">
 		<Icon name="clock" size={14} className="shrink-0 text-dim" />
 		<h2 className="truncate text-[13px] font-medium text-ink">任务进度</h2>
@@ -310,7 +355,7 @@ function PanelTitle({ content }: { content: PanelContent }) {
  * Multi-task lists are never rendered here.
  */
 export default function RightPanel({ content, task, detail, liveEvents = [], decisions = {}, headerRightReserve, onDecide, onConnect, onOpenArtifact, maximized, onToggleMaximize, onClose }: {
-	content: PanelContent;
+	content: ExistingPanelContent;
 	task?: TaskView | null;
 	detail?: InboxDetail | null;
 	liveEvents?: LavenderEvent[];
