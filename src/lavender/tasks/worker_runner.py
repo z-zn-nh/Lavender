@@ -1794,7 +1794,7 @@ class WorkerRunner(ScriptRunner):
             elif approved:
                 ticket.context["outline_policy"] = "approved"
             options = {} if os.name == "nt" else {"start_new_session": True}
-            options["env"] = self._worker_env(brief, credentials=model_session is None)
+            options["env"] = self._worker_env(brief, credentials=model_session is None, pi_thread=thread is not None)
             # These are core-owned, not Brief context parameters.
             ticket.context.pop("pi_usage_mode", None)
             ticket.context.pop("external_usage_observe", None)
@@ -3116,7 +3116,7 @@ class WorkerRunner(ScriptRunner):
                 context["attachments"] = attached
         return context
 
-    def _worker_env(self, brief: Brief, *, credentials: bool = True) -> dict[str, str]:
+    def _worker_env(self, brief: Brief, *, credentials: bool = True, pi_thread: bool = False) -> dict[str, str]:
         runtime = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
                    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "LANG", "LC_ALL",
                    "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH", "OS", "USER", "USERNAME",
@@ -3156,11 +3156,12 @@ class WorkerRunner(ScriptRunner):
                             "LAVENDER_PI_SEED_HOME", "PI_CODING_AGENT_DIR",
                             "LAVENDER_PI_SESSION_SOFT_TOKENS", "LAVENDER_PI_SESSION_LONG_HISTORY_TOKENS",
                             "LAVENDER_PI_SESSION_IDLE_S", "LAVENDER_PI_COMPACT_TIMEOUT_S"})
-            if credentials:
-                from lavender.worker.pi_thread_auth import API_KEY_ENV, PI_API_KEY_PREFIX
-                allowed.update(API_KEY_ENV)
-                allowed.update(key.upper() for key in os.environ if key.upper().startswith(PI_API_KEY_PREFIX))
-            allowed.add("LAVENDER_PI_SUBSCRIPTION_PROFILE")
+            if pi_thread:
+                allowed.add("LAVENDER_PI_SUBSCRIPTION_PROFILE")
+                if credentials:
+                    from lavender.worker.pi_thread_auth import API_KEY_ENV, PI_API_KEY_PREFIX
+                    allowed.update(API_KEY_ENV)
+                    allowed.update(key.upper() for key in os.environ if key.upper().startswith(PI_API_KEY_PREFIX))
         elif self._worker_argv_override is None and credentials:
             allowed.add("LAVENDER_WORKER_MODEL")
             if not os.environ.get("LAVENDER_WORKER_MODEL", "").startswith("fake:"):
