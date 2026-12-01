@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 
+from .thread_memory import FILE as THREAD_NOTES_FILE, RETAIN_LIMIT
 log = logging.getLogger(__name__)
 TOPIC_NAME = re.compile(r"[\w\-\u4e00-\u9fa5]+")
 
@@ -91,3 +92,15 @@ class MemoryStore:
         except json.JSONDecodeError:
             log.warning("invalid dream watermark in %s", self.root)
             return {}
+
+    def thread_notes(self) -> list[dict]:
+        try:
+            with (self.root / THREAD_NOTES_FILE).open(encoding="utf-8") as stream:
+                raw = stream.read(100_001)
+            rows = json.loads(raw) if len(raw) <= 100_000 else None
+        except (OSError, ValueError):
+            return []
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows[-RETAIN_LIMIT:] if isinstance(row, dict)
+                and isinstance(row.get("thread_id"), str) and type(row.get("event_id")) is int]

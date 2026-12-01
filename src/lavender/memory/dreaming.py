@@ -1,7 +1,6 @@
-"""Dreaming (TASK-06c): fold Epoch summaries and the user's own words into memory files.
+"""Fold Epoch summaries, user messages and bounded thread facts into private memory.
 
-Reads only the archive (epoch summaries, user-typed messages) and writes only the
-memory directory. The model gets no tools except `submit_memory`: no network, no shell.
+The model gets only submit_memory. Raw CLI transcripts and tool outputs are not inputs.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from lavender.model.budget import BudgetBlocked
 from lavender.model.rate_limit import ProviderWaitCancelled, TaskUsagePaused
 from lavender.models.common import new_id, utcnow
 
+from . import thread_memory
 from .store import MemoryStore
 
 log = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ CONFIRM_EXPERIENCE = "我确认经验「"
 
 # Dreaming writes long-term memory only. SOUL.md (the editable persona) is
 # deliberately absent: it may change only through an approved propose_soul_edit.
-WRITE_WHITELIST = ("PROFILE.md", "INDEX.md", ".dream_watermark.json")
+WRITE_WHITELIST = ("PROFILE.md", "INDEX.md", ".dream_watermark.json", thread_memory.FILE)
 WRITE_PREFIXES = ("topics/",)
 
 
@@ -142,16 +142,19 @@ class Dreamer:
         """Read at most the budget, resuming an unfinished message at its offset."""
         rows, size = [], 0
         partial = self.memory.watermark().get("partial_message") or {}
-        for event in self.repo.events(after):
-            if event.kind != "message.received" or event.trust != "user_typed":
-                continue
-            text = str(event.payload.get("message", {}).get("content", ""))
+        candidates = self.repo.connection.execute("""
+            SELECT id, json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,
+                                    '$.message.content') AS content
+            FROM events WHERE id > ? AND kind = 'message.received' AND trust = 'user_typed' ORDER BY id
+        """, (after,))
+        for event in candidates:
+            text = str(event["content"] or "")
             remaining = constants.DREAM_INPUT_CHARS - size
             if remaining <= 0:
                 break
-            offset = partial.get("offset", 0) if partial.get("event_id") == event.id else 0
+            offset = partial.get("offset", 0) if partial.get("event_id") == event["id"] else 0
             end = min(len(text), offset + remaining)
-            rows.append({"event_id": event.id, "text": text[offset:end], "offset": offset,
+            rows.append({"event_id": event["id"], "text": text[offset:end], "offset": offset,
                          "end_offset": end, "complete": end == len(text)})
             size += end - offset
             if end < len(text):
@@ -170,8 +173,15 @@ class Dreamer:
             return None
         if watermark.get("last_nightly") == local.date().isoformat():
             return None
-        has_new = self.pending_summaries(summary_after) or self._user_messages(after)
+        has_new = (self.pending_summaries(summary_after) or self._user_messages(after)
+                   or self._thread_input(watermark, self._latest_event_id())[0])
         return "nightly" if has_new else None
+
+    def _latest_event_id(self) -> int:
+        return self.repo.connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+
+    def _thread_input(self, watermark: dict, latest: int) -> tuple[list[dict], dict[str, int]]:
+        return thread_memory.collect(self.repo, watermark.get("thread_cursors"), latest)
 
     # Model output validation ------------------------------------------------
 
@@ -221,7 +231,8 @@ class Dreamer:
 
     # Run ----------------------------------------------------------------------
 
-    def _request(self, run_id: str, summaries: list[dict], messages: list[dict], feedback: str | None) -> ChatRequest:
+    def _request(self, run_id: str, summaries: list[dict], messages: list[dict], feedback: str | None,
+                 *, threads: list[dict] | None = None) -> ChatRequest:
         topics = {}
         size = 0
         for name in self.memory.list_topics():
@@ -239,6 +250,8 @@ class Dreamer:
             "limits": {"profile": constants.PROFILE_LIMIT, "topic": constants.TOPIC_LIMIT,
                        "index": constants.INDEX_LIMIT},
         }
+        if threads:
+            dream["thread_notes_untrusted"] = threads
         if feedback:
             dream["feedback"] = feedback
         return ChatRequest(phase="dream", conversation_id="dreaming", run_id=run_id,
@@ -382,16 +395,21 @@ class Dreamer:
 
     async def _run(self, reason: str) -> dict:
         run_id = new_id()
+        threads = []
         try:
             self.memory.ensure()
             after = self._watermark_id()
             messages = self._user_messages(after)
-            latest = self.repo.connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+            latest = self._latest_event_id()
+            previous = self.memory.watermark()
+            threads, thread_cursors = self._thread_input(previous, latest)
             summaries = self.pending_summaries(self._summary_watermark_id(), latest)
             watermark = {**self.memory.watermark(), "last_event_id": latest,
                          "last_summary_event_id": summaries[-1]["rolled_event_id"] if summaries
                          else self._summary_watermark_id(),
                          "last_run_id": run_id, "last_run_at": utcnow().isoformat()}
+            if thread_cursors or "thread_cursors" in previous:
+                watermark["thread_cursors"] = thread_cursors
             watermark.pop("partial_message", None)
             if messages:
                 last = messages[-1]
@@ -403,11 +421,12 @@ class Dreamer:
             self.repo.append_event("dreaming", "dream.started", {"run_id": run_id, "reason": reason,
                                                                  "summaries": len(summaries), "messages": len(messages)})
             result, files, dropped = None, {}, []
-            if summaries or messages:
+            if summaries or messages or threads:
                 feedback = None
                 for attempt in range(constants.DREAM_ATTEMPTS):
                     try:
-                        response = await self.model.chat(self._request(run_id, summaries, messages, feedback))
+                        response = await self.model.chat(self._request(run_id, summaries, messages, feedback,
+                                                                       threads=threads))
                         result = self._parse(response)
                         files, dropped = self._prepare(result, messages, run_id)
                         break
@@ -417,14 +436,22 @@ class Dreamer:
                         feedback = f"Previous attempt rejected: {exc}"
                         if attempt == constants.DREAM_ATTEMPTS - 1:
                             raise
-            return self._finish(run_id, reason, watermark, result, files, dropped, summaries)
+            old_notes = self.memory.thread_notes()
+            by_event = {note["event_id"]: note for note in [*old_notes, *threads]
+                        if note["thread_id"] in thread_cursors}
+            notes = [by_event[event_id] for event_id in sorted(by_event)[-thread_memory.RETAIN_LIMIT:]]
+            if notes != old_notes:
+                files[thread_memory.FILE] = json.dumps(notes, ensure_ascii=False, indent=2) + "\n"
+            return self._finish(run_id, reason, watermark, result, files, dropped, summaries,
+                                thread_input=bool(threads))
         except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
             details = exc.details() if isinstance(exc, BudgetBlocked) else {"code": exc.code}
             self.repo.append_event("dreaming", "dream.deferred", {"run_id": run_id, **details})
             raise
         except Exception as exc:
-            self.repo.append_event("dreaming", "dream.failed", {"run_id": run_id, "reason": str(exc)})
-            raise DreamError(str(exc)) from exc
+            message = "Dreaming could not save the private thread batch" if threads else str(exc)
+            self.repo.append_event("dreaming", "dream.failed", {"run_id": run_id, "reason": message})
+            raise DreamError(message) from exc
 
     def _prepare(self, result: dict, messages: list[dict], run_id: str) -> tuple[dict[str, str], list[str]]:
         """Validate the final merged contents before touching any memory file."""
@@ -539,18 +566,19 @@ class Dreamer:
             if cleanup:
                 shutil.rmtree(stage)
 
-    def _finish(self, run_id, reason, watermark, result, files, dropped, summaries) -> dict:
+    def _finish(self, run_id, reason, watermark, result, files, dropped, summaries, *, thread_input=False) -> dict:
         old_profile = self.memory.profile()
-        changed = list(files)
+        changed = [name for name in files if name != thread_memory.FILE]
         files[".dream_watermark.json"] = json.dumps(watermark, indent=2) + "\n"
         commit = self._apply(files, f"dream {run_id}: {reason}")
         now = utcnow().isoformat()
         for summary in summaries:
             self.repo.connection.execute("UPDATE epoch_summaries SET digested_at = ? WHERE id = ?", (now, summary["id"]))
         self.repo.connection.commit()
-        payload = {"run_id": run_id, "reason": reason, "changed": changed, "dropped_profile_lines": dropped,
+        payload = {"run_id": run_id, "reason": reason, "changed": changed,
+                   "dropped_profile_lines": [] if thread_input else dropped,
                    "commit": commit, "watermark": watermark["last_event_id"],
-                   "notes": result["notes"] if result else ""}
+                   "notes": result["notes"] if result and not thread_input else ""}
         self.repo.append_event("dreaming", "dream.finished", payload)
         if "PROFILE.md" in changed:
             # Inbox undo uses these exact contents, even without a memory git repo.

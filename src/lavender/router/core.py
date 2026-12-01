@@ -197,7 +197,7 @@ class Router:
         return cls._untrusted(" | ".join(fields) or "(no displayable parameters)")
 
     def _memory_context(self, conversation_id: str) -> dict:
-        return {
+        context = {
             "soul": self.soul.text(),
             "profile": self.memory.profile(),
             "index": self.memory.index(),
@@ -207,6 +207,14 @@ class Router:
                 for row in self.repo.epoch_summaries(conversation_id, constants.EPOCH_SUMMARIES_IN_CONTEXT)
             ],
         }
+        notes = self.memory.thread_notes()
+        if notes:
+            # Keep recalled thread facts inside their registered conversation.
+            ids = {row[0] for row in self.repo.connection.execute(
+                "SELECT threads.id FROM threads JOIN tasks ON tasks.id = threads.task_id "
+                "WHERE tasks.conversation_id = ?", (conversation_id,))}
+            context["thread_notes_untrusted"] = [note for note in notes if note["thread_id"] in ids][-12:]
+        return context
 
     def _now(self) -> datetime:
         return self.scheduler._now() if self.scheduler is not None else utcnow()
