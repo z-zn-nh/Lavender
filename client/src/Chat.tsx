@@ -47,7 +47,7 @@ import {
 import { errorText, providerWaitLabel, taskName, text } from "./workspaceModel";
 import { cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
-import { buildEntries } from "./chatBlocks";
+import { entriesFromBlocks, projectChatBlocks } from "./chatBlocks";
 import type { ActionStepItem, ActionStepRow, ChatEntry, ForwardedTaskMeta, LocalReplyMeta, ReplyTo } from "./chatBlocks";
 import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDuration } from "./activity";
 import type { ActivityItem } from "./activity";
@@ -1911,10 +1911,12 @@ export default function Chat({
 		reply: ReplyTo;
 	} | null>(null);
 
-	const entries = useMemo(
-		() => buildEntries(events, taskNameMap, localReplyMeta),
-		[events, taskNameMap, localReplyMeta],
+	const blocks = useMemo(
+		() => projectChatBlocks(events, { taskNameMap, localMeta: localReplyMeta,
+			threadTaskIds: new Set(threads.map(thread => thread.task_id)) }),
+		[events, localReplyMeta, taskNameMap, threads],
 	);
+	const entries = useMemo(() => entriesFromBlocks(blocks), [blocks]);
 
 	const submittedCards = useMemo(
 		() => resolveSubmittedCards(localSubmittedCards, entries),

@@ -284,7 +284,7 @@ export type ChatBlock = BlockAnchor & (
 	| { kind: "card"; card: CardSpec }
 	| { kind: "cooldown"; card: CooldownCard }
 	| { kind: "approval"; approvalId: string }
-	| { kind: "tool-summary"; steps: readonly Pick<ActionStepItem, "id" | "label" | "status" | "shortResult">[] }
+	| { kind: "tool-summary"; phase: "running" | "done"; elapsedSec?: number; steps: readonly Pick<ActionStepItem, "id" | "label" | "status" | "shortResult">[] }
 	| { kind: "thread-notice"; threadId: string; sourceEventId: number }
 );
 
@@ -332,6 +332,7 @@ export function projectChatBlocks(events: readonly LavenderEvent[], options: Pro
 				timestamp: entry.timestamp, forwardedFrom: entry.forwardedFrom };
 			if (entry.trace) {
 				blocks.push({ ...anchor, key: `${entry.id}:tool-summary:0`, kind: "tool-summary",
+					phase: entry.trace.phase, elapsedSec: entry.trace.elapsedSec,
 					steps: entry.trace.rows.map(({ step: { id, label, status, shortResult } }) => ({ id, label, status, shortResult })) });
 			}
 			if (entry.text || entry.replyTo || entry.cardReply || entry.sources) {
@@ -366,4 +367,45 @@ export function projectChatBlocks(events: readonly LavenderEvent[], options: Pro
 		}
 	}
 	return blocks;
+}
+
+/** Materialize the typed projection for the existing interactive chat components. */
+export function entriesFromBlocks(blocks: readonly ChatBlock[]): ChatEntry[] {
+	const entries = new Map<string, ChatEntry>();
+	for (const block of blocks) {
+		if (block.kind === "approval" || block.kind === "thread-notice") continue;
+		let entry = entries.get(block.entryId);
+		if (!entry) {
+			entry = {
+				id: block.entryId, eventId: block.eventId, role: block.role, timestamp: block.timestamp,
+				messageIds: [...block.messageIds], artifacts: [], forwardedFrom: block.forwardedFrom,
+			};
+			entries.set(block.entryId, entry);
+		}
+		switch (block.kind) {
+			case "text":
+				entry.text = block.text || undefined;
+				entry.plainTextOnly = block.plainTextOnly;
+				entry.replyTo = block.replyTo;
+				entry.cardReply = block.cardReply;
+				entry.sources = block.sources;
+				break;
+			case "attachments":
+				entry.attachments = [...(entry.attachments ?? []), ...block.attachments];
+				entry.artifacts = [...entry.artifacts, ...block.artifacts];
+				break;
+			case "card":
+				entry.card = block.card;
+				entry.validatedCard = block.card;
+				break;
+			case "cooldown":
+				entry.cooldown = block.card;
+				break;
+			case "tool-summary":
+				entry.trace = { phase: block.phase, elapsedSec: block.elapsedSec,
+					rows: block.steps.map(step => ({ type: "single", step })) };
+				break;
+		}
+	}
+	return [...entries.values()].sort((a, b) => a.eventId - b.eventId || a.id.localeCompare(b.id));
 }

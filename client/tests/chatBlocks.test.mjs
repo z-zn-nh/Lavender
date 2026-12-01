@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildEntries, projectChatBlocks } from "../src/chatBlocks.ts";
+import { entriesFromBlocks } from "../src/chatBlocks.ts";
 import { createRecommendCard } from "../src/cards/presets.ts";
 
 const event = (id, kind, payload, conversation_id = "default") => ({
@@ -10,6 +11,29 @@ const event = (id, kind, payload, conversation_id = "default") => ({
 const card = createRecommendCard({
   id: "choose", title: "Choose an item",
   items: [{ id: "one", title: "One", value: "one" }],
+});
+
+test("Chat materializes the typed projection for existing bubble, card and attachment components", () => {
+  const user = event(1, "message.received", { message: {
+    id: "user-1", content: "Look at this", attachments: [{ id: "att", filename: "file.txt", size: 12 }],
+  } });
+  const reply = event(2, "reply.created", { text: "Result", message_ids: ["user-1"], card });
+  const entries = entriesFromBlocks(projectChatBlocks([user, reply]));
+  assert.deepEqual(entries.map(item => item.id), ["user-1", "evt-2", "evt-2-card"]);
+  assert.equal(entries[0].role, "user");
+  assert.equal(entries[0].attachments[0].filename, "file.txt");
+  assert.equal(entries[1].text, "Result");
+  assert.equal(entries[2].validatedCard.id, "choose");
+});
+
+test("Chat materialization hides standalone approvals and thread notices but keeps thread notice text", () => {
+  const summary = event(1, "thread.turn_summary", { thread_id: "thread-1", task_id: "task-1" });
+  const approval = event(2, "approvals.created", { id: "approval-1" });
+  const reply = event(3, "reply.created", { text: "A useful update", source_event_ids: [1] });
+  const blocks = projectChatBlocks([summary, approval, reply]);
+  assert.ok(blocks.some(item => item.kind === "approval"));
+  assert.ok(blocks.some(item => item.kind === "thread-notice"));
+  assert.deepEqual(entriesFromBlocks(blocks).map(item => item.text), ["A useful update"]);
 });
 
 test("projects one message into ordered blocks with stable anchors across replay", () => {
