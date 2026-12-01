@@ -43,7 +43,8 @@ test("top-bar TaskBallMenu is shown only when collapsed with active tasks and us
 });
 
 test("RightPanel remains single-Task on the task route (TASK-37 #4)", () => {
-	assert.match(app, /const panelContent: PanelContent \| null = docPath \? \{ kind: "document", path: docPath \}/);
+	assert.match(app, /const panelContent: PanelContent \| null = threadContextId \?/);
+	assert.match(app, /: docPath \? \{ kind: "document", path: docPath \}/);
 	assert.match(app, /: route\.kind === "task" \? \{ kind: "task", taskId: route\.taskId \} : null;/);
 	assert.doesNotMatch(rightPanel, /个进行中|WorkPanel/);
 });

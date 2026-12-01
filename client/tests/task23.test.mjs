@@ -48,9 +48,13 @@ test("the top bar renders search plus TaskBallMenu dropdown when collapsed (TASK
 });
 
 test("the right panel only takes space when there is something to show", () => {
-  assert.match(app, /const panelContent: PanelContent \| null = docPath \? \{ kind: "document", path: docPath \}/);
-  assert.match(app, /grid-cols-\[minmax\(0,1fr\)\]/, "the chat stays full width when the panel is closed");
-  assert.match(app, /\{panelContent && <RightPanel/, "the panel is mounted only on the task route, an open document, an open mail entry or the browser");
+	assert.match(app, /const panelContent: PanelContent \| null = threadContextId \?/);
+	assert.match(app, /: docPath \? \{ kind: "document", path: docPath \}/);
+	assert.match(app, /\{panelContent\?\.kind === "thread" \? <ThreadContextPanel/);
+	assert.match(app, /: panelContent && <RightPanel/);
+	assert.match(app, /grid-cols-\[minmax\(0,1fr\)\]/, "the chat stays full width when the panel is closed");
+	assert.match(app, /: panelContent && <RightPanel/, "existing document/mail/browser/task surfaces keep their conditional panel mount");
+	// Context panel is separately mounted; all other surfaces keep their existing behavior.
   // TASK-25: the work panel header follows a.html — "任务" + running count.
   assert.match(panel, /任务/);
   assert.match(panel, /aria-label="关闭面板"/);

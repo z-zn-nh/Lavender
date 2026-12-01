@@ -35,10 +35,12 @@ test("no border-r or border-l divider classes remain across layout and page comp
 	]) {
 		assert.doesNotMatch(src, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, `${name} must not render border-r or border-l dividers`);
 	}
-	// RightPanel only adds a left divider when mounted as a split (!isTask) panel; floating task cards have none.
+	// Existing RightPanel only adds a left divider for split views, never floating Task progress.
 	assert.match(rightPanel, /\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/);
-	const panelWithoutSplitDivider = rightPanel.replace(/\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/, "");
-	assert.doesNotMatch(panelWithoutSplitDivider, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, "RightPanel must not render floating or extra border-r/border-l dividers");
+	const existingPanel = rightPanel.slice(rightPanel.indexOf("export default function RightPanel")).replace(/\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/, "");
+	assert.doesNotMatch(existingPanel, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, "existing RightPanel only adds the split divider");
+	// Thread context intentionally has its own split divider.
+	assert.match(rightPanel, /ThreadContextContent[\s\S]*?border-l border-border/);
 });
 
 test("collapsed top-left icons align on titlebar row and persistent bottom-left Settings clears chat without Connectors (TASK-35 #1 & #2)", () => {
