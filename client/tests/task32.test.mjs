@@ -41,7 +41,7 @@ test("v5 outputs nav entries and bottom Settings + Workers row render cleanly (T
 	const footerMatch = /<SidebarFooter[^>]*>([\s\S]*?)<\/SidebarFooter>/.exec(sidebar);
 	assert.ok(footerMatch, "Sidebar renders SidebarFooter");
 	assert.match(footerMatch[1], /<span>设置<\/span>/);
-	assert.match(footerMatch[1], /<span>后台 · \{workersCount\}<\/span>/);
+	assert.match(footerMatch[1], /<Badge[^>]*>后台 · \{workersCount\}<\/Badge>/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/, "collapsed bottom-left shows Settings only without Connectors");
 });

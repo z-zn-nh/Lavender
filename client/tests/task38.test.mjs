@@ -14,7 +14,7 @@ test("expanded SidebarFooter shows Settings + Workers pill while collapsed shows
 	assert.doesNotMatch(sidebar, /aria-label="设置"/, "Sidebar avoids rendering a duplicate collapsed Settings button");
 
 	// Expanded SidebarFooter renders Settings button alongside Workers pill.
-	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<span>后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
 });
 
 test("sidebar v5 thread items keep 30px single-line truncation guards, hover meta, and real map calls", () => {

@@ -42,6 +42,7 @@ import type { PendingApprovalItem } from "./v5WorkspaceModel";
 import type { ResourceErrors } from "./useWorkspace";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
 	Dialog,
 	DialogContent,
@@ -858,31 +859,18 @@ function SidebarInner({
 						<span>设置</span>
 					</button>
 
-					<button
+					<Button
 						type="button"
-						aria-label={workersError ? `后台 Worker 同步失败：${workersError.message}` : `后台 · ${workersCount}`}
+						variant="ghost"
+						size="xs"
+						aria-label={workersError ? `后台 · ${workersCount}，同步失败` : `后台 · ${workersCount}`}
 						onClick={() => {
 							onOpenWorkers?.();
 							closeMobileDrawer();
 						}}
-						className="flex h-6 items-center gap-1.5 rounded-full bg-[var(--sidebar-hover)] px-2 text-[11.5px] text-sidebar-muted tabular-nums transition-[background-color,color,transform] duration-100 ease-out hover:bg-[var(--sidebar-active)] hover:text-sidebar-foreground active:scale-[0.985]"
 					>
-						<span
-							aria-hidden="true"
-							className="size-[5px] shrink-0 rounded-full"
-							style={{
-								backgroundColor: workersError
-									? "var(--status-error)"
-									: workersCount > 0
-										? "var(--status-running)"
-										: "var(--status-idle)",
-							}}
-						/>
-						<span>后台 · {workersCount}</span>
-						{workersError && (
-							<span className="text-[var(--status-error)]" aria-hidden="true">!</span>
-						)}
-					</button>
+						<Badge variant={workersError ? "destructive" : "secondary"}>后台 · {workersCount}</Badge>
+					</Button>
 				</div>
 			</SidebarFooter>
 

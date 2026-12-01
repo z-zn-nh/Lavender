@@ -1,217 +1,124 @@
-import { useState } from "react";
-import { Pause, Play } from "lucide-react";
-import type { WorkerKind, WorkerStatusView } from "./api";
+import { useRef, useState } from "react";
+import type { WorkerKind, WorkerRunStatus, WorkerStatusView } from "./api";
 import type { ResourceErrorInfo } from "./useWorkspace";
-import { errorText } from "./workspaceModel";
+import { projectWorkerPanel } from "./threadContextModel";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CardDescription } from "@/components/ui/card";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
+import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
 
-const WORKER_KIND_LABELS: Record<WorkerKind, string> = {
-  async: "异步",
-  schedule: "定时",
-  subscribe: "订阅",
+const KIND_LABELS: Record<WorkerKind, string> = { async: "异步", schedule: "定时", subscribe: "订阅" };
+const RUN_LABELS: Record<WorkerRunStatus, string> = {
+  pending: "排队中", running: "进行中", delivered: "已送达", stuck: "卡住", failed: "失败", cancelled: "已取消",
 };
 
-const WORKER_STATUS_LABELS: Record<string, string> = {
-  active: "已启用",
-  enabled: "已启用",
-  running: "运行中",
-  paused: "已暂停",
-  disabled: "已停用",
-};
-
-const RUN_STATUS_LABELS: Record<string, string> = {
-  pending: "排队中",
-  running: "进行中",
-  delivered: "已送达",
-  stuck: "卡住",
-  failed: "失败",
-  cancelled: "已取消",
-};
-
-function formatTime(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function registrationStatus(status: string | null) {
+  switch (status) {
+    case "open":
+    case "active":
+    case "enabled":
+    case "running": return { label: "已启用", action: "pause" as const };
+    case "paused": return { label: "已暂停", action: "resume" as const };
+    case "archived":
+    case "disabled": return { label: "已停用", action: null };
+    default: return { label: "状态未知", action: null };
+  }
 }
 
+type WorkerAction = "pause" | "resume";
+
 export default function WorkersDialog({
-  open,
-  onOpenChange,
-  workers,
-  activeCount,
-  loadError = null,
-  onRetry,
-  onPauseWorker,
-  onResumeWorker,
+  open, onOpenChange, workers, activeCount, loading = false, loadError = null,
+  onRetry, onPauseWorker, onResumeWorker,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   workers: WorkerStatusView[];
   activeCount: number;
+  loading?: boolean;
   loadError?: ResourceErrorInfo | null;
-  onRetry?: () => void;
+  onRetry: () => Promise<void>;
   onPauseWorker: (workerId: string) => Promise<WorkerStatusView>;
   onResumeWorker: (workerId: string) => Promise<WorkerStatusView>;
 }) {
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const { activeCount: count, workers: rows } = projectWorkerPanel({ workers, active_count: activeCount });
+  const inFlight = useRef(false);
+  const [busy, setBusy] = useState<{ id: string; action: WorkerAction } | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  async function handleToggle(worker: WorkerStatusView) {
-    if (busyId !== null) return;
-    setBusyId(worker.id);
-    setActionError(null);
+  async function runAction(action: WorkerAction | "retry", id = "") {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setError(null);
+    if (action === "retry") setRetrying(true);
+    else setBusy({ id, action });
     try {
-      if (worker.status === "paused") {
-        await onResumeWorker(worker.id);
-      } else {
-        await onPauseWorker(worker.id);
-      }
-    } catch (exc) {
-      setActionError(errorText(exc));
+      if (action === "retry") await onRetry();
+      else if (action === "resume") await onResumeWorker(id);
+      else await onPauseWorker(id);
+    } catch {
+      // The visible rows always come from the last successful Core snapshot.
+      setError(action === "retry" ? "刷新失败，请重试。" : action === "resume" ? "恢复失败，请重试。" : "暂停失败，请重试。");
     } finally {
-      setBusyId(null);
+      inFlight.current = false;
+      setBusy(null);
+      setRetrying(false);
     }
   }
 
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[min(36rem,82dvh)] max-w-[540px] gap-4 overflow-y-auto p-6">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
-            <span>后台 Worker</span>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--sidebar-hover)] px-2 py-0.5 text-xs font-normal tabular-nums text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className="size-1.5 rounded-full"
-                style={{ backgroundColor: activeCount > 0 ? "var(--status-running)" : "var(--status-idle)" }}
-              />
-              {activeCount} 活跃
-            </span>
-          </DialogTitle>
-          <DialogDescription>
-            只读查看后台 Worker 与最新运行状态，支持暂停或恢复。
-          </DialogDescription>
-        </DialogHeader>
-
-        {loadError && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2 rounded-md border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
-          >
-            <span className="min-w-0 flex-1 break-words">
-              {loadError.restrictedLocal ? "仅本地受信任访问可查看后台 Worker：" : "后台 Worker 列表同步失败："}
-              {loadError.message}
-              {workers.length > 0 ? "（当前展示上次缓存数据）" : ""}
-            </span>
-            {onRetry && (
-              <button
-                type="button"
-                onClick={() => onRetry()}
-                className="shrink-0 underline underline-offset-2"
-              >
-                重试
-              </button>
-            )}
-          </div>
-        )}
-
-        {actionError && (
-          <p role="alert" className="rounded-md bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]">
-            {actionError}
-          </p>
-        )}
-
-        {workers.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-            {loadError
-              ? (loadError.restrictedLocal ? "当前访问受限，无法读取后台 Worker（403）" : "后台 Worker 加载失败，请重试")
-              : "暂无后台 Worker"}
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2">
-            {workers.map((worker) => {
-              const isPaused = worker.status === "paused";
-              const isBusy = busyId === worker.id;
-              const kindLabel = WORKER_KIND_LABELS[worker.kind] ?? worker.kind;
-              const statusLabel = WORKER_STATUS_LABELS[worker.status] ?? worker.status;
-              const latestRunLabel = worker.latest_run
-                ? `${RUN_STATUS_LABELS[worker.latest_run.status] ?? worker.latest_run.status} · ${formatTime(worker.latest_run.created_at)}`
-                : "暂无运行记录";
-
-              return (
-                <div
-                  key={worker.id}
-                  className="flex items-center justify-between gap-3 rounded-[10px] border border-border bg-card px-3.5 py-2.5"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span
-                        aria-hidden="true"
-                        className="size-2 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: worker.active
-                            ? "var(--status-running)"
-                            : isPaused
-                              ? "var(--status-attention)"
-                              : "var(--status-idle)",
-                        }}
-                      />
-                      <span className="truncate text-[13px] font-medium text-foreground">
-                        {worker.executor}
-                      </span>
-                      <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[11px] text-secondary-foreground">
-                        {kindLabel}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-muted-foreground">
-                        {statusLabel}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground">
-                      <span className="truncate">输出：{worker.output_target}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{latestRunLabel}</span>
-                    </div>
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={busyId !== null}
-                    onClick={() => void handleToggle(worker)}
-                    className="h-7 shrink-0 gap-1 px-2.5 text-xs"
-                  >
-                    {isPaused ? (
-                      <>
-                        <Play className="size-3" strokeWidth={1.75} />
-                        <span>{isBusy ? "恢复中…" : "恢复"}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Pause className="size-3" strokeWidth={1.75} />
-                        <span>{isBusy ? "暂停中…" : "暂停"}</span>
-                      </>
-                    )}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
-  );
+  const pending = busy !== null || retrying;
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogContent showCloseButton={false} className="max-h-[min(36rem,82dvh)] overflow-y-auto">
+      <DialogHeader>
+        <DialogTitle>后台 Worker</DialogTitle>
+        <DialogDescription>查看后台 Worker 与最新运行状态；暂停不会终止正在运行的任务。</DialogDescription>
+      </DialogHeader>
+      {count !== null && (!loading || rows.length > 0) && (!loadError || rows.length > 0) && <Badge variant="secondary" role="status">{count} 活跃</Badge>}
+      {loadError && <Alert variant="destructive">
+        <AlertTitle>{loadError.restrictedLocal ? "仅本地受信任访问可查看后台 Worker" : "后台 Worker 列表同步失败"}</AlertTitle>
+        {rows.length > 0 && <AlertDescription>当前展示上次缓存的数据。</AlertDescription>}
+        <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => void runAction("retry")}>
+          {retrying ? "重试中…" : "重试"}
+        </Button>
+      </Alert>}
+      {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+      {rows.length === 0 && (loading && !loadError
+        ? <Skeleton role="status" aria-label="正在加载后台 Worker" />
+        : !loadError && <CardDescription>暂无后台 Worker</CardDescription>)}
+      {rows.length > 0 && <ScrollArea>
+        <ItemGroup aria-label="后台 Worker 列表">
+          {rows.map(worker => {
+            const status = registrationStatus(worker.status);
+            const action = status.action;
+            const rowBusy = busy?.id === worker.id;
+            const run = worker.latestRun;
+            return <Item key={worker.id} role="listitem" variant="outline" size="sm" aria-busy={rowBusy}>
+              <ItemContent>
+                <ItemTitle>{worker.executor ?? "未知执行器"}</ItemTitle>
+                {worker.kind && <Badge variant="outline">{KIND_LABELS[worker.kind]}</Badge>}
+                <Badge variant={worker.active ? "default" : "secondary"}>{status.label}</Badge>
+                {worker.active && <Badge variant="outline">有排队或运行</Badge>}
+                {worker.outputTarget && <ItemDescription>输出：{worker.outputTarget}</ItemDescription>}
+                <ItemDescription>{run ? `最近运行：${RUN_LABELS[run.status]}${run.createdAt ? ` · ${new Date(run.createdAt).toLocaleString("zh-CN")}` : ""}` : "暂无运行记录"}</ItemDescription>
+              </ItemContent>
+              {action && <ItemActions>
+				<Button type="button" size="sm" variant="outline" disabled={pending}
+                  onClick={() => void runAction(action, worker.id)}>
+                  {rowBusy ? (busy.action === "resume" ? "恢复中…" : "暂停中…") : action === "resume" ? "恢复" : "暂停"}
+                </Button>
+              </ItemActions>}
+            </Item>;
+          })}
+        </ItemGroup>
+      </ScrollArea>}
+      <DialogClose asChild><Button type="button" variant="ghost">关闭</Button></DialogClose>
+    </DialogContent>
+  </Dialog>;
 }

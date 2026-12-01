@@ -85,7 +85,7 @@ test("chat header stacks big avatar above Lavender pill, Router avatar uses FLIP
 	assert.match(app, /Lavender<\/span>/);
 	assert.match(app, /useLayoutEffect\(/);
 	assert.match(app, /prevAvatarRect\.current/);
-	assert.match(sidebar, /<SidebarFooter[\s\S]*?<span>设置<\/span>[\s\S]*?后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /<SidebarFooter[\s\S]*?<span>设置<\/span>[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(pageView, /export type PageKind = "library" \| "automation" \| "connectors";/);
 	assert.match(pageView, /className="[^"]*\bjustify-center\b[^"]*pt-\[calc\(var\(--titlebar-h\)\+8px\)\]"/);

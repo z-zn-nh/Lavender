@@ -1146,7 +1146,7 @@ export default function App() {
 		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<WorkersDialog open={workersOpen} onOpenChange={setWorkersOpen}
 			workers={data.workers} activeCount={data.activeWorkerCount}
-			loadError={data.resourceErrors.workers} onRetry={() => void data.refresh()}
+			loading={data.loading} loadError={data.resourceErrors.workers} onRetry={async () => { await data.refresh(); }}
 			onPauseWorker={data.pauseWorker} onResumeWorker={data.resumeWorker} />
 		<UsageGuardNotices pauses={usagePauses} events={data.events} />
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}

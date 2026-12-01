@@ -32,7 +32,7 @@ test("Task progress card floats below titlebar without top-edge collision or 任
 test("Sidebar v5 folder-thread tree uses quiet header/rows and keeps Settings + Workers in SidebarFooter (TASK-39 #3 & #5 / V5-4b)", () => {
 	assert.match(sidebar, /aria-label="文件夹与线程"/);
 	assert.match(sidebar, /h-\[30px\] w-full min-w-0 items-center gap-2/);
-	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?<span>后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
 });
 
 test("TaskDetail anchors initial brief assignment at top, places C/W left and R/User right (TASK-39 #4)", () => {

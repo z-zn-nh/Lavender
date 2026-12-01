@@ -88,7 +88,7 @@ test("v5 sidebar keeps workspace entries in Outputs tab and Settings + Workers i
 	assert.match(sidebar, /onNavigate\("library"\)/);
 	assert.match(sidebar, /onNavigate\("automation"\)/);
 	assert.match(sidebar, /onNavigate\("connectors"\)/);
-	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<span>后台 · \{workersCount\}<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 });
 

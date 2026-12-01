@@ -19,7 +19,7 @@ test("Sidebar renders v5 folder-thread tree, Outputs view, and bottom Settings +
 	assert.match(sidebar, /aria-label="新建"/);
 	assert.match(sidebar, /成果与历史任务/);
 	assert.match(sidebar, /<span[^>]*>连接器<\/span>/);
-	assert.match(sidebar, /<span>后台 · \{workersCount\}<\/span>/);
+	assert.match(sidebar, /<Badge[^>]*>后台 · \{workersCount\}<\/Badge>/);
 	assert.match(app, /aria-label="设置"/);
 });
 
