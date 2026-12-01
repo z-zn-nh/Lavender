@@ -67,6 +67,10 @@ ROUTER_FETCH_BYTES = 2_000_000     # 2 MB body cap for web_fetch
 ROUTER_NETWORK_FRONT_WAIT_S = 1.0  # 待实验：超出前台等待阈值后交接给 HandleManager。
 ROUTER_SOURCE_BATCH_QUIET_S = 5
 ROUTER_SOURCE_BATCH_MAX_WAIT_S = 15
+ROUTER_CHAT_QUIET_S = 0.35
+ROUTER_CHAT_MAX_WAIT_S = 1.0
+ROUTER_RESULT_QUIET_S = 0.65
+ROUTER_RESULT_MAX_WAIT_S = 2.0
 ROUTER_SEARCH_LIMIT = 10
 
 # Router live activity (TASK-20). Transient, in-memory only: never in core.db.

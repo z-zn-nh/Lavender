@@ -111,7 +111,9 @@ class Router:
         self.soul.ensure()
         self.epoch_high_water_tokens = constants.EPOCH_HIGH_WATER_TOKENS
         self._classification_locks = defaultdict(asyncio.Lock)
-        self._turn_locks = defaultdict(asyncio.Lock)
+        self._turn_lock = asyncio.Lock()
+        self._preemptible: asyncio.Task | None = None
+        self._preempted: asyncio.Task | None = None
         self._turns: dict[str, asyncio.Task] = {}
         self._runner: asyncio.Task | None = None
         self._closing = False
@@ -449,7 +451,7 @@ class Router:
         request = ChatRequest(phase="summarize", conversation_id=conversation_id, messages=[],
                               events=batch, context={"memory": self._memory_context(conversation_id)})
         try:
-            response = await self._chat(request)
+            response = await self._read_only_chat(request)
             summary = (response.text or "").strip()
             if not summary:
                 raise ValueError("Model returned an empty summary")
@@ -497,6 +499,19 @@ class Router:
             receipt["request_id"] = response.request_id
         self.repo.append_event(request.conversation_id, "model.usage", receipt, "untrusted")
         return response
+
+    async def _read_only_chat(self, request: ChatRequest) -> ChatResponse:
+        task = asyncio.current_task()
+        if task not in self._turns.values():
+            return await self._chat(request)
+        self._preemptible = task
+        try:
+            response = await self._chat(request)
+            if self._preempted is task:
+                raise asyncio.CancelledError
+            return response
+        finally:
+            self._preemptible = None
 
     def _clarify_hot_dossiers_text(self, conversation_id: str, hot_candidates: list[Task]) -> str:
         titles: list[str] = []
@@ -1114,6 +1129,21 @@ class Router:
                     or self.repo.pending_completions(conversation_id)
                     or self.repo.pending_thread_summaries(conversation_id))
 
+    def _chat_deadline(self, conversation_id: str) -> datetime | None:
+        open_ids = {m.id for m in self.repo.list(Message, conversation_id=conversation_id, state="open")
+                    if m.covered_by is None}
+        if not open_ids:
+            return None
+        events = [e for e in self.repo.events(conversation_id=conversation_id)
+                  if e.kind == "message.received" and e.payload["message"]["id"] in open_ids]
+        if not events:
+            return self._now()
+        if any(e.trust == "user_typed" and _POSSIBLE_REVOKE.search(e.payload["message"]["content"])
+               for e in events):
+            return self._now()
+        return min(events[-1].created_at + timedelta(seconds=constants.ROUTER_CHAT_QUIET_S),
+                   events[0].created_at + timedelta(seconds=constants.ROUTER_CHAT_MAX_WAIT_S))
+
     def has_work(self, conversation_id: str) -> bool:
         if self._has_chat_work(conversation_id):
             return True
@@ -1211,7 +1241,7 @@ class Router:
         conflict = ""
         outcome = "silent"
         try:
-            response = await self._chat(request)
+            response = await self._read_only_chat(request)
             text = (response.text or "").strip()
             if response.tool_calls or response.classifications or response.waiting_user or response.message_ids:
                 outcome = "invalid_response"
@@ -1230,7 +1260,7 @@ class Router:
 
     async def run_turn(self, conversation_id: str, *, _served: bool = False) -> bool:
         """Process one batch; a slow tool ends this turn as soon as it is registered."""
-        async with self._turn_locks[conversation_id]:
+        async with self._turn_lock:
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
             summaries = self.repo.pending_thread_summaries(conversation_id)
             if summaries and not messages:
@@ -1276,7 +1306,9 @@ class Router:
             except TurnAborted as exc:
                 self._abort_turn(conversation_id, messages, finished, exc.reason.value, WATCHDOG_NOTICE)
             except asyncio.CancelledError:
-                if _served:
+                if self._preempted is asyncio.current_task():
+                    prepared = False
+                elif _served:
                     self._abort_turn(conversation_id, messages, finished, "service_interrupted", WATCHDOG_NOTICE)
                     prepared = True
                 raise
@@ -1338,7 +1370,7 @@ class Router:
                 visible_tools.update((t.name, t) for t in plugin_tools)
             request = self._request(conversation_id, "act", messages, results,
                                     tools=visible_tools.values(), plugin_count=len(plugin_tools))
-            response = await self._chat(request)
+            response = await (self._read_only_chat(request) if completion_only else self._chat(request))
             if not response.tool_calls:
                 ids = response.message_ids or list(available)
                 if not set(ids) <= available:
@@ -1496,6 +1528,8 @@ class Router:
             settled = False
             log.error("Router could not settle a failed turn (%s)", type(exc).__name__)
         finally:
+            if self._preempted is asyncio.current_task():
+                self._preempted = None
             if settled:
                 self._turns.pop(conversation_id, None)
                 listener.set()
@@ -1578,16 +1612,32 @@ class Router:
             now = self._now()
             ready = []
             next_due = None
+            foreground = []
+            foreground_pending = False
+            background = []
             for conversation_id in self.repo.conversations():
                 immediate, batches, due = self._automation_plan(conversation_id, now)
                 for queued in immediate:
                     self._dispatch_automation(conversation_id, queued=queued)
-                if conversation_id not in self._turns and self._has_chat_work(conversation_id):
-                    self._turns[conversation_id] = asyncio.create_task(
-                        self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
+                chat_due = self._chat_deadline(conversation_id)
+                if chat_due is not None:
+                    foreground_pending = True
+                    if chat_due <= now:
+                        foreground.append(conversation_id)
+                    elif not self._turns and (next_due is None or chat_due < next_due):
+                        next_due = chat_due
+                elif not self._turns and self._has_chat_work(conversation_id):
+                    background.append(conversation_id)
                 ready.extend(batches)
                 if due is not None and (next_due is None or due < next_due):
                     next_due = due
+            if foreground_pending and self._preemptible is not None and self._preempted is None:
+                self._preempted = self._preemptible
+                self._preemptible.cancel()
+            if not self._turns and (choices := foreground or ([] if foreground_pending else background)):
+                conversation_id = choices[0]
+                self._turns[conversation_id] = asyncio.create_task(
+                    self._run_served_turn(conversation_id, listener), name=f"router:{conversation_id}")
             if ready:
                 # Let chat/completion turns start first; reconsider if priority
                 # work arrived before beginning the next background transaction.
