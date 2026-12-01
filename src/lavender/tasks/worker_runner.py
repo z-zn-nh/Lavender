@@ -46,9 +46,7 @@ from lavender.models.worker import (
     AdapterAttempt, DelegateEvent, PiProviderEvent, PiSessionEvent, PiSubscriptionEvent, WorkerModelCall, WorkerModelReply,
 )
 from lavender.tasks.thread_backends import CLAUDE, CODEX, GEMINI, LIVE_THREAD_BACKENDS, THREAD_BACKENDS
-from lavender.worker import claude_agent_sdk
-from lavender.worker import codex_app_server
-from lavender.worker import gemini_acp
+from lavender.worker import claude_cli, codex_app_server, gemini_acp
 from lavender.worker import external, pi_rpc
 from lavender.worker.cli import load_model
 from lavender.worker.loop import TOOLS as BUILTIN_TOOLS
@@ -620,7 +618,7 @@ class _ExternalSubscription:
 def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
     if kind == CLAUDE:
-        return claude_agent_sdk.CAPABILITIES
+        return claude_cli.CAPABILITIES
     if kind == GEMINI:
         return gemini_acp.CAPABILITIES
     return pi_rpc.CAPABILITIES if kind == "pi_rpc" else None
@@ -3132,6 +3130,7 @@ class WorkerRunner(ScriptRunner):
             # Strip adapter declarations (including any other argv) and credentials.
             adapters = (*external.DEFAULT_ADAPTERS.values(), *external.registry().values())
             private = {key for adapter in adapters for key in adapter.credential_env}
+            private.update({"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"})
             private.update({external.ENV_CONFIG, "LAVENDER_MODEL", "LAVENDER_PI_RPC_ARGV"})
             return {key: value for key, value in os.environ.items()
                     if key.upper() not in private and not key.upper().startswith("LAVENDER_MODEL_")}
@@ -3145,8 +3144,10 @@ class WorkerRunner(ScriptRunner):
             allowed.update({"LAVENDER_EXTERNAL_SANDBOX", "LAVENDER_EXTERNAL_EXIT_IDLE_S"})
         elif kind == CODEX:
             allowed.update({codex_app_server.ARGV_ENV, "CODEX_HOME"})
-        elif kind == CLAUDE and credentials:
-            allowed.update(claude_agent_sdk.CREDENTIAL_ENV)
+        elif kind == CLAUDE:
+            allowed.update({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"})
+            if credentials:
+                allowed.add("ANTHROPIC_API_KEY")
         elif kind == GEMINI and credentials:
             allowed.update(gemini_acp.CREDENTIAL_ENV)
         elif kind == "pi_rpc":
@@ -3175,7 +3176,7 @@ class WorkerRunner(ScriptRunner):
         elif value is None and kind == CODEX:
             value = [sys.executable, "-I", "-m", "lavender.worker.codex_app_server"]
         elif value is None and kind == CLAUDE:
-            value = [sys.executable, "-I", "-m", "lavender.worker.claude_agent_sdk"]
+            value = [sys.executable, "-I", "-m", "lavender.worker.claude_cli"]
         elif value is None and kind == GEMINI:
             value = [sys.executable, "-I", "-m", "lavender.worker.gemini_acp"]
         elif value is None and kind == "pi_rpc":

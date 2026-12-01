@@ -110,10 +110,8 @@ DEFAULT_ADAPTERS = {
     "codex": opaque_adapter(DEFAULT_CLIS["codex"], credential_env=(
         "CODEX_HOME", "LAVENDER_CODEX_SEED_HOME", "OPENAI_API_KEY", "CODEX_API_KEY")),
     "claude": opaque_adapter(DEFAULT_CLIS["claude"], credential_env=(
-        "CLAUDE_CONFIG_DIR", "LAVENDER_CLAUDE_SEED_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GIT_BASH_PATH",
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
-        "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL")),
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "ANTHROPIC_API_KEY")),
+
     "pi": opaque_adapter(DEFAULT_CLIS["pi"], credential_env=(
         "PI_CODING_AGENT_DIR", "LAVENDER_PI_SEED_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GITHUB_TOKEN")),
@@ -584,11 +582,10 @@ async def external_main(args: list[str], *, write=emit_event, env=None):
             if builtin_default:
                 argv.insert(-1, "--dangerously-bypass-approvals-and-sandbox")
             argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_state.py")), *argv]
-        elif name in {"claude", "pi"} and sandbox and os.name == "nt":
-            if name == "claude" and builtin_default:
-                # Print mode cannot ask for file-edit approval. The outer Low IL
-                # sandbox still applies; explicit argv overrides stay exact.
+        elif name == "claude" and sandbox and os.name == "nt":
+            if builtin_default:
                 argv += ["--permission-mode", "acceptEdits"]
+        elif name == "pi" and sandbox and os.name == "nt":
             argv = [sys.executable, "-I", str(Path(__file__).with_name("cli_state.py")), name, *argv]
     except Exception as exc:
         report = FailedReport(reason=redact(str(exc)))

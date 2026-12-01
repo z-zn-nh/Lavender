@@ -1,4 +1,4 @@
-"""Claude/pi state isolation using synthetic credentials and Python stubs only."""
+"""Pi state isolation and removal of the Claude state helper."""
 
 import asyncio
 import json
@@ -19,43 +19,6 @@ def put(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
 
-
-@pytest.mark.parametrize("source_kind", ["default", "configured", "seed", "legacy", "custom_oauth"])
-def test_claude_auth_locations_and_minimal_config(tmp_path, monkeypatch, source_kind):
-    home, target = tmp_path / "home", tmp_path / "task/.lavender-cli-tmp/claude"
-    target.mkdir(parents=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    env = {}
-    if source_kind in {"default", "legacy"}:
-        source = home / ".claude"
-        config = source / ".config.json" if source_kind == "legacy" else home / ".claude.json"
-    else:
-        source = tmp_path / "seed"
-        env["CLAUDE_CONFIG_DIR" if source_kind == "configured" else "LAVENDER_CLAUDE_SEED_HOME"] = str(source)
-        config = source / ".claude.json"
-    if source_kind == "seed":
-        env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "ignored")
-    if source_kind == "custom_oauth":
-        env["CLAUDE_CODE_CUSTOM_OAUTH_URL"] = "https://fixture.invalid"
-        config = source / ".claude-custom-oauth.json"
-    account = {"primaryApiKey": "fixture", "oauthAccount": {"accountUuid": "fixture"},
-               "projects": {"private-path": {}}, "mcpServers": {"do-not-copy": {}}}
-    put(config, account)
-    put(source / ".credentials.json", {"claudeAiOauth": {"accessToken": "fixture"}, "mcpOAuth": {}})
-    put(source / "settings.json", {"model": "fixture-model", "env": {
-        "ANTHROPIC_AUTH_TOKEN": "fixture", "ANTHROPIC_BASE_URL": "https://fixture.invalid",
-        "CLAUDE_CONFIG_DIR": "outside", "UNRELATED": "ignored",
-    }, "hooks": {"do-not-run": []}, "enabledPlugins": {"do-not-copy": True}})
-    cli_state.seed_claude(target, env)
-    assert env["CLAUDE_CONFIG_DIR"] == str(target)
-    assert env["CLAUDE_CODE_TMPDIR"] == str(target.parent)
-    main_name = ".claude-custom-oauth.json" if source_kind == "custom_oauth" else ".claude.json"
-    assert cli_state.read_object(target / main_name) == {key: account[key] for key in ("primaryApiKey", "oauthAccount")}
-    assert cli_state.read_object(target / ".credentials.json") == {"claudeAiOauth": {"accessToken": "fixture"}}
-    assert cli_state.read_object(target / "settings.json") == {"model": "fixture-model", "env": {
-        "ANTHROPIC_AUTH_TOKEN": "fixture", "ANTHROPIC_BASE_URL": "https://fixture.invalid"}}
-    assert cli_state.read_object(config) == account
-    assert {p.name for p in target.iterdir()} == {main_name, ".credentials.json", "settings.json"}
 
 
 @pytest.mark.parametrize("source_kind", ["default", "configured", "seed"])
@@ -99,21 +62,23 @@ async def test_state_helper_only_with_windows_sandbox(tmp_path, monkeypatch, nam
         env["LAVENDER_EXTERNAL_CLIS"] = json.dumps({name: custom})
     await external.external_main([name, str(path)], write=lambda _: None, env=env)
     argv = run.call_args.args[0]
-    wrapped = sandbox and os.name == "nt"
+    wrapped = sandbox and os.name == "nt" and name == "pi"
     assert any(arg.endswith("cli_state.py") for arg in argv) == wrapped
-    assert ("acceptEdits" in argv) == (wrapped and name == "claude" and not override)
+    assert ("acceptEdits" in argv) == (sandbox and os.name == "nt" and name == "claude" and not override)
     if wrapped:
         assert argv[:2] == [sys.executable, "-I"] and argv[3] == name
     if override:
         assert argv[-len(custom):] == custom
 
 
-@pytest.mark.parametrize("name", ["claude", "pi"])
-def test_seed_failure_is_private_and_does_not_launch(tmp_path, monkeypatch, capsys, name):
+def test_seed_failure_is_private_and_does_not_launch(tmp_path, monkeypatch, capsys):
+    name = "pi"
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "settings.json").write_text('{"secret": "fixture-sensitive-value" invalid}')
-    monkeypatch.chdir(tmp_path)
+    task = tmp_path / "task"
+    task.mkdir()
+    monkeypatch.chdir(task)
     monkeypatch.setenv(f"LAVENDER_{name.upper()}_SEED_HOME", str(seed))
     monkeypatch.setattr(sys, "argv", ["cli_state.py", name, "unused.exe"])
     launch = Mock()
@@ -123,18 +88,17 @@ def test_seed_failure_is_private_and_does_not_launch(tmp_path, monkeypatch, caps
     output = capsys.readouterr()
     assert not output.out and "cannot seed task-local" in output.err
     assert "fixture-sensitive-value" not in output.err
-    assert cleanup_cli_state(tmp_path)
+    assert cleanup_cli_state(task)
 
 
-@pytest.mark.parametrize("name", ["claude", "pi"])
+@pytest.mark.parametrize("name", ["pi"])
 @pytest.mark.parametrize("exit_code", [0, 7])
 @pytest.mark.skipif(os.name != "nt", reason="Windows Low IL state helper")
 async def test_cli_seed_copy_and_cleanup_inside_sandbox(tmp_path, monkeypatch, name, exit_code):
     seed, task = tmp_path / "seed", tmp_path / "tasks/task"
     task.mkdir(parents=True)
-    auth_file, variable = (".credentials.json", "CLAUDE_CONFIG_DIR") if name == "claude" else ("auth.json", "PI_CODING_AGENT_DIR")
-    put(seed / auth_file, {"claudeAiOauth": {"accessToken": "fixture"}} if name == "claude" else
-        {"fixture": {"type": "api_key", "key": "fixture"}})
+    auth_file, variable = "auth.json", "PI_CODING_AGENT_DIR"
+    put(seed / auth_file, {"fixture": {"type": "api_key", "key": "fixture"}})
     original = (seed / auth_file).read_bytes()
     monkeypatch.setenv(f"LAVENDER_{name.upper()}_SEED_HOME", str(seed))
     monkeypatch.chdir(task)
