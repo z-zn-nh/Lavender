@@ -804,23 +804,10 @@ class HandleManager:
                 if self.repo.get(Message, mid).state in {"open", "waiting_handle"}
             ]
             if reply_targets:
-                reply_event = self.repo._event(
-                    handle.conversation_id,
-                    "reply.created",
-                    {
-                        "text": notice,
-                        "message_ids": [m.id for m in reply_targets],
-                        "waiting_user": False,
-                    },
-                    "core",
+                self.repo.send_gate(
+                    handle.conversation_id, notice, [message.id for message in reply_targets], trust="core",
+                    send_key=f"handle-stop:{handle.id}:{error_code}",
                 )
-                for message in reply_targets:
-                    self.repo._message_update(
-                        message,
-                        covered_by=reply_event.id,
-                        state="answered",
-                        waiting_handle_id=None,
-                    )
         self.repo._notify()
 
     def _seed_promoted_task_files(
@@ -1149,23 +1136,11 @@ class HandleManager:
                             if self.repo.get(Message, mid).state in {"open", "waiting_handle"}
                         ]
                         if reply_targets:
-                            reply_event = self.repo._event(
-                                handle.conversation_id,
-                                "reply.created",
-                                {
-                                    "text": _PROMOTED_NOTICE,
-                                    "message_ids": [m.id for m in reply_targets],
-                                    "waiting_user": False,
-                                },
-                                "core",
+                            self.repo.send_gate(
+                                handle.conversation_id, _PROMOTED_NOTICE,
+                                [message.id for message in reply_targets], trust="core",
+                                send_key=f"handle-promoted:{handle.id}",
                             )
-                            for message in reply_targets:
-                                self.repo._message_update(
-                                    message,
-                                    covered_by=reply_event.id,
-                                    state="answered",
-                                    waiting_handle_id=None,
-                                )
 
                         self.repo._insert(task)
                         self.repo._event(handle.conversation_id, "tasks.created", task.model_dump(mode="json"))

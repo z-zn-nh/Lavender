@@ -1566,12 +1566,9 @@ class Repository:
             decision_label = "批准" if status == "approved" else "拒绝"
             text = (f"我提议替你{decision_label}线程 {thread['id']} 的 {approval.tool_name} 审批"
                     f"（{approval.id}）；同意这项代批请在有效期内回复「好」。")
-            reply = self._event(conversation_id, "reply.created", {
-                "text": text, "message_ids": [message.id for message in messages], "waiting_user": False,
-            })
+            reply = self.send_gate(conversation_id, text, [message.id for message in messages],
+                                   trust="core", send_key=f"approval-proposal:{proposal['proposal_id']}")
             proposal["reply_event_id"] = reply.id
-            for message in messages:
-                self._message_update(message, covered_by=reply.id, state="answered", waiting_handle_id=None)
             self._event(conversation_id, "approval.authorization_proposed", proposal)
         return proposal
 
@@ -2431,9 +2428,12 @@ class Repository:
         conversation_id = _conversation_id(automation)
         if automation.action_kind == "remind":
             text = automation.action["text"].strip()
-            self._event(conversation_id, "reply.created", {
-                "text": f"\u23f0 {automation.name}\uff1a{text}", "message_ids": [], "waiting_user": False,
-            })
+            key = automation_trigger_key(automation, due_at=due_at, source_event_id=source_event_id)
+            self.send_gate(
+                conversation_id, f"⏰ {automation.name}：{text}", trust="core",
+                source_event_ids=(source_event_id,) if source_event_id is not None else (),
+                send_key=f"automation-reminder:{key}",
+            )
         elif automation.action_kind == "router_work":
             setting = self.automation_setting(automation)
             if setting is None or setting.payload.get("enabled") is not True:
@@ -3548,24 +3548,96 @@ class Repository:
         return {event.payload["scope"] for event in self.events(conversation_id=conversation_id)
                 if event.kind == "permission.revoked"}
 
+    def send_gate(self, conversation_id: str, text: str | None = None, message_ids: Sequence[str] = (),
+                  *, decision: str = "send", reason: str | None = None, waiting_user: bool = False,
+                  preserve_wait: bool = False, trust: Trust = "untrusted",
+                  source_event_ids: Sequence[int] = (), send_key: str | None = None) -> Event:
+        """The sole Ledger entry point for R's user-facing sends and deliberate silence."""
+        if decision not in {"send", "silent"}:
+            raise ValueError("send_gate decision must be send or silent")
+        ids = list(dict.fromkeys(message_ids))
+        sources = sorted(set(source_event_ids))
+        if any(type(event_id) is not int or event_id <= 0 for event_id in sources):
+            raise ValueError("send_gate source event IDs must be positive integers")
+        if send_key is not None and (not isinstance(send_key, str) or not send_key.strip()):
+            raise ValueError("send_gate send_key must be a non-empty string")
+        if decision == "silent" and ids:
+            raise ValueError("A user message cannot pass the send gate silently")
+        if decision == "silent" and not (sources or send_key):
+            raise ValueError("A silent send-gate decision requires a source event or send key")
+        if decision == "send" and (not isinstance(text, str) or not text.strip()):
+            raise ValueError("A send-gate reply must contain text")
+        if waiting_user and decision != "send":
+            raise ValueError("A silent send-gate decision cannot wait for the user")
+
+        in_transaction = self.connection.in_transaction
+        if in_transaction:
+            event = self._send_gate_transaction(
+                conversation_id, text, ids, sources, decision=decision, reason=reason,
+                waiting_user=waiting_user, preserve_wait=preserve_wait, trust=trust, send_key=send_key,
+            )
+        else:
+            with self.connection:
+                event = self._send_gate_transaction(
+                    conversation_id, text, ids, sources, decision=decision, reason=reason,
+                    waiting_user=waiting_user, preserve_wait=preserve_wait, trust=trust, send_key=send_key,
+                )
+            self._notify()
+        return event
+
+    def _send_gate_transaction(self, conversation_id: str, text: str | None, message_ids: list[str],
+                               source_event_ids: list[int], *, decision: str, reason: str | None,
+                               waiting_user: bool, preserve_wait: bool, trust: Trust,
+                               send_key: str | None) -> Event:
+        prior = [event for event in self.events(conversation_id=conversation_id)
+                 if event.kind in {"reply.created", "reply.suppressed"}]
+        for event in reversed(prior):
+            payload = event.payload
+            same_key = send_key is not None and payload.get("send_key") == send_key
+            same_sources = send_key is None and bool(source_event_ids) and set(source_event_ids) == set(payload.get("source_event_ids", []))
+            same_messages = set(message_ids) <= set(payload.get("message_ids", []))
+            if (same_key or same_sources) and same_messages:
+                return event
+
+        messages = [self.get(Message, mid) for mid in message_ids]
+        if any(message.conversation_id != conversation_id for message in messages):
+            raise ValueError("Reply cannot cover another conversation")
+        active = [message for message in messages if message.state != "answered"]
+        if messages and not active and send_key is None and not source_event_ids:
+            covered = {message.covered_by for message in messages}
+            if len(covered) == 1 and None not in covered:
+                row = self.connection.execute("SELECT * FROM events WHERE id = ?", (next(iter(covered)),)).fetchone()
+                if row is not None and row["kind"] == "reply.created":
+                    return Event.model_validate({**dict(row), "payload": json.loads(row["payload"])})
+            raise ValueError("The user message has already been answered")
+        if decision == "silent":
+            return self._event(conversation_id, "reply.suppressed", {
+                "source_event_ids": source_event_ids, "reason": (reason or "not_useful")[:200],
+                **({"send_key": send_key} if send_key else {}),
+            }, trust)
+
+        covered_messages = active or messages
+        covered_ids = [message.id for message in covered_messages]
+        payload = {"text": text, "message_ids": covered_ids, "waiting_user": waiting_user}
+        if source_event_ids:
+            payload["source_event_ids"] = source_event_ids
+        if send_key:
+            payload["send_key"] = send_key
+        event = self._event(conversation_id, "reply.created", payload, trust)
+        for message in covered_messages:
+            state = (message.state if preserve_wait and message.state == "waiting_handle"
+                     else "waiting_user" if waiting_user else "answered")
+            self._message_update(message, covered_by=event.id, state=state,
+                                 waiting_handle_id=message.waiting_handle_id if state == "waiting_handle" else None)
+        return event
+
     def reply(self, conversation_id: str, text: str, message_ids: list[str],
               *, waiting_user: bool = False, preserve_wait: bool = False,
               trust: Trust = "untrusted", source_event_ids: Sequence[int] = ()) -> Event:
-        messages = [self.get(Message, mid) for mid in dict.fromkeys(message_ids)]
-        if any(message.conversation_id != conversation_id for message in messages):
-            raise ValueError("Reply cannot cover another conversation")
-        payload = {"text": text, "message_ids": [m.id for m in messages], "waiting_user": waiting_user}
-        if source_event_ids:
-            payload["source_event_ids"] = sorted(set(source_event_ids))
-        with self.connection:
-            event = self._event(conversation_id, "reply.created", payload, trust)
-            for message in messages:
-                state = (message.state if preserve_wait and message.state == "waiting_handle"
-                         else "waiting_user" if waiting_user else "answered")
-                self._message_update(message, covered_by=event.id, state=state,
-                                     waiting_handle_id=message.waiting_handle_id if state == "waiting_handle" else None)
-        self._notify()
-        return event
+        """Compatibility wrapper. New production call sites use the unified send gate."""
+        return self.send_gate(conversation_id, text, message_ids, waiting_user=waiting_user,
+                              preserve_wait=preserve_wait, trust=trust, source_event_ids=source_event_ids)
+
 
     def start_handle(self, handle: Handle) -> Handle:
         messages = [self.get(Message, mid) for mid in handle.message_ids]
@@ -3649,12 +3721,13 @@ class Repository:
             if (not ids and not completion_set) or (conflict and len(ids) != len(summary_ids)):
                 return
             receipt = {"summary_event_ids": ids, "spoke": bool(conflict), "outcome": outcome}
+            source_ids = sorted(set(ids) | completion_set)
+            send_event = self.send_gate(
+                conversation_id, conflict or None, decision="send" if conflict else "silent",
+                reason=outcome, source_event_ids=source_ids, trust="untrusted" if conflict else "core",
+            )
             if conflict:
-                reply = self._event(conversation_id, "reply.created", {
-                    "text": conflict, "message_ids": [], "waiting_user": False,
-                    "source_event_ids": sorted(set(ids) | completion_set),
-                }, "untrusted")
-                receipt["reply_event_id"] = reply.id
+                receipt["reply_event_id"] = send_event.id
             if ids:
                 self._event(conversation_id, "thread.summary_reviewed", receipt)
             if completion_set:

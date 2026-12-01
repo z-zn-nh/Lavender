@@ -938,14 +938,16 @@ class Router:
             await self._execute_plugin_fast(context)
         except Exception as exc:
             log.warning("could not apply the approved plugin tool %s (%s)", tool.name, type(exc).__name__)
-            self.repo.reply(approval.conversation_id,
-                            self._say(approval.conversation_id, "没做成，这一步没有完成。",
-                                      "That step did not complete."),
-                            ids, waiting_user=isinstance(exc, ApprovalRequired), trust="core")
+            self.repo.send_gate(approval.conversation_id,
+                                self._say(approval.conversation_id, "没做成，这一步没有完成。",
+                                          "That step did not complete."), ids,
+                                waiting_user=isinstance(exc, ApprovalRequired), trust="core",
+                                send_key=f"approval-result:{approval.id}:failed")
             return False
-        self.repo.reply(approval.conversation_id,
-                        self._say(approval.conversation_id, "好了，按你说的做完了。",
-                                  "Done — that's carried out now."), ids, trust="core")
+        self.repo.send_gate(approval.conversation_id,
+                            self._say(approval.conversation_id, "好了，按你说的做完了。",
+                                      "Done — that's carried out now."), ids, trust="core",
+                            send_key=f"approval-result:{approval.id}:completed")
         return True
 
     async def _apply_soul_edit(self, approval: Approval) -> bool:
@@ -956,17 +958,19 @@ class Router:
             self.soul.write(content)
         except (OSError, ValueError) as exc:
             log.warning("could not apply the persona edit: %s", exc)
-            self.repo.reply(approval.conversation_id,
-                            self._say(approval.conversation_id, "没改成，SOUL 还是原来的。",
-                                      "The change didn't go through; SOUL is unchanged."),
-                            list(approval.message_ids), trust="core")
+            self.repo.send_gate(approval.conversation_id,
+                                self._say(approval.conversation_id, "没改成，SOUL 还是原来的。",
+                                          "The change didn't go through; SOUL is unchanged."),
+                                list(approval.message_ids), trust="core",
+                                send_key=f"approval-result:{approval.id}:failed")
             return False
         self.repo.append_event(approval.conversation_id, "persona.updated",
                                {"approval_id": approval.id}, "core")
-        self.repo.reply(approval.conversation_id,
-                        self._say(approval.conversation_id, "改好了，以后我就照这个来。",
-                                  "Updated — that's my persona from now on."),
-                        list(approval.message_ids), trust="core")
+        self.repo.send_gate(approval.conversation_id,
+                            self._say(approval.conversation_id, "改好了，以后我就照这个来。",
+                                      "Updated — that's my persona from now on."),
+                            list(approval.message_ids), trust="core",
+                            send_key=f"approval-result:{approval.id}:completed")
         return True
 
     async def _apply_security(self, approval: Approval) -> bool:
@@ -985,17 +989,19 @@ class Router:
             raw = await tool.execute(context, approval.arguments)
         except Exception as exc:  # noqa: BLE001 - report the failure, keep the core alive
             log.warning("could not apply the approved %s: %s", approval.tool_name, exc)
-            self.repo.reply(approval.conversation_id,
-                            self._say(approval.conversation_id, "没做成，这一步已经取消了。",
-                                      "That didn't go through; the step is cancelled."),
-                            list(approval.message_ids), trust="core")
+            self.repo.send_gate(approval.conversation_id,
+                                self._say(approval.conversation_id, "没做成，这一步已经取消了。",
+                                          "That didn't go through; the step is cancelled."),
+                                list(approval.message_ids), trust="core",
+                                send_key=f"approval-result:{approval.id}:failed")
             return False
         self.security.after(context, raw)
         self.security.reset_breaker()
-        self.repo.reply(approval.conversation_id,
-                        self._say(approval.conversation_id, "好了，按你说的做完了。",
-                                  "Done — that's carried out now."),
-                        list(approval.message_ids), trust="core")
+        self.repo.send_gate(approval.conversation_id,
+                            self._say(approval.conversation_id, "好了，按你说的做完了。",
+                                      "Done — that's carried out now."),
+                            list(approval.message_ids), trust="core",
+                            send_key=f"approval-result:{approval.id}:completed")
         return True
 
     async def apply_soul_edit(self, approval: Approval) -> bool:
