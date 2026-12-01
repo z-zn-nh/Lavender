@@ -139,8 +139,9 @@ export function threadStatusKind(
 }
 
 export function threadMetaLabel(thread: Pick<ThreadView, "adapter" | "role">): string {
-  const adapterKey = thread.adapter.trim().toLowerCase();
-  const adapterLabel = ADAPTER_LABELS[adapterKey] ?? (thread.adapter.trim() || "CLI");
+  const adapter = thread.adapter ?? "pi_rpc";
+  const adapterKey = adapter.trim().toLowerCase();
+  const adapterLabel = ADAPTER_LABELS[adapterKey] ?? (adapter.trim() || "CLI");
   const roleLabel = ROLE_LABELS[thread.role] ?? "";
   return roleLabel ? `${adapterLabel} · ${roleLabel}` : adapterLabel;
 }

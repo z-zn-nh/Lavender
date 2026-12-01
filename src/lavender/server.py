@@ -57,7 +57,8 @@ from lavender.models.api import (
     ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, PanelsResponse, ProfileRevertRequest,
     RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
     ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadPromptRequest,
-    ThreadPromptResponse, ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
+    ThreadPromptResponse, ThreadRuntimesResponse, ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse,
+    WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1591,10 +1592,20 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             "approvals": thread_approvals(entry, task),
         })
 
+    @app.get("/thread-runtimes", response_model=ThreadRuntimesResponse)
+    async def get_thread_runtimes(request: Request) -> ThreadRuntimesResponse:
+        _require_local_user(request, detail="Thread runtime availability is local only")
+        from lavender.tasks.runtime_probe import probe_runtimes
+        return ThreadRuntimesResponse(runtimes=probe_runtimes())
+
     @app.post("/threads", response_model=ThreadDetail, status_code=201,
               responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"}})
     async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can create threads")
+        if "adapter" in body.model_fields_set and body.adapter != "gemini_acp":
+            from lavender.tasks.runtime_probe import runtime_available
+            if not runtime_available(body.adapter):
+                raise HTTPException(status_code=409, detail=f"{body.adapter} CLI is unavailable")
         repo = app.state.repo
         try:
             folder = repo.registered_folder(body.folder_id)

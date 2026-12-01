@@ -17,10 +17,12 @@ import {
 	Trash2,
 	Zap,
 } from "lucide-react";
+import { getThreadRuntimes } from "./api";
 import type {
 	AutomationItem,
 	FolderView,
 	RssPanelResponse,
+	ThreadRuntime,
 	TaskView,
 	ThreadCreateRequest,
 	ThreadDetail,
@@ -35,6 +37,7 @@ import {
 	threadMetaLabel,
 	threadStatusKind,
 } from "./v5WorkspaceModel";
+import { threadRuntimeLabel, threadRuntimeOptionText, visibleThreadRuntimes } from "./threadRuntimeModel";
 import type { PendingApprovalItem } from "./v5WorkspaceModel";
 import type { ResourceErrors } from "./useWorkspace";
 import { cn } from "@/lib/utils";
@@ -85,6 +88,7 @@ const THREAD_STATUS_LABELS: Record<string, string> = {
 	failed: "失败",
 	cancelled: "已取消",
 };
+
 
 function formatThreadTime(iso: string): string {
 	const parsed = new Date(iso);
@@ -201,6 +205,8 @@ function SidebarInner({
 	const [threadFolderId, setThreadFolderId] = useState("");
 	const [threadGoalDraft, setThreadGoalDraft] = useState("");
 	const [threadRole, setThreadRole] = useState<ThreadRole>("writer");
+	const [threadAdapter, setThreadAdapter] = useState<NonNullable<ThreadCreateRequest["adapter"]>>("pi_rpc");
+	const [threadRuntimes, setThreadRuntimes] = useState<ThreadRuntime[] | null>(null);
 	const [createThreadBusy, setCreateThreadBusy] = useState(false);
 	const [createThreadError, setCreateThreadError] = useState<string | null>(null);
 	const [folderActionError, setFolderActionError] = useState<string | null>(null);
@@ -233,7 +239,12 @@ function SidebarInner({
 		setThreadFolderId(fallbackFolderId);
 		setThreadGoalDraft("");
 		setThreadRole("writer");
+		setThreadAdapter("pi_rpc");
 		setCreateThreadOpen(true);
+		if (threadRuntimes === null) {
+			void getThreadRuntimes().then(({ runtimes }) => setThreadRuntimes(runtimes))
+				.catch((exc) => setCreateThreadError(errorText(exc)));
+		}
 	}
 
 	async function handleRegisterSubmit(event: FormEvent) {
@@ -271,13 +282,18 @@ function SidebarInner({
 			setCreateThreadError("请输入线程目标。");
 			return;
 		}
+		const selectedRuntime = threadRuntimes?.find(runtime => runtime.adapter === threadAdapter);
+		if (!selectedRuntime?.available) {
+			setCreateThreadError(selectedRuntime?.reason ?? "正在检查运行时可用性，请稍候。");
+			return;
+		}
 		setCreateThreadBusy(true);
 		setCreateThreadError(null);
 		try {
 			const detail = await onCreateThread({
 				folder_id: folderId,
 				goal,
-				adapter: "pi_rpc",
+				adapter: threadAdapter,
 				role: threadRole,
 			});
 			setFolderOpenOverrides(prev => ({ ...prev, [detail.folder_id]: true }));
@@ -614,6 +630,9 @@ function SidebarInner({
 																		<span className="min-w-0 flex-1 truncate text-[13px] leading-5">
 																			{thread.goal}
 																		</span>
+																		<span className="shrink-0 rounded bg-muted/70 px-1 text-[9px] leading-4 text-sidebar-muted" title={threadRuntimeLabel(thread.adapter)}>
+																			{threadRuntimeLabel(thread.adapter)}
+																		</span>
 																		<span className="shrink-0 text-[11.5px] leading-4 text-sidebar-muted tabular-nums opacity-0 transition-opacity duration-120 group-hover/thread:opacity-100">
 																			{meta}
 																		</span>
@@ -926,6 +945,22 @@ function SidebarInner({
 						</label>
 
 						<label className="flex flex-col gap-1 text-xs text-muted-foreground">
+							<span>运行时</span>
+							<select
+								value={threadAdapter}
+								onChange={(event) => setThreadAdapter(event.currentTarget.value as NonNullable<ThreadCreateRequest["adapter"]>)}
+								className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground outline-none focus:border-ring"
+							>
+								{threadRuntimes === null ? <option value="pi_rpc" disabled>正在检查本地运行时…</option> : visibleThreadRuntimes(threadRuntimes).map((runtime) => (
+									<option key={runtime.adapter} value={runtime.adapter} disabled={!runtime.available}
+										title={runtime.reason ?? runtime.version ?? runtime.label}>
+										{threadRuntimeOptionText(runtime)}
+									</option>
+								))}
+							</select>
+						</label>
+
+						<label className="flex flex-col gap-1 text-xs text-muted-foreground">
 							<span>线程目标</span>
 							<textarea
 								rows={2}
@@ -976,7 +1011,7 @@ function SidebarInner({
 							<Button type="button" variant="ghost" onClick={() => setCreateThreadOpen(false)}>
 								取消
 							</Button>
-							<Button type="submit" disabled={createThreadBusy}>
+							<Button type="submit" disabled={createThreadBusy || !threadRuntimes?.some(runtime => runtime.adapter === threadAdapter && runtime.available)}>
 								{createThreadBusy ? "创建中…" : "新建线程"}
 							</Button>
 						</DialogFooter>

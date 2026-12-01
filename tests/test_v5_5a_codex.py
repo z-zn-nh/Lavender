@@ -284,21 +284,18 @@ def test_codex_windows_npm_native_discovery(tmp_path, monkeypatch, nested):
         assert codex_app_server.argv() == [str(binary.resolve()), "app-server", "--listen", "stdio://"]
 
 
-def test_codex_missing_default_executable_fails_run_with_receipt(api, monkeypatch, tmp_path):
-    app, client, _, folder = api
+def test_codex_missing_default_executable_is_rejected_before_thread_creation(api, monkeypatch, tmp_path):
+    _, client, _, folder = api
     monkeypatch.delenv(codex_app_server.ARGV_ENV, raising=False)
     monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
-    thread = create(client, folder, adapter="codex_app_server")
-    path = f"/threads/{thread['id']}"
-    run_next(client, app)
-    assert client.get(path).json()["latest_run"]["status"] == "failed"
-    failed, = events(client, path, "run.failed")
-    assert failed["will_retry"] is False
-    assert "Codex executable not found" in failed["reason"]
-    if os.name == "nt":
-        assert "@openai/codex npm platform package" in failed["reason"]
-    summary, = events(client, path, "thread.turn_summary")
-    assert summary["run_id"] == failed["run_id"] and failed["reason"] in summary["summary"]
+    registration = client.post("/folders", json={"root_path": str(folder)})
+    assert registration.status_code == 200, registration.text
+    response = client.post("/threads", json={
+        "folder_id": registration.json()["id"], "goal": "codex unavailable", "adapter": "codex_app_server",
+    })
+    assert response.status_code == 409
+    assert "unavailable" in response.json()["detail"]
+    assert client.get("/threads").json()["threads"] == []
 
 
 def test_codex_server_resolved_withdraws_only_matching_approval(api, monkeypatch):

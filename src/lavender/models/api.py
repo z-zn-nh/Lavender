@@ -1,3 +1,4 @@
+import os
 from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, JsonValue, ValidationInfo, field_validator, model_validator
@@ -43,16 +44,37 @@ class ThreadView(Model):
     latest_run: WorkerRunView | None
 
 
+class ThreadRuntimeView(Model):
+    adapter: str
+    label: str
+    available: bool
+    version: str | None
+    reason: str | None
+
+
+class ThreadRuntimesResponse(Model):
+    runtimes: list[ThreadRuntimeView]
+
+
 class ThreadsResponse(Model):
     threads: list[ThreadView]
-
 
 class ThreadCreateRequest(Model):
     folder_id: str
     goal: str = Field(max_length=100_000)
-    adapter: Literal["pi_rpc", "codex_app_server", "claude_agent_sdk", "gemini_acp"] = "pi_rpc"
+    adapter: str = "pi_rpc"
     role: Literal["writer", "reviewer"] = "writer"
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
+
+    @field_validator("adapter")
+    @classmethod
+    def registered_runtime(cls, value: str) -> str:
+        allowed = {"pi_rpc", "codex_app_server", "claude_agent_sdk"}
+        if value == "gemini_acp" and os.environ.get("LAVENDER_ENABLE_GEMINI_THREADS") == "1":
+            return value
+        if value not in allowed:
+            raise ValueError("Unsupported thread runtime")
+        return value
 
     @field_validator("goal", "conversation_id")
     @classmethod

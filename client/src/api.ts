@@ -201,6 +201,17 @@ export interface FolderView {
 export interface FoldersResponse {
   folders: FolderView[];
 }
+export interface ThreadRuntime {
+  adapter: "pi_rpc" | "codex_app_server" | "claude_agent_sdk";
+  label: string;
+  available: boolean;
+  version: string | null;
+  reason: string | null;
+}
+
+export interface ThreadRuntimesResponse {
+  runtimes: ThreadRuntime[];
+}
 
 export type WorkerRunStatus = RunStatus;
 
@@ -216,7 +227,7 @@ export interface ThreadView {
   id: string;
   folder_id: string;
   task_id: string;
-  adapter: string;
+  adapter?: string;
   role: ThreadRole;
   generation: number;
   goal: string;
@@ -234,7 +245,7 @@ export interface ThreadsResponse {
 export interface ThreadCreateRequest {
   folder_id: string;
   goal: string;
-  adapter?: "pi_rpc";
+  adapter?: "pi_rpc" | "codex_app_server" | "claude_agent_sdk";
   role?: ThreadRole;
   conversation_id?: string;
 }
@@ -1099,6 +1110,10 @@ export function postConversationApproval(conversationId: string, approvalId: str
 
 export function getFolders(): Promise<FoldersResponse> {
   return request<FoldersResponse>("/folders");
+}
+
+export function getThreadRuntimes(): Promise<ThreadRuntimesResponse> {
+  return request<ThreadRuntimesResponse>("/thread-runtimes");
 }
 
 export function registerFolder(rootPath: string): Promise<FolderView> {

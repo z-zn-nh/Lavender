@@ -55,6 +55,7 @@
 ## 5. 线程、审批转发与授权代批
 
 - **适配器**：内部统一接口沿用 ACP 会话语义（new / load / prompt / steer / cancel / on_update / on_permission），每个 CLI 用原生适配器接入，不依赖也不仿照 T3。接入顺序：pi RPC → Codex app-server → Claude Agent SDK → Gemini ACP。某个 CLI 缺能力时，前端要明确提示，例如不支持 steer 时，输入框显示「排队下一轮」。
+- V5-6：侧栏创建线程可选 Pi（默认）、Codex 或 Claude，运行时写入线程 `adapter`；`GET /thread-runtimes` 以无登录、无网络、带超时/缓存的 CLI 版本探测提供可用性，缺失项置灰。旧线程缺少适配器字段时按 Pi 展示。Gemini ACP 适配器保留但不向 UI 返回，创建 API 默认拒绝。
 - **工作区与文件夹**：
   - `router_workspace` 仍然只限制 R 自己直接读写文件的范围。
   - 开线程是 Core 的动作。线程的 cwd 必须是用户登记过的文件夹。R 想用未登记的目录，先发卡片请用户登记。
@@ -106,8 +107,8 @@
    - Pi RPC threads start from a revalidated local folder or a dedicated worktree of its Git repository. The default Windows Low-integrity sandbox labels only Core-managed worktrees. Plain Windows folders require the existing explicit Pi sandbox opt-out (`LAVENDER_EXTERNAL_SANDBOX=0` and `LAVENDER_PI_RPC_ALLOW_UNSANDBOXED=1`); Core does not relabel the user's folder or opt out on their behalf.
    - Registered threads restrict the native Pi tool set (no shell; reviewer tools are read-only). Pi RPC has no pre-tool hook, so cwd and tool selection do not provide an OS filesystem sandbox for reads or for unsandboxed writes.
 4. 验证审批断线恢复、撤回、重启去重、旧历史可读之后，再切换侧栏默认入口，隐藏旧 Task 列表。
-5. 接入 Codex app-server、Claude Agent SDK、Gemini ACP（V5-5a/5b/5c 实现完成）；Gemini 真实账号冒烟待用户确认登录后进行。之后做 diff 查看和 worktree 管理界面。
-- V5-5c 约束/限制：线程只从已复验文件夹或 Core 管理 worktree 启动；Gemini 固定 `--sandbox --approval-mode default`，权限审批映射到现有审批链，未映射权限拒绝；认证错误不重试、不触发登录。假 ACP 已覆盖核心生命周期，真实 CLI/账号行为与 Windows sandbox 效果仍待用户登录确认后冒烟。
+5. 接入 Codex app-server 与 Claude Agent SDK（V5-5a/5b）；V5-6 完成侧栏 Pi / Codex / Claude 选择与运行时标识。后续再做 diff 查看和 worktree 管理界面。
+- Gemini ACP 后端适配器保留，默认不暴露给 UI/API；仅未来显式启用时可创建。现有假 ACP 测试保留；不要求真实账号登录或网络冒烟。
 
 ## 9. 待定
 

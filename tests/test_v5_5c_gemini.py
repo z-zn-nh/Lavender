@@ -17,6 +17,11 @@ from test_v5_4a_readiness import approvals
 from test_v5_5a_codex import drain, events, wait_until
 
 
+@pytest.fixture(autouse=True)
+def explicit_gemini_test_switch(monkeypatch):
+    monkeypatch.setenv("LAVENDER_ENABLE_GEMINI_THREADS", "1")
+
+
 FAKE_ACP = r'''
 import json
 from pathlib import Path
