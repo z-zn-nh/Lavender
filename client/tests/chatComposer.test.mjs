@@ -225,8 +225,9 @@ test("Attachments enforce 25 MB limit, disable native Tauri drag interception, u
 	assert.match(chat, /renewDraftAttachmentLeases\(/);
 	assert.match(chat, /touch:\s*touchAttachment/);
 	assert.match(chat, /markDraftAttachmentExpired/);
-	assert.match(chat, /function parseMessageAttachments\(/);
-	assert.match(chat, /if \(!content && \(!attachments \|\| attachments\.length === 0\)\) continue;/);
+	const projection = read("../src/chatBlocks.ts");
+	assert.match(projection, /function parseMessageAttachments\(/);
+	assert.match(projection, /if \(!content && \(!attachments \|\| attachments\.length === 0\)\) continue;/);
 	assert.match(chat, /postMessage\(\s*trimmed,\s*attachmentIds && attachmentIds\.length > 0 \? attachmentIds : undefined,?\s*\)/);
 });
 

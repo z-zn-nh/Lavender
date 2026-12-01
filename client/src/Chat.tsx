@@ -32,7 +32,6 @@ import type {
 	ThreadView,
 } from "./api";
 import {
-	attachmentUrl,
 	cancelProviderWait,
 	chatHandles,
 	getTasks,
@@ -45,9 +44,11 @@ import {
 	uploadAttachment,
 	workspaceRawUrl,
 } from "./api";
-import { errorText, providerWaitLabel, record, taskName, text } from "./workspaceModel";
-import { cooldownCards, cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
+import { errorText, providerWaitLabel, taskName, text } from "./workspaceModel";
+import { cooldownFeedback, cooldownSubmission } from "./taskDetailModel";
 import type { CooldownCard, CooldownSubmission } from "./taskDetailModel";
+import { buildEntries } from "./chatBlocks";
+import type { ActionStepItem, ActionStepRow, ChatEntry, ForwardedTaskMeta, LocalReplyMeta, ReplyTo } from "./chatBlocks";
 import { activitiesSince, activityArtifact, activityStatusToStepStatus, formatDuration } from "./activity";
 import type { ActivityItem } from "./activity";
 import { OutputBlock, toolLucideIcon } from "./activityView";
@@ -99,8 +100,8 @@ import SoulEditCard from "./SoulEditCard";
 import { CardRenderer } from "@/cards/CardRenderer";
 import { canSubmitCard, cardFreezeKey, resolveSubmittedCards } from "@/cards/submissionState";
 import { getCardQuoteLabel } from "@/cards/summary";
-import type { CardSpec, CardSubmission } from "@/cards/types";
-import { formatMalformedCardText, isHttpUrl, resolveCardEntry, validateCardSpec } from "@/cards/validator";
+import type { CardSubmission } from "@/cards/types";
+import { formatMalformedCardText, validateCardSpec } from "@/cards/validator";
 
 import {
 	DragDropOverlay,
@@ -149,68 +150,11 @@ import {
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
+export type { ForwardedTaskMeta, ReplyTo, SourceItem } from "./chatBlocks";
+
 export interface DraftRequest {
 	key: number;
 	text: string;
-}
-
-export interface ReplyTo {
-	message_id: string;
-	quote_text?: string;
-	range?: { start: number; end: number };
-}
-
-export interface ForwardedTaskMeta {
-	taskId: string;
-	taskName: string;
-	timestamp?: string;
-}
-
-export interface SourceItem {
-	label: string;
-	href: string;
-}
-
-interface ActionStepItem {
-	id: string;
-	label: string;
-	detail?: string;
-	status: "complete" | "active" | "error";
-	tool?: string;
-	output?: string;
-	shortResult?: string;
-	artifact?: string;
-}
-
-interface ActionStepRow {
-	type: "single";
-	step: ActionStepItem;
-}
-
-interface HistoricalTrace {
-	phase: "running" | "done";
-	elapsedSec?: number;
-	rows: ActionStepRow[];
-}
-
-interface ChatEntry {
-	id: string;
-	eventId: number;
-	role: "user" | "assistant";
-	text?: string;
-	plainTextOnly?: boolean;
-	timestamp?: string;
-	messageIds: string[];
-	artifacts: string[];
-	attachments?: ChatAttachment[];
-	cooldown?: CooldownCard;
-	card?: unknown;
-	validatedCard?: CardSpec;
-	forwardedFrom?: ForwardedTaskMeta;
-	replyTo?: ReplyTo;
-	cardReply?: CardSubmission;
-	sources?: SourceItem[];
-	trace?: HistoricalTrace;
 }
 
 interface ResolvedQuote {
@@ -218,13 +162,6 @@ interface ResolvedQuote {
 	displayText: string;
 	rawText: string;
 	targetRole?: "user" | "assistant";
-}
-
-interface LocalReplyMeta {
-	replyTo?: ReplyTo;
-	cardReply?: CardSubmission;
-	attachments?: ChatAttachment[];
-	displayText?: string;
 }
 
 const QUICK_PROMPTS = [
@@ -275,116 +212,6 @@ function isInteractiveBubbleTarget(target: EventTarget | null): boolean {
 	);
 }
 
-function formatShortTime(iso?: string): string | undefined {
-	if (!iso) return undefined;
-	const date = new Date(iso);
-	if (Number.isNaN(date.getTime())) return undefined;
-	return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
-function parseReplyTo(raw: unknown): ReplyTo | undefined {
-	const rec = record(raw);
-	const messageId = text(rec.message_id);
-	if (!messageId) return undefined;
-	const quoteText = text(rec.quote_text) || undefined;
-	const rangeRec = record(rec.range);
-	const range =
-		typeof rangeRec.start === "number" && typeof rangeRec.end === "number"
-			? { start: rangeRec.start, end: rangeRec.end }
-			: undefined;
-	return { message_id: messageId, quote_text: quoteText, range };
-}
-
-function parseCardReply(raw: unknown): CardSubmission | undefined {
-	const rec = record(raw);
-	const cardId = text(rec.card_id);
-	const summary = text(rec.summary);
-	if (!cardId || !summary) return undefined;
-	const values = record(rec.values) as CardSubmission["values"];
-	return { card_id: cardId, summary, values };
-}
-
-function parseSources(raw: unknown): SourceItem[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
-	const out: SourceItem[] = [];
-	for (const item of raw) {
-		const rec = record(item);
-		const href = text(rec.href || rec.url);
-		if (!href || !isHttpUrl(href)) continue;
-		const label = text(rec.label || rec.title) || href;
-		out.push({ label, href });
-	}
-	return out.length > 0 ? out : undefined;
-}
-
-function parseForwardedFrom(
-	raw: unknown,
-	fallbackTimestamp?: string,
-): ForwardedTaskMeta | undefined {
-	const rec = record(raw);
-	const taskId = text(rec.taskId || rec.task_id);
-	const name = text(rec.taskName || rec.task_name);
-	if (!taskId) return undefined;
-	return {
-		taskId,
-		taskName: name || taskId,
-		timestamp: text(rec.timestamp) || fallbackTimestamp,
-	};
-}
-
-function parseHistoricalTrace(raw: unknown): HistoricalTrace | undefined {
-	const rec = record(raw);
-	const sourceList: unknown[] = Array.isArray(rec.steps)
-		? rec.steps
-		: Array.isArray(rec.rows)
-			? rec.rows
-			: [];
-	if (sourceList.length === 0) return undefined;
-	const rows: ActionStepRow[] = [];
-	for (let i = 0; i < sourceList.length; i++) {
-		const item = record(sourceList[i]);
-		const stepRec = item.step ? record(item.step) : item;
-		const label = text(stepRec.label || stepRec.summary);
-		if (!label) continue;
-		const rawStatus = text(stepRec.status);
-		const status: ActionStepItem["status"] =
-			rawStatus === "active" || rawStatus === "running"
-				? "active"
-				: rawStatus === "error" || rawStatus === "failed"
-					? "error"
-					: "complete";
-		rows.push({
-			type: "single",
-			step: {
-				id: text(stepRec.id) || `step-${i}`,
-				label,
-				detail: text(stepRec.detail) || undefined,
-				status,
-				tool: text(stepRec.tool) || undefined,
-				output: text(stepRec.output) || undefined,
-				shortResult: text(stepRec.shortResult || stepRec.short_result) || undefined,
-				artifact: text(stepRec.artifact) || undefined,
-			},
-		});
-	}
-	if (rows.length === 0) return undefined;
-	return {
-		phase: rec.phase === "running" ? "running" : "done",
-		elapsedSec: typeof rec.elapsedSec === "number" ? rec.elapsedSec : typeof rec.elapsed_sec === "number" ? rec.elapsed_sec : undefined,
-		rows,
-	};
-}
-
-function safeStringList(raw: unknown): string[] {
-	if (!Array.isArray(raw)) return [];
-	const out: string[] = [];
-	for (const item of raw) {
-		if (typeof item === "string" && item) out.push(item);
-		else if (typeof item === "number" || typeof item === "boolean") out.push(String(item));
-	}
-	return out;
-}
-
 function getCardLabelFromRaw(rawCard: unknown): string {
 	try {
 		const validated = validateCardSpec(rawCard);
@@ -395,210 +222,10 @@ function getCardLabelFromRaw(rawCard: unknown): string {
 	return formatMalformedCardText(rawCard);
 }
 
-function parseMessageAttachments(raw: unknown): ChatAttachment[] | undefined {
-	if (!Array.isArray(raw) || raw.length === 0) return undefined;
-	const out: ChatAttachment[] = [];
-	for (const item of raw) {
-		const rec = record(item);
-		const id = text(rec.id);
-		const filename = text(rec.filename);
-		if (!id || !filename) continue;
-		const mediaType = text(rec.mime || rec.mediaType) || "application/octet-stream";
-		const size = typeof rec.size === "number" && Number.isFinite(rec.size) ? rec.size : 0;
-		const rawUrl = text(rec.url) || undefined;
-		out.push({
-			id,
-			filename,
-			mediaType,
-			size,
-			url: attachmentUrl(id, rawUrl),
-			sha256: text(rec.sha256) || undefined,
-			createdAt: text(rec.created_at || rec.createdAt) || undefined,
-		});
-	}
-	return out.length > 0 ? out : undefined;
-}
-
 function getAttachmentQuoteLabel(attachments?: readonly ChatAttachment[]): string | undefined {
 	if (!attachments || attachments.length === 0) return undefined;
 	if (attachments.length === 1) return attachments[0]?.filename || "附件";
 	return `${attachments.length} 个附件`;
-}
-
-/** Parse real Lavender events on the default conversation into structured chat entries. */
-function buildEntries(
-	events: LavenderEvent[],
-	taskNameMap: Map<string, string>,
-	localMeta: Record<string, LocalReplyMeta>,
-): ChatEntry[] {
-	const cooldowns = cooldownCards(events);
-	const out: ChatEntry[] = [];
-
-	for (const event of events) {
-		if (event.conversation_id !== "default") continue;
-		const ts = formatShortTime(event.created_at);
-
-		const cooldown = cooldowns.get(event.id);
-		if (cooldown) {
-			out.push({
-				id: `evt-${event.id}`,
-				eventId: event.id,
-				role: "assistant",
-				timestamp: ts,
-				messageIds: [],
-				artifacts: [],
-				cooldown,
-			});
-			continue;
-		}
-
-		if (event.kind === "message.received") {
-			const message = record(event.payload.message);
-			const content = text(message.content);
-			const msgId = text(message.id);
-			const entryId = msgId || `evt-${event.id}`;
-			const meta = (msgId && localMeta[msgId]) || localMeta[entryId];
-			const serverAttachments = parseMessageAttachments(message.attachments);
-			const attachments = serverAttachments ?? meta?.attachments;
-			if (!content && (!attachments || attachments.length === 0)) continue;
-			const replyTo = parseReplyTo(message.reply_to ?? event.payload.reply_to) ?? meta?.replyTo;
-			const cardReply = parseCardReply(message.card_reply ?? event.payload.card_reply) ?? meta?.cardReply;
-			const displayText = meta && "displayText" in meta ? meta.displayText : content;
-
-			out.push({
-				id: entryId,
-				eventId: event.id,
-				role: "user",
-				text: displayText || undefined,
-				timestamp: ts,
-				messageIds: msgId ? [msgId] : [],
-				artifacts: [],
-				attachments,
-				replyTo,
-				cardReply,
-			});
-			continue;
-		}
-
-		if (event.kind === "reply.created") {
-			const content = text(event.payload.text);
-			const ids = safeStringList(event.payload.message_ids);
-			const rawCard = event.payload.card ?? event.payload.spec;
-			const hasRawCard = rawCard !== undefined && rawCard !== null;
-			const sources = parseSources(event.payload.sources);
-			const replyTo = parseReplyTo(event.payload.reply_to);
-			const forwardedFrom = parseForwardedFrom(event.payload.forwarded_from, ts);
-			const trace = parseHistoricalTrace(event.payload.action_checklist ?? event.payload.trace);
-
-			const hasTextLevelMeta = Boolean(
-				content || sources || replyTo || (!hasRawCard && (forwardedFrom || trace)),
-			);
-			if (hasTextLevelMeta) {
-				out.push({
-					id: `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					text: content || undefined,
-					timestamp: ts,
-					messageIds: ids,
-					artifacts: [],
-					replyTo,
-					forwardedFrom,
-					sources,
-					trace,
-				});
-			}
-
-			if (hasRawCard) {
-				const resolved = resolveCardEntry(rawCard);
-				out.push({
-					id: hasTextLevelMeta ? `evt-${event.id}-card` : `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					timestamp: hasTextLevelMeta ? undefined : ts,
-					messageIds: hasTextLevelMeta ? [] : ids,
-					artifacts: [],
-					...resolved,
-					forwardedFrom,
-					trace: hasTextLevelMeta ? undefined : trace,
-				});
-			}
-			continue;
-		}
-
-		if (event.kind === "card.inserted") {
-			const rawCard = event.payload.card ?? event.payload.spec;
-			if (rawCard === undefined || rawCard === null) continue;
-			const taskId = text(event.payload.task_id);
-			const forwardedFrom =
-				parseForwardedFrom(event.payload.forwarded_from, ts) ??
-				(taskId
-					? {
-							taskId,
-							taskName: taskNameMap.get(taskId) ?? (text(event.payload.task_name) || taskId),
-							timestamp: ts,
-						}
-					: undefined);
-			const resolved = resolveCardEntry(rawCard);
-			out.push({
-				id: `evt-${event.id}`,
-				eventId: event.id,
-				role: "assistant",
-				timestamp: ts,
-				messageIds: [],
-				artifacts: [],
-				...resolved,
-				forwardedFrom,
-			});
-			continue;
-		}
-
-		if (event.kind === "result.created") {
-			const result = record(event.payload.result);
-			const summary = text(result.summary);
-			const artifacts = safeStringList(result.artifacts);
-			const rawCard = result.card ?? event.payload.card;
-			const taskId = text(event.payload.task_id) || text(result.task_id);
-			const forwardedFrom: ForwardedTaskMeta | undefined = taskId
-				? {
-						taskId,
-						taskName: taskNameMap.get(taskId) ?? (text(event.payload.task_name) || taskId),
-						timestamp: ts,
-					}
-				: undefined;
-
-			let cardRendered = false;
-			if (rawCard !== undefined && rawCard !== null) {
-				const resolved = resolveCardEntry(rawCard);
-				cardRendered = resolved.card !== undefined;
-				out.push({
-					id: `evt-${event.id}-card`,
-					eventId: event.id,
-					role: "assistant",
-					timestamp: ts,
-					messageIds: [],
-					artifacts: summary ? [] : artifacts,
-					...resolved,
-					forwardedFrom,
-				});
-			}
-
-			if (summary || (artifacts.length > 0 && !cardRendered && rawCard == null)) {
-				out.push({
-					id: `evt-${event.id}`,
-					eventId: event.id,
-					role: "assistant",
-					text: summary,
-					timestamp: ts,
-					messageIds: [],
-					artifacts,
-					forwardedFrom,
-				});
-			}
-		}
-	}
-
-	return out;
 }
 
 class CardErrorBoundary extends Component<

@@ -170,7 +170,8 @@ test("validateCardSpec and resolveCardEntry safely degrade hostile type/preset a
   assert.match(resolvedHostile.text ?? "", /\[点击\]\(https:\/\/evil\.example\)/);
 
   // All three chat event types share resolveCardEntry and render plainTextOnly via text span (never Markdown).
-  const eventHandlerMatches = chat.match(/resolveCardEntry\(rawCard\)/g) ?? [];
+  const projection = read("../src/chatBlocks.ts");
+  const eventHandlerMatches = projection.match(/resolveCardEntry\(rawCard\)/g) ?? [];
   assert.equal(eventHandlerMatches.length, 3);
   assert.match(chat, /entry\.role === "assistant" && !entry\.plainTextOnly\s*\?\s*<Markdown/);
 });
