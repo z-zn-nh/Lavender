@@ -19,7 +19,7 @@ def _reply(decision: str, *, message: str | None = None, path: str | None = None
         output["hookSpecificOutput"]["permissionDecisionReason"] = message
     if path:
         output["hookSpecificOutput"]["updatedInput"] = {"file_path": path}
-    sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(output) + "\n")
     sys.stdout.flush()
 
 
@@ -85,6 +85,7 @@ def run(root: Path, *, stdin=None) -> int:
 def main() -> int:
     if len(sys.argv) != 2:
         return 2
+    sys.stdin.reconfigure(encoding="utf-8")
     return run(Path(sys.argv[1]))
 
 

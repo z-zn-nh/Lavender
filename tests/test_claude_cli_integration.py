@@ -61,7 +61,7 @@ if not resume:
         capture_output=True, text=True, timeout=15, check=True)
     decision = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
 else:
-    decision = "resumed"
+    decision = chr(0x7EED) + " resumed"
 emit(type="stream_event", session_id=session, event={"delta": {"type": "text_delta", "text": decision}})
 emit(type="result", subtype="success", is_error=False, session_id=session, result=decision)
 transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +107,7 @@ def test_official_cli_protocol_approval_binding_and_resume(api, monkeypatch, act
     assert client.post(path + "/prompt", json={"text": "next turn"}).status_code == 200
     run_next(client, app)
     assert client.get(path).json()["latest_run"]["status"] == "delivered"
+    assert [event["summary"] for event in events(client, path, "thread.turn_summary")][-1] == chr(0x7EED) + " resumed"
     first, second = map(json.loads, (config / "turns.jsonl").read_text(encoding="utf-8").splitlines())
     assert first["cwd"] == str(folder.resolve())
     assert not first["resume"] and second["resume"] and first["session"] == second["session"]

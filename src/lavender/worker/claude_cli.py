@@ -37,8 +37,7 @@ TRANSCRIPT_WAIT_S = 3.0
 
 
 def emit(value):
-    print(json.dumps(value if isinstance(value, dict) else value.model_dump(mode="json"),
-                     ensure_ascii=False), flush=True)
+    print(json.dumps(value if isinstance(value, dict) else value.model_dump(mode="json")), flush=True)
 
 
 def cli_path(cwd: Path, path: str | None = None) -> Path:
