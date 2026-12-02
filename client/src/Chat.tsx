@@ -652,34 +652,25 @@ function HarkQuoteClone({
 		return () => ro.disconnect();
 	}, [quote.displayText]);
 
-	const bubbleBg =
-		quote.targetRole === "user"
-			? "bg-bubble-user text-foreground"
-			: "bg-bubble-agent text-foreground";
-
 	return (
 		<Button
 			type="button"
-			variant="ghost"
+			variant={quote.targetRole === "user" ? "secondary" : "outline"}
 			data-slot="hark-quote-clone"
 			onClick={onClick}
 			onPointerUp={event => event.stopPropagation()}
 			aria-label={`引用 ${quote.author} 的消息：${quote.rawText}`}
-			className={`h-auto w-fit max-w-[72%] cursor-pointer justify-start rounded-[24px] px-4 py-2.5 text-left text-sm font-normal leading-[1.5] whitespace-normal opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 ${bubbleBg} ${
+			className={`h-auto w-fit max-w-[72%] cursor-pointer justify-start text-left font-normal leading-[1.5] whitespace-normal opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 ${
 				align === "end" ? "self-end" : "self-start"
 			}`}
 		>
 			<span
 				ref={textRef}
-				className="block max-h-[6lh] overflow-hidden break-words [overflow-wrap:anywhere]"
-				style={
+				className={`block max-h-[6lh] overflow-hidden break-words [overflow-wrap:anywhere] ${
 					isClamped
-						? {
-								maskImage: "linear-gradient(to bottom, black 0%, black 66%, transparent 100%)",
-								WebkitMaskImage: "linear-gradient(to bottom, black 0%, black 66%, transparent 100%)",
-							}
-						: undefined
-				}
+						? "[mask-image:linear-gradient(to_bottom,black_0%,black_66%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_66%,transparent_100%)]"
+						: ""
+				}`}
 			>
 				{quote.displayText}
 			</span>

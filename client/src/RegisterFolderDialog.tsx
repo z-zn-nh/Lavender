@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { FolderView } from "./api";
 import { errorText } from "./workspaceModel";
@@ -30,6 +30,15 @@ export function RegisterFolderDialog({
 	const [rootPathDraft, setRootPathDraft] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const prevOpenRef = useRef(false);
+
+	useEffect(() => {
+		const wasOpen = prevOpenRef.current;
+		prevOpenRef.current = open;
+		if (open && !wasOpen) {
+			setError(null);
+		}
+	}, [open]);
 
 	function handleOpenChange(next: boolean) {
 		if (next) setError(null);

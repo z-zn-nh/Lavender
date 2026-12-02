@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import { afterEach, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { JSDOM } from "jsdom";
+import ts from "typescript";
+
+const srcRoot = new URL("../src/", import.meta.url);
+const srcHref = srcRoot.href;
+const srcPath = fileURLToPath(srcRoot);
+
+function resolveTsTarget(basePath) {
+	for (const candidate of [basePath, `${basePath}.tsx`, `${basePath}.ts`, `${basePath}/index.tsx`, `${basePath}/index.ts`]) {
+		if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+			return pathToFileURL(candidate).href;
+		}
+	}
+	return null;
+}
+
+const hooks = registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith("@/")) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier.slice(2), srcRoot)));
+			if (target) return nextResolve(target, context);
+		}
+		if (context.parentURL?.startsWith(srcHref) && /^\.\.?\//.test(specifier) && !/\.[^/]+$/.test(specifier)) {
+			const baseUrl = new URL(specifier, context.parentURL);
+			const target = resolveTsTarget(fileURLToPath(baseUrl));
+			if (target) return nextResolve(target, context);
+		}
+		return nextResolve(specifier, context);
+	},
+	load(url, context, nextLoad) {
+		if (url.startsWith(srcHref) && (url.endsWith(".tsx") || url.endsWith(".ts"))) {
+			const source = fs.readFileSync(fileURLToPath(url), "utf8");
+			const transpiled = ts.transpileModule(source, {
+				fileName: fileURLToPath(url),
+				compilerOptions: {
+					target: ts.ScriptTarget.ES2022,
+					module: ts.ModuleKind.ESNext,
+					jsx: ts.JsxEmit.ReactJSX,
+					esModuleInterop: true,
+				},
+			});
+			return { format: "module", source: transpiled.outputText, shortCircuit: true };
+		}
+		return nextLoad(url, context);
+	},
+});
+
+const bootstrapDom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
+const bootstrapPairs = [
+	["window", bootstrapDom.window],
+	["document", bootstrapDom.window.document],
+	["navigator", bootstrapDom.window.navigator],
+];
+const bootstrapRestores = bootstrapPairs.map(([name, value]) => {
+	const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+	Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+	return () => (desc ? Object.defineProperty(globalThis, name, desc) : delete globalThis[name]);
+});
+
+let act;
+let createElement;
+let createRoot;
+let CreateThreadDialog;
+let RegisterFolderDialog;
+try {
+	const [reactMod, reactDomClientMod, createThreadMod, registerFolderMod] = await Promise.all([
+		import("react"),
+		import("react-dom/client"),
+		import("../src/CreateThreadDialog.tsx"),
+		import("../src/RegisterFolderDialog.tsx"),
+	]);
+	act = reactMod.act;
+	createElement = reactMod.createElement;
+	createRoot = reactDomClientMod.createRoot;
+	CreateThreadDialog = createThreadMod.CreateThreadDialog;
+	RegisterFolderDialog = registerFolderMod.RegisterFolderDialog;
+} finally {
+	hooks.deregister();
+	bootstrapDom.window.close();
+	for (const undo of bootstrapRestores.reverse()) undo();
+}
+
+function setupDom(t) {
+	const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+		url: "http://localhost/",
+	});
+	const { window } = dom;
+	if (!window.ResizeObserver) {
+		window.ResizeObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+	}
+	if (!window.matchMedia) {
+		window.matchMedia = () => ({
+			matches: false,
+			media: "",
+			onchange: null,
+			addListener() {},
+			removeListener() {},
+			addEventListener() {},
+			removeEventListener() {},
+			dispatchEvent() {
+				return false;
+			},
+		});
+	}
+	if (!window.HTMLElement.prototype.scrollIntoView) {
+		window.HTMLElement.prototype.scrollIntoView = () => {};
+	}
+	if (!window.HTMLElement.prototype.hasPointerCapture) {
+		window.HTMLElement.prototype.hasPointerCapture = () => false;
+	}
+	if (!window.HTMLElement.prototype.releasePointerCapture) {
+		window.HTMLElement.prototype.releasePointerCapture = () => {};
+	}
+	if (!window.requestAnimationFrame) {
+		window.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 0);
+	}
+	if (!window.cancelAnimationFrame) {
+		window.cancelAnimationFrame = (id) => clearTimeout(id);
+	}
+
+	const setGlobal = (name, value) => {
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+		return () => (descriptor ? Object.defineProperty(globalThis, name, descriptor) : delete globalThis[name]);
+	};
+
+	const restores = Object.entries({
+		window,
+		document: window.document,
+		HTMLElement: window.HTMLElement,
+		HTMLButtonElement: window.HTMLButtonElement,
+		HTMLFormElement: window.HTMLFormElement,
+		HTMLInputElement: window.HTMLInputElement,
+		HTMLTextAreaElement: window.HTMLTextAreaElement,
+		Node: window.Node,
+		NodeFilter: window.NodeFilter,
+		Element: window.Element,
+		DocumentFragment: window.DocumentFragment,
+		SVGElement: window.SVGElement,
+		MutationObserver: window.MutationObserver,
+		Event: window.Event,
+		CustomEvent: window.CustomEvent,
+		FocusEvent: window.FocusEvent,
+		MouseEvent: window.MouseEvent,
+		KeyboardEvent: window.KeyboardEvent,
+		PointerEvent: window.PointerEvent ?? window.MouseEvent,
+		ResizeObserver: window.ResizeObserver,
+		getComputedStyle: window.getComputedStyle.bind(window),
+		requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+		cancelAnimationFrame: (id) => clearTimeout(id),
+		IS_REACT_ACT_ENVIRONMENT: true,
+	}).map(([name, value]) => setGlobal(name, value));
+
+	const container = window.document.getElementById("root");
+	const root = createRoot(container);
+	let mounted = true;
+
+	t.after(async () => {
+		if (mounted) {
+			await act(async () => {
+				root.unmount();
+			});
+			mounted = false;
+		}
+		window.close();
+		for (const undo of restores.reverse()) undo();
+	});
+
+	return {
+		window,
+		setGlobal,
+		render: async (node) => {
+			await act(async () => {
+				root.render(node);
+			});
+		},
+		unmount: async () => {
+			if (!mounted) return;
+			await act(async () => {
+				root.unmount();
+			});
+			mounted = false;
+		},
+	};
+}
+
+function setControlValue(window, element, value) {
+	const proto = element instanceof window.HTMLTextAreaElement
+		? window.HTMLTextAreaElement.prototype
+		: window.HTMLInputElement.prototype;
+	const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+	setter.call(element, value);
+	element.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+
+function findButtonByText(doc, needle) {
+	return [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.includes(needle));
+}
+
+const makeFolder = (id, rootPath) => ({
+	id,
+	root_path: rootPath,
+	created_at: "2026-12-02T00:00:00Z",
+	thread_count: 0,
+});
+
+afterEach(() => {
+	// Ensure clean environment marker does not persist across unrelated tests.
+});
+
+test("CreateThreadDialog: async runtime probe and folders refresh do not reset user form edits", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	let resolveRuntimes;
+	const runtimesDeferred = new Promise((resolve) => {
+		resolveRuntimes = resolve;
+	});
+	const restoreFetch = env.setGlobal("fetch", async (url) => {
+		const path = new URL(String(url)).pathname;
+		if (path === "/thread-runtimes") {
+			return await runtimesDeferred;
+		}
+		if (/^\/folders\/[^/]+\/thread-directory-options$/.test(path)) {
+			return Response.json({ shared_reason: null, worktree_reason: null });
+		}
+		throw new Error(`Unexpected fetch path: ${path}`);
+	});
+	t.after(restoreFetch);
+
+	const initialFolders = [makeFolder("folder-1", "D:\\repo-a"), makeFolder("folder-2", "D:\\repo-b")];
+	const submitted = [];
+	const makeProps = (folders) => ({
+		open: true,
+		initialFolderId: "folder-2",
+		folders,
+		onOpenChange: () => {},
+		onCreateThread: async (payload) => {
+			submitted.push(payload);
+			return {
+				id: "thread-new",
+				folder_id: payload.folder_id,
+				task_id: "task-new",
+				title: payload.goal,
+				role: payload.role ?? "writer",
+				adapter: payload.adapter ?? "pi_rpc",
+				directory_mode: payload.directory_mode ?? "shared",
+				generation: 1,
+				status: "idle",
+				active: false,
+				pending_approvals: 0,
+				latest_run: null,
+				approvals: [],
+			};
+		},
+		onCreated: () => {},
+	});
+
+	await env.render(createElement(CreateThreadDialog, makeProps(initialFolders)));
+
+	const doc = env.window.document;
+	const textarea = doc.querySelector("textarea");
+	assert.ok(textarea, "goal textarea should render in open CreateThreadDialog");
+	const reviewerButton = findButtonByText(doc, "审（reviewer");
+	assert.ok(reviewerButton, "reviewer toggle button should render");
+
+	await act(async () => {
+		setControlValue(env.window, textarea, "实现线程表单防重置回归测试");
+	});
+	await act(async () => {
+		reviewerButton.click();
+	});
+
+	assert.equal(textarea.value, "实现线程表单防重置回归测试");
+	assert.equal(reviewerButton.getAttribute("data-state"), "on");
+
+	// Resolve async runtime discovery AFTER the user has edited goal and role.
+	await act(async () => {
+		resolveRuntimes(
+			Response.json({
+				runtimes: [
+					{ adapter: "pi_rpc", available: true },
+					{ adapter: "claude_agent_sdk", available: true },
+				],
+			}),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+	await act(async () => {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
+	assert.equal(textarea.value, "实现线程表单防重置回归测试", "runtime probe resolution must not clear goal draft");
+	assert.equal(reviewerButton.getAttribute("data-state"), "on", "runtime probe resolution must not reset role");
+
+	const worktreeRadio = doc.querySelector('[role="radio"][value="worktree"]');
+	assert.ok(worktreeRadio, "worktree radio button should render");
+	await act(async () => {
+		worktreeRadio.click();
+	});
+	assert.equal(worktreeRadio.getAttribute("aria-checked"), "true", `worktreeRadio was not checked: ${worktreeRadio.outerHTML}`);
+
+	// Also simulate an async folders refresh arriving while the dialog stays open.
+	const refreshedFolders = [
+		makeFolder("folder-1", "D:\\repo-a"),
+		makeFolder("folder-2", "D:\\repo-b"),
+		makeFolder("folder-3", "D:\\repo-c"),
+	];
+	await env.render(createElement(CreateThreadDialog, makeProps(refreshedFolders)));
+
+	assert.equal(textarea.value, "实现线程表单防重置回归测试", "folders refresh must not clear goal draft");
+	assert.equal(reviewerButton.getAttribute("data-state"), "on", "folders refresh must not reset role");
+	assert.equal(worktreeRadio.getAttribute("aria-checked"), "true", "folders refresh must not reset directory mode");
+
+	const form = doc.querySelector("form");
+	assert.ok(form);
+	await act(async () => {
+		form.dispatchEvent(new env.window.Event("submit", { bubbles: true, cancelable: true }));
+	});
+
+	assert.deepEqual(submitted, [
+		{
+			folder_id: "folder-2",
+			goal: "实现线程表单防重置回归测试",
+			adapter: "pi_rpc",
+			role: "reviewer",
+			directory_mode: "worktree",
+		},
+	]);
+	assert.ok(fs.existsSync(srcPath));
+});
+
+test("RegisterFolderDialog: reopening via controlled open prop clears stale registration error", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	const doc = env.window.document;
+
+	const renderDialog = (open) =>
+		env.render(
+			createElement(RegisterFolderDialog, {
+				open,
+				onOpenChange: () => {},
+				onRegisterFolder: async () => {
+					throw new Error("目录不存在");
+				},
+				onRegistered: () => {},
+			}),
+		);
+
+	await renderDialog(true);
+
+	const input = doc.querySelector('input[aria-label="文件夹路径"]');
+	assert.ok(input, "folder path input should render");
+	await act(async () => {
+		setControlValue(env.window, input, "D:\\missing-folder");
+	});
+
+	const form = doc.querySelector("form");
+	assert.ok(form);
+	await act(async () => {
+		form.dispatchEvent(new env.window.Event("submit", { bubbles: true, cancelable: true }));
+	});
+
+	const alertBeforeClose = doc.querySelector('[role="alert"]');
+	assert.ok(alertBeforeClose, "failed registration should show alert");
+	assert.match(alertBeforeClose.textContent ?? "", /目录不存在/);
+
+	// Close directly via controlled `open={false}` (as Sidebar.tsx does), bypassing `onOpenChange`.
+	await renderDialog(false);
+	// Reopen directly via controlled `open={true}`.
+	await renderDialog(true);
+
+	const alertAfterReopen = doc.querySelector('[role="alert"]');
+	assert.equal(alertAfterReopen, null, "reopening RegisterFolderDialog must clear stale error");
+});

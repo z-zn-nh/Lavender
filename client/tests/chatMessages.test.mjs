@@ -34,9 +34,9 @@ test("Chat.tsx renders HarkQuoteClone and higher-contrast thicker HarkQuoteHook 
 	assert.match(chat, /function HarkQuoteClone/);
 	assert.match(chat, /data-slot="hark-quote-clone"/);
 	assert.match(chat, /opacity-50 transition-opacity duration-150 hover:opacity-75/);
-	assert.match(chat, /leading-\[1\.5\][\s\S]*?max-h-\[6lh\][\s\S]*?linear-gradient\(to bottom, black 0%, black 66%, transparent 100%\)/);
+	assert.match(chat, /leading-\[1\.5\][\s\S]*?max-h-\[6lh\][\s\S]*?\[mask-image:linear-gradient\(to_bottom,black_0%,black_66%,transparent_100%\)\]/);
 	assert.match(chat, /getAttachmentQuoteLabel/);
-	assert.match(chat, /quote\.targetRole === "user"\s*\?\s*"bg-bubble-user text-foreground"\s*:\s*"bg-bubble-agent text-foreground"/);
+	assert.match(chat, /quote\.targetRole === "user"\s*\?\s*"secondary"\s*:\s*"outline"/);
 	assert.match(chat, /function HarkQuoteHook/);
 	assert.match(chat, /data-slot="hark-quote-hook"[\s\S]*?text-foreground\/45[\s\S]*?strokeWidth=\{2\}/);
 	assert.match(chat, /data-slot="hark-quote-group"[\s\S]*?<HarkQuoteClone[\s\S]*?<HarkQuoteHook/);

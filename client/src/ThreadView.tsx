@@ -689,7 +689,7 @@ export default function ThreadView({
                       void onLoadDetail(threadId).catch(() => {});
                       void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
                     }}
-                    className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    className="text-muted-foreground hover:text-foreground"
                   >
                     <RefreshCw className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`} strokeWidth={1.75} />
                     <span>刷新</span>
@@ -703,7 +703,6 @@ export default function ThreadView({
                         `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
                       )
                     }
-                    className="h-8 gap-1.5 px-2.5 text-xs"
                   >
                     <MessageSquareShare className="size-3.5" strokeWidth={1.75} />
                     <span>在主聊与 R 讨论</span>
@@ -715,7 +714,6 @@ export default function ThreadView({
                       size="sm"
                       disabled={cancelBusy !== null}
                       onClick={() => void handleStopRun()}
-                      className="h-8 gap-1 px-2.5 text-xs"
                     >
                       <Square className="size-3" strokeWidth={1.75} />
                       <span>{cancelBusy === "run" ? "停止中…" : "停止本轮"}</span>
@@ -728,7 +726,7 @@ export default function ThreadView({
                       size="sm"
                       disabled={cancelBusy !== null}
                       onClick={() => void handleCancelThread()}
-                      className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                      className="text-muted-foreground hover:text-destructive"
                     >
                       <ShieldX className="size-3.5" strokeWidth={1.75} />
                       <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
@@ -878,10 +876,10 @@ export default function ThreadView({
                       <Button
                         type="button"
                         variant="outline"
-                        size="sm"
+                        size="xs"
                         disabled={eventsLoading}
                         onClick={() => void fetchEvents("incremental")}
-                        className="h-7 shrink-0 px-2.5 text-xs"
+                        className="shrink-0"
                       >
                         {eventsLoading ? "加载中…" : "继续加载"}
                       </Button>
@@ -953,7 +951,7 @@ export default function ThreadView({
               type="submit"
               size="sm"
               disabled={promptBusy || isCancelled || !promptDraft.trim()}
-              className="h-8 shrink-0 gap-1 rounded-full px-3 text-xs"
+              className="shrink-0"
             >
               <ArrowUp className="size-3.5" strokeWidth={2} />
               <span>{promptBusy ? "发送中…" : steerHint.submitLabel}</span>

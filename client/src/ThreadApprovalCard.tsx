@@ -216,7 +216,7 @@ export default function ThreadApprovalCard({
           <CardContent className="px-3.5">
             <Collapsible>
               <CollapsibleTrigger asChild>
-                <Button type="button" variant="secondary" size="xs" className="h-6 gap-1 px-2 text-[11px]">
+                <Button type="button" variant="secondary" size="xs">
                   <span>由 R 代批（点击查看授权原话）</span>
                   <ChevronDown className="size-3" strokeWidth={1.75} />
                 </Button>
@@ -296,10 +296,9 @@ export default function ThreadApprovalCard({
         <CardFooter className="flex-wrap gap-1.5 px-4">
           <Button
             type="button"
-            size="sm"
+            size="xs"
             disabled={busy || reconcileFailed}
             onClick={() => void handleAction("approve")}
-            className="h-7 gap-1 px-2.5 text-xs"
           >
             <Check className="size-3.5" strokeWidth={2} />
             <span>{busy ? "处理中…" : "批准"}</span>
@@ -307,10 +306,9 @@ export default function ThreadApprovalCard({
           <Button
             type="button"
             variant="outline"
-            size="sm"
+            size="xs"
             disabled={busy || reconcileFailed}
             onClick={() => void handleAction("reject")}
-            className="h-7 gap-1 px-2.5 text-xs"
           >
             <X className="size-3.5" strokeWidth={2} />
             <span>拒绝</span>
@@ -319,9 +317,9 @@ export default function ThreadApprovalCard({
             <Button
               type="button"
               variant="ghost"
-              size="sm"
+              size="xs"
               onClick={() => onAskRouter(effective, { folderName, threadGoal })}
-              className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              className="text-muted-foreground hover:text-foreground"
             >
               <MessageSquareQuote className="size-3.5" strokeWidth={1.75} />
               <span>问 R</span>
@@ -331,9 +329,9 @@ export default function ThreadApprovalCard({
             <Button
               type="button"
               variant="ghost"
-              size="sm"
+              size="xs"
               onClick={() => onOpenThread(effective.thread_id!)}
-              className="h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              className="text-muted-foreground hover:text-foreground"
             >
               <ExternalLink className="size-3.5" strokeWidth={1.75} />
               <span>打开线程</span>

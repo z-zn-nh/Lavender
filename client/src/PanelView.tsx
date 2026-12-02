@@ -109,7 +109,7 @@ export default function PanelView({
                 size="sm"
                 disabled={loading}
                 onClick={() => void loadPanel()}
-                className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                className="text-muted-foreground hover:text-foreground"
               >
                 <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
                 <span>刷新</span>
@@ -120,7 +120,6 @@ export default function PanelView({
                 onClick={() =>
                   onAskRouter(`请帮我整理 RSS 面板（${panel?.id ?? panelId}）的最新内容并给出重点摘要。`)
                 }
-                className="h-8 gap-1.5 rounded-full px-3.5 text-xs"
               >
                 <Sparkles className="size-3.5" strokeWidth={1.75} />
                 <span>让 R 整理此面板</span>

@@ -49,6 +49,7 @@ import { useWorkspace } from "./useWorkspace";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -666,7 +667,7 @@ export default function App() {
 								size="xs"
 								aria-label={`待确认 (${data.pendingApprovalGap.totalCount})`}
 								data-pending-approvals={data.pendingApprovalGap.totalCount}
-								className="h-7 rounded-full tabular-nums"
+								className="tabular-nums"
 							>
 								<Bell className="size-3.5" strokeWidth={1.75} />
 								<span>待确认 ({data.pendingApprovalGap.totalCount})</span>
@@ -704,7 +705,7 @@ export default function App() {
 															setApprovalsOpen(false);
 															openThread(thread.id);
 														}}
-														className="h-6 max-w-full px-2 text-[11px]"
+														className="max-w-full"
 													>
 														<span className="truncate">{thread.goal}</span>
 														<span className="shrink-0 text-muted-foreground">
@@ -744,97 +745,95 @@ export default function App() {
 										const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
 										const isReconcileFailed = data.reconcileFailedApprovalIds.has(item.approval.id);
 										return (
-											<div
-												key={item.approval.id}
-												className="rounded-lg border border-border bg-card p-2.5 text-xs"
-											>
-												<div className="flex items-center justify-between gap-2">
-													<span className="min-w-0 truncate font-medium text-foreground">
-														{sourceLabel}
-													</span>
-													<div className="flex shrink-0 items-center gap-1">
-														{item.approval.user_only && (
-															<Badge variant="secondary" aria-label="仅限本人亲手确认" className="px-1.5 py-0 text-[10px]">
-																<Lock className="size-2.5" strokeWidth={1.75} />
-																<span>本人</span>
+											<Card key={item.approval.id} className="gap-2 py-2.5 text-xs">
+												<CardContent className="px-2.5">
+													<div className="flex items-center justify-between gap-2">
+														<span className="min-w-0 truncate font-medium text-foreground">
+															{sourceLabel}
+														</span>
+														<div className="flex shrink-0 items-center gap-1">
+															{item.approval.user_only && (
+																<Badge variant="secondary" aria-label="仅限本人亲手确认" className="text-[10px]">
+																	<Lock className="size-2.5" strokeWidth={1.75} />
+																	<span>本人</span>
+																</Badge>
+															)}
+															<Badge variant="outline" className="font-mono text-[10.5px]">
+																{item.approval.tool_name}
 															</Badge>
-														)}
-														<Badge variant="outline" className="px-1.5 py-0 font-mono text-[10.5px]">
-															{item.approval.tool_name}
-														</Badge>
+														</div>
 													</div>
-												</div>
-												<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">
-													{summary}
-												</p>
-												<div className="mt-2 flex flex-wrap items-center gap-1.5">
-													<Button
-														type="button"
-														size="sm"
-														disabled={isBusy || isReconcileFailed}
-														onClick={() => void handleQuickApproval(item, "approve")}
-														className="h-6 gap-1 px-2 text-[11px]"
-													>
-														<Check className="size-3" strokeWidth={2} />
-														<span>{isBusy ? "提交中…" : "批准"}</span>
-													</Button>
-													<Button
-														type="button"
-														variant="outline"
-														size="sm"
-														disabled={isBusy || isReconcileFailed}
-														onClick={() => void handleQuickApproval(item, "reject")}
-														className="h-6 gap-1 px-2 text-[11px]"
-													>
-														<X className="size-3" strokeWidth={2} />
-														<span>拒绝</span>
-													</Button>
-													<Button
-														type="button"
-														variant="ghost"
-														size="sm"
-														onClick={() => {
-															setApprovalsOpen(false);
-															handleAskAboutApproval(item.approval, {
-																folderName: item.folderName,
-																threadGoal: item.threadGoal,
-															});
-														}}
-														className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-													>
-														问 R
-													</Button>
-													{item.threadId && (
+													<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">
+														{summary}
+													</p>
+													<div className="mt-2 flex flex-wrap items-center gap-1.5">
+														<Button
+															type="button"
+															size="xs"
+															disabled={isBusy || isReconcileFailed}
+															onClick={() => void handleQuickApproval(item, "approve")}
+														>
+															<Check className="size-3" strokeWidth={2} />
+															<span>{isBusy ? "提交中…" : "批准"}</span>
+														</Button>
+														<Button
+															type="button"
+															variant="outline"
+															size="xs"
+															disabled={isBusy || isReconcileFailed}
+															onClick={() => void handleQuickApproval(item, "reject")}
+														>
+															<X className="size-3" strokeWidth={2} />
+															<span>拒绝</span>
+														</Button>
 														<Button
 															type="button"
 															variant="ghost"
-															size="sm"
+															size="xs"
 															onClick={() => {
 																setApprovalsOpen(false);
-																openThread(item.threadId!);
+																handleAskAboutApproval(item.approval, {
+																	folderName: item.folderName,
+																	threadGoal: item.threadGoal,
+																});
 															}}
-															className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+															className="text-muted-foreground hover:text-foreground"
 														>
-															打开线程
+															问 R
 														</Button>
-													)}
-												</div>
-												{isReconcileFailed && (
-													<div
-														role="alert"
-														className="mt-1.5 flex items-center justify-between gap-2 rounded bg-[var(--status-error-soft)] px-2 py-1 text-[11px] text-[var(--status-error)]"
-													>
-														<span>状态同步失败，请刷新确认</span>
-														<button
-															type="button"
-															onClick={() => void handleReconcileApproval(item.approval)}
-															className="shrink-0 font-medium underline underline-offset-2"
-														>
-															刷新状态
-														</button>
+														{item.threadId && (
+															<Button
+																type="button"
+																variant="ghost"
+																size="xs"
+																onClick={() => {
+																	setApprovalsOpen(false);
+																	openThread(item.threadId!);
+																}}
+																className="text-muted-foreground hover:text-foreground"
+															>
+																打开线程
+															</Button>
+														)}
 													</div>
-												)}
-											</div>
+													{isReconcileFailed && (
+														<Alert variant="destructive" className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+															<AlertDescription className="col-start-1 text-[11px]">
+																状态同步失败，请刷新确认
+															</AlertDescription>
+															<Button
+																type="button"
+																variant="link"
+																size="xs"
+																onClick={() => void handleReconcileApproval(item.approval)}
+																className="h-auto shrink-0 p-0 text-[11px]"
+															>
+																刷新状态
+															</Button>
+														</Alert>
+													)}
+												</CardContent>
+											</Card>
 										);
 									})}
 								</div>
