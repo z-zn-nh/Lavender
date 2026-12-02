@@ -230,6 +230,7 @@ export function projectThreadStream({
   const items: ThreadStreamItem[] = [];
   let pendingSteps: ThreadStreamWorkStep[] = [];
   const placedApprovalIds = new Set<string>();
+  let hasEmittedUserItem = false;
 
   const flushWorkGroup = () => {
     if (pendingSteps.length === 0) return;
@@ -253,6 +254,7 @@ export function projectThreadStream({
         text: trimmedGoal,
         createdAt: sortedEvents[0].created_at,
       });
+      hasEmittedUserItem = true;
     }
   }
 
@@ -277,13 +279,16 @@ export function projectThreadStream({
     if (ev.kind === "threads.created") {
       const text = readString(p.goal) || readString(goal);
       if (text) {
-        flushWorkGroup();
+        if (hasEmittedUserItem) {
+          flushWorkGroup();
+        }
         items.push({
           id: `user:${ev.id}`,
           kind: "user",
           text,
           createdAt: ev.created_at,
         });
+        hasEmittedUserItem = true;
         continue;
       }
     }
@@ -298,6 +303,7 @@ export function projectThreadStream({
           text,
           createdAt: ev.created_at,
         });
+        hasEmittedUserItem = true;
         continue;
       }
     }

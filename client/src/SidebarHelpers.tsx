@@ -52,9 +52,9 @@ export interface SidebarProps {
 export const THREAD_STATUS_LABELS: Record<string, string> = {
 	open: "排队中",
 	running: "运行中",
-	waiting_user: "待确认",
+	waiting_user: "待继续",
 	completed: "已完成",
-	failed: "失败",
+	failed: "出错",
 	cancelled: "已取消",
 };
 

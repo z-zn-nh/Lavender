@@ -8,7 +8,7 @@ import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } 
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Moon, PanelRight, Sun } from "lucide-react";
+import { Moon, Sun } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -336,7 +336,7 @@ export default function App() {
 	const threadContextDrawer = panelContent?.kind === "thread" && narrowThreadContext;
 	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task" && !threadContextDrawer);
 	const cornerRight = desktop ? "calc(12px + 8rem)" : "12px";
-	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0);
+	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" && view !== "thread" ? 36 : 0);
 	const topBarRightReserve = splitRightPanel
 		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
 		: `${rightPanelHeaderReserve}px`;
@@ -403,8 +403,8 @@ export default function App() {
 
 		<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">
 			{/* Single unified top bar row (TASK-34 / TASK-35): z-[60] beats chat headers/veils;
-			    when collapsed, pl-12 clears the persistent left-3 collapse toggle (or
-			    clears the open left search rail cleanly). Only the middle flex-1 spacer drags. */}
+			    Thread view merges title + folder + status + actions into its own header row. */}
+			{view !== "thread" && (
 			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 pr-[var(--titlebar-right-reserve)] transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}
 				style={{ "--titlebar-right-reserve": topBarRightReserve } as CSSProperties}>
 				<div className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
@@ -423,16 +423,6 @@ export default function App() {
 						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-destructive">用量暂停</span>}
 					</div>}
-					{view === "thread" && <div className="task-title-enter flex min-w-0 shrink items-center gap-1.5">
-						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
-							className="text-muted-foreground hover:text-foreground">
-							Lavender
-						</Button>
-						<Button ref={threadContextOpener} type="button" variant="ghost" size="icon-sm" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
-							className="text-muted-foreground hover:text-foreground">
-							<PanelRight className="size-4" aria-hidden="true" />
-						</Button>
-					</div>}
 					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
 							className="text-muted-foreground hover:text-foreground">
@@ -445,7 +435,7 @@ export default function App() {
 							{selectedPanel ? `RSS · ${selectedPanel.id}` : selectedPanelId ?? "面板"}
 						</h1>
 					</div>}
-					{view !== "chat" && view !== "task" && view !== "thread" && view !== "panel" && <div className="flex min-w-0 shrink items-center gap-1.5">
+					{view !== "chat" && view !== "task" && view !== "panel" && <div className="flex min-w-0 shrink items-center gap-1.5">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
 							className="text-muted-foreground hover:text-foreground">
 							Lavender
@@ -489,9 +479,10 @@ export default function App() {
 					})()}
 				</div>
 			</div>
+			)}
 
-			{/* Top-right Router return button on non-chat views, aligned cleanly with window controls. */}
-			{view !== "chat" && (
+			{/* Top-right Router return button on non-chat views (omitted on thread view), aligned with window controls. */}
+			{view !== "chat" && view !== "thread" && (
 				<div
 					style={{ right: cornerRight }}
 					className="router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center"
@@ -605,6 +596,8 @@ export default function App() {
 						cancelledThreadIds={data.cancelledThreadIds}
 						cancelledTaskIds={data.cancelledTaskIds}
 						hasTopBanner={hasNonChatBanner}
+						headerLeftInset={collapsed}
+						headerRightReserve={desktop && !splitRightPanel}
 						detailError={
 							data.failedThreadDetailIds.has(selectedThreadId)
 								? (data.resourceErrors.threads ?? {
@@ -621,6 +614,7 @@ export default function App() {
 						onCancelThread={data.cancelThread}
 						onAskRouter={startPrompt}
 						onAskAboutApproval={handleAskAboutApproval}
+						onOpenThreadContext={opener => openThreadContext(selectedThreadId!, opener)}
 					/>
 				)}
 				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>

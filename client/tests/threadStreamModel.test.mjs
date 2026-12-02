@@ -124,6 +124,35 @@ test("projects chronological user messages, deduplicates assistant replies per r
   });
 });
 
+test("folds events preceding threads.created into the first work_group after the initial user goal", () => {
+  const events = [
+    makeEvent(1, "task.created", { goal: "Setup project" }),
+    makeEvent(2, "brief.created", { title: "Worker brief" }),
+    makeEvent(3, "threads.created", { goal: "Setup project" }),
+    makeEvent(4, "run.started", { run_id: "run-1" }),
+    makeEvent(5, "result.created", { run_id: "run-1", summary: "All set" }),
+  ];
+
+  const result = projectThreadStream({
+    threadId: "thread-1",
+    goal: "Setup project",
+    isRunning: false,
+    events,
+    approvals: [],
+    threadDiff: null,
+  });
+
+  assert.deepEqual(
+    result.items.map(item => item.kind),
+    ["user", "work_group", "assistant"],
+  );
+  assert.equal(result.items[0].text, "Setup project");
+  assert.deepEqual(
+    result.items[1].steps.map(step => step.kind),
+    ["task.created", "brief.created", "run.started"],
+  );
+});
+
 test("thread.turn_summary with status failed marks assistant item as isError when no higher candidate exists", () => {
   const result = projectThreadStream({
     threadId: "thread-1",

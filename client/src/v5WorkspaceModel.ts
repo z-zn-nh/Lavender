@@ -7,6 +7,7 @@ import type {
   ThreadDetail,
   ThreadRole,
   ThreadView,
+  WorkerRunView,
 } from "./api";
 
 export type ThreadStatusKind = "waiting" | "running" | "error" | "idle";
@@ -123,19 +124,79 @@ export function folderDisplayName(rootPath: string): string {
   return parts[parts.length - 1] ?? withoutTrailing;
 }
 
-export function threadStatusKind(
-  thread: Pick<ThreadView, "active" | "pending_approvals" | "status">,
-): ThreadStatusKind {
-  if (thread.pending_approvals > 0 || thread.status === "waiting_user") {
-    return "waiting";
+export interface ThreadStatusDisplay {
+  kind: ThreadStatusKind;
+  label: string;
+}
+
+const THREAD_STATUS_LABELS: Record<string, string> = {
+  open: "排队中",
+  running: "运行中",
+  waiting_user: "待继续",
+  completed: "已完成",
+  failed: "出错",
+  cancelled: "已取消",
+};
+
+export function resolveThreadStatus(
+  thread: Pick<ThreadView, "active" | "pending_approvals" | "status"> & {
+    latest_run?: Pick<WorkerRunView, "status"> | null;
+  },
+): ThreadStatusDisplay {
+  const runStatus = thread.latest_run?.status ?? null;
+  if (thread.status === "cancelled") {
+    return { kind: "idle", label: THREAD_STATUS_LABELS.cancelled };
   }
-  if (thread.active || thread.status === "running") {
-    return "running";
+  if (runStatus === "failed" && !thread.active) {
+    return { kind: "error", label: THREAD_STATUS_LABELS.failed };
+  }
+  if (thread.pending_approvals > 0) {
+    return { kind: "waiting", label: "等待审批" };
+  }
+  const isRunInFlight =
+    thread.active
+    || thread.status === "running"
+    || runStatus === "running"
+    || runStatus === "pending";
+  if (isRunInFlight) {
+    const queued =
+      (runStatus === "pending" && !thread.active && thread.status !== "running")
+      || (thread.status === "open" && runStatus !== "running");
+    return {
+      kind: "running",
+      label: queued ? THREAD_STATUS_LABELS.open : THREAD_STATUS_LABELS.running,
+    };
   }
   if (thread.status === "failed") {
-    return "error";
+    return { kind: "error", label: THREAD_STATUS_LABELS.failed };
   }
-  return "idle";
+  if (runStatus === "cancelled") {
+    return { kind: "idle", label: THREAD_STATUS_LABELS.cancelled };
+  }
+  if (runStatus === "stuck") {
+    return { kind: "idle", label: "待回复" };
+  }
+  if (thread.status === "waiting_user") {
+    return { kind: "idle", label: THREAD_STATUS_LABELS.waiting_user };
+  }
+  if (thread.status === "open") {
+    return { kind: "idle", label: THREAD_STATUS_LABELS.open };
+  }
+  if (thread.status === "completed" || runStatus === "delivered") {
+    return { kind: "idle", label: THREAD_STATUS_LABELS.completed };
+  }
+  return {
+    kind: "idle",
+    label: THREAD_STATUS_LABELS[thread.status] ?? thread.status,
+  };
+}
+
+export function threadStatusKind(
+  thread: Pick<ThreadView, "active" | "pending_approvals" | "status"> & {
+    latest_run?: Pick<WorkerRunView, "status"> | null;
+  },
+): ThreadStatusKind {
+  return resolveThreadStatus(thread).kind;
 }
 
 export function threadMetaLabel(thread: Pick<ThreadView, "adapter" | "role">): string {
@@ -184,11 +245,11 @@ export function groupThreadsByFolder(
   let hasDefaultExpanded = false;
   const groups: FolderThreadGroup[] = folders.map((folder) => {
     const folderThreads = [...(threadsByFolder.get(folder.id) ?? [])].sort(compareThreads);
-    const activeCount = folderThreads.filter((t) => t.active || t.status === "running").length;
-    const waitingCount = folderThreads.filter(
-      (t) => t.pending_approvals > 0 || t.status === "waiting_user",
-    ).length;
-    const hasRecentOpen = folderThreads.some((t) => !TERMINAL_THREAD_STATUSES.has(t.status));
+    const activeCount = folderThreads.filter((t) => threadStatusKind(t) === "running").length;
+    const waitingCount = folderThreads.filter((t) => threadStatusKind(t) === "waiting").length;
+    const hasRecentOpen = folderThreads.some(
+      (t) => !TERMINAL_THREAD_STATUSES.has(t.status) && threadStatusKind(t) !== "error",
+    );
     const defaultExpanded = activeCount > 0 || waitingCount > 0 || hasRecentOpen;
     if (defaultExpanded) hasDefaultExpanded = true;
     return {

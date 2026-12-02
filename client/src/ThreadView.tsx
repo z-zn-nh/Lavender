@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
-  AlertCircle,
   ArrowDown,
   ArrowUp,
   FileDiff,
   GitCompare,
   MessageSquareShare,
   MoreHorizontal,
+  PanelRight,
   RefreshCw,
   ShieldX,
   Square,
@@ -34,7 +34,7 @@ import { errorText } from "./workspaceModel";
 import { diffChangeLabel, diffContentLabel } from "./threadDiffModel";
 import { projectThreadStream } from "./threadStreamModel";
 import ThreadApprovalCard from "./ThreadApprovalCard";
-import { ThreadApprovalPlaceholder } from "./ThreadApprovalPlaceholder";
+import { desktop } from "./WindowControls";
 import {
   buildHiddenReconcileApprovals,
   createThreadEventSyncRunner,
@@ -42,7 +42,7 @@ import {
   isThreadCancelled,
   mergeApprovalRecord,
   mergeThreadEvents,
-  threadStatusKind,
+  resolveThreadStatus,
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
 import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
@@ -76,15 +76,6 @@ const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
 const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
 const EMPTY_DECISIONS: Record<string, string> = {};
-
-const THREAD_STATUS_LABELS: Record<string, string> = {
-  open: "排队中",
-  running: "运行中",
-  waiting_user: "等待审批",
-  completed: "已完成",
-  failed: "出错",
-  cancelled: "已取消",
-};
 
 function formatTime(iso: string): string {
   const parsed = new Date(iso);
@@ -121,6 +112,8 @@ export default function ThreadView({
   detailError = null,
   connected = true,
   hasTopBanner = false,
+  headerLeftInset = false,
+  headerRightReserve = false,
   cancelledThreadIds = EMPTY_ID_SET,
   cancelledTaskIds = EMPTY_ID_SET,
   reconcileFailedApprovalIds = EMPTY_ID_SET,
@@ -131,6 +124,7 @@ export default function ThreadView({
   onCancelThread,
   onAskRouter,
   onAskAboutApproval,
+  onOpenThreadContext,
 }: {
   threadId: string;
   threadSummary: ThreadViewType | null;
@@ -147,6 +141,8 @@ export default function ThreadView({
   detailError?: ResourceErrorInfo | null;
   connected?: boolean;
   hasTopBanner?: boolean;
+  headerLeftInset?: boolean;
+  headerRightReserve?: boolean;
   cancelledThreadIds?: ReadonlySet<string>;
   cancelledTaskIds?: ReadonlySet<string>;
   reconcileFailedApprovalIds?: ReadonlySet<string>;
@@ -164,6 +160,7 @@ export default function ThreadView({
     approval: Approval,
     context: { folderName?: string | null; threadGoal?: string | null },
   ) => void;
+  onOpenThreadContext?: (opener: HTMLButtonElement) => void;
 }) {
   const thread = detail ?? threadSummary;
   const matchedFolder = useMemo(
@@ -206,6 +203,7 @@ export default function ThreadView({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const autoFollowRef = useRef<ChatAutoFollowState>({
     autoFollow: true,
     showScrollToBottom: false,
@@ -602,16 +600,16 @@ export default function ThreadView({
   const effectiveThreadForStatus = thread
     ? (isCancelled && thread.status !== "cancelled" ? { ...thread, status: "cancelled" as const, active: false } : thread)
     : null;
-  const statusKind = effectiveThreadForStatus ? threadStatusKind(effectiveThreadForStatus) : "idle";
-  const statusLabel = effectiveThreadForStatus
-    ? (THREAD_STATUS_LABELS[effectiveThreadForStatus.status] ?? effectiveThreadForStatus.status)
-    : "读取中";
+  const resolvedStatus = effectiveThreadForStatus ? resolveThreadStatus(effectiveThreadForStatus) : null;
+  const statusKind = resolvedStatus?.kind ?? "idle";
+  const statusLabel = resolvedStatus?.label ?? "读取中";
   const steerHint = threadSteerCapabilityHint(
     detail ?? (effectiveThreadForStatus ? { ...effectiveThreadForStatus, capabilities: null } : null),
   );
   const isBusyRun = Boolean(
     !isCancelled
     && effectiveThreadForStatus
+    && !(effectiveThreadForStatus.latest_run?.status === "failed" && !effectiveThreadForStatus.active)
     && (effectiveThreadForStatus.active
       || effectiveThreadForStatus.status === "running"
       || effectiveThreadForStatus.latest_run?.status === "running"
@@ -771,103 +769,131 @@ export default function ThreadView({
   return (
     <section
       aria-label="线程视图"
-      className={`view-enter flex min-h-0 min-w-0 flex-1 flex-col ${hasTopBanner ? "pt-0" : "pt-[var(--titlebar-h)]"}`}
+      className="view-enter flex min-h-0 min-w-0 flex-1 flex-col"
     >
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
-            {thread?.goal ?? threadId}
-          </h1>
-          {folderName && (
-            <Badge variant="secondary" className="shrink-0">
-              {folderName}
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-background min-h-12">
+        <div
+          className={`flex min-w-0 flex-1 items-center justify-between gap-3 py-2 transition-[padding] duration-200 ease-out ${!hasTopBanner && headerLeftInset ? "pl-12" : "pl-4"} ${!hasTopBanner && headerRightReserve ? "pr-36" : "pr-4"}`}
+        >
+          <div className="flex min-w-0 shrink items-center gap-2">
+            <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
+              {thread?.goal ?? threadId}
+            </h1>
+            {folderName && (
+              <Badge variant="secondary" className="shrink-0">
+                {folderName}
+              </Badge>
+            )}
+            <Badge
+              variant={
+                statusKind === "error"
+                  ? "destructive"
+                  : statusKind === "waiting"
+                    ? "outline"
+                    : statusKind === "running"
+                      ? "default"
+                      : "secondary"
+              }
+              className="shrink-0"
+            >
+              {statusLabel}
             </Badge>
-          )}
-          <Badge
-            variant={
-              statusKind === "error"
-                ? "destructive"
-                : statusKind === "waiting"
-                  ? "outline"
-                  : statusKind === "running"
-                    ? "default"
-                    : "secondary"
-            }
-            className="shrink-0"
-          >
-            {statusLabel}
-          </Badge>
-        </div>
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {isBusyRun && !isCancelled && (
+          <div
+            className="h-8 min-w-3 flex-1"
+            data-tauri-drag-region={(desktop && !hasTopBanner) || undefined}
+            aria-hidden="true"
+          />
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isBusyRun && !isCancelled && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={cancelBusy !== null}
+                onClick={() => void handleStopRun()}
+              >
+                <Square className="size-3.5" strokeWidth={1.75} />
+                <span>{cancelBusy === "run" ? "停止中…" : "停止"}</span>
+              </Button>
+            )}
             <Button
               type="button"
-              variant="outline"
+              variant={diffOpen ? "secondary" : "outline"}
               size="xs"
-              disabled={cancelBusy !== null}
-              onClick={() => void handleStopRun()}
+              aria-pressed={diffOpen}
+              onClick={() => setDiffOpen(value => !value)}
             >
-              <Square className="size-3.5" strokeWidth={1.75} />
-              <span>{cancelBusy === "run" ? "停止中…" : "停止"}</span>
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant={diffOpen ? "secondary" : "outline"}
-            size="xs"
-            aria-pressed={diffOpen}
-            onClick={() => setDiffOpen(value => !value)}
-          >
-            <GitCompare className="size-3.5" strokeWidth={1.75} />
-            <span>查看差异</span>
-            {stream.diffStats.fileCount > 0 && (
-              <span className="tabular-nums text-muted-foreground">
-                {stream.diffStats.fileCount}
-              </span>
-            )}
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
-                <MoreHorizontal className="size-4" strokeWidth={1.75} />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                onSelect={() => {
-                  void onLoadDetail(threadId).catch(() => {});
-                  void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
-                }}
-              >
-                <RefreshCw className="size-4" strokeWidth={1.75} />
-                <span>刷新</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() =>
-                  onAskRouter(
-                    `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
-                  )
-                }
-              >
-                <MessageSquareShare className="size-4" strokeWidth={1.75} />
-                <span>在主聊与 R 讨论</span>
-              </DropdownMenuItem>
-              {thread && !isCancelled && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    disabled={cancelBusy !== null}
-                    onSelect={() => void handleCancelThread()}
-                  >
-                    <ShieldX className="size-4" strokeWidth={1.75} />
-                    <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
-                  </DropdownMenuItem>
-                </>
+              <GitCompare className="size-3.5" strokeWidth={1.75} />
+              <span>查看差异</span>
+              {stream.diffStats.fileCount > 0 && (
+                <span className="tabular-nums text-muted-foreground">
+                  {stream.diffStats.fileCount}
+                </span>
               )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  ref={moreButtonRef}
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="更多操作"
+                >
+                  <MoreHorizontal className="size-4" strokeWidth={1.75} />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void onLoadDetail(threadId).catch(() => {});
+                    void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
+                  }}
+                >
+                  <RefreshCw className="size-4" strokeWidth={1.75} />
+                  <span>刷新</span>
+                </DropdownMenuItem>
+                {onOpenThreadContext && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      if (moreButtonRef.current) {
+                        onOpenThreadContext(moreButtonRef.current);
+                      }
+                    }}
+                  >
+                    <PanelRight className="size-4" strokeWidth={1.75} />
+                    <span>查看线程状态</span>
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  onSelect={() =>
+                    onAskRouter(
+                      `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
+                    )
+                  }
+                >
+                  <MessageSquareShare className="size-4" strokeWidth={1.75} />
+                  <span>在主聊与 R 讨论</span>
+                </DropdownMenuItem>
+                {thread && !isCancelled && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={cancelBusy !== null}
+                      onSelect={() => void handleCancelThread()}
+                    >
+                      <ShieldX className="size-4" strokeWidth={1.75} />
+                      <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </div>
       </header>
 
@@ -944,8 +970,6 @@ export default function ThreadView({
             className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
           >
             <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-4">
-              {thread?.id === threadId && <ThreadApprovalPlaceholder key={threadId} threadId={threadId} />}
-
               {hasMoreEvents && (
                 <Alert role="status">
                   <AlertDescription className="flex items-center justify-between gap-2 text-xs">
@@ -1027,7 +1051,7 @@ export default function ThreadView({
                           <TraceCollapsible>
                             <TraceCollapsibleTrigger>
                               <TraceLine
-                                status={item.hasError ? "error" : item.isRunning ? "running" : undefined}
+                                status={item.isRunning ? "running" : undefined}
                               >
                                 <TraceTitle>工作记录</TraceTitle>
                                 <TraceDescription>{item.steps.length} 步</TraceDescription>
@@ -1041,7 +1065,9 @@ export default function ThreadView({
                                     status={stepStatusFromTone(step.tone, item.isRunning)}
                                     label={
                                       <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                        <span className="text-xs font-semibold text-foreground">
+                                        <span
+                                          className={`text-xs font-semibold ${step.tone === "error" ? "text-destructive" : "text-foreground"}`}
+                                        >
                                           {step.title}
                                         </span>
                                         <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
@@ -1054,7 +1080,9 @@ export default function ThreadView({
                                     }
                                     description={
                                       step.detail ? (
-                                        <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                                        <p
+                                          className={`whitespace-pre-wrap break-words text-xs ${step.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
+                                        >
                                           {step.detail}
                                         </p>
                                       ) : undefined
@@ -1136,15 +1164,6 @@ export default function ThreadView({
 
           <div className="shrink-0 bg-background px-4 pb-4 pt-2">
             <div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
-              {steerHint.hintText && !isCancelled && (
-                <div
-                  role="status"
-                  className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                >
-                  <AlertCircle className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{steerHint.hintText}</span>
-                </div>
-              )}
               {isCancelled && (
                 <p role="status" className="text-xs text-muted-foreground">
                   线程已取消，无法继续发送指令。
@@ -1183,8 +1202,8 @@ export default function ThreadView({
                   placeholder={
                     isCancelled
                       ? "线程已取消"
-                      : steerHint.queueOnly && steerHint.busy
-                        ? "输入下一轮要处理的指令（当前轮结束后执行）…"
+                      : isBusyRun
+                        ? "运行中，新消息会排到下一轮"
                         : "继续向线程发送指令…（Enter 发送，Shift+Enter 换行）"
                   }
                   aria-label="向线程发送指令"
@@ -1195,7 +1214,6 @@ export default function ThreadView({
                   size="icon-sm"
                   disabled={promptBusy || isCancelled || !promptDraft.trim()}
                   aria-label={promptBusy ? "发送中…" : steerHint.submitLabel}
-                  title={promptBusy ? "发送中…" : steerHint.submitLabel}
                   className="shrink-0"
                 >
                   <ArrowUp className="size-4" strokeWidth={2} />

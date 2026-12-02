@@ -10,11 +10,14 @@ const panel = read("../src/ThreadContextPanel.tsx");
 const eventsHook = read("../src/useThreadContextEvents.ts");
 const approvalCard = read("../src/ThreadApprovalCard.tsx");
 const rightPanel = read("../src/RightPanel.tsx");
+const threadView = read("../src/ThreadView.tsx");
 
 test("thread context mounts only when explicitly opened and reuses live per-thread event sync", () => {
   assert.match(app, /const \[threadContextId, setThreadContextId\] = useState<string \| null>\(null\)/);
   assert.match(app, /onOpenThreadContext=\{openThreadContext\}/);
-  assert.match(app, /openThreadContext\(selectedThreadId!, event\.currentTarget\)/);
+  assert.match(app, /onOpenThreadContext=\{opener => openThreadContext\(selectedThreadId!, opener\)\}/);
+  assert.match(threadView, /onOpenThreadContext\(moreButtonRef\.current\)/);
+  assert.match(threadView, /<span>查看线程状态<\/span>/);
   assert.match(app, /panelContent\?\.kind === "thread" && threadContextId \? <ThreadContextPanel/);
   assert.match(app, /: panelContent && panelContent\.kind !== "thread" && <RightPanel/);
   assert.match(app, /void data\.loadThreadDetail\(threadId\)/);

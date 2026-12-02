@@ -23,6 +23,7 @@ import {
 	reconcileApprovalEventsPaginated,
 	reconcileRefreshedThreads,
 	resolveApprovalTarget,
+	resolveThreadStatus,
 	threadMetaLabel,
 	threadStatusKind,
 	threadSteerCapabilityHint,
@@ -40,13 +41,117 @@ test("folderDisplayName handles Windows, POSIX, trailing slashes, and roots clea
 	assert.equal(folderDisplayName("   "), "");
 });
 
-test("threadStatusKind enforces waiting > running > error > idle precedence", () => {
+test("threadStatusKind and resolveThreadStatus map thread.status, latest_run.status, active, and pending_approvals accurately", () => {
 	assert.equal(threadStatusKind({ active: true, pending_approvals: 1, status: "running" }), "waiting");
-	assert.equal(threadStatusKind({ active: false, pending_approvals: 0, status: "waiting_user" }), "waiting");
+	assert.equal(threadStatusKind({ active: false, pending_approvals: 0, status: "waiting_user" }), "idle");
+	assert.equal(threadStatusKind({ active: false, pending_approvals: 1, status: "waiting_user" }), "waiting");
 	assert.equal(threadStatusKind({ active: true, pending_approvals: 0, status: "open" }), "running");
 	assert.equal(threadStatusKind({ active: false, pending_approvals: 0, status: "running" }), "running");
 	assert.equal(threadStatusKind({ active: false, pending_approvals: 0, status: "failed" }), "error");
 	assert.equal(threadStatusKind({ active: false, pending_approvals: 0, status: "completed" }), "idle");
+
+	// Latest run failed with waiting_user + pending_approvals=0 must render error ("出错"), never "等待审批".
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "waiting_user",
+			latest_run: { status: "failed" },
+		}),
+		{ kind: "error", label: "出错" },
+	);
+	// Inactive failed latest_run also beats stale pending_approvals > 0.
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 1,
+			status: "waiting_user",
+			latest_run: { status: "failed" },
+		}),
+		{ kind: "error", label: "出错" },
+	);
+	// Active rerun overrides an older/failed flag while running.
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: true,
+			pending_approvals: 0,
+			status: "running",
+			latest_run: { status: "failed" },
+		}),
+		{ kind: "running", label: "运行中" },
+	);
+	// Only pending_approvals > 0 maps to "等待审批" when not cancelled or failed.
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 2,
+			status: "waiting_user",
+			latest_run: { status: "delivered" },
+		}),
+		{ kind: "waiting", label: "等待审批" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 1,
+			status: "cancelled",
+			latest_run: { status: "failed" },
+		}),
+		{ kind: "idle", label: "已取消" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "waiting_user",
+			latest_run: { status: "stuck" },
+		}),
+		{ kind: "idle", label: "待回复" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "waiting_user",
+			latest_run: { status: "delivered" },
+		}),
+		{ kind: "idle", label: "待继续" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "open",
+			latest_run: { status: "pending" },
+		}),
+		{ kind: "running", label: "排队中" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "open",
+			latest_run: null,
+		}),
+		{ kind: "idle", label: "排队中" },
+	);
+	assert.deepEqual(
+		resolveThreadStatus({
+			active: false,
+			pending_approvals: 0,
+			status: "completed",
+			latest_run: { status: "delivered" },
+		}),
+		{ kind: "idle", label: "已完成" },
+	);
+
+	// ThreadView UI cleanup contracts (merged header, no placeholder switch, no steer banner, muted TraceLine header).
+	const threadViewSource = read("../src/ThreadView.tsx");
+	assert.doesNotMatch(threadViewSource, /ThreadApprovalPlaceholder/);
+	assert.doesNotMatch(threadViewSource, /steerHint\.hintText/);
+	assert.match(threadViewSource, /运行中，新消息会排到下一轮/);
+	assert.match(threadViewSource, /<TraceLine\s+status=\{item\.isRunning \? "running" : undefined\}/);
+	assert.match(threadViewSource, /step\.tone === "error" \? "text-destructive"/);
 });
 
 test("threadMetaLabel maps adapter and role cleanly", () => {
