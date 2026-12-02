@@ -74,6 +74,7 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 			<Loader2
 				aria-hidden="true"
 				strokeWidth={2}
+				data-thread-state={thread.state ?? "working"}
 				className="size-3.5 animate-spin text-status-running"
 			/>
 		);
@@ -82,7 +83,17 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 		return (
 			<span
 				aria-hidden="true"
+				data-thread-state={thread.state ?? "needs_you"}
 				className="size-1.5 rounded-full bg-status-attention ring-2 ring-status-attention-soft"
+			/>
+		);
+	}
+	if (kind === "done_unread") {
+		return (
+			<span
+				aria-hidden="true"
+				data-thread-state="done_unread"
+				className="size-1.5 rounded-full bg-status-running"
 			/>
 		);
 	}
@@ -90,6 +101,7 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 		return (
 			<span
 				aria-hidden="true"
+				data-thread-state="error"
 				className="size-1.5 rounded-full bg-status-error"
 			/>
 		);
@@ -97,6 +109,7 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 	return (
 		<span
 			aria-hidden="true"
+			data-thread-state={thread.state ?? "idle"}
 			className="size-1.5 rounded-full bg-status-idle"
 		/>
 	);

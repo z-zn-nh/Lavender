@@ -611,6 +611,7 @@ export default function App() {
 						onDecide={data.decide}
 						onRefreshApprovalState={data.reconcileApproval}
 						onPromptThread={data.promptThread}
+						onUpdateThreadSettings={data.updateThreadSettings}
 						onCancelThread={data.cancelThread}
 						onAskRouter={startPrompt}
 						onAskAboutApproval={handleAskAboutApproval}

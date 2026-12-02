@@ -4,28 +4,21 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  aggregateThreadUsage,
+  buildThreadSettingsPatch,
   formatCompactTokens,
   formatCostUsd,
+  formatThreadUsageSummary,
   resolveReasoningLabel,
+  resolveThreadComposerSettings,
   resolveThreadModelLabel,
   splitStickyApprovals,
+  THREAD_SETTING_DEFAULT_VALUE,
   threadModelOptions,
+  threadReasoningOptions,
 } from "../src/threadComposerModel.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const clientRoot = path.resolve(__dirname, "..");
-
-function makeUsageEvent(id, payload, created_at = `2026-12-02T12:00:${String(id).padStart(2, "0")}Z`) {
-  return {
-    id,
-    conversation_id: "conv-1",
-    kind: "worker.usage",
-    trust: "core",
-    payload,
-    created_at,
-  };
-}
 
 function makeApproval(id, status = "pending", created_at = "2026-12-02T12:00:05Z") {
   return {
@@ -54,40 +47,149 @@ test("formatCompactTokens and formatCostUsd format edge and normal values", () =
   assert.equal(formatCostUsd(0.08), "$0.08");
 });
 
-test("aggregateThreadUsage uses latest cumulative total per run_id and sums across runs", () => {
-  const events = [
-    makeUsageEvent(1, {
-      run_id: "run-1",
-      usage: { input_tokens: 1000, output_tokens: 200, cached_tokens: 0, cost_usd: 0.01 },
-      total: { input_tokens: 1000, output_tokens: 200, cached_tokens: 0, cost_usd: 0.01 },
-    }),
-    makeUsageEvent(2, {
-      run_id: "run-1",
-      usage: { input_tokens: 4000, output_tokens: 800, cached_tokens: 500, cost_usd: 0.03 },
-      total: { input_tokens: 5000, output_tokens: 1000, cached_tokens: 500, cost_usd: 0.04 },
-    }),
-    makeUsageEvent(3, {
-      run_id: "run-2",
-      usage: { input_tokens: 2000, output_tokens: 400, cached_tokens: 100, cost_usd: 0.02 },
-    }),
-  ];
+test("formatThreadUsageSummary leaves null fields empty and formats observed values accurately", () => {
+  const emptyNull = formatThreadUsageSummary(null);
+  assert.equal(emptyNull.hasUsage, false);
+  assert.equal(emptyNull.compactLabel, "");
+  assert.equal(emptyNull.detailLabel, "");
+  assert.equal(emptyNull.totalTokens, null);
+  assert.equal(emptyNull.costUsd, null);
 
-  const summary = aggregateThreadUsage(events);
-  assert.equal(summary.hasUsage, true);
-  assert.equal(summary.inputTokens, 7000);
-  assert.equal(summary.outputTokens, 1400);
-  assert.equal(summary.cachedTokens, 600);
-  assert.equal(summary.totalTokens, 8400);
-  assert.ok(Math.abs(summary.costUsd - 0.06) < 1e-9);
-  assert.equal(summary.compactLabel, "8.4k · $0.06");
+  const unobserved = formatThreadUsageSummary({
+    input_tokens: null,
+    cached_tokens: null,
+    output_tokens: null,
+    cost_usd: null,
+    observed_runs: 0,
+    unobserved_runs: 1,
+    unpriced_runs: 1,
+  });
+  assert.equal(unobserved.hasUsage, false);
+  assert.equal(unobserved.compactLabel, "");
+  assert.equal(unobserved.detailLabel, "");
+
+  const unpriced = formatThreadUsageSummary({
+    input_tokens: 7000,
+    cached_tokens: 600,
+    output_tokens: 1400,
+    cost_usd: null,
+    observed_runs: 1,
+    unobserved_runs: 0,
+    unpriced_runs: 1,
+  });
+  assert.equal(unpriced.hasUsage, true);
+  assert.equal(unpriced.totalTokens, 8400);
+  assert.equal(unpriced.costUsd, null);
+  assert.equal(unpriced.compactLabel, "8.4k");
+  assert.equal(unpriced.detailLabel, "输入 7000 · 输出 1400 · 缓存 600");
+
+  const costOnly = formatThreadUsageSummary({
+    input_tokens: null,
+    cached_tokens: null,
+    output_tokens: null,
+    cost_usd: 0.05,
+    observed_runs: 1,
+    unobserved_runs: 0,
+    unpriced_runs: 0,
+  });
+  assert.equal(costOnly.hasUsage, true);
+  assert.equal(costOnly.compactLabel, "$0.05");
+  assert.equal(costOnly.detailLabel, "费用 $0.05");
+
+  const full = formatThreadUsageSummary({
+    input_tokens: 7000,
+    cached_tokens: 600,
+    output_tokens: 1400,
+    cost_usd: 0.06,
+    observed_runs: 2,
+    unobserved_runs: 0,
+    unpriced_runs: 0,
+  });
+  assert.equal(full.hasUsage, true);
+  assert.equal(full.inputTokens, 7000);
+  assert.equal(full.outputTokens, 1400);
+  assert.equal(full.cachedTokens, 600);
+  assert.equal(full.totalTokens, 8400);
+  assert.ok(Math.abs((full.costUsd ?? 0) - 0.06) < 1e-9);
+  assert.equal(full.compactLabel, "8.4k · $0.06");
+  assert.equal(full.detailLabel, "输入 7000 · 输出 1400 · 缓存 600 · 费用 $0.06");
+
+  const observedZero = formatThreadUsageSummary({
+    input_tokens: 0,
+    cached_tokens: 0,
+    output_tokens: 0,
+    cost_usd: 0,
+    observed_runs: 1,
+    unobserved_runs: 0,
+    unpriced_runs: 0,
+  });
+  assert.equal(observedZero.hasUsage, true);
+  assert.equal(observedZero.compactLabel, "0 · $0.00");
 });
 
-test("threadModelOptions and label resolvers handle known and unknown adapters", () => {
+test("resolveThreadComposerSettings backfills server settings, gates capabilities, and builds single-field patches", () => {
   const codexOpts = threadModelOptions("codex_app_server");
   assert.ok(codexOpts.length > 1);
-  assert.equal(resolveThreadModelLabel("codex_app_server", codexOpts[1].id), codexOpts[1].label);
-  assert.equal(resolveThreadModelLabel("unknown_adapter", "nonexistent"), "Pi 默认");
+  assert.equal(resolveThreadModelLabel("codex_app_server", codexOpts[1].value), codexOpts[1].label);
+  assert.equal(resolveThreadModelLabel("unknown_adapter", null), "Pi 默认");
+  assert.equal(resolveThreadModelLabel("pi_rpc", "anthropic/claude-sonnet-4-5"), "anthropic/claude-sonnet-4-5");
+  assert.equal(resolveReasoningLabel(null), "默认");
+  assert.equal(resolveReasoningLabel("off"), "关闭");
+  assert.equal(resolveReasoningLabel("none"), "无");
+  assert.equal(resolveReasoningLabel("minimal"), "极低");
   assert.equal(resolveReasoningLabel("xhigh"), "极高");
+  assert.equal(resolveReasoningLabel("max"), "最高");
+
+  const claudeView = resolveThreadComposerSettings({
+    adapter: "claude_agent_sdk",
+    settings: { model: "claude-opus-4-5", reasoning_effort: "max" },
+    supports_model_selection: true,
+    supported_reasoning_efforts: ["low", "medium", "high", "max"],
+  });
+  assert.equal(claudeView.modelSelectionSupported, true);
+  assert.equal(claudeView.reasoningSelectionSupported, true);
+  assert.equal(claudeView.modelLabel, "Claude Opus 4.5");
+  assert.equal(claudeView.reasoningLabel, "最高");
+  assert.equal(claudeView.modelRadioValue, "claude-opus-4-5");
+  assert.equal(claudeView.reasoningRadioValue, "max");
+  assert.deepEqual(
+    claudeView.reasoningOptions.map((opt) => opt.value),
+    [null, "low", "medium", "high", "max"],
+  );
+
+  // PATCH response override takes precedence over stale detail.settings
+  const patchedView = resolveThreadComposerSettings(
+    {
+      adapter: "pi_rpc",
+      settings: { model: null, reasoning_effort: null },
+      supports_model_selection: true,
+      supported_reasoning_efforts: ["off", "minimal", "low", "medium", "high", "xhigh"],
+    },
+    { model: "openai/gpt-5.3-codex", reasoning_effort: "xhigh" },
+  );
+  assert.equal(patchedView.modelLabel, "openai/gpt-5.3-codex");
+  assert.equal(patchedView.reasoningLabel, "极高");
+  assert.ok(patchedView.modelOptions.some((opt) => opt.id === "openai/gpt-5.3-codex"));
+
+  // Unsupported adapter (e.g. gemini_acp) disables both selectors without dropping default labels
+  const unsupportedView = resolveThreadComposerSettings({
+    adapter: "gemini_acp",
+    settings: { model: null, reasoning_effort: null },
+    supports_model_selection: false,
+    supported_reasoning_efforts: [],
+  });
+  assert.equal(unsupportedView.modelSelectionSupported, false);
+  assert.equal(unsupportedView.reasoningSelectionSupported, false);
+  assert.equal(unsupportedView.modelLabel, "Gemini 默认");
+  assert.equal(unsupportedView.reasoningLabel, "默认");
+  assert.deepEqual(threadReasoningOptions([]), []);
+
+  assert.deepEqual(buildThreadSettingsPatch("model", THREAD_SETTING_DEFAULT_VALUE), { model: null });
+  assert.deepEqual(buildThreadSettingsPatch("model", "o3"), { model: "o3" });
+  assert.deepEqual(buildThreadSettingsPatch("reasoning_effort", THREAD_SETTING_DEFAULT_VALUE), {
+    reasoning_effort: null,
+  });
+  assert.deepEqual(buildThreadSettingsPatch("reasoning_effort", "high"), { reasoning_effort: "high" });
 });
 
 test("splitStickyApprovals pins pending non-cancelled approvals above composer and keeps decided ones in stream", () => {

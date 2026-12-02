@@ -222,6 +222,37 @@ export interface WorkerRunView {
 }
 
 export type ThreadRole = "writer" | "reviewer";
+export type ThreadState = "working" | "needs_you" | "done_unread" | "idle";
+export type ThreadPromptMode = "auto" | "queue" | "steer";
+
+export interface ThreadSettings {
+  model: string | null;
+  reasoning_effort: string | null;
+}
+
+export interface ThreadUsageView {
+  input_tokens: number | null;
+  cached_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd: number | null;
+  observed_runs: number;
+  unobserved_runs: number;
+  unpriced_runs: number;
+}
+
+export interface ThreadHistoryEntry {
+  event_id: number;
+  run_id: string | null;
+  kind: string;
+  speaker: string;
+  text: string;
+  created_at: string;
+}
+
+export interface ThreadHistoryResponse {
+  entries: ThreadHistoryEntry[];
+  state: ThreadState;
+}
 
 export interface ThreadView {
   id: string;
@@ -232,7 +263,9 @@ export interface ThreadView {
   generation: number;
   goal: string;
   status: string;
+  state?: ThreadState;
   active: boolean;
+  archived?: boolean;
   pending_approvals: number;
   created_at: string;
   latest_run: WorkerRunView | null;
@@ -249,6 +282,8 @@ export interface ThreadCreateRequest {
   role?: ThreadRole;
   conversation_id?: string;
   directory_mode?: "shared" | "worktree" | "auto";
+  model?: string | null;
+  reasoning_effort?: string | null;
 }
 
 export interface ThreadPromptResponse {
@@ -301,6 +336,9 @@ export interface ThreadDetail extends ThreadView {
   capabilities: ThreadCapabilities | null;
   directory_mode: "shared" | "worktree" | "auto";
   approvals: ThreadApprovalView[];
+  settings?: ThreadSettings;
+  supported_reasoning_efforts?: string[];
+  supports_model_selection?: boolean;
 }
 
 export interface LocalDirWatchView {
@@ -1283,12 +1321,57 @@ export function postThreadApproval(
   );
 }
 
-export function promptThread(threadId: string, text: string): Promise<ThreadPromptResponse> {
+export function promptThread(
+  threadId: string,
+  text: string,
+  mode: ThreadPromptMode = "auto",
+): Promise<ThreadPromptResponse> {
   return request<ThreadPromptResponse>(`/threads/${encodeURIComponent(threadId)}/prompt`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, mode }),
   });
+}
+
+export function patchThreadSettings(
+  threadId: string,
+  patch: Partial<ThreadSettings>,
+): Promise<ThreadSettings> {
+  return request<ThreadSettings>(`/threads/${encodeURIComponent(threadId)}/settings`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+export function getThreadUsage(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ThreadUsageView> {
+  return request<ThreadUsageView>(`/threads/${encodeURIComponent(threadId)}/usage`, {
+    cache: "no-store",
+    signal,
+  });
+}
+
+export function getThreadHistory(
+  threadId: string,
+  options?: {
+    limit?: number;
+    final_only?: boolean;
+    mark_read?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<ThreadHistoryResponse> {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  if (options?.final_only !== undefined) params.set("final_only", String(options.final_only));
+  if (options?.mark_read !== undefined) params.set("mark_read", String(options.mark_read));
+  const query = params.toString();
+  return request<ThreadHistoryResponse>(
+    `/threads/${encodeURIComponent(threadId)}/history${query ? `?${query}` : ""}`,
+    { cache: "no-store", signal: options?.signal },
+  );
 }
 
 export function cancelThread(threadId: string, cancelWholeThread = false): Promise<ThreadCancelResponse> {

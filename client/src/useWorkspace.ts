@@ -15,7 +15,9 @@ import type {
   ThreadCancelResponse,
   ThreadCreateRequest,
   ThreadDetail,
+  ThreadPromptMode,
   ThreadPromptResponse,
+  ThreadSettings,
   ThreadView,
   WorkerStatusView,
 } from "./api";
@@ -35,6 +37,7 @@ import {
   getThread,
   getThreads,
   getWorkers,
+  patchThreadSettings as apiPatchThreadSettings,
   pauseWorker as apiPauseWorker,
   postConversationApproval,
   postInboxAction,
@@ -246,6 +249,11 @@ export function useWorkspace() {
     }
     const locallyCancelled = locallyCancelledThreadIdsRef.current.has(fresh.id);
     const effectiveStatus = locallyCancelled ? "cancelled" : fresh.status;
+    const effectiveState = locallyCancelled
+      ? fresh.state !== undefined
+        ? ("idle" as const)
+        : undefined
+      : fresh.state;
     const effectiveActive = locallyCancelled ? false : fresh.active;
     const effectivePending = locallyCancelled ? 0 : fresh.pending_approvals;
     const toThreadView = (): ThreadView => {
@@ -253,12 +261,17 @@ export function useWorkspace() {
         root_path: _rootPath,
         has_session: _hasSession,
         capabilities: _capabilities,
+        directory_mode: _directoryMode,
         approvals: _approvals,
+        settings: _settings,
+        supported_reasoning_efforts: _supportedEfforts,
+        supports_model_selection: _supportsModelSelection,
         ...baseView
       } = fresh;
       return {
         ...baseView,
         status: effectiveStatus,
+        ...(effectiveState !== undefined ? { state: effectiveState } : {}),
         active: effectiveActive,
         pending_approvals: effectivePending,
       };
@@ -269,8 +282,12 @@ export function useWorkspace() {
       const next = current.map(item => {
         if (item.id !== fresh.id) return item;
         found = true;
+        const nextState = effectiveState !== undefined ? effectiveState : item.state;
+        const nextArchived = fresh.archived !== undefined ? fresh.archived : item.archived;
         const alreadySame =
           item.status === effectiveStatus
+          && item.state === nextState
+          && item.archived === nextArchived
           && item.active === effectiveActive
           && item.pending_approvals === effectivePending
           && item.generation === fresh.generation
@@ -281,6 +298,8 @@ export function useWorkspace() {
         return {
           ...item,
           status: effectiveStatus,
+          ...(nextState !== undefined ? { state: nextState } : {}),
+          ...(nextArchived !== undefined ? { archived: nextArchived } : {}),
           active: effectiveActive,
           pending_approvals: effectivePending,
           generation: fresh.generation,
@@ -1523,11 +1542,43 @@ export function useWorkspace() {
     return detail;
   }, [syncAfterMutation]);
 
-  const promptThread = useCallback(async (threadId: string, text: string): Promise<ThreadPromptResponse> => {
-    const res = await apiPromptThread(threadId, text);
-    await syncAfterMutation(() => loadThreadDetail(threadId));
-    return res;
-  }, [loadThreadDetail, syncAfterMutation]);
+  const promptThread = useCallback(
+    async (
+      threadId: string,
+      text: string,
+      mode: ThreadPromptMode = "auto",
+    ): Promise<ThreadPromptResponse> => {
+      const res = await apiPromptThread(threadId, text, mode);
+      await syncAfterMutation(() => loadThreadDetail(threadId));
+      return res;
+    },
+    [loadThreadDetail, syncAfterMutation],
+  );
+
+  const updateThreadSettings = useCallback(
+    async (threadId: string, patch: Partial<ThreadSettings>): Promise<ThreadSettings> => {
+      const updated = await apiPatchThreadSettings(threadId, patch);
+      if (threadDetailsRef.current[threadId]) {
+        threadDetailsRef.current = {
+          ...threadDetailsRef.current,
+          [threadId]: {
+            ...threadDetailsRef.current[threadId],
+            settings: updated,
+          },
+        };
+      }
+      setThreadDetails(current => {
+        const existing = current[threadId];
+        if (!existing) return current;
+        return {
+          ...current,
+          [threadId]: { ...existing, settings: updated },
+        };
+      });
+      return updated;
+    },
+    [],
+  );
 
   const cancelThread = useCallback(async (threadId: string, cancelWholeThread = false): Promise<ThreadCancelResponse> => {
     const res = await apiCancelThread(threadId, cancelWholeThread);
@@ -1559,11 +1610,27 @@ export function useWorkspace() {
         return next;
       });
       threadsRef.current = threadsRef.current.map(item =>
-        item.id === threadId ? { ...item, status: "cancelled", active: false, pending_approvals: 0 } : item,
+        item.id === threadId
+          ? {
+              ...item,
+              status: "cancelled",
+              ...(item.state !== undefined ? { state: "idle" as const } : {}),
+              active: false,
+              pending_approvals: 0,
+            }
+          : item,
       );
       setThreads(current =>
         current.map(item =>
-          item.id === threadId ? { ...item, status: "cancelled", active: false, pending_approvals: 0 } : item,
+          item.id === threadId
+            ? {
+                ...item,
+                status: "cancelled",
+                ...(item.state !== undefined ? { state: "idle" as const } : {}),
+                active: false,
+                pending_approvals: 0,
+              }
+            : item,
         ),
       );
       if (threadDetailsRef.current[threadId]) {
@@ -1572,6 +1639,7 @@ export function useWorkspace() {
           [threadId]: {
             ...threadDetailsRef.current[threadId],
             status: "cancelled",
+            ...(threadDetailsRef.current[threadId].state !== undefined ? { state: "idle" as const } : {}),
             active: false,
             pending_approvals: 0,
           },
@@ -1582,7 +1650,13 @@ export function useWorkspace() {
         if (!existing) return current;
         return {
           ...current,
-          [threadId]: { ...existing, status: "cancelled", active: false, pending_approvals: 0 },
+          [threadId]: {
+            ...existing,
+            status: "cancelled",
+            ...(existing.state !== undefined ? { state: "idle" as const } : {}),
+            active: false,
+            pending_approvals: 0,
+          },
         };
       });
     }
@@ -1652,6 +1726,7 @@ export function useWorkspace() {
     removeFolder,
     createThread,
     promptThread,
+    updateThreadSettings,
     cancelThread,
     pauseWorker,
     resumeWorker,

@@ -6,11 +6,12 @@ import type {
   ThreadApprovalView,
   ThreadDetail,
   ThreadRole,
+  ThreadState,
   ThreadView,
   WorkerRunView,
 } from "./api";
 
-export type ThreadStatusKind = "waiting" | "running" | "error" | "idle";
+export type ThreadStatusKind = "waiting" | "running" | "done_unread" | "error" | "idle";
 export type ApprovalSurface = "thread" | "chat" | "topbar";
 
 export type ApprovalTarget =
@@ -138,11 +139,22 @@ const THREAD_STATUS_LABELS: Record<string, string> = {
   cancelled: "已取消",
 };
 
+const THREAD_STATE_DISPLAY: Readonly<Record<ThreadState, ThreadStatusDisplay>> = {
+  working: { kind: "running", label: "运行中" },
+  needs_you: { kind: "waiting", label: "待处理" },
+  done_unread: { kind: "done_unread", label: "未读完成" },
+  idle: { kind: "idle", label: "空闲" },
+};
+
 export function resolveThreadStatus(
   thread: Pick<ThreadView, "active" | "pending_approvals" | "status"> & {
+    state?: ThreadState;
     latest_run?: Pick<WorkerRunView, "status"> | null;
   },
 ): ThreadStatusDisplay {
+  if (thread.state && thread.state in THREAD_STATE_DISPLAY) {
+    return THREAD_STATE_DISPLAY[thread.state];
+  }
   const runStatus = thread.latest_run?.status ?? null;
   if (thread.status === "cancelled") {
     return { kind: "idle", label: THREAD_STATUS_LABELS.cancelled };
@@ -193,6 +205,7 @@ export function resolveThreadStatus(
 
 export function threadStatusKind(
   thread: Pick<ThreadView, "active" | "pending_approvals" | "status"> & {
+    state?: ThreadState;
     latest_run?: Pick<WorkerRunView, "status"> | null;
   },
 ): ThreadStatusKind {
@@ -211,9 +224,10 @@ function threadSortRank(thread: ThreadView): number {
   const kind = threadStatusKind(thread);
   if (kind === "waiting") return 0;
   if (kind === "running") return 1;
-  if (!TERMINAL_THREAD_STATUSES.has(thread.status)) return 2;
-  if (kind === "error") return 3;
-  return 4;
+  if (kind === "done_unread") return 2;
+  if (!TERMINAL_THREAD_STATUSES.has(thread.status)) return 3;
+  if (kind === "error") return 4;
+  return 5;
 }
 
 function compareThreads(a: ThreadView, b: ThreadView): number {
@@ -248,7 +262,9 @@ export function groupThreadsByFolder(
     const activeCount = folderThreads.filter((t) => threadStatusKind(t) === "running").length;
     const waitingCount = folderThreads.filter((t) => threadStatusKind(t) === "waiting").length;
     const hasRecentOpen = folderThreads.some(
-      (t) => !TERMINAL_THREAD_STATUSES.has(t.status) && threadStatusKind(t) !== "error",
+      (t) =>
+        threadStatusKind(t) === "done_unread"
+        || (!TERMINAL_THREAD_STATUSES.has(t.status) && threadStatusKind(t) !== "error"),
     );
     const defaultExpanded = activeCount > 0 || waitingCount > 0 || hasRecentOpen;
     if (defaultExpanded) hasDefaultExpanded = true;
@@ -1435,6 +1451,7 @@ export function reconcileRefreshedThreads({
       threads.push({
         ...item,
         status: "cancelled",
+        ...(item.state !== undefined ? { state: "idle" as const } : {}),
         active: false,
         pending_approvals: 0,
       });
@@ -1455,6 +1472,8 @@ export function reconcileRefreshedThreads({
       threads.push({
         ...item,
         status: cached.status,
+        ...(cached.state !== undefined ? { state: cached.state } : {}),
+        ...(cached.archived !== undefined ? { archived: cached.archived } : {}),
         active: cached.active,
         pending_approvals: cached.pending_approvals,
         generation: cached.generation,
@@ -1502,6 +1521,14 @@ export function reconcileRefreshedThreads({
       threads.push({
         ...existing,
         status: locallyCancelled ? "cancelled" : cached.status,
+        ...(locallyCancelled
+          ? existing.state !== undefined || cached.state !== undefined
+            ? { state: "idle" as const }
+            : {}
+          : cached.state !== undefined
+            ? { state: cached.state }
+            : {}),
+        ...(cached.archived !== undefined ? { archived: cached.archived } : {}),
         active: locallyCancelled ? false : cached.active,
         pending_approvals: locallyCancelled ? 0 : cached.pending_approvals,
         generation: cached.generation,
@@ -1512,12 +1539,17 @@ export function reconcileRefreshedThreads({
         root_path: _rootPath,
         has_session: _hasSession,
         capabilities: _capabilities,
+        directory_mode: _directoryMode,
         approvals: _approvals,
+        settings: _settings,
+        supported_reasoning_efforts: _supportedEfforts,
+        supports_model_selection: _supportsModelSelection,
         ...baseView
       } = cached;
       threads.push({
         ...baseView,
         status: locallyCancelled ? "cancelled" : cached.status,
+        ...(locallyCancelled && cached.state !== undefined ? { state: "idle" as const } : {}),
         active: locallyCancelled ? false : cached.active,
         pending_approvals: locallyCancelled ? 0 : cached.pending_approvals,
       });
@@ -1534,6 +1566,7 @@ export function reconcileRefreshedThreads({
     threads.push({
       ...existing,
       status: locallyCancelled ? "cancelled" : existing.status,
+      ...(locallyCancelled && existing.state !== undefined ? { state: "idle" as const } : {}),
       active: locallyCancelled ? false : existing.active,
       pending_approvals: locallyCancelled ? 0 : existing.pending_approvals,
     });

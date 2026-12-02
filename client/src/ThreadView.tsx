@@ -21,26 +21,24 @@ import type {
   ThreadApprovalView,
   ThreadCancelResponse,
   ThreadDetail,
+  ThreadPromptMode,
   ThreadPromptResponse,
+  ThreadSettings,
+  ThreadUsageView,
   ThreadView as ThreadViewType,
 } from "./api";
-import { getThreadEvents } from "./api";
+import { getThreadEvents, getThreadHistory, getThreadUsage, patchThreadSettings } from "./api";
 import { chatDistanceFromBottom, reduceChatAutoFollow } from "./chatScroll";
 import type { ChatAutoFollowState } from "./chatScroll";
 import { Markdown } from "./markdown";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
-  aggregateThreadUsage,
-  loadThreadComposerPreference,
-  resolveReasoningLabel,
-  resolveThreadModelLabel,
-  saveThreadComposerPreference,
+  buildThreadSettingsPatch,
+  formatThreadUsageSummary,
+  resolveThreadComposerSettings,
   splitStickyApprovals,
-  THREAD_REASONING_OPTIONS,
-  threadModelOptions,
 } from "./threadComposerModel";
-import type { ReasoningEffort } from "./threadComposerModel";
 import { projectThreadStream } from "./threadStreamModel";
 import ThreadApprovalCard from "./ThreadApprovalCard";
 import { desktop } from "./WindowControls";
@@ -119,6 +117,7 @@ export default function ThreadView({
   onLoadDetail,
   onDecide,
   onPromptThread,
+  onUpdateThreadSettings,
   onCancelThread,
   onAskRouter,
   onAskAboutApproval,
@@ -151,7 +150,15 @@ export default function ThreadView({
     action: "approve" | "reject",
     options?: { surface?: ApprovalSurface },
   ) => Promise<void>;
-  onPromptThread: (threadId: string, text: string) => Promise<ThreadPromptResponse>;
+  onPromptThread: (
+    threadId: string,
+    text: string,
+    mode?: ThreadPromptMode,
+  ) => Promise<ThreadPromptResponse>;
+  onUpdateThreadSettings?: (
+    threadId: string,
+    patch: Partial<ThreadSettings>,
+  ) => Promise<ThreadSettings>;
   onCancelThread: (threadId: string, cancelWholeThread?: boolean) => Promise<ThreadCancelResponse>;
   onAskRouter: (draftText: string) => void;
   onAskAboutApproval: (
@@ -169,18 +176,23 @@ export default function ThreadView({
   const folderName = rootPath ? folderDisplayName(rootPath) || rootPath : null;
 
   const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
-  const [composerPref, setComposerPref] = useState(() =>
-    loadThreadComposerPreference(threadId, thread?.adapter),
-  );
+  const [settingsOverride, setSettingsOverride] = useState<ThreadSettings | null>(null);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [threadUsage, setThreadUsage] = useState<ThreadUsageView | null>(null);
 
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
   const syncRunnerRef = useRef<ThreadEventSyncRunner | null>(null);
   const wsSyncTimerRef = useRef<number | null>(null);
+  const usageAbortRef = useRef<AbortController | null>(null);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const markedReadRunKeyRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
   const activeThreadIdRef = useRef(threadId);
   activeThreadIdRef.current = threadId;
+  const currentThreadStateRef = useRef(thread?.state);
+  currentThreadStateRef.current = thread?.state;
   const prevConnectedRef = useRef(connected);
 
   const [promptDraft, setPromptDraft] = useState("");
@@ -210,6 +222,10 @@ export default function ThreadView({
       aliveRef.current = false;
       syncRunnerRef.current?.dispose();
       syncRunnerRef.current = null;
+      usageAbortRef.current?.abort();
+      usageAbortRef.current = null;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
@@ -223,32 +239,75 @@ export default function ThreadView({
     await runner.trigger(mode);
   }, []);
 
-  useEffect(() => {
-    setComposerPref(loadThreadComposerPreference(threadId, thread?.adapter));
-  }, [thread?.adapter, threadId]);
+  const fetchUsage = useCallback(async () => {
+    const requestThreadId = threadId;
+    usageAbortRef.current?.abort();
+    const controller = new AbortController();
+    usageAbortRef.current = controller;
+    try {
+      const nextUsage = await getThreadUsage(requestThreadId, controller.signal);
+      if (
+        !aliveRef.current
+        || controller.signal.aborted
+        || activeThreadIdRef.current !== requestThreadId
+      ) {
+        return;
+      }
+      setThreadUsage(nextUsage);
+    } catch {
+      // Usage is supplemental; leave prior observed state or empty on failure/abort.
+    }
+  }, [threadId]);
 
-  const updateComposerPreference = useCallback(
-    (patch: Partial<{ model: string; reasoningEffort: ReasoningEffort }>) => {
-      setComposerPref((prev) => {
-        const next = { ...prev, ...patch };
-        saveThreadComposerPreference(threadId, next);
-        return next;
+  const readHistoryForMarkRead = useCallback(async () => {
+    const requestThreadId = threadId;
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    try {
+      const res = await getThreadHistory(requestThreadId, {
+        limit: 20,
+        mark_read: true,
+        signal: controller.signal,
       });
-    },
-    [threadId],
-  );
+      if (
+        !aliveRef.current
+        || controller.signal.aborted
+        || activeThreadIdRef.current !== requestThreadId
+      ) {
+        return;
+      }
+      if (res.state !== currentThreadStateRef.current) {
+        void onLoadDetail(requestThreadId).catch(() => {});
+      }
+    } catch {
+      // Ignore transient history/mark_read errors; WS or next open will reconcile.
+    }
+  }, [onLoadDetail, threadId]);
+
+  useEffect(() => {
+    setSettingsOverride(null);
+  }, [detail?.settings?.model, detail?.settings?.reasoning_effort, threadId]);
 
   useEffect(() => {
     if (wsSyncTimerRef.current !== null) {
       window.clearTimeout(wsSyncTimerRef.current);
       wsSyncTimerRef.current = null;
     }
+    usageAbortRef.current?.abort();
+    usageAbortRef.current = null;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
     activeThreadIdRef.current = threadId;
+    markedReadRunKeyRef.current = null;
     stickySeenIdsRef.current = new Set();
     requestedApprovalDetailIdsRef.current = new Set();
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     setThreadEvents([]);
+    setThreadUsage(null);
+    setSettingsOverride(null);
+    setSettingsBusy(false);
     setHasMoreEvents(false);
     setEventsError(null);
     setPromptBusy(false);
@@ -288,18 +347,39 @@ export default function ThreadView({
     syncRunnerRef.current = runner;
     void onLoadDetail(requestThreadId).catch(() => {});
     void runner.trigger("full");
+    void fetchUsage();
+    void readHistoryForMarkRead();
 
     return () => {
       runner.dispose();
       if (syncRunnerRef.current === runner) {
         syncRunnerRef.current = null;
       }
+      usageAbortRef.current?.abort();
+      usageAbortRef.current = null;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
       }
     };
-  }, [onLoadDetail, threadId]);
+  }, [fetchUsage, onLoadDetail, readHistoryForMarkRead, threadId]);
+
+  // If a run finishes while this thread is open, read history with mark_read=true so backend clears done_unread.
+  useEffect(() => {
+    if (thread?.state !== "done_unread") return;
+    const runKey = `${threadId}:${thread.latest_run?.id ?? ""}`;
+    if (markedReadRunKeyRef.current === runKey) return;
+    markedReadRunKeyRef.current = runKey;
+    void readHistoryForMarkRead();
+  }, [readHistoryForMarkRead, thread?.latest_run?.id, thread?.state, threadId]);
+
+  // Refresh /usage whenever run or thread state transitions.
+  useEffect(() => {
+    if (!thread) return;
+    void fetchUsage();
+  }, [fetchUsage, thread?.latest_run?.id, thread?.latest_run?.status, thread?.state, thread?.status]);
 
   // Reconcile missed events when WS connection drops and reconnects.
   useEffect(() => {
@@ -308,8 +388,9 @@ export default function ThreadView({
     if (!wasConnected && connected) {
       void fetchEvents("incremental");
       void onLoadDetail(threadId).catch(() => {});
+      void fetchUsage();
     }
-  }, [connected, fetchEvents, onLoadDetail, threadId]);
+  }, [connected, fetchEvents, fetchUsage, onLoadDetail, threadId]);
 
   // React strictly to live WS events belonging to THIS thread (never trigger from unrelated threads).
   const latestRelevantWsId = useMemo(() => {
@@ -356,8 +437,15 @@ export default function ThreadView({
       }
       const matchesThread =
         p.thread_id === threadId
-        || ((ev.kind === "thread.cancelled" || ev.kind === "threads.updated" || ev.kind === "threads.created")
-          && p.id === threadId)
+        || ((ev.kind === "thread.cancelled"
+          || ev.kind === "threads.updated"
+          || ev.kind === "threads.created"
+          || ev.kind === "thread.state_changed"
+          || ev.kind === "thread.settings_changed"
+          || ev.kind === "thread.read"
+          || ev.kind === "thread.archived"
+          || ev.kind === "thread.turn_summary")
+          && (p.id === threadId || p.thread_id === threadId))
         || Boolean(thread?.task_id && p.task_id === thread.task_id)
         || Boolean(
           thread?.task_id
@@ -389,8 +477,9 @@ export default function ThreadView({
       wsSyncTimerRef.current = null;
       void fetchEvents("incremental");
       void onLoadDetail(threadId).catch(() => {});
+      void fetchUsage();
     }, 150);
-  }, [fetchEvents, latestRelevantWsId, onLoadDetail, threadId]);
+  }, [fetchEvents, fetchUsage, latestRelevantWsId, onLoadDetail, threadId]);
 
   // Merge all known approvals for this thread (unified approvalState, detail, timeline events, receipt cache).
   const threadApprovals = useMemo(() => {
@@ -598,7 +687,8 @@ export default function ThreadView({
     !isCancelled
     && effectiveThreadForStatus
     && !(effectiveThreadForStatus.latest_run?.status === "failed" && !effectiveThreadForStatus.active)
-    && (effectiveThreadForStatus.active
+    && (effectiveThreadForStatus.state === "working"
+      || effectiveThreadForStatus.active
       || effectiveThreadForStatus.status === "running"
       || effectiveThreadForStatus.latest_run?.status === "running"
       || effectiveThreadForStatus.latest_run?.status === "pending"),
@@ -609,10 +699,11 @@ export default function ThreadView({
     [approvalStateDecided, decisions, isCancelled, stickyApprovals],
   );
 
-  const usageSummary = useMemo(() => aggregateThreadUsage(threadEvents), [threadEvents]);
-  const modelOptions = useMemo(() => threadModelOptions(thread?.adapter), [thread?.adapter]);
-  const currentModelLabel = resolveThreadModelLabel(thread?.adapter, composerPref.model);
-  const currentReasoningLabel = resolveReasoningLabel(composerPref.reasoningEffort);
+  const usageSummary = useMemo(() => formatThreadUsageSummary(threadUsage), [threadUsage]);
+  const composerSettings = useMemo(
+    () => resolveThreadComposerSettings(detail, settingsOverride, thread?.adapter),
+    [detail, settingsOverride, thread?.adapter],
+  );
 
   const stream = useMemo(
     () =>
@@ -678,6 +769,37 @@ export default function ThreadView({
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, []);
 
+  async function handleSelectSetting(field: "model" | "reasoning_effort", radioValue: string) {
+    const requestThreadId = threadId;
+    if (isCancelled || settingsBusy) return;
+    if (field === "model" && !composerSettings.modelSelectionSupported) return;
+    if (field === "reasoning_effort" && !composerSettings.reasoningSelectionSupported) return;
+    const patch = buildThreadSettingsPatch(field, radioValue);
+    if (field === "model" && patch.model === composerSettings.settings.model) return;
+    if (
+      field === "reasoning_effort"
+      && patch.reasoning_effort === composerSettings.settings.reasoning_effort
+    ) {
+      return;
+    }
+    setSettingsBusy(true);
+    setActionError(null);
+    try {
+      const updated = onUpdateThreadSettings
+        ? await onUpdateThreadSettings(requestThreadId, patch)
+        : await patchThreadSettings(requestThreadId, patch);
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+      setSettingsOverride(updated);
+    } catch (exc) {
+      if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+      setActionError(errorText(exc));
+    } finally {
+      if (aliveRef.current && activeThreadIdRef.current === requestThreadId) {
+        setSettingsBusy(false);
+      }
+    }
+  }
+
   async function submitPrompt(event?: FormEvent) {
     event?.preventDefault();
     const requestThreadId = threadId;
@@ -689,7 +811,7 @@ export default function ThreadView({
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     try {
-      const res = await onPromptThread(requestThreadId, trimmed);
+      const res = await onPromptThread(requestThreadId, trimmed, "auto");
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptDraft("");
       setPromptFeedback(
@@ -812,6 +934,7 @@ export default function ThreadView({
                   onSelect={() => {
                     void onLoadDetail(threadId).catch(() => {});
                     void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
+                    void fetchUsage();
                   }}
                 >
                   <RefreshCw className="size-4" strokeWidth={1.75} />
@@ -1246,19 +1369,19 @@ export default function ThreadView({
                         type="button"
                         variant="ghost"
                         size="xs"
-                        disabled={isCancelled}
+                        disabled={isCancelled || settingsBusy || !composerSettings.modelSelectionSupported}
                         aria-label="选择模型"
                       >
-                        <span className="truncate">{currentModelLabel}</span>
+                        <span className="truncate">{composerSettings.modelLabel}</span>
                         <ChevronDown className="size-3.5" strokeWidth={1.75} />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent side="top" align="start">
                       <DropdownMenuRadioGroup
-                        value={composerPref.model}
-                        onValueChange={(value) => updateComposerPreference({ model: value })}
+                        value={composerSettings.modelRadioValue}
+                        onValueChange={(value) => void handleSelectSetting("model", value)}
                       >
-                        {modelOptions.map((opt) => (
+                        {composerSettings.modelOptions.map((opt) => (
                           <DropdownMenuRadioItem key={opt.id} value={opt.id}>
                             {opt.label}
                           </DropdownMenuRadioItem>
@@ -1273,22 +1396,20 @@ export default function ThreadView({
                         type="button"
                         variant="ghost"
                         size="xs"
-                        disabled={isCancelled}
+                        disabled={isCancelled || settingsBusy || !composerSettings.reasoningSelectionSupported}
                         aria-label="选择推理强度"
                       >
-                        <span>推理: {currentReasoningLabel}</span>
+                        <span>推理: {composerSettings.reasoningLabel}</span>
                         <ChevronDown className="size-3.5" strokeWidth={1.75} />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent side="top" align="start">
                       <DropdownMenuRadioGroup
-                        value={composerPref.reasoningEffort}
-                        onValueChange={(value) =>
-                          updateComposerPreference({ reasoningEffort: value as ReasoningEffort })
-                        }
+                        value={composerSettings.reasoningRadioValue}
+                        onValueChange={(value) => void handleSelectSetting("reasoning_effort", value)}
                       >
-                        {THREAD_REASONING_OPTIONS.map((opt) => (
-                          <DropdownMenuRadioItem key={opt.value} value={opt.value}>
+                        {composerSettings.reasoningOptions.map((opt) => (
+                          <DropdownMenuRadioItem key={opt.id} value={opt.id}>
                             {opt.label}
                           </DropdownMenuRadioItem>
                         ))}
@@ -1298,7 +1419,7 @@ export default function ThreadView({
 
                   <InputGroupText
                     data-slot="thread-usage-summary"
-                    title={usageSummary.detailLabel}
+                    title={usageSummary.detailLabel || undefined}
                     className="ml-auto text-xs tabular-nums"
                   >
                     {usageSummary.compactLabel}
