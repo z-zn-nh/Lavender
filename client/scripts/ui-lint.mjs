@@ -1,0 +1,328 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientRoot = path.resolve(__dirname, "..");
+const srcRoot = path.join(clientRoot, "src");
+const uiDir = path.join(srcRoot, "components", "ui");
+
+const SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".css"]);
+
+const RULES = [
+  {
+    id: "arbitrary-font-size",
+    label: "Arbitrary font size (text-[Npx])",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /\btext-\[\d+(?:\.\d+)?(?:px|rem|em|pt)\]/g,
+  },
+  {
+    id: "arbitrary-radius",
+    label: "Arbitrary or disallowed radius (rounded-[..]/rounded-2xl)",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /\brounded(?:-[trblse]{1,2})?-\[[^\]]+\]|\brounded-2xl\b/g,
+  },
+  {
+    id: "arbitrary-size",
+    label: "Arbitrary sizing (h-[..]/w-[..]/size-[..]/max-w-[Npx])",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /(?<![-\w])(?:h|min-h|max-h|w|min-w|size)-\[[^\]]+\]|(?<![-\w])max-w-\[\d+(?:\.\d+)?px\]/g,
+  },
+  {
+    id: "native-control",
+    label: "Native HTML control tag (<button>/<input>/<select>/<textarea>/<details>)",
+    extensions: new Set([".ts", ".tsx"]),
+    regex: /<(?:button|input|select|textarea|details)\b/g,
+  },
+  {
+    id: "inline-style",
+    label: "Inline style={{",
+    extensions: new Set([".ts", ".tsx"]),
+    regex: /\bstyle=\{\{/g,
+  },
+  {
+    id: "gradient",
+    label: "Gradient (linear/radial/conic/bg-gradient-*)",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /(?:linear-gradient|radial-gradient|conic-gradient|\bbg-gradient-[a-z-]+\b|\bbg-linear-[a-z-]+\b)/g,
+  },
+  {
+    id: "disallowed-font-weight",
+    label: "Disallowed font weight (font-bold/font-medium/font-light)",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /\bfont-(?:bold|medium|light|thin|extralight|extrabold|black)\b/g,
+  },
+  {
+    id: "purple-violet",
+    label: "Purple/Violet/Lavender color token",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /\b(?:purple|violet)(?:-\d{2,3})?\b|\b(?:text|bg|border|ring|fill|stroke)-lav\b|--accent-lavender|--lav\b/gi,
+  },
+  {
+    id: "hardcoded-color",
+    label: "Hardcoded #hex or rgb()/rgba() color",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/g,
+  },
+  {
+    id: "emoji",
+    label: "Emoji character",
+    extensions: new Set([".ts", ".tsx", ".css"]),
+    regex: /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu,
+  },
+];
+
+const OVERRIDE_COMPONENTS = new Set([
+  "Alert",
+  "Badge",
+  "Button",
+  "Card",
+  "DialogContent",
+  "DropdownMenuTrigger",
+  "Input",
+  "InputGroup",
+  "InputGroupAddon",
+  "InputGroupButton",
+  "InputGroupInput",
+  "InputGroupText",
+  "InputGroupTextarea",
+  "PopoverTrigger",
+  "SelectTrigger",
+  "Textarea",
+  "Toggle",
+  "ToggleGroup",
+  "ToggleGroupItem",
+]);
+
+const EXTRA_RULES = [
+  { id: "handwritten-card-shell", label: "Handwritten card shell (rounded-* + border + bg-card/bg-background)" },
+  { id: "component-override", label: "Component appearance override (border-0/shadow-none/ring-0/rounded-full)" },
+];
+
+function stripCommentsPreservingLines(source) {
+  let out = "";
+  let inBlockComment = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        out += "  ";
+        i += 1;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out += "  ";
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/" && (i === 0 || /\s/.test(source[i - 1]))) {
+      while (i < source.length && source[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      if (i < source.length && source[i] === "\n") {
+        out += "\n";
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (text[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+function scanJsxClassNameShells(clean, relFile, findings) {
+  // Scan className="..." / className='...' / className={`...`} / className={cn(...)} across lines.
+  const classAttrRegex = /\bclassName\s*=\s*(?:"([^"]*)"|'([^']*)'|\{(`[^`]*`|cn\([\s\S]*?\))\})/g;
+  let match;
+  while ((match = classAttrRegex.exec(clean)) !== null) {
+    const value = match[1] ?? match[2] ?? match[3] ?? "";
+    if (
+      /\brounded(?:-[a-zA-Z0-9[\]-]+)?\b/.test(value)
+      && /\bborder\b/.test(value)
+      && /\bbg-(?:card|background)\b/.test(value)
+    ) {
+      findings.push({
+        file: relFile,
+        line: lineNumberAt(clean, match.index),
+        rule: "handwritten-card-shell",
+        match: value.replace(/\s+/g, " ").trim().slice(0, 80),
+      });
+    }
+  }
+}
+
+function findJsxOpeningTagEnd(source, startIndex) {
+  let depth = 0;
+  let quote = null;
+  for (let i = startIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < source.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    if (ch === ">" && depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function scanComponentOverrides(clean, relFile, findings) {
+  const tagRegex = /<([A-Z][A-Za-z0-9]*)\b/g;
+  let tagMatch;
+  while ((tagMatch = tagRegex.exec(clean)) !== null) {
+    const tagName = tagMatch[1];
+    if (!OVERRIDE_COMPONENTS.has(tagName)) continue;
+    const tagEnd = findJsxOpeningTagEnd(clean, tagMatch.index + tagMatch[0].length);
+    if (tagEnd === -1) continue;
+    const attrs = clean.slice(tagMatch.index, tagEnd + 1);
+    const overrideRegex = /(?:[\w-]+:)?(?:border-0|shadow-none|ring-0)\b|\brounded-full\b/g;
+    let ov;
+    while ((ov = overrideRegex.exec(attrs)) !== null) {
+      findings.push({
+        file: relFile,
+        line: lineNumberAt(clean, tagMatch.index + ov.index),
+        rule: "component-override",
+        match: `<${tagName}> ${ov[0]}`,
+      });
+    }
+  }
+}
+
+function collectFiles(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (full === uiDir || full.startsWith(uiDir + path.sep)) continue;
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      collectFiles(full, out);
+    } else if (SCAN_EXTENSIONS.has(path.extname(entry))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function scanFile(filePath) {
+  const ext = path.extname(filePath);
+  const raw = readFileSync(filePath, "utf8");
+  const clean = stripCommentsPreservingLines(raw);
+  const lines = clean.split(/\r?\n/);
+  const relFile = path.relative(clientRoot, filePath).replaceAll("\\", "/");
+  const findings = [];
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+    for (const rule of RULES) {
+      if (!rule.extensions.has(ext)) continue;
+      rule.regex.lastIndex = 0;
+      let match;
+      while ((match = rule.regex.exec(line)) !== null) {
+        findings.push({
+          file: relFile,
+          line: lineIdx + 1,
+          rule: rule.id,
+          match: match[0],
+        });
+      }
+    }
+  }
+
+  if (ext === ".ts" || ext === ".tsx") {
+    scanJsxClassNameShells(clean, relFile, findings);
+  }
+  if (ext === ".tsx") {
+    scanComponentOverrides(clean, relFile, findings);
+  }
+
+  return findings;
+}
+
+const args = process.argv.slice(2);
+const strict = args.includes("--strict");
+const jsonMode = args.includes("--json");
+const targetArgs = args.filter(arg => !arg.startsWith("--"));
+
+const files = targetArgs.length > 0
+  ? targetArgs.map(arg => path.resolve(clientRoot, arg)).filter(p => !p.startsWith(uiDir + path.sep))
+  : collectFiles(srcRoot);
+
+const ALL_RULE_DEFS = [...RULES, ...EXTRA_RULES];
+const allFindings = [];
+const byFile = new Map();
+const byRule = new Map(ALL_RULE_DEFS.map(r => [r.id, 0]));
+
+for (const file of files.sort()) {
+  const findings = scanFile(file);
+  if (findings.length > 0) {
+    const rel = path.relative(clientRoot, file).replaceAll("\\", "/");
+    byFile.set(rel, findings);
+    for (const f of findings) {
+      allFindings.push(f);
+      byRule.set(f.rule, (byRule.get(f.rule) ?? 0) + 1);
+    }
+  }
+}
+
+if (jsonMode) {
+  console.log(JSON.stringify({
+    scannedFiles: files.length,
+    totalViolations: allFindings.length,
+    byRule: Object.fromEntries(byRule),
+    byFile: Object.fromEntries([...byFile.entries()].map(([k, v]) => [k, v.length])),
+    findings: allFindings,
+  }, null, 2));
+} else {
+  console.log(`UI Lint scanned ${files.length} files (excluding src/components/ui): ${allFindings.length} violations in ${byFile.size} files`);
+  console.log("\nBy rule:");
+  for (const rule of ALL_RULE_DEFS) {
+    console.log(`  ${rule.id.padEnd(24)} ${byRule.get(rule.id) ?? 0}`);
+  }
+  if (byFile.size > 0) {
+    console.log("\nBy file:");
+    const sortedFiles = [...byFile.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    for (const [file, items] of sortedFiles) {
+      console.log(`  ${String(items.length).padStart(4)}  ${file}`);
+    }
+  }
+  if (targetArgs.length > 0 && allFindings.length > 0) {
+    console.log("\nDetails:");
+    for (const f of allFindings) {
+      console.log(`  ${f.file}:${f.line} [${f.rule}] ${f.match}`);
+    }
+  }
+}
+
+if (strict && allFindings.length > 0) {
+  process.exitCode = 1;
+}

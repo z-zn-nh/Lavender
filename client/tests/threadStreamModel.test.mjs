@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeThreadDiffStats, projectThreadStream } from "../src/threadStreamModel.ts";
+import { projectThreadStream } from "../src/threadStreamModel.ts";
 
 function makeEvent(id, kind, payload = {}, created_at = `2026-12-02T10:00:${String(id).padStart(2, "0")}Z`) {
   return {
@@ -28,19 +28,17 @@ function makeApproval(id, status = "pending", created_at = "2026-12-02T10:00:05Z
   };
 }
 
-test("empty events and empty approvals return isEmpty: true with zeroed diff stats", () => {
+test("empty events and empty approvals return isEmpty: true with empty items", () => {
   const result = projectThreadStream({
     threadId: "thread-1",
     goal: "Fix lint",
     isRunning: false,
     events: [],
     approvals: [],
-    threadDiff: null,
   });
 
   assert.equal(result.isEmpty, true);
   assert.deepEqual(result.items, []);
-  assert.deepEqual(result.diffStats, { fileCount: 0, additions: 0, deletions: 0 });
 });
 
 test("falls back to thread goal user item when events lack threads.created", () => {
@@ -50,7 +48,6 @@ test("falls back to thread goal user item when events lack threads.created", () 
     isRunning: true,
     events: [makeEvent(1, "run.started", { run_id: "run-1" })],
     approvals: [],
-    threadDiff: null,
   });
 
   assert.equal(result.isEmpty, false);
@@ -84,7 +81,6 @@ test("projects chronological user messages, deduplicates assistant replies per r
     isRunning: false,
     events,
     approvals: [],
-    threadDiff: null,
   });
 
   assert.equal(result.isEmpty, false);
@@ -139,7 +135,6 @@ test("folds events preceding threads.created into the first work_group after the
     isRunning: false,
     events,
     approvals: [],
-    threadDiff: null,
   });
 
   assert.deepEqual(
@@ -161,7 +156,6 @@ test("thread.turn_summary with status failed marks assistant item as isError whe
       makeEvent(2, "thread.turn_summary", { run_id: "run-fail", summary: "Checks failed", status: "failed" }),
     ],
     approvals: [],
-    threadDiff: null,
   });
 
   assert.equal(result.items.length, 2);
@@ -188,7 +182,6 @@ test("places inline approvals at matching event anchor without duplicate steps a
     isRunning: true,
     events,
     approvals: [aprAnchored, aprTailA, aprTailB],
-    threadDiff: null,
   });
 
   assert.deepEqual(
@@ -204,44 +197,4 @@ test("places inline approvals at matching event anchor without duplicate steps a
   // Unanchored approvals sorted chronologically
   assert.equal(result.items[4].approval.id, "apr-3");
   assert.equal(result.items[5].approval.id, "apr-2");
-});
-
-test("computeThreadDiffStats counts files and diff additions/deletions excluding headers", () => {
-  assert.deepEqual(
-    computeThreadDiffStats({
-      thread_id: "thread-1",
-      scope: "worktree",
-      state: "unavailable",
-      reason: "no_git",
-      base_commit: null,
-      files: [{ path: "a.ts", change: "modified", content: "patch", patch: "+foo\n-bar\n" }],
-      truncated: false,
-    }),
-    { fileCount: 0, additions: 0, deletions: 0 },
-  );
-
-  const patchA = [
-    "--- a/src/a.ts",
-    "+++ b/src/a.ts",
-    "@@ -1,3 +1,4 @@",
-    " const x = 1;",
-    "-const y = 2;",
-    "+const y = 3;",
-    "+const z = 4;",
-  ].join("\n");
-
-  const stats = computeThreadDiffStats({
-    thread_id: "thread-1",
-    scope: "worktree",
-    state: "ready",
-    reason: null,
-    base_commit: "a".repeat(40),
-    files: [
-      { path: "src/a.ts", change: "modified", content: "patch", patch: patchA },
-      { path: "assets/logo.png", change: "modified", content: "binary", patch: null },
-    ],
-    truncated: false,
-  });
-
-  assert.deepEqual(stats, { fileCount: 2, additions: 2, deletions: 1 });
 });

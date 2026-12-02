@@ -1,5 +1,4 @@
-import type { Approval, LavenderEvent, ThreadDiffResponse } from "./api";
-import { parseDiff } from "./panel.ts";
+import type { Approval, LavenderEvent } from "./api";
 import { formatThreadEventSummary } from "./v5WorkspaceModel.ts";
 
 export interface ThreadStreamWorkStep {
@@ -49,15 +48,8 @@ export type ThreadStreamItem =
   | ThreadStreamWorkGroupItem
   | ThreadStreamApprovalItem;
 
-export interface ThreadDiffStats {
-  fileCount: number;
-  additions: number;
-  deletions: number;
-}
-
 export interface ThreadStreamProjection {
   items: ThreadStreamItem[];
-  diffStats: ThreadDiffStats;
   isEmpty: boolean;
 }
 
@@ -67,7 +59,6 @@ export interface ProjectThreadStreamInput {
   isRunning?: boolean;
   events: readonly LavenderEvent[];
   approvals: readonly Approval[];
-  threadDiff: ThreadDiffResponse | null;
 }
 
 function readString(value: unknown): string {
@@ -133,37 +124,15 @@ function extractAssistantCandidate(
   return null;
 }
 
-export function computeThreadDiffStats(threadDiff: ThreadDiffResponse | null): ThreadDiffStats {
-  if (!threadDiff || threadDiff.state !== "ready") {
-    return { fileCount: 0, additions: 0, deletions: 0 };
-  }
-  let additions = 0;
-  let deletions = 0;
-  for (const file of threadDiff.files) {
-    if (!file.patch) continue;
-    for (const line of parseDiff(file.patch)) {
-      if (line.type === "add") additions += 1;
-      else if (line.type === "del") deletions += 1;
-    }
-  }
-  return {
-    fileCount: threadDiff.files.length,
-    additions,
-    deletions,
-  };
-}
-
 export function projectThreadStream({
   threadId,
   goal = null,
   isRunning = false,
   events,
   approvals,
-  threadDiff,
 }: ProjectThreadStreamInput): ThreadStreamProjection {
-  const diffStats = computeThreadDiffStats(threadDiff);
   if (events.length === 0 && approvals.length === 0) {
-    return { items: [], diffStats, isEmpty: true };
+    return { items: [], isEmpty: true };
   }
 
   const sortedEvents = [...events].sort((a, b) => a.id - b.id);
@@ -372,7 +341,6 @@ export function projectThreadStream({
 
   return {
     items,
-    diffStats,
     isEmpty: items.length === 0,
   };
 }

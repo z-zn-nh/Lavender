@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "lint:ui": "node scripts/ui-lint.mjs",
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc && vite build",
