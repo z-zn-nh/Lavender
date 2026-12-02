@@ -3,7 +3,6 @@ import type {
   Approval,
   AttentionResponse,
   AutomationItem,
-  Feedback,
   FolderView,
   InboxActionRequest,
   InboxDetail,
@@ -50,7 +49,6 @@ import { probeCore, watchCoreHeartbeat } from "./coreHeartbeat";
 import { EventStream } from "./events";
 import { reduceActivity } from "./activity";
 import type { ActivityItem } from "./activity";
-import { createDemoFixture, isTaskDemoEnabled, setTaskDemoEnabled } from "./demoTasks";
 import { buildCards, conversationState, errorText } from "./workspaceModel";
 import type { AttentionCard } from "./workspaceModel";
 import {
@@ -143,18 +141,6 @@ export function useWorkspace() {
   const [approvalReceipts, setApprovalReceipts] = useState<Record<string, Approval | ThreadApprovalView>>({});
   const [approvalHints, setApprovalHints] = useState<Record<string, ApprovalOwnershipHint>>({});
   const [busyApprovalIds, setBusyApprovalIds] = useState<Record<string, boolean>>({});
-  const [demoCancelled, setDemoCancelled] = useState<Set<string>>(() => new Set());
-  const [demoFeedback, setDemoFeedback] = useState<Record<string, Feedback[]>>({});
-  const [demoEnabled, setDemoEnabledState] = useState<boolean>(() => isTaskDemoEnabled());
-  const demo = useMemo(() => (demoEnabled ? createDemoFixture() : null), [demoEnabled]);
-  const setDemoEnabled = useCallback((enabled: boolean) => {
-    setTaskDemoEnabled(enabled);
-    setDemoEnabledState(enabled);
-    if (!enabled) {
-      setDemoCancelled(new Set());
-      setDemoFeedback({});
-    }
-  }, []);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
   const [coreUnresponsive, setCoreUnresponsive] = useState(false);
@@ -1034,29 +1020,16 @@ export function useWorkspace() {
     }
     setEvents(current => current.some(item => item.id === event.id) ? current : [...current, event].sort((a, b) => a.id - b.id));
   }, [recordApprovalHints]);
-  const visibleTasks = useMemo(
-    () => (demo ? [...demo.tasks.filter(item => !demoCancelled.has(item.task.id)), ...tasks] : tasks),
-    [demo, demoCancelled, tasks],
-  );
-  const visibleEvents = useMemo(
-    () => (demo ? [...events, ...demo.events] : events),
-    [demo, events],
-  );
+  const visibleTasks = tasks;
+  const visibleEvents = events;
   const visibleDetails = useMemo(() => {
     const byId = new Map<string, InboxDetail>();
     for (const item of details) byId.set(item.task.id, item);
     for (const [id, item] of Object.entries(extraDetails)) {
       if (!byId.has(id)) byId.set(id, item);
     }
-    if (demo) {
-      for (const item of demo.details) {
-        if (demoCancelled.has(item.task.id)) continue;
-        const added = demoFeedback[item.task.id];
-        byId.set(item.task.id, added?.length ? { ...item, feedback: [...item.feedback, ...added] } : item);
-      }
-    }
     return [...byId.values()];
-  }, [demo, demoCancelled, demoFeedback, details, extraDetails]);
+  }, [details, extraDetails]);
   const cards = useMemo(() => buildCards(visibleEvents, visibleTasks, visibleDetails, read, decisions), [visibleEvents, visibleTasks, visibleDetails, read, decisions]);
   const pending = useMemo(() => cards.filter(card => !card.read), [cards]);
   const threadDetailValues = useMemo(() => Object.values(threadDetails), [threadDetails]);
@@ -1151,10 +1124,6 @@ export function useWorkspace() {
     action: "approve" | "reject",
     options?: { surface?: ApprovalSurface },
   ) => {
-    if (approval.id.startsWith("demo-")) {
-      setDecisions(current => ({ ...current, [approval.id]: action === "approve" ? "approved" : "denied" }));
-      return;
-    }
     if (reconcileFailedApprovalIdsRef.current.has(approval.id)) {
       throw new ApiError(409, "状态同步失败，请刷新确认");
     }
@@ -1396,10 +1365,6 @@ export function useWorkspace() {
   }, [applyApprovalReceipt, clearReconcileFailures, loadTaskDetail, loadThreadDetail, markReconcileFailed, mergeFetchedEvents, syncAfterMutation]);
 
   const reconcileApproval = useCallback(async (approval: Approval) => {
-    if (approval.id.startsWith("demo-")) {
-      clearReconcileFailures([approval.id]);
-      return;
-    }
     const persistedHint = approvalHintsRef.current[approval.id];
     const baseNormalized = approvalStateRef.current.byId.get(approval.id) ?? approval;
     const normalized: Approval =
@@ -1504,10 +1469,6 @@ export function useWorkspace() {
   }, [clearReconcileFailures, loadTaskDetail, loadThreadDetail, mergeFetchedEvents, refresh, syncAfterMutation]);
 
   const act = useCallback(async (taskId: string, request: InboxActionRequest) => {
-    if (taskId.startsWith("demo-")) {
-      if (request.action === "cancel") setDemoCancelled(current => new Set(current).add(taskId));
-      return;
-    }
     await postInboxAction(taskId, request);
     await syncAfterMutation();
   }, [syncAfterMutation]);
@@ -1515,22 +1476,6 @@ export function useWorkspace() {
   const sendTaskInstruction = useCallback(async (taskId: string, rawText: string) => {
     const text = rawText.trim();
     if (!text) return;
-    if (taskId.startsWith("demo-")) {
-      const next: Feedback = {
-        id: `demo-fb-${Date.now()}`,
-        created_at: new Date().toISOString(),
-        task_id: taskId,
-        text,
-        trust: "user_typed",
-        mode: "immediate",
-        consumed_by_run_id: null,
-        goal: null,
-        verify: null,
-        budget: null,
-      };
-      setDemoFeedback(current => ({ ...current, [taskId]: [...(current[taskId] ?? []), next] }));
-      return;
-    }
     const taskItem = visibleTasks.find(item => item.task.id === taskId);
     const latestRun = taskItem?.runs[taskItem.runs.length - 1];
     const isStuckQuestion = taskItem?.task.status === "waiting_user" && latestRun?.status === "stuck";
@@ -1694,8 +1639,6 @@ export function useWorkspace() {
     approvalReceipts,
     busyApprovalIds,
     reconcileFailedApprovalIds,
-    demoEnabled,
-    setDemoEnabled,
     refresh,
     ingest,
     markRead,

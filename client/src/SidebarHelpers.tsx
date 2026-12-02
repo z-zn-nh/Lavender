@@ -7,7 +7,7 @@ import { threadStatusKind } from "./v5WorkspaceModel";
 import type { ResourceErrors } from "./useWorkspace";
 
 export type SettingsPage = "rename" | "persona" | "settings";
-export type NavTarget = "library" | "automation" | "connectors" | "plugins";
+export type NavTarget = "library" | "connectors" | "plugins";
 export type ProjectScope = "all" | "none" | (string & {});
 
 export interface SidebarProps {

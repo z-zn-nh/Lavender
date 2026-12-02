@@ -13,7 +13,6 @@ const sidebar = read("../src/Sidebar.tsx");
 const chat = read("../src/Chat.tsx");
 const panel = read("../src/RightPanel.tsx");
 const soul = read("../src/SoulEditCard.tsx");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 
 test("the collapse toggle persists in App without remounting (TASK-31)", () => {
   assert.doesNotMatch(sidebar, /aria-label="收起侧边栏"/, "Sidebar no longer owns a separate collapse button");
@@ -23,11 +22,11 @@ test("the collapse toggle persists in App without remounting (TASK-31)", () => {
   assert.match(app, /onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
 });
 
-test("the sidebar shows fix39 nav and Threads section without legacy Inbox, 订阅, or bottom switcher (TASK-37 / fix39 + V5)", () => {
+test("the sidebar shows fix39 nav and Threads section without legacy Inbox, 自动化, 订阅, or bottom switcher", () => {
   assert.match(sidebar, /aria-label="Threads"/, "fix39 sidebar renders Threads section");
   assert.match(sidebar, /onNavigate\("plugins"\)/, "top nav binds plugins view");
   assert.match(sidebar, /onNavigate\("library"\)/, "top nav binds space/library view");
-  assert.match(sidebar, /onNavigate\("automation"\)/, "top nav binds automation view");
+  assert.doesNotMatch(sidebar, /onNavigate\("automation"\)/, "v4 自动化 entry is removed");
   assert.match(sidebar, /onNavigate\("connectors"\)/, "footer action binds connectors view");
   assert.doesNotMatch(sidebar, /aria-label="侧栏视图切换"/, "fix39 sidebar omits the bottom segmented view switcher");
   assert.doesNotMatch(sidebar, /还没有 Task/, "empty Task state still omits placeholder copy");
@@ -37,14 +36,9 @@ test("the sidebar shows fix39 nav and Threads section without legacy Inbox, 订�
   assert.match(app, /<Sidebar view=\{view\}/, "App passes view and handlers to the sidebar");
 });
 
-test("the top bar renders search plus TaskBallMenu dropdown when collapsed (TASK-37)", () => {
+test("the top bar omits v4 TaskBallMenu and Inbox when collapsed", () => {
   assert.match(app, /aria-label="搜索"/);
-  assert.match(app, /handleCreateFromTopBar/);
-  assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
-  assert.match(taskBallMenu, /activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\)/, "up to four running-Task balls");
-  assert.match(taskBallMenu, /onSelectTask\(taskId\)/, "selecting a row opens the task");
-  assert.doesNotMatch(app, /InboxButton|InboxCards/, "the Inbox is gone from App");
-  assert.doesNotMatch(app, /from "\.\/Inbox"/, "App no longer imports the Inbox");
+  assert.doesNotMatch(app, /TaskBallMenu|topBallsVisible|InboxDialog|InboxButton|InboxCards|from "\.\/Inbox"/, "v4 top bar TaskBallMenu and Inbox are gone");
 });
 
 test("the right panel only takes space when there is something to show", () => {

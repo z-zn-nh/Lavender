@@ -19,7 +19,6 @@ const panel = read("../src/RightPanel.tsx");
 const chat = read("../src/Chat.tsx");
 const activityView = read("../src/activityView.tsx");
 const controls = read("../src/WindowControls.tsx");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 
 test("window controls and the top-left icons share the same titlebar row", () => {
   assert.match(css, /--titlebar-h:\s*40px\s*;/, "index.css must declare --titlebar-h");
@@ -36,14 +35,10 @@ test("window controls and the top-left icons share the same titlebar row", () =>
     "the sidebar must not use the old pt-1.5 spacing");
 });
 
-test("the top bar has expand/search plus TaskBallMenu dropdown (TASK-34)", () => {
+test("the top bar has expand/search and omits legacy v4 TaskBallMenu and Inbox", () => {
   assert.match(app, /aria-label=\{collapsed \? "展开侧边栏" : "收起侧边栏"\}/, "persistent toggle button owns expand/collapse");
   assert.match(app, /aria-label="搜索"/, "collapsed bar includes search");
-  assert.match(taskBallMenu, /topTasks = activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\)/, "at most four running-Task balls");
-  assert.match(taskBallMenu, /MAX_TOP_TASK_BALLS = 4/);
-  assert.match(app, /<TaskBallMenu[\s\S]*?onSelectTask=\{openTask\}/, "selecting a task row opens its detail page");
-  // Legacy inline Inbox UI is gone from App (W5aa uses a dedicated InboxDialog for screening); settings stays bottom-left.
-  assert.doesNotMatch(app, /InboxButton|InboxCards|toggleInbox/, "the legacy Inbox is gone from App");
+  assert.doesNotMatch(app, /TaskBallMenu|InboxDialog|InboxButton|InboxCards|toggleInbox/, "v4 TaskBallMenu and Inbox entries are removed");
   assert.match(app, /aria-label="设置"/);
 });
 

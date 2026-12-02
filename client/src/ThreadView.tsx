@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowUp,
-  FolderGit2,
+  FileDiff,
+  GitCompare,
   MessageSquareShare,
+  MoreHorizontal,
   RefreshCw,
   ShieldX,
   Square,
+  X,
 } from "lucide-react";
 import type {
   Approval,
@@ -16,27 +20,28 @@ import type {
   ThreadApprovalView,
   ThreadCancelResponse,
   ThreadDetail,
-  ThreadPromptResponse,
   ThreadDiffResponse,
+  ThreadPromptResponse,
   ThreadView as ThreadViewType,
 } from "./api";
-import { getThreadEvents } from "./api";
-import { getThreadDiff } from "./api";
+import { getThreadDiff, getThreadEvents } from "./api";
+import { chatDistanceFromBottom, reduceChatAutoFollow } from "./chatScroll";
+import type { ChatAutoFollowState } from "./chatScroll";
+import { Markdown } from "./markdown";
 import { parseDiff } from "./panel";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import ThreadApprovalCard from "./ThreadApprovalCard";
-import { ThreadApprovalPlaceholder } from "./ThreadApprovalPlaceholder";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
+import { diffChangeLabel, diffContentLabel } from "./threadDiffModel";
+import { projectThreadStream } from "./threadStreamModel";
+import ThreadApprovalCard from "./ThreadApprovalCard";
+import { ThreadApprovalPlaceholder } from "./ThreadApprovalPlaceholder";
 import {
   buildHiddenReconcileApprovals,
   createThreadEventSyncRunner,
   folderDisplayName,
-  formatThreadEventSummary,
   isThreadCancelled,
   mergeApprovalRecord,
   mergeThreadEvents,
-  threadMetaLabel,
   threadStatusKind,
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
@@ -45,17 +50,39 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Textarea } from "@/components/ui/textarea";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
+import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
+import { Message, MessageContent } from "@/components/ai-elements/message";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceLine,
+  TraceTitle,
+} from "@/components/ai-elements/trace";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
+const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
+const EMPTY_DECISIONS: Record<string, string> = {};
 
 const THREAD_STATUS_LABELS: Record<string, string> = {
   open: "排队中",
   running: "运行中",
-  waiting_user: "待确认",
+  waiting_user: "等待审批",
   completed: "已完成",
-  failed: "失败",
+  failed: "出错",
   cancelled: "已取消",
 };
 
@@ -69,8 +96,14 @@ function formatTime(iso: string): string {
   });
 }
 
-const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
-const EMPTY_DECISIONS: Record<string, string> = {};
+function stepStatusFromTone(
+  tone: "neutral" | "running" | "attention" | "error" | "success",
+  groupRunning: boolean,
+): "complete" | "active" | "pending" | "error" {
+  if (tone === "error") return "error";
+  if (tone === "running" && groupRunning) return "active";
+  return "complete";
+}
 
 export default function ThreadView({
   threadId,
@@ -145,8 +178,10 @@ export default function ThreadView({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffRetry, setDiffRetry] = useState(0);
+  const [diffOpen, setDiffOpen] = useState(false);
   const diffThreadIdRef = useRef(threadId);
   diffThreadIdRef.current = threadId;
+
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
@@ -168,6 +203,14 @@ export default function ThreadView({
   const stickySeenIdsRef = useRef<Set<string>>(new Set());
   const requestedApprovalDetailIdsRef = useRef<Set<string>>(new Set());
   const isComposingRef = useRef(false);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const autoFollowRef = useRef<ChatAutoFollowState>({
+    autoFollow: true,
+    showScrollToBottom: false,
+  });
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -196,6 +239,9 @@ export default function ThreadView({
     activeThreadIdRef.current = threadId;
     stickySeenIdsRef.current = new Set();
     requestedApprovalDetailIdsRef.current = new Set();
+    autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
+    setShowScrollToBottom(false);
+    setDiffOpen(false);
     setThreadEvents([]);
     setHasMoreEvents(false);
     setEventsError(null);
@@ -248,6 +294,7 @@ export default function ThreadView({
       }
     };
   }, [onLoadDetail, threadId]);
+
   useEffect(() => {
     if (!thread) return;
     const controller = new AbortController();
@@ -556,8 +603,9 @@ export default function ThreadView({
     ? (isCancelled && thread.status !== "cancelled" ? { ...thread, status: "cancelled" as const, active: false } : thread)
     : null;
   const statusKind = effectiveThreadForStatus ? threadStatusKind(effectiveThreadForStatus) : "idle";
-  const metaLabel = effectiveThreadForStatus ? threadMetaLabel(effectiveThreadForStatus) : "Pi · 写";
-  const statusLabel = effectiveThreadForStatus ? (THREAD_STATUS_LABELS[effectiveThreadForStatus.status] ?? effectiveThreadForStatus.status) : "读取中";
+  const statusLabel = effectiveThreadForStatus
+    ? (THREAD_STATUS_LABELS[effectiveThreadForStatus.status] ?? effectiveThreadForStatus.status)
+    : "读取中";
   const steerHint = threadSteerCapabilityHint(
     detail ?? (effectiveThreadForStatus ? { ...effectiveThreadForStatus, capabilities: null } : null),
   );
@@ -570,6 +618,71 @@ export default function ThreadView({
       || effectiveThreadForStatus.latest_run?.status === "pending"),
   );
 
+  const stream = useMemo(
+    () =>
+      projectThreadStream({
+        threadId,
+        goal: thread?.goal ?? null,
+        isRunning: isBusyRun,
+        events: threadEvents,
+        approvals: stickyApprovals,
+        threadDiff,
+      }),
+    [isBusyRun, stickyApprovals, thread?.goal, threadDiff, threadEvents, threadId],
+  );
+
+  const updateScrollFollow = useCallback((reason: "send" | "content" | "resize" | "scroll" | "jump") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = reduceChatAutoFollow(
+      autoFollowRef.current,
+      {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      },
+      reason,
+    );
+    autoFollowRef.current = next;
+    setShowScrollToBottom(next.showScrollToBottom);
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (autoFollowRef.current.autoFollow && chatDistanceFromBottom({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }) > 0) {
+      el.scrollTop = el.scrollHeight;
+    }
+    updateScrollFollow("content");
+  }, [stream.items, stream.diffStats.fileCount, eventsLoading, updateScrollFollow]);
+
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (autoFollowRef.current.autoFollow) {
+        el.scrollTop = el.scrollHeight;
+      }
+      updateScrollFollow("resize");
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [updateScrollFollow]);
+
+  const snapToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
+    setShowScrollToBottom(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, []);
+
   async function submitPrompt(event?: FormEvent) {
     event?.preventDefault();
     const requestThreadId = threadId;
@@ -578,6 +691,8 @@ export default function ThreadView({
     setPromptBusy(true);
     setPromptError(null);
     setPromptFeedback(null);
+    autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
+    setShowScrollToBottom(false);
     try {
       const res = await onPromptThread(requestThreadId, trimmed);
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
@@ -651,369 +766,583 @@ export default function ThreadView({
     }
   }
 
+  const isMultiline = promptDraft.includes("\n") || promptDraft.length > 64;
+
   return (
     <section
       aria-label="线程视图"
-      className={`view-enter flex min-h-0 min-w-0 flex-1 flex-col ${hasTopBanner ? "pt-2" : "pt-[var(--titlebar-h)]"}`}
+      className={`view-enter flex min-h-0 min-w-0 flex-1 flex-col ${hasTopBanner ? "pt-0" : "pt-[var(--titlebar-h)]"}`}
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-3">
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
-          <Card className="py-5">
-            <CardContent className="px-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    {folderName && (
-                      <Badge variant="secondary">
-                        <FolderGit2 className="size-3" strokeWidth={1.75} />
-                        <span>{folderName}</span>
-                      </Badge>
-                    )}
-                    <Badge variant="secondary">
-                      {metaLabel}
-                    </Badge>
-                    <Badge
-                      variant={
-                        statusKind === "error"
-                          ? "destructive"
-                          : statusKind === "running"
-                            ? "default"
-                            : statusKind === "waiting"
-                              ? "outline"
-                              : "secondary"
-                      }
-                    >
-                      {statusLabel}
-                    </Badge>
-                    {thread && (
-                      <Badge variant="outline" className="tabular-nums">
-                        Gen {thread.generation}
-                      </Badge>
-                    )}
-                    {detail && (
-                      <span className="text-xs text-muted-foreground">
-                        {detail.has_session ? "会话已建立" : "尚未建立会话"}
-                      </span>
-                    )}
-                  </div>
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 py-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
+            {thread?.goal ?? threadId}
+          </h1>
+          {folderName && (
+            <Badge variant="secondary" className="shrink-0">
+              {folderName}
+            </Badge>
+          )}
+          <Badge
+            variant={
+              statusKind === "error"
+                ? "destructive"
+                : statusKind === "waiting"
+                  ? "outline"
+                  : statusKind === "running"
+                    ? "default"
+                    : "secondary"
+            }
+            className="shrink-0"
+          >
+            {statusLabel}
+          </Badge>
+        </div>
 
-                  <h2 className="mt-2.5 text-base font-semibold text-foreground">
-                    {thread?.goal ?? threadId}
-                  </h2>
-                  {rootPath && (
-                    <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-                      {rootPath}
-                    </p>
-                  )}
-                </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isBusyRun && !isCancelled && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={cancelBusy !== null}
+              onClick={() => void handleStopRun()}
+            >
+              <Square className="size-3.5" strokeWidth={1.75} />
+              <span>{cancelBusy === "run" ? "停止中…" : "停止"}</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant={diffOpen ? "secondary" : "outline"}
+            size="xs"
+            aria-pressed={diffOpen}
+            onClick={() => setDiffOpen(value => !value)}
+          >
+            <GitCompare className="size-3.5" strokeWidth={1.75} />
+            <span>查看差异</span>
+            {stream.diffStats.fileCount > 0 && (
+              <span className="tabular-nums text-muted-foreground">
+                {stream.diffStats.fileCount}
+              </span>
+            )}
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+                <MoreHorizontal className="size-4" strokeWidth={1.75} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                onSelect={() => {
+                  void onLoadDetail(threadId).catch(() => {});
+                  void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
+                }}
+              >
+                <RefreshCw className="size-4" strokeWidth={1.75} />
+                <span>刷新</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() =>
+                  onAskRouter(
+                    `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
+                  )
+                }
+              >
+                <MessageSquareShare className="size-4" strokeWidth={1.75} />
+                <span>在主聊与 R 讨论</span>
+              </DropdownMenuItem>
+              {thread && !isCancelled && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant="destructive"
+                    disabled={cancelBusy !== null}
+                    onSelect={() => void handleCancelThread()}
+                  >
+                    <ShieldX className="size-4" strokeWidth={1.75} />
+                    <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </header>
 
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      void onLoadDetail(threadId).catch(() => {});
-                      void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
-                    }}
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <RefreshCw className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-                    <span>刷新</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() =>
-                      onAskRouter(
-                        `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
-                      )
-                    }
-                  >
-                    <MessageSquareShare className="size-3.5" strokeWidth={1.75} />
-                    <span>在主聊与 R 讨论</span>
-                  </Button>
-                  {isBusyRun && !isCancelled && (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {(detailError || (hiddenReconcileApprovals.length > 0 && onRefreshApprovalState) || actionError || eventsError) && (
+            <div className="mx-auto flex w-full max-w-[760px] shrink-0 flex-col gap-2 px-4 pt-3">
+              {detailError && (
+                <Alert variant="destructive">
+                  <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 truncate">{detailError.message}</span>
                     <Button
                       type="button"
                       variant="outline"
-                      size="sm"
-                      disabled={cancelBusy !== null}
-                      onClick={() => void handleStopRun()}
+                      size="xs"
+                      onClick={() => void onLoadDetail(threadId).catch(() => {})}
+                      className="shrink-0"
                     >
-                      <Square className="size-3" strokeWidth={1.75} />
-                      <span>{cancelBusy === "run" ? "停止中…" : "停止本轮"}</span>
+                      重试
                     </Button>
-                  )}
-                  {thread && !isCancelled && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={cancelBusy !== null}
-                      onClick={() => void handleCancelThread()}
-                      className="text-muted-foreground hover:text-destructive"
-                    >
-                      <ShieldX className="size-3.5" strokeWidth={1.75} />
-                      <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {detailError && (
-                <Alert variant="destructive" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
-                    {detailError.message}
                   </AlertDescription>
-                  <Button type="button" variant="link" size="xs" onClick={() => void onLoadDetail(threadId).catch(() => {})} className="h-auto shrink-0 p-0">
-                    重试
-                  </Button>
                 </Alert>
               )}
 
               {hiddenReconcileApprovals.length > 0 && onRefreshApprovalState && (
-                <Alert variant="destructive" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
-                    有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+                <Alert variant="destructive">
+                  <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 truncate">
+                      有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void handleRefreshHiddenReconcileApprovals()}
+                      className="shrink-0"
+                    >
+                      刷新状态
+                    </Button>
                   </AlertDescription>
-                  <Button type="button" variant="link" size="xs" onClick={() => void handleRefreshHiddenReconcileApprovals()} className="h-auto shrink-0 p-0">
-                    刷新状态
-                  </Button>
                 </Alert>
               )}
 
               {actionError && (
-                <Alert variant="destructive" className="mt-3 px-3 py-2 text-xs">
-                  <AlertDescription className="col-start-1 text-xs">
+                <Alert variant="destructive">
+                  <AlertDescription className="text-xs">
                     {actionError}
                   </AlertDescription>
                 </Alert>
               )}
-            </CardContent>
-          </Card>
 
-          {thread?.id === threadId && <ThreadApprovalPlaceholder key={threadId} threadId={threadId} />}
-
-          {stickyApprovals.length > 0 && (
-            <div
-              aria-label="线程待批与回执"
-              className="sticky top-0 z-20 -mx-1 flex flex-col gap-2 rounded-xl bg-background px-1 py-1.5"
-            >
-              {stickyApprovals.map((approval) => (
-                <ThreadApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  surface="thread"
-                  folderName={folderName}
-                  threadGoal={thread?.goal ?? null}
-                  threadCancelled={isCancelled}
-                  busy={Boolean(busyApprovalIds[approval.id])}
-                  reconcileFailed={Boolean(reconcileFailedApprovalIds.has(approval.id))}
-                  receipt={approvalReceipts[approval.id] ?? null}
-                  optimisticDecision={decisions[approval.id] ?? approvalStateDecided[approval.id] ?? null}
-                  onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
-                  onRefreshState={onRefreshApprovalState}
-                  onAskRouter={onAskAboutApproval}
-                />
-              ))}
+              {eventsError && (
+                <Alert variant="destructive">
+                  <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 truncate">{eventsError}</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")}
+                      className="shrink-0"
+                    >
+                      重试
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
             </div>
           )}
 
-          <Card className="gap-3 py-4">
-            <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
-              <CardTitle className="text-xs font-semibold">文件差异</CardTitle>
-              <div className="flex items-center gap-2">
-                {threadDiff && <Badge variant="secondary">{threadDiff.scope === "shared" ? "登记目录" : "独立 worktree"}</Badge>}
-                <Button type="button" variant="outline" size="xs" disabled={diffLoading}
-                  onClick={() => setDiffRetry(value => value + 1)}>{diffLoading ? "读取中…" : "刷新差异"}</Button>
-              </div>
-            </CardHeader>
-            <CardContent className="px-4">
-              {diffError && <Alert variant="destructive"><AlertDescription>{diffError}</AlertDescription>
-                <Button type="button" variant="outline" size="xs" onClick={() => setDiffRetry(value => value + 1)}>重试</Button></Alert>}
-              {diffLoading && !threadDiff && <p role="status">正在读取有界差异…</p>}
-              {threadDiff?.state !== "ready" && !diffLoading && threadDiff && <Alert><AlertDescription>{threadDiff.reason === "no_git" ? "登记目录不是 Git 仓库。" : threadDiff.reason === "worktree_missing" ? "独立 worktree 尚未创建；等待线程首次运行。" : threadDiff.reason === "no_baseline" ? "线程没有可验证的 Git 基线。" : "差异暂不可用。"}</AlertDescription></Alert>}
-              {threadDiff?.state === "ready" && threadDiff.files.length === 0 && <p>当前没有文件差异。</p>}
-              {threadDiff?.truncated && <Alert><AlertDescription>差异已截断；部分文件或内容未显示。</AlertDescription></Alert>}
-              {threadDiff?.files.map(file => <Card key={file.path}>
-                <CardHeader><CardTitle className="text-xs font-mono break-all">{file.path}</CardTitle>
-                  <CardDescription>{file.change} · {file.content}</CardDescription></CardHeader>
-                <CardContent>
-                  {file.patch ? <ScrollArea className="max-h-64"><pre>{parseDiff(file.patch).map((line, index) => <span key={index}>{line.text}{"\n"}</span>)}</pre></ScrollArea>
-                    : <CardDescription>{file.content === "binary" ? "二进制文件，未读取内容。" : file.content === "omitted" ? "文件过大或结果已截断。" : file.content === "metadata" ? "文件已变更，仅显示元数据。" : "未跟踪文件，不读取内容。"}</CardDescription>}
-                </CardContent>
-              </Card>)}
-            </CardContent>
-          </Card>
+          <div
+            ref={scrollRef}
+            onScroll={() => updateScrollFollow("scroll")}
+            className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+          >
+            <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-4">
+              {thread?.id === threadId && <ThreadApprovalPlaceholder key={threadId} threadId={threadId} />}
 
-          <Card className="gap-3 py-4">
-            <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
-              <CardTitle className="text-xs font-semibold">线程事件流水</CardTitle>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {eventsLoading ? "同步中…" : `${threadEvents.length} 条${hasMoreEvents ? "+" : ""}`}
-              </span>
-            </CardHeader>
-
-            <CardContent className="px-4">
-              {eventsError && (
-                <Alert variant="destructive" className="mb-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
-                    {eventsError}
+              {hasMoreEvents && (
+                <Alert role="status">
+                  <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                    <span>已加载 {threadEvents.length} 条记录，还有后续记录未加载。</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={eventsLoading}
+                      onClick={() => void fetchEvents("incremental")}
+                      className="shrink-0"
+                    >
+                      {eventsLoading ? "加载中…" : "继续加载"}
+                    </Button>
                   </AlertDescription>
-                  <Button type="button" variant="link" size="xs" onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")} className="h-auto shrink-0 p-0">
-                    重试
-                  </Button>
                 </Alert>
               )}
 
-              {threadEvents.length === 0 ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  {eventsLoading ? "正在读取线程事件…" : eventsError ? "无法读取线程事件" : "暂无线程事件记录"}
-                </p>
+              {stream.isEmpty ? (
+                <div className="flex flex-1 items-center justify-center py-12">
+                  <p className="text-sm text-muted-foreground">
+                    {eventsLoading ? "正在读取线程记录…" : "在下方输入开始"}
+                  </p>
+                </div>
               ) : (
                 <>
-                  <ul className="flex flex-col gap-2">
-                    {threadEvents.map((ev) => {
-                      const display = formatThreadEventSummary(ev);
-                      const dotClass =
-                        display.tone === "running" || display.tone === "success"
-                          ? "bg-[var(--status-running)]"
-                          : display.tone === "attention"
-                            ? "bg-[var(--status-attention)]"
-                            : display.tone === "error"
-                              ? "bg-[var(--status-error)]"
-                              : "bg-[var(--status-idle)]";
+                  {stream.items.map((item) => {
+                    if (item.kind === "user") {
                       return (
-                        <li
-                          key={ev.id}
-                          className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                            <span
-                              aria-hidden="true"
-                              className={`mt-1.5 size-2 shrink-0 rounded-full ${dotClass}`}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-semibold text-foreground">{display.title}</span>
-                                <span className="font-mono text-xs text-muted-foreground">
-                                  {ev.kind}
-                                </span>
-                                {ev.trust === "untrusted" && (
-                                  <Badge variant="outline" className="px-1.5 py-0 text-xs">
-                                    untrusted
-                                  </Badge>
-                                )}
-                              </div>
-                              {display.detail && (
-                                <p className="mt-0.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
-                                  {display.detail}
+                        <Message key={item.id} align="end">
+                          <MessageContent>
+                            <Bubble
+                              variant="muted"
+                              align="end"
+                              className="max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user"
+                            >
+                              <BubbleContent>
+                                <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                                  {item.text}
                                 </p>
-                              )}
-                            </div>
-                          </div>
-                          <time
-                            dateTime={ev.created_at}
-                            className="shrink-0 text-xs text-muted-foreground tabular-nums"
-                          >
-                            {formatTime(ev.created_at)}
-                          </time>
-                        </li>
+                              </BubbleContent>
+                            </Bubble>
+                          </MessageContent>
+                        </Message>
                       );
-                    })}
-                  </ul>
-                  {hasMoreEvents && (
-                    <Alert role="status" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                      <AlertDescription className="col-start-1 text-xs">
-                        已加载 {threadEvents.length} 条事件，还有后续事件未加载完。
-                      </AlertDescription>
+                    }
+
+                    if (item.kind === "assistant") {
+                      if (item.isError) {
+                        return (
+                          <Alert key={item.id} variant="destructive">
+                            <AlertDescription className="whitespace-pre-wrap break-words text-sm">
+                              {item.text}
+                            </AlertDescription>
+                          </Alert>
+                        );
+                      }
+                      return (
+                        <div key={item.id} className="flex min-w-0 flex-col gap-2">
+                          <div className="min-w-0 text-sm leading-relaxed text-foreground">
+                            <Markdown text={item.text} />
+                          </div>
+                          {item.artifacts.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {item.artifacts.map((artifact) => (
+                                <Badge key={artifact} variant="outline" className="font-mono">
+                                  {artifact}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    if (item.kind === "work_group") {
+                      return (
+                        <Trace key={item.id}>
+                          <TraceCollapsible>
+                            <TraceCollapsibleTrigger>
+                              <TraceLine
+                                status={item.hasError ? "error" : item.isRunning ? "running" : undefined}
+                              >
+                                <TraceTitle>工作记录</TraceTitle>
+                                <TraceDescription>{item.steps.length} 步</TraceDescription>
+                              </TraceLine>
+                            </TraceCollapsibleTrigger>
+                            <TraceCollapsibleContent>
+                              <div className="flex flex-col gap-2 py-1">
+                                {item.steps.map((step) => (
+                                  <ChainOfThoughtStep
+                                    key={step.id}
+                                    status={stepStatusFromTone(step.tone, item.isRunning)}
+                                    label={
+                                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <span className="text-xs font-semibold text-foreground">
+                                          {step.title}
+                                        </span>
+                                        <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                                          <span className="font-mono">{step.kind}</span>
+                                          <time dateTime={step.createdAt} className="tabular-nums">
+                                            {formatTime(step.createdAt)}
+                                          </time>
+                                        </div>
+                                      </div>
+                                    }
+                                    description={
+                                      step.detail ? (
+                                        <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                                          {step.detail}
+                                        </p>
+                                      ) : undefined
+                                    }
+                                  />
+                                ))}
+                              </div>
+                            </TraceCollapsibleContent>
+                          </TraceCollapsible>
+                        </Trace>
+                      );
+                    }
+
+                    return (
+                      <ThreadApprovalCard
+                        key={item.id}
+                        approval={item.approval}
+                        surface="thread"
+                        folderName={folderName}
+                        threadGoal={thread?.goal ?? null}
+                        threadCancelled={isCancelled}
+                        busy={Boolean(busyApprovalIds[item.approval.id])}
+                        reconcileFailed={Boolean(reconcileFailedApprovalIds.has(item.approval.id))}
+                        receipt={approvalReceipts[item.approval.id] ?? null}
+                        optimisticDecision={decisions[item.approval.id] ?? approvalStateDecided[item.approval.id] ?? null}
+                        onDecide={(apr, act, surface) => onDecide(apr, act, { surface })}
+                        onRefreshState={onRefreshApprovalState}
+                        onAskRouter={onAskAboutApproval}
+                      />
+                    );
+                  })}
+
+                  {(stream.diffStats.fileCount > 0 || diffLoading || diffError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {stream.diffStats.fileCount > 0 && (
+                        <Button
+                          type="button"
+                          variant={diffOpen ? "secondary" : "outline"}
+                          size="sm"
+                          onClick={() => setDiffOpen(value => !value)}
+                        >
+                          <FileDiff className="size-4" strokeWidth={1.75} />
+                          <span>{stream.diffStats.fileCount} 个文件</span>
+                          <span className="tabular-nums text-xs text-foreground">
+                            +{stream.diffStats.additions}
+                          </span>
+                          <span className="tabular-nums text-xs text-destructive">
+                            -{stream.diffStats.deletions}
+                          </span>
+                        </Button>
+                      )}
+                      {diffLoading && !threadDiff && (
+                        <span role="status" className="text-xs text-muted-foreground">
+                          正在检查文件变更…
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {showScrollToBottom && (
+            <div className="pointer-events-none flex justify-center pb-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="回到底部"
+                onClick={snapToBottom}
+                className="pointer-events-auto"
+              >
+                <ArrowDown className="size-3.5" aria-hidden="true" />
+                <span>回到底部</span>
+              </Button>
+            </div>
+          )}
+
+          <div className="shrink-0 bg-background px-4 pb-4 pt-2">
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
+              {steerHint.hintText && !isCancelled && (
+                <div
+                  role="status"
+                  className="flex items-center gap-1.5 text-xs text-muted-foreground"
+                >
+                  <AlertCircle className="size-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>{steerHint.hintText}</span>
+                </div>
+              )}
+              {isCancelled && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  线程已取消，无法继续发送指令。
+                </p>
+              )}
+              {promptFeedback && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {promptFeedback}
+                </p>
+              )}
+              {promptError && (
+                <Alert variant="destructive">
+                  <AlertDescription className="text-xs">
+                    {promptError}
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              <form
+                data-multiline={isMultiline ? "true" : "false"}
+                onSubmit={(event) => void submitPrompt(event)}
+                className={`composer flex min-h-12 gap-1.5 ${isMultiline ? "items-end" : "items-center"}`}
+              >
+                <textarea
+                  rows={1}
+                  value={promptDraft}
+                  disabled={promptBusy || isCancelled}
+                  onChange={(event) => setPromptDraft(event.currentTarget.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  onKeyDown={handleComposerKeyDown}
+                  placeholder={
+                    isCancelled
+                      ? "线程已取消"
+                      : steerHint.queueOnly && steerHint.busy
+                        ? "输入下一轮要处理的指令（当前轮结束后执行）…"
+                        : "继续向线程发送指令…（Enter 发送，Shift+Enter 换行）"
+                  }
+                  aria-label="向线程发送指令"
+                  className="field-sizing-content min-h-8 max-h-40 flex-1 resize-none bg-transparent px-2 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
+                />
+                <Button
+                  type="submit"
+                  size="icon-sm"
+                  disabled={promptBusy || isCancelled || !promptDraft.trim()}
+                  aria-label={promptBusy ? "发送中…" : steerHint.submitLabel}
+                  title={promptBusy ? "发送中…" : steerHint.submitLabel}
+                  className="shrink-0"
+                >
+                  <ArrowUp className="size-4" strokeWidth={2} />
+                </Button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        {diffOpen && (
+          <aside
+            aria-label="文件差异面板"
+            className="flex h-80 w-full shrink-0 flex-col border-t border-border bg-card lg:h-auto lg:w-[400px] lg:border-l lg:border-t-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="text-sm font-semibold text-foreground">文件差异</span>
+                {threadDiff && (
+                  <Badge variant="secondary">
+                    {threadDiff.scope === "shared" ? "登记目录" : "独立 worktree"}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={diffLoading}
+                  onClick={() => setDiffRetry(value => value + 1)}
+                >
+                  {diffLoading ? "读取中…" : "刷新差异"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="关闭差异面板"
+                  onClick={() => setDiffOpen(false)}
+                >
+                  <X className="size-4" strokeWidth={1.75} />
+                </Button>
+              </div>
+            </div>
+
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="flex flex-col gap-3 p-3">
+                {diffError && (
+                  <Alert variant="destructive">
+                    <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                      <span>{diffError}</span>
                       <Button
                         type="button"
                         variant="outline"
                         size="xs"
-                        disabled={eventsLoading}
-                        onClick={() => void fetchEvents("incremental")}
-                        className="shrink-0"
+                        onClick={() => setDiffRetry(value => value + 1)}
                       >
-                        {eventsLoading ? "加载中…" : "继续加载"}
+                        重试
                       </Button>
-                    </Alert>
-                  )}
-                </>
-              )}
-            </CardContent>
-          </Card>
-        </div>
-      </div>
+                    </AlertDescription>
+                  </Alert>
+                )}
 
-      <div className="shrink-0 border-t border-border bg-background px-6 py-3">
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
-          {steerHint.hintText && !isCancelled && (
-            <div
-              role="status"
-              className="flex items-center gap-1.5 text-xs text-muted-foreground"
-            >
-              <AlertCircle className="size-3.5 shrink-0" strokeWidth={1.75} />
-              <span>{steerHint.hintText}</span>
-            </div>
-          )}
-          {isCancelled && (
-            <p role="status" className="text-xs text-muted-foreground">
-              线程已取消，无法继续发送指令。
-            </p>
-          )}
-          {promptFeedback && (
-            <p role="status" className="text-xs text-muted-foreground">
-              {promptFeedback}
-            </p>
-          )}
-          {promptError && (
-            <Alert variant="destructive" className="px-3 py-2 text-xs">
-              <AlertDescription className="col-start-1 text-xs">
-                {promptError}
-              </AlertDescription>
-            </Alert>
-          )}
+                {diffLoading && !threadDiff && (
+                  <div className="flex flex-col gap-2">
+                    <Skeleton className="h-20 w-full" />
+                    <p role="status" className="text-xs text-muted-foreground">
+                      正在读取有界差异…
+                    </p>
+                  </div>
+                )}
 
-          <form
-            onSubmit={(event) => void submitPrompt(event)}
-            className="flex items-end gap-2"
-          >
-            <Textarea
-              rows={2}
-              value={promptDraft}
-              disabled={promptBusy || isCancelled}
-              onChange={(event) => setPromptDraft(event.currentTarget.value)}
-              onCompositionStart={() => {
-                isComposingRef.current = true;
-              }}
-              onCompositionEnd={() => {
-                isComposingRef.current = false;
-              }}
-              onKeyDown={handleComposerKeyDown}
-              placeholder={
-                isCancelled
-                  ? "线程已取消"
-                  : steerHint.queueOnly && steerHint.busy
-                    ? "输入下一轮要处理的指令（当前轮结束后执行）…"
-                    : "直接向该线程发送指令或反馈…（Enter 发送，Shift+Enter 换行）"
-              }
-              aria-label="向线程发送指令"
-              className="max-h-40 min-h-[38px] flex-1 resize-none"
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={promptBusy || isCancelled || !promptDraft.trim()}
-              className="shrink-0"
-            >
-              <ArrowUp className="size-3.5" strokeWidth={2} />
-              <span>{promptBusy ? "发送中…" : steerHint.submitLabel}</span>
-            </Button>
-          </form>
-        </div>
+                {threadDiff && threadDiff.state !== "ready" && !diffLoading && (
+                  <Alert>
+                    <AlertDescription className="text-xs">
+                      {threadDiff.reason === "no_git"
+                        ? "登记目录不是 Git 仓库。"
+                        : threadDiff.reason === "worktree_missing"
+                          ? "独立 worktree 尚未创建；等待线程首次运行。"
+                          : threadDiff.reason === "no_baseline"
+                            ? "线程没有可验证的 Git 基线。"
+                            : "差异暂不可用。"}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                {threadDiff?.state === "ready" && threadDiff.files.length === 0 && (
+                  <p className="py-8 text-center text-sm text-muted-foreground">
+                    当前没有文件差异。
+                  </p>
+                )}
+
+                {threadDiff?.truncated && (
+                  <Alert>
+                    <AlertDescription className="text-xs">
+                      差异已截断；部分文件或内容未显示。
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                {threadDiff?.files.map((file) => (
+                  <Card key={file.path}>
+                    <CardHeader>
+                      <CardTitle className="break-all font-mono text-xs font-semibold">
+                        {file.path}
+                      </CardTitle>
+                      <CardDescription className="text-xs">
+                        {diffChangeLabel(file.change)} · {diffContentLabel(file.content)}
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      {file.patch ? (
+                        <pre className="max-h-64 overflow-auto rounded-md border border-border bg-muted p-2 font-mono text-xs leading-relaxed">
+                          {parseDiff(file.patch).map((line, index) => (
+                            <span
+                              key={index}
+                              className={
+                                line.type === "add"
+                                  ? "block bg-foreground/10 text-foreground"
+                                  : line.type === "del"
+                                    ? "block bg-destructive/10 text-destructive"
+                                    : "block text-muted-foreground"
+                              }
+                            >
+                              {line.text}
+                              {"\n"}
+                            </span>
+                          ))}
+                        </pre>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">
+                          {file.content === "binary"
+                            ? "二进制文件，未读取内容。"
+                            : file.content === "omitted"
+                              ? "文件过大或结果已截断。"
+                              : file.content === "metadata"
+                                ? "文件已变更，仅显示元数据。"
+                                : "未跟踪文件，不读取内容。"}
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            </ScrollArea>
+          </aside>
+        )}
       </div>
     </section>
   );

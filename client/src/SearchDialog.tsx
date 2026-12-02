@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { AutomationItem, FolderView, LavenderEvent, TaskView, ThreadView } from "./api";
-import { taskBallColor } from "./demoTasks";
 import type { NavTarget, SettingsPage } from "./Sidebar";
-import { Icon, TaskBall } from "./ui";
+import { Icon } from "./ui";
 import { folderDisplayName, threadMetaLabel } from "./v5WorkspaceModel";
 import { elapsedText, record, taskStatusLabels, text } from "./workspaceModel";
 
-type SearchGroup = "线程" | "任务" | "聊天" | "自动化" | "导航";
+type SearchGroup = "线程" | "任务" | "聊天" | "导航";
 
 interface SearchResult {
 	id: string;
@@ -15,8 +14,6 @@ interface SearchResult {
 	title: string;
 	subtitle?: string;
 	trailing?: string;
-	badgeColor?: string;
-	working?: boolean;
 	icon?: "chat" | "clock" | "plug" | "settings" | "file" | "sparkle";
 	onSelect: () => void;
 }
@@ -76,7 +73,6 @@ export default function SearchDialog({
 	threads = [],
 	tasks,
 	archivedTasks,
-	automations,
 	events,
 	onSelectThread,
 	onSelectTask,
@@ -91,7 +87,7 @@ export default function SearchDialog({
 	threads?: ThreadView[];
 	tasks: TaskView[];
 	archivedTasks: TaskView[];
-	automations: AutomationItem[];
+	automations?: AutomationItem[];
 	events: LavenderEvent[];
 	onSelectThread?: (threadId: string) => void;
 	onSelectTask: (taskId: string) => void;
@@ -162,12 +158,8 @@ export default function SearchDialog({
 			const d = toLocalDateKey(ev.created_at);
 			if (d) days.add(d);
 		}
-		for (const auto of automations) {
-			const d = toLocalDateKey(auto.next_fire_at ?? auto.created_at);
-			if (d) days.add(d);
-		}
 		return days;
-	}, [archivedTasks, automations, events, tasks, threads]);
+	}, [archivedTasks, events, tasks, threads]);
 
 	const calendarCells = useMemo(
 		() => buildCalendarCells(monthCursor.year, monthCursor.month),
@@ -230,8 +222,7 @@ export default function SearchDialog({
 				title: item.task.goal,
 				subtitle: statusLabel,
 				trailing: elapsedText(item.task.created_at),
-				badgeColor: taskBallColor(item.task.id),
-				working: item.task.status === "running",
+				icon: "clock",
 				onSelect: () => {
 					close();
 					onSelectTask(item.task.id);
@@ -277,32 +268,12 @@ export default function SearchDialog({
 			}
 		}
 
-		// 3. Automations
-		for (const auto of automations) {
-			if (selectedDate && toLocalDateKey(auto.next_fire_at ?? auto.created_at) !== selectedDate) continue;
-			const hay = `${auto.name} ${text(auto.action.goal)} ${auto.trigger_kind}`.toLowerCase();
-			if (q && !hay.includes(q)) continue;
-			if (!q && !selectedDate && list.length >= 9) break;
-			list.push({
-				id: `auto:${auto.id}`,
-				group: "自动化",
-				title: auto.name,
-				subtitle: auto.enabled ? "已开启" : "已暂停",
-				icon: "clock",
-				onSelect: () => {
-					close();
-					onNavigate("automation");
-				},
-			});
-		}
-
-		// 4. Quick workspace navigation
+		// 3. Quick workspace navigation
 		const navItems: Array<{ id: string; title: string; subtitle: string; keywords: string; icon: SearchResult["icon"]; action: () => void }> = [
 			{ id: "nav:chat", title: "回到聊天", subtitle: "Lavender 对话主视图", keywords: "聊天 chat lavender 对话", icon: "chat", action: onGoChat },
 			{ id: "nav:library", title: "打开 Library", subtitle: "已归档任务与资料", keywords: "library 空间 库 归档 文档", icon: "file", action: () => onNavigate("library") },
-			{ id: "nav:automation", title: "打开自动化", subtitle: "定时与事件触发任务", keywords: "自动化 automation 定时", icon: "clock", action: () => onNavigate("automation") },
 			{ id: "nav:connectors", title: "打开连接器", subtitle: "外部服务与账号", keywords: "连接器 connectors 服务", icon: "plug", action: () => onNavigate("connectors") },
-			{ id: "nav:settings", title: "打开设置", subtitle: "外观与服务状态", keywords: "设置 settings 外观 亮色 暗色 演示", icon: "settings", action: () => onOpenSettings("settings") },
+			{ id: "nav:settings", title: "打开设置", subtitle: "外观与服务状态", keywords: "设置 settings 外观 亮色 暗色", icon: "settings", action: () => onOpenSettings("settings") },
 		];
 		if (!selectedDate) {
 			for (const nav of navItems) {
@@ -322,7 +293,7 @@ export default function SearchDialog({
 		}
 
 		return list;
-	}, [archivedTasks, automations, events, folderNameMap, onGoChat, onNavigate, onOpenChange, onOpenSettings, onSelectTask, onSelectThread, q, selectedDate, tasks, threads]);
+	}, [archivedTasks, events, folderNameMap, onGoChat, onNavigate, onOpenChange, onOpenSettings, onSelectTask, onSelectThread, q, selectedDate, tasks, threads]);
 
 	useEffect(() => {
 		setActiveIndex(current => (results.length === 0 ? 0 : Math.min(current, results.length - 1)));
@@ -423,11 +394,9 @@ export default function SearchDialog({
 						onMouseEnter={() => setActiveIndex(idx)}
 						onClick={item.onSelect}
 						className={`search-result-row flex w-full items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors duration-100 ${selected ? "bg-foreground/[0.08] text-foreground" : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"}`}>
-						{item.badgeColor
-							? <TaskBall working={Boolean(item.working)} color={item.badgeColor} size={16} />
-							: <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-foreground/[0.05] text-muted-foreground">
-								<Icon name={item.icon === "chat" ? "sparkle" : (item.icon ?? "search")} size={12} />
-							</span>}
+						<span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-foreground/[0.05] text-muted-foreground">
+							<Icon name={item.icon === "chat" ? "sparkle" : (item.icon ?? "search")} size={12} />
+						</span>
 						<span className="min-w-0 flex-1">
 							<span className="block truncate text-xs text-foreground">{highlightMatch(item.title, trimmed)}</span>
 							{item.subtitle && <span className="block truncate text-xs text-muted-foreground">{item.subtitle}</span>}

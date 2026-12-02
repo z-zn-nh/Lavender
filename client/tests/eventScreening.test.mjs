@@ -24,10 +24,10 @@ test("W5aa persists explicit Boolean opt-in and edits only the event rule trigge
   assert.match(read("SettingsDialog.tsx"), /checked=\{allowMainModel === true\}/);
   assert.match(read("PageView.tsx"), /item.trigger_kind === "event" && item.action_kind === "router_work" && onDeterministicRule/);
   assert.match(read("PageView.tsx"), /checked=\{deterministic\}/);
-  assert.match(read("App.tsx"), /trigger: \{ \.\.\.item.trigger, source, deterministic \}/);
+  assert.doesNotMatch(read("App.tsx"), /view === "automation"/);
 });
 
-test("W5aa inbox shows external text by stable receipt ID and only retries retained receipts", async t => {
+test("W5aa inbox APIs remain typed and isolated from Chat while v4 InboxDialog entry is removed", async t => {
   const item = { source_event_id: 14, source: "rss", title: "<script>untrusted</script>",
     body: "external data", author: "author", retryable: true, received_at: "2026-01-02T00:00:00Z" };
   const calls = [];
@@ -39,11 +39,6 @@ test("W5aa inbox shows external text by stable receipt ID and only retries retai
   await retryExternalScreening(item.source_event_id);
   assert.deepEqual(calls, [["/inbox", "GET"], ["/inbox/external/14/retry", "POST"]]);
   assert.match(read("useWorkspace.ts"), /external\\\.inbox_/);
-  assert.match(read("App.tsx"), /<InboxDialog inbox=\{data.inbox\}/);
-  const inbox = read("InboxDialog.tsx");
-  assert.match(inbox, /key=\{item.source_event_id\}/);
-  assert.match(inbox, /item.retryable && <button/);
-  assert.match(inbox, /\{item.body\}/);
-  assert.doesNotMatch(inbox, /dangerouslySetInnerHTML|Markdown/);
+  assert.doesNotMatch(read("App.tsx"), /InboxDialog/);
   assert.doesNotMatch(read("Chat.tsx"), /external\.inbox_pending|external_events/);
 });

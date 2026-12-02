@@ -531,17 +531,6 @@
 	}
 }
 
-@keyframes lav-ball-bounce {
-	0%,
-	100% {
-		transform: translateY(0);
-	}
-
-	50% {
-		transform: translateY(-2.5px);
-	}
-}
-
 @keyframes lav-ripple {
 	from {
 		transform: scale(1);
@@ -715,27 +704,8 @@
 		animation: lav-enter 180ms ease-out both;
 	}
 
-	.task-balls-fade-in {
-		animation: lav-enter 150ms ease-out both;
-	}
-
 	.task-title-enter {
 		animation: lav-view-enter 180ms ease-out both;
-	}
-
-	.task-popover {
-		opacity: 0;
-		transform: translateY(-4px);
-		transition: opacity 150ms ease-out, transform 150ms ease-out;
-	}
-
-	.task-popover[data-state="open"] {
-		opacity: 1;
-		transform: translateY(0);
-	}
-
-	.task-ball-bounce {
-		animation: lav-ball-bounce 1s ease-in-out infinite;
 	}
 
 	[data-slot="dialog-content"][data-state="open"],

@@ -189,12 +189,8 @@ test("veil is opaque black behind the whole avatar and name", () => {
 	const goalButtons = [...capsuleInner.matchAll(/<Button\b[\s\S]*?<\/Button>/g)]
 		.map(m => m[0])
 		.filter(btn => /\.task\.goal\b/.test(btn));
-	assert.equal(goalButtons.length, 2, ".chat-status-capsule must truncate both foreground and background task goals");
-	for (const btn of goalButtons) {
-		const cls = /className="([^"]*)"/.exec(btn)?.[1] ?? "";
-		assert.match(cls, /\bmin-w-0\b/);
-		assert.match(btn, /\btruncate\b/);
-	}
+	assert.equal(goalButtons.length, 0, ".chat-status-capsule no longer embeds v4 task goal controls");
+	assert.match(capsuleInner, /<span[^>]*>Lavender<\/span>/, ".chat-status-capsule keeps single-line Lavender label");
 	assert.ok(CAPSULE[1] <= headerH, `capsule bottom (${CAPSULE[1]}px) must sit within --chat-header-h (${headerH}px)`);
 	assert.ok(CAPSULE[1] <= contentTop, `capsule bottom (${CAPSULE[1]}px) must sit above --chat-content-top (${contentTop}px)`);
 	// Opaque for at least the full header band: nothing may show through.

@@ -3,7 +3,6 @@ import type { KeyboardEvent } from "react";
 import type { Approval, Brief, InboxDetail, LavenderEvent, TaskView } from "./api";
 import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, USER_BUBBLE_SURFACE } from "./Chat";
 import { Bubble, BubbleContent } from "./components/ai-elements/bubble";
-import { taskBallColor } from "./demoTasks";
 import { Markdown } from "./markdown";
 import { buildTaskStream, persistedApprovalDecision } from "./taskDetailModel";
 import { Avatar, Icon } from "./ui";
@@ -191,7 +190,7 @@ export default function TaskDetail({
 												? <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-foreground/[0.08] text-foreground/90">
 													<Icon name="sparkle" size={11} />
 												</span>
-												: <Avatar state={item.workerActive ? "working" : "idle"} size={18} color={taskBallColor(item.workerKey ?? `${taskId}:worker:${item.workerIndex ?? 1}`)} />}
+												: <Avatar state={item.workerActive ? "working" : "idle"} size={18} />}
 											<span className="text-xs font-semibold text-muted-foreground">{item.senderLabel}</span>
 										</div>
 										<div className="min-w-0 max-w-full pl-[26px]">

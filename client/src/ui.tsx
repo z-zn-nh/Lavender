@@ -159,17 +159,3 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 			: dot && state === "waiting" && <span className="absolute right-0 top-0 size-2 rounded-full bg-status-attention ring-1 ring-background" />}
 	</span>;
 }
-
-/** Running/waiting Task ball (TASK-31): bounces softly when working, stays calm when waiting. */
-export function TaskBall({ working, color, size = 18, index = 0 }: {
-	working: boolean;
-	color: string;
-	size?: number;
-	index?: number;
-}) {
-	return <span
-		className={`inline-flex shrink-0 ${working ? "task-ball-bounce" : ""}`}
-		style={working ? { animationDelay: `${(index % 4) * 180}ms` } : undefined}>
-		<Avatar state={working ? "working" : "waiting"} size={size} color={color} />
-	</span>;
-}

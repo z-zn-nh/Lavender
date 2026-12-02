@@ -7,7 +7,6 @@ import {
 	isPromotableHandlePayload,
 	resolveHandlePromotionState,
 } from "../src/api.ts";
-import { createDemoFixture } from "../src/demoTasks.ts";
 import { buildTaskStream, cooldownCards, cooldownFeedback, cooldownSubmission } from "../src/taskDetailModel.ts";
 
 test("cooldown cards require core trust, deduplicate by episode and close only on trusted decisions", () => {
@@ -80,14 +79,13 @@ const app = read("../src/App.tsx");
 const chat = read("../src/Chat.tsx");
 const css = read("../src/index.css");
 const sidebar = read("../src/Sidebar.tsx");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
 
-test("fix39 sidebar keeps top nav + Connectors footer + Settings + Threads menu Workers (TASK-33 #1 / fix39 + V5)", () => {
+test("fix39 sidebar keeps top nav (without automation) + Connectors footer + Settings + Threads menu Workers", () => {
 	assert.match(sidebar, /onNavigate\("plugins"\)/);
 	assert.match(sidebar, /onNavigate\("library"\)/);
-	assert.match(sidebar, /onNavigate\("automation"\)/);
+	assert.doesNotMatch(sidebar, /onNavigate\("automation"\)/);
 	assert.match(sidebar, /onNavigate\("connectors"\)/);
 	assert.match(sidebar, /onOpenWorkers\(\)/);
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onNavigate\("connectors"\)[\s\S]*?<span className="sr-only">连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
@@ -96,15 +94,14 @@ test("fix39 sidebar keeps top nav + Connectors footer + Settings + Threads menu 
 
 const workspaceModel = read("../src/workspaceModel.ts");
 
-test("sidebar shows fix39 Threads section with V5 folders while collapsed state moves balls to TaskBallMenu", () => {
+test("sidebar shows fix39 Threads section with V5 folders while top-bar TaskBallMenu is removed", () => {
 	assert.match(sidebar, /aria-label="Threads"/);
 	assert.match(sidebar, /<span>All projects<\/span>[\s\S]*?<span>No project<\/span>/);
-	assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
-	assert.match(app, /<TaskBallMenu/);
+	assert.doesNotMatch(app, /topBallsVisible|TaskBallMenu/);
 });
 
 test("Chat composer raises bottom margin to 20px above bottom window edge (TASK-33 #3)", () => {
-	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
+	assert.match(chat, /<div className="(?=[^\"]*\bshrink-0\b)(?=[^\"]*\bmin-w-0\b)(?=[^\"]*\bpb-5\b)(?=[^\"]*\bpt-2\b)[^"]*">/);
 });
 
 test("sidebar width is draggable within 220-320px, resets to 256px on double click and persists in localStorage (TASK-33 #4 / V5-4b)", () => {
@@ -122,18 +119,9 @@ test("sidebar width is draggable within 220-320px, resets to 256px on double cli
 	assert.match(css, /\.app\.sidebar-resizing,[\s\S]*?transition:\s*none\s*!important;[\s\S]*?cursor:\s*col-resize;/);
 });
 
-test("top bar Task balls open accessible hover/keyboard dropdown listing all active tasks (TASK-33 #5 / TASK-34 #2)", () => {
-	assert.match(taskBallMenu, /const POPOVER_CLOSE_DELAY_MS = 150;/);
-	assert.match(taskBallMenu, /onMouseEnter=\{handleMouseEnter\}\s*onMouseLeave=\{handleMouseLeave\}/);
-	assert.match(taskBallMenu, /<DropdownMenu open=\{open\} onOpenChange=\{handleOpenChange\}>/);
-	assert.match(taskBallMenu, /<DropdownMenuContent[\s\S]*?<DropdownMenuItem/);
-	assert.match(taskBallMenu, /activeTasks\.map\(\(item, index\) =>/);
-	assert.match(taskBallMenu, /event\.key === "ArrowDown" \|\| event\.key === "ArrowUp"/);
-	assert.match(css, /\.task-popover\s*\{[\s\S]*?transition:\s*opacity 150ms ease-out,\s*transform 150ms ease-out;/);
-});
-
-test("TaskDetail renders top bar Task title without centered big avatar, defaults single-Task RightPanel open and wires real instructions (TASK-33 #6 / TASK-36)", () => {
-	assert.match(app, /view === "task" && selectedTask[\s\S]*?task-title-enter[\s\S]*?<TaskBall[\s\S]*?<h1 className="pageview-title/);
+test("TaskDetail renders top bar Task title without TaskBall, defaults single-Task RightPanel open and wires real instructions", () => {
+	assert.match(app, /view === "task" && selectedTask[\s\S]*?task-title-enter[\s\S]*?<h1 className="pageview-title/);
+	assert.doesNotMatch(app, /<TaskBall\b/);
 	assert.match(app, /:\s*route\.kind === "task" \? \{ kind: "task", taskId: route\.taskId \} : null;/);
 	assert.match(app, /<RightPanel content=\{panelContent\} task=\{selectedTaskView\} detail=\{selectedTaskDetail\}/);
 	assert.match(app, /onSendInstruction=\{data\.sendTaskInstruction\}/);
@@ -145,58 +133,74 @@ test("TaskDetail renders top bar Task title without centered big avatar, default
 	assert.match(useWorkspace, /action:\s*"answer"/);
 	assert.match(useWorkspace, /action:\s*"feedback",\s*text,\s*mode:\s*"immediate"/);
 	assert.match(useWorkspace, /getInboxDetail\(taskId\)/);
-	assert.doesNotMatch(useWorkspace, /if \(approval\.task_id\) \{\s*setDemoCancelled/, "deciding demo approval keeps task open in sidebar & TaskDetail");
+	assert.doesNotMatch(useWorkspace, /setDemoCancelled/, "demo state was completely removed");
 });
 
 test("runtime buildTaskStream orders Router, Coordinator, multiple Workers, inline Approval and User turns chronologically", () => {
-	const fixture = createDemoFixture();
-	assert.equal(fixture.tasks.length, 6);
-	assert.equal(fixture.details.length, 6);
-
-	// Demo task 4 has 2 runs -> Worker #1 and Worker #2 plus Router brief and Worker approval.
-	const d4 = fixture.details.find(d => d.task.id === "demo-task-4");
-	assert.ok(d4, "demo fixture includes detail for demo-task-4");
-	const s4 = buildTaskStream(d4, null, fixture.events, "demo-task-4");
-	assert.ok(s4.some(item => item.sender === "router" && item.senderLabel === "Router"));
-	assert.ok(s4.some(item => item.sender === "worker" && item.senderLabel === "Worker #1"));
-	assert.ok(s4.some(item => item.sender === "worker" && item.senderLabel === "Worker #2"));
-	assert.ok(s4.some(item => item.sender === "worker" && item.approval?.id.startsWith("demo-approval-past-")));
-
-	// Demo task 2 includes Coordinator note alongside Router and Worker.
-	const d2 = fixture.details.find(d => d.task.id === "demo-task-2");
-	assert.ok(d2);
-	const s2 = buildTaskStream(d2, null, fixture.events, "demo-task-2");
-	assert.ok(s2.some(item => item.sender === "coordinator" && item.senderLabel === "Coordinator"));
-
-	// Demo task 6 places pending demo-approval-1 inside Worker #1.
-	const d6 = fixture.details.find(d => d.task.id === "demo-task-6");
-	assert.ok(d6);
-	const s6 = buildTaskStream(d6, null, fixture.events, "demo-task-6");
-	const pendingApprovalItem = s6.find(item => item.approval?.id === "demo-approval-1");
-	assert.ok(pendingApprovalItem, "pending approval appears in stream");
-	assert.equal(pendingApprovalItem.sender, "worker");
-	assert.equal(pendingApprovalItem.senderLabel, "Worker #1");
-
-	// Real-style stream merges Result artifacts, Coordinator brief updates, Feedback and task.answer cleanly.
+	const baseBrief = {
+		id: "brief-1",
+		created_at: "2026-01-02T00:00:30.000Z",
+		task_id: "task-real-1",
+		version: 1,
+		goal: "汇总季度数据并生成图表",
+		verify: [],
+		permissions: { tools: [], read_paths: [], write_paths: [], actions: [] },
+		budget: { max_tokens: null, max_cost_usd: null, max_seconds: null },
+		context: {},
+		created_by: "core",
+		reason: "initial brief",
+		parent_version: null,
+	};
 	const realDetail = {
-		...d6,
-		task: { ...d6.task, id: "task-real-1", status: "running" },
+		task: {
+			id: "task-real-1",
+			created_at: "2026-01-02T00:00:00.000Z",
+			conversation_id: "default",
+			goal: "汇总季度数据并生成图表",
+			kind: "multi_step",
+			status: "running",
+			one_shot: false,
+		},
 		briefs: [
-			...d6.briefs.map(b => ({ ...b, task_id: "task-real-1" })),
+			baseBrief,
 			{
-				...d6.briefs[0],
+				...baseBrief,
 				id: "brief-2",
-				task_id: "task-real-1",
 				version: 2,
 				created_at: "2026-01-02T00:02:00.000Z",
 				reason: "coordinator: expanded dataset scope",
+				parent_version: 1,
+			},
+		],
+		runs: [
+			{
+				id: "run-1",
+				created_at: "2026-01-02T00:01:00.000Z",
+				task_id: "task-real-1",
+				brief_id: "brief-1",
+				status: "delivered",
+				lease_until: null,
+				usage: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0 },
+				snapshot_ref: null,
+				retry_count: 0,
+			},
+			{
+				id: "run-2",
+				created_at: "2026-01-02T00:02:30.000Z",
+				task_id: "task-real-1",
+				brief_id: "brief-2",
+				status: "running",
+				lease_until: null,
+				usage: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0 },
+				snapshot_ref: null,
+				retry_count: 0,
 			},
 		],
 		results: [{
 			id: "res-1",
 			created_at: "2026-01-02T00:03:00.000Z",
 			task_id: "task-real-1",
-			run_id: d6.runs[0].id,
+			run_id: "run-1",
 			summary: "已完成季度报表汇总",
 			artifacts: ["reports/q1.md"],
 		}],
@@ -212,7 +216,19 @@ test("runtime buildTaskStream orders Router, Coordinator, multiple Workers, inli
 			verify: null,
 			budget: null,
 		}],
-		approvals: [],
+		approvals: [{
+			id: "apr-real-1",
+			created_at: "2026-01-02T00:02:45.000Z",
+			conversation_id: "default",
+			tool_name: "shell",
+			arguments: { command: "rm -rf tmp" },
+			action_tiers: ["delete"],
+			message_ids: [],
+			handle_id: "run-2",
+			task_id: "task-real-1",
+			status: "pending",
+		}],
+		schedule: null,
 		events: [{
 			id: 9001,
 			conversation_id: "default",
@@ -223,8 +239,11 @@ test("runtime buildTaskStream orders Router, Coordinator, multiple Workers, inli
 		}],
 	};
 	const realStream = buildTaskStream(realDetail, null, [], "task-real-1");
-	assert.ok(realStream.some(item => item.sender === "coordinator" && item.text.includes("expanded dataset scope")));
-	assert.ok(realStream.some(item => item.sender === "worker" && item.artifacts?.includes("reports/q1.md")));
+	assert.ok(realStream.some(item => item.sender === "router" && item.senderLabel === "Router"));
+	assert.ok(realStream.some(item => item.sender === "coordinator" && item.senderLabel === "Coordinator" && item.text.includes("expanded dataset scope")));
+	assert.ok(realStream.some(item => item.sender === "worker" && item.senderLabel === "Worker #1" && item.artifacts?.includes("reports/q1.md")));
+	assert.ok(realStream.some(item => item.sender === "worker" && item.senderLabel === "Worker #2"));
+	assert.ok(realStream.some(item => item.approval?.id === "apr-real-1"));
 	assert.ok(realStream.some(item => item.sender === "user" && item.text === "补充环比变化柱状图"));
 	assert.ok(realStream.some(item => item.sender === "user" && item.text === "收件人保留产品和市场团队"));
 });

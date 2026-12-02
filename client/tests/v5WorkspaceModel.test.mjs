@@ -1628,17 +1628,16 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(soulCard, /刷新状态/);
 	assert.match(chat, /<SoulEditCard[\s\S]*?reconcileFailed=/);
 	assert.match(chat, /状态同步失败，请刷新确认/);
-	assert.match(app, /reconcileFailedApprovalIds\.has\(item\.approval\.id\)/);
-	assert.match(app, /handleReconcileApproval/);
+	assert.match(app, /reconcileFailedApprovalIds=\{data\.reconcileFailedApprovalIds\}/);
+	assert.match(app, /onRefreshApprovalState=\{data\.reconcileApproval\}/);
+	assert.doesNotMatch(app, /待确认 \(/);
 
-	assert.match(app, /event\.key === "0"/);
-	assert.match(app, /待确认 \(\{data\.pendingApprovalGap\.totalCount\}\)/);
 	assert.match(app, /<ThreadView\b/);
 	assert.match(app, /<WorkersDialog\b/);
 	assert.match(app, /<PanelView\b/);
 	assert.doesNotMatch(app, /当前处于 V5-4b 基础线程入口/);
 
-	assert.match(threadView, /sticky top-0 z-20/);
+	assert.match(threadView, /<header className="flex shrink-0 items-center justify-between gap-3 border-b border-border/);
 	assert.match(threadView, /<ThreadApprovalCard\b/);
 	assert.match(threadView, /steerHint\.submitLabel/);
 	assert.match(threadView, /取消线程/);
@@ -2167,11 +2166,11 @@ test("Review-5 Non-blocking 1: mid-scan 503 preserves fallback cursor progress a
 	});
 	assert.deepEqual(thread2Hidden, []);
 
-	// Contract checks: App.tsx & ThreadView.tsx render hidden reconcile refresh banners.
+	// Contract checks: App.tsx wires reconcileFailedApprovalIds & ThreadView.tsx renders hidden reconcile refresh banners.
 	const appSource = read("../src/App.tsx");
 	const threadViewSource = read("../src/ThreadView.tsx");
-	assert.match(appSource, /buildHiddenReconcileApprovals/);
-	assert.match(appSource, /handleReconcileHiddenApprovals/);
+	assert.match(appSource, /reconcileFailedApprovalIds=\{data\.reconcileFailedApprovalIds\}/);
+	assert.match(appSource, /onRefreshApprovalState=\{data\.reconcileApproval\}/);
 	assert.match(threadViewSource, /buildHiddenReconcileApprovals/);
 	assert.match(threadViewSource, /handleRefreshHiddenReconcileApprovals/);
 });

@@ -12,8 +12,6 @@ const controls = read("../src/WindowControls.tsx");
 const activityView = read("../src/activityView.tsx");
 const settings = read("../src/SettingsDialog.tsx");
 const templates = read("../src/promptTemplates.ts");
-const demo = read("../src/demoTasks.ts");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
 const ui = read("../src/ui.tsx");
@@ -26,16 +24,10 @@ test("collapse button is a single persistent toggle in App and never remounts (T
 	assert.match(app, /return <div[\s\S]*?className=\{`app \$\{collapsed \? "sidebar-collapsed" : "sidebar-expanded"\}(?:[^`]*)`\}(?:[\s\S]*?)>\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<(?:button|Button) type="button"(?:\s+variant="ghost"\s+size="icon-sm")? onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
 });
 
-test("top bar shows at most 4 colored bouncing Task balls plus +N overflow (TASK-31 / TASK-34)", () => {
-	assert.match(taskBallMenu, /const MAX_TOP_TASK_BALLS = 4;/);
-	assert.match(taskBallMenu, /const topTasks = activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\);/);
-	assert.match(taskBallMenu, /const overflowTasks = activeTasks\.length - topTasks\.length;/);
-	assert.match(taskBallMenu, /\{overflowTasks > 0 && <Button[\s\S]*?className="task-ball-overflow"/);
-	assert.match(taskBallMenu, /\+\{overflowTasks\}/);
-	assert.match(ui, /export function TaskBall/);
-	assert.match(css, /@keyframes lav-ball-bounce/);
-	assert.match(css, /\.task-ball-bounce\s*\{/);
-	assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+test("v4 TaskBall and bouncing top bar task ball animation are removed", () => {
+	assert.equal(existsSync(new URL("../src/TaskBallMenu.tsx", import.meta.url)), false);
+	assert.doesNotMatch(ui, /export function TaskBall/);
+	assert.doesNotMatch(css, /@keyframes lav-ball-bounce|\.task-ball-bounce/);
 });
 
 test("execution mode (Auto / 需确认) is completely removed; approvals relay inline in chat (TASK-31 #14)", () => {
@@ -45,12 +37,10 @@ test("execution mode (Auto / 需确认) is completely removed; approvals relay i
 	assert.match(chat, /data-approval-card="action"/);
 });
 
-test("top-bar create inserts prompt templates into chat instead of opening a dialog (TASK-31 #8 #10)", () => {
+test("legacy CreateAutomationDialog stays removed and PageView keeps prompt templates cleanly wired", () => {
 	assert.equal(existsSync(new URL("../src/CreateAutomationDialog.tsx", import.meta.url)), false);
 	assert.match(templates, /AUTOMATION_PROMPT_TEMPLATE/);
 	assert.match(templates, /CONNECTOR_PROMPT_TEMPLATE/);
-	assert.match(app, /function handleCreateFromTopBar/);
-	assert.match(app, /setDraftRequest\(\{ key: Date\.now\(\), text: template \}\)/);
 	assert.match(chat, /template\.indexOf\("【"\)/, "Chat places cursor inside first placeholder blank");
 	assert.doesNotMatch(pageView, /aria-label="新建自动化"/, "PageView no longer owns a right-side + button");
 });
@@ -61,7 +51,6 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 		["Sidebar.tsx", sidebar],
 		["Chat.tsx", chat],
 		["RightPanel.tsx", rightPanel],
-		["TaskBallMenu.tsx", taskBallMenu],
 		["TaskDetail.tsx", taskDetail],
 		["WindowControls.tsx", controls],
 		["activityView.tsx", activityView],
@@ -91,12 +80,7 @@ test("chat header stacks big avatar above Lavender pill, Router avatar uses FLIP
 	assert.doesNotMatch(settings, /"connectors"/, "connectors moved out of SettingsDialog into PageView");
 });
 
-test("demo tasks mode injects 6 fake active tasks + 1 approval purely in frontend (TASK-31 #16)", () => {
-	assert.match(demo, /lavender\.demo/);
-	assert.match(demo, /demo-task-6/);
-	assert.match(demo, /waiting_user/);
-	assert.match(demo, /demo-approval-1/);
-	assert.match(useWorkspace, /isTaskDemoEnabled/);
-	assert.match(useWorkspace, /createDemoFixture/);
-	assert.match(useWorkspace, /approval\.id\.startsWith\("demo-"\)/);
+test("v4 demo tasks mode and demoTasks.ts fixture are completely removed", () => {
+	assert.equal(existsSync(new URL("../src/demoTasks.ts", import.meta.url)), false);
+	assert.doesNotMatch(useWorkspace, /isTaskDemoEnabled|createDemoFixture|demoTasks/);
 });

@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { avatarEyeMetrics, pickContrastEyeColor } from "../src/avatarMetrics.ts";
 import { canScrollChat, chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "../src/chatScroll.ts";
-import { TASK_BALL_COLORS } from "../src/demoTasks.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const chat = read("../src/Chat.tsx");
@@ -141,7 +140,7 @@ test("Block math delegates scrolling to outer container while inner .katex-displ
 	assert.match(markdown, /"data-slot": "markdown-math-block"[\s\S]*?overflow-x-auto/);
 });
 
-test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thickened small eyes, and hexagonal ring track", () => {
+test("Avatar renders rounded hexagon with contrast-safe eyes, thickened small eyes, and hexagonal ring track", () => {
 	const ui = read("../src/ui.tsx");
 
 	assert.match(ui, /const HEXAGON_FACE_PATH =/);
@@ -152,9 +151,9 @@ test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thick
 	assert.doesNotMatch(ui, /avatar-glow-halo/);
 	assert.match(ui, /avatarEyeMetrics\(size\)/);
 	assert.match(ui, /"--avatar-eyes": eyeColor/);
-	assert.match(ui, /function TaskBall[\s\S]*?task-ball-bounce[\s\S]*?<Avatar state=\{working \? "working" : "waiting"\} size=\{size\} color=\{color\} \/>/);
+	assert.doesNotMatch(ui, /function TaskBall/);
 
-	for (const bg of [...TASK_BALL_COLORS, "#18181b", "#312e81", "#7c3aed", "#ffffff"]) {
+	for (const bg of ["#86efac", "#18181b", "#312e81", "#7c3aed", "#ffffff"]) {
 		const eye = pickContrastEyeColor(bg);
 		assert.ok(contrastRatio(bg, eye) >= 3, `eye ${eye} on ${bg} must have >= 3:1 contrast`);
 	}

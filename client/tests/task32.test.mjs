@@ -11,7 +11,6 @@ const pageView = read("../src/PageView.tsx");
 const controls = read("../src/WindowControls.tsx");
 const settings = read("../src/SettingsDialog.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
-const demo = read("../src/demoTasks.ts");
 const routerCore = read("../../src/lavender/router/core.py");
 const routerText = read("../../src/lavender/router/text.py");
 
@@ -32,10 +31,10 @@ test("page title sits inside top bar row both expanded and collapsed (TASK-32 #2
 	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+8px\)\]/);
 });
 
-test("fix39 top nav entries, Threads menu Workers action, and bottom Settings + Connectors row render cleanly (fix39 + V5)", () => {
+test("fix39 top nav entries (without v4 自动化), Threads menu Workers action, and bottom Settings + Connectors row render cleanly", () => {
 	assert.match(sidebar, /onNavigate\("plugins"\)[\s\S]*?<span>插件<\/span>/);
 	assert.match(sidebar, /onNavigate\("library"\)[\s\S]*?<span>空间<\/span>/);
-	assert.match(sidebar, /onNavigate\("automation"\)[\s\S]*?<span>自动化<\/span>/);
+	assert.doesNotMatch(sidebar, /onNavigate\("automation"\)|<span>自动化<\/span>/);
 	assert.match(sidebar, /onOpenWorkers\(\)[\s\S]*?后台 Worker · \$\{workersCount\}/);
 	const footerMatch = /<SidebarFooter[^>]*>([\s\S]*?)<\/SidebarFooter>/.exec(sidebar);
 	assert.ok(footerMatch, "Sidebar renders SidebarFooter");
@@ -53,14 +52,10 @@ test("chat avatar clears top edge without touching ceiling and top-right avatar 
 	assert.match(app, /size=\{44\}/);
 });
 
-test("SettingsDialog exposes a frontend-only 演示 Task 动画 switch alongside URL/localStorage triggers (TASK-32 #6)", () => {
-	assert.match(settings, /演示 Task 动画/);
-	assert.match(settings, /role="switch"/);
-	assert.match(settings, /aria-checked=\{demoEnabled\}/);
-	assert.match(demo, /export function setTaskDemoEnabled/);
-	assert.match(useWorkspace, /setDemoEnabled/);
-	assert.match(app, /demoEnabled=\{data\.demoEnabled\}/);
-	assert.match(app, /onToggleDemo=\{data\.setDemoEnabled\}/);
+test("SettingsDialog omits removed v4 演示 Task 动画 toggle", () => {
+	assert.doesNotMatch(settings, /演示 Task 动画|onToggleDemo|demoEnabled/);
+	assert.doesNotMatch(useWorkspace, /setDemoEnabled/);
+	assert.doesNotMatch(app, /demoEnabled=|onToggleDemo=/);
 	assert.doesNotMatch(settings, /fetch\(|post/);
 });
 

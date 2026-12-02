@@ -148,7 +148,6 @@ test("the core notice is text-only and mounted once above all views and settings
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const hook = readFileSync(new URL("../src/useWorkspace.ts", import.meta.url), "utf8");
   const dialog = readFileSync(new URL("../src/components/ui/dialog.tsx", import.meta.url), "utf8");
-  const inboxDialog = readFileSync(new URL("../src/InboxDialog.tsx", import.meta.url), "utf8");
   const settingsDialog = readFileSync(new URL("../src/SettingsDialog.tsx", import.meta.url), "utf8");
 
   function extractZIndices(fragment) {
@@ -196,7 +195,7 @@ test("the core notice is text-only and mounted once above all views and settings
     return null;
   }
 
-  const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<Alert role="status"[^>]*>\s*<AlertDescription[^>]*>核心无响应，请重启<\/AlertDescription>\s*<\/Alert>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/.exec(app);
+  const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<Alert role="status"[^>]*>\s*<AlertDescription[^>]*>核心无响应，请重启<\/AlertDescription>\s*<\/Alert>\s*<\/div>\}\s*\{settings && <SettingsDialog/.exec(app);
   assert.ok(bannerMatch, "App.tsx must mount the coreUnresponsive banner above dialogs");
   const bannerZValues = extractZIndices(bannerMatch[1]);
   assert.deepEqual(bannerZValues, [80]);
@@ -212,7 +211,7 @@ test("the core notice is text-only and mounted once above all views and settings
   assert.ok(contentZ.length > 0 && contentZ.every(z => Number.isFinite(z) && z < bannerZ),
     `DialogContent z-index (${contentZ.join(", ")}) must stay below banner z-${bannerZ}`);
 
-  for (const [name, src] of [["InboxDialog.tsx", inboxDialog], ["SettingsDialog.tsx", settingsDialog]]) {
+  for (const [name, src] of [["SettingsDialog.tsx", settingsDialog]]) {
     for (const tagName of ["DialogContent", "DialogOverlay"]) {
       let cursor = 0;
       while (true) {

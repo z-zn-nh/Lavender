@@ -13,7 +13,6 @@ const rightPanel = read("../src/RightPanel.tsx");
 const searchDialog = read("../src/SearchDialog.tsx");
 const settingsDialog = read("../src/SettingsDialog.tsx");
 const sidebar = read("../src/Sidebar.tsx");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 
 test("Task view stays centered in full-width grid without 320px squeeze (TASK-39 #1)", () => {
@@ -45,16 +44,14 @@ test("TaskDetail anchors initial brief assignment at top, places C/W left and R/
 	assert.match(css, /@container task-detail \(inline-size < 1200px\)/);
 });
 
-test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar aligns ball gap with search/collapse, and Search UI animates (Round 3 / fix39 + V5)", () => {
+test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar Search animates, and chat header shows Lavender capsule", () => {
 	// 2-line thread item shows tabular-nums elapsed time on line 1 and runtime/approvals on line 2
 	assert.match(sidebar, /tabular-nums[^>]*>\s*\{timeText\}/);
 	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 	assert.match(sidebar, /onClick=\{\(\) => \{\s*onOpenSearch\?\.\(\);/);
 
-	// Collapsed Search adds mr-1.5 so first TaskBall matches 20px icon-to-icon spacing with toggle <-> search
 	assert.match(app, /collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="sidebar-top-search mr-1\.5/);
-	assert.match(taskBallMenu, /<div className="flex items-center gap-1">/);
-	assert.match(taskBallMenu, /className="task-ball-trigger"/);
+	assert.doesNotMatch(app, /TaskBallMenu/);
 
 	// Animated left-docked Search drawer (CAD prototype) wired to sidebar, top bar and Ctrl/Cmd+K
 	const searchMount = /(?:^|[\r\n>])[ \t]*(?:\{\s*searchOpen\s*&&\s*)?(<SearchDialog\b[\s\S]*?\/>)/.exec(app);
@@ -72,10 +69,9 @@ test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar aligns b
 	assert.match(css, /@keyframes lav-search-in/);
 	assert.match(css, /@keyframes lav-search-out/);
 
-	// Single unified Muse-style chat header capsule & higher avatar: shows Lavender name only when there is no work content
-	assert.match(app, /const hasWorkContent = Boolean\(running \|\| state !== "idle"\);/);
+	// Unified chat header capsule shows Lavender name without legacy running-task controls
 	assert.match(app, /<Badge variant="outline" className="chat-status-capsule[\s\S]*?bg-card">/);
-	assert.match(app, /\{!hasWorkContent \? <>\s*<span[^>]*>Lavender<\/span>/);
+	assert.match(app, /<span[^>]*>Lavender<\/span>/);
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
 

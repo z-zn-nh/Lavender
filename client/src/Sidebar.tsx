@@ -15,7 +15,6 @@ import {
 	Plus,
 	Search,
 	Settings,
-	Zap,
 } from "lucide-react";
 import type { ThreadView } from "./api";
 import { desktop } from "./WindowControls";
@@ -330,21 +329,6 @@ function SidebarInner({
 							</SidebarMenuItem>
 
 							<SidebarMenuItem>
-								<SidebarMenuButton
-									size="sm"
-									isActive={view === "automation"}
-									aria-current={view === "automation" ? "page" : undefined}
-									onClick={() => {
-										onNavigate("automation");
-										closeMobileDrawer();
-									}}
-								>
-									<Zap strokeWidth={1.5} />
-									<span>自动化</span>
-								</SidebarMenuButton>
-							</SidebarMenuItem>
-
-							<SidebarMenuItem>
 								<DropdownMenu>
 									<DropdownMenuTrigger asChild>
 										<SidebarMenuButton size="sm" aria-label={`项目范围：${scopeLabel}`}>
@@ -580,7 +564,7 @@ function SidebarInner({
 
 /**
  * Left navigation sidebar (fix39 layout wired to v5 folders & threads):
- * top collapse + register-folder bar, 搜索 / 插件 / 空间 / 自动化, All projects / folder / No project scope,
+ * top collapse + register-folder bar, 搜索 / 插件 / 空间, All projects / folder / No project scope,
  * 2-line Threads list from real V5 threads, bottom 设置 + 连接器 footer, and 220-320px SidebarRail resizer.
  */
 export default function Sidebar(props: SidebarProps) {

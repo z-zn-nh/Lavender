@@ -37,13 +37,10 @@ test("expanded sidebar puts v5 folders in All projects dropdown and renders flat
 	assert.match(sidebarMount[0], /\bonSelectThread=\{openThread\}/);
 });
 
-test("top-bar TaskBallMenu is shown only when collapsed with active tasks and uses ~150ms fade transition (TASK-37 #2 & #3)", () => {
-	assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
-	assert.match(app, /const \[renderTopBalls, setRenderTopBalls\] = useState\(topBallsVisible\);/);
-	assert.match(app, /window\.setTimeout\(\(\) => setRenderTopBalls\(false\), 150\);/);
+test("v4 top-bar TaskBallMenu and task-balls-fade-in CSS are removed while sidebar padding transition remains", () => {
 	assert.match(app, /transition-\[padding\] duration-200 ease-out \$\{collapsed \? "pl-12" : "pl-3"\}/);
-	assert.match(app, /\{renderTopBalls && <div className=\{`transition-opacity duration-150 ease-out \$\{topBallsVisible \? "task-balls-fade-in opacity-100" : "pointer-events-none opacity-0"\}`\}>\s*<TaskBallMenu/);
-	assert.match(css, /\.task-balls-fade-in\s*\{\s*animation:\s*lav-enter 150ms ease-out both;\s*\}/);
+	assert.doesNotMatch(app, /topBallsVisible|renderTopBalls|<TaskBallMenu/);
+	assert.doesNotMatch(css, /\.task-balls-fade-in\b/);
 });
 
 test("RightPanel remains single-Task on the task route (TASK-37 #4)", () => {

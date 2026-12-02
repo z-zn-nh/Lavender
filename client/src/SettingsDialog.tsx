@@ -33,8 +33,6 @@ function ThemeDots({ background, text, accent }: { background: string; text: str
 export default function SettingsDialog({
 	page,
 	connected,
-	demoEnabled = false,
-	onToggleDemo,
 	theme = "dark",
 	onChangeTheme,
 	colorTheme = DEFAULT_COLOR_THEME_ID,
@@ -43,8 +41,6 @@ export default function SettingsDialog({
 }: {
 	page: SettingsPage;
 	connected: boolean;
-	demoEnabled?: boolean;
-	onToggleDemo?: (enabled: boolean) => void;
 	theme?: ThemeMode;
 	onChangeTheme?: (theme: ThemeMode) => void;
 	colorTheme?: ColorThemeId;
@@ -172,18 +168,6 @@ export default function SettingsDialog({
 					</ScrollArea>
 				</div>
 				<div className="flex items-center justify-between py-2.5 text-sm"><span className="text-muted-foreground">服务连接</span><strong className="font-normal text-foreground">{connected ? "已连接" : "正在重连"}</strong></div>
-				<div className="flex items-center justify-between py-2.5 text-sm">
-					<span className="text-muted-foreground">演示 Task 动画</span>
-					<button
-						type="button"
-						role="switch"
-						aria-checked={demoEnabled}
-						aria-label="演示 Task 动画"
-						onClick={() => onToggleDemo?.(!demoEnabled)}
-						className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${demoEnabled ? "bg-primary" : "bg-foreground/[0.14]"}`}>
-						<span className={`pointer-events-none block size-4 rounded-full bg-background transition-transform duration-150 ${demoEnabled ? "translate-x-4" : "translate-x-0.5"}`} />
-					</button>
-				</div>
 				<label className="flex items-center justify-between gap-3 py-2.5 text-sm text-muted-foreground">
 					<span>未配置 Flash 时允许主力模型代审</span>
 					<button type="button" role="switch" aria-checked={allowMainModel === true}

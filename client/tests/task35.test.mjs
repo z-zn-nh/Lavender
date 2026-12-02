@@ -9,7 +9,6 @@ const css = read("../src/index.css");
 const pageView = read("../src/PageView.tsx");
 const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
-const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 
 const badgeTsx = read("../src/components/ui/badge.tsx");
@@ -34,7 +33,6 @@ test("no border-r or border-l divider classes remain across layout and page comp
 		["Chat.tsx", chat],
 		["TaskDetail.tsx", taskDetail],
 		["PageView.tsx", pageView],
-		["TaskBallMenu.tsx", taskBallMenu],
 	]) {
 		assert.doesNotMatch(src, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, `${name} must not render border-r or border-l dividers`);
 	}
@@ -57,7 +55,7 @@ test("collapsed top-left icons align on titlebar row and persistent bottom-left 
 	assert.match(css, /\.app\.sidebar-collapsed \.chat-log,\s*\.app\.sidebar-collapsed \.chat-log \+ div\s*\{[^}]*padding-left:\s*clamp\(0px,\s*calc\(920px - 100%\),\s*48px\);/);
 });
 
-test("unified Task status capsule stays inside --chat-header-h and never overlaps chat bubbles (TASK-35 #5 / Round 3)", () => {
+test("unified status capsule stays inside --chat-header-h and never overlaps chat bubbles (TASK-35 #5 / Round 3)", () => {
 	const declaration = (name) => {
 		const found = new RegExp(`--${name}:\\s*([^;]+);`).exec(css);
 		assert.ok(found, `index.css must declare --${name}`);
@@ -91,7 +89,8 @@ test("unified Task status capsule stays inside --chat-header-h and never overlap
 	const headerBlockMatch = /<header className="([^"]*h-\[var\(--chat-header-h\)\][^"]*)">\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<div className="([^"]*)"[^>]*\/>\s*<Badge\b[^>]*className="([^"]*\bchat-status-capsule\b[^"]*)"[^>]*>([\s\S]*?)<\/Badge>\s*<\/header>/.exec(app);
 	assert.ok(headerBlockMatch, "App.tsx must render chat header with avatar spacer and Badge.chat-status-capsule");
 	const [, headerClass, avatarSpacerClass, capsuleClass, capsuleInner] = headerBlockMatch;
-	assert.match(capsuleInner, /foregroundTask\.task\.goal/);
+	assert.doesNotMatch(capsuleInner, /foregroundTask\.task\.goal/);
+	assert.match(capsuleInner, /<span[^>]*>Lavender<\/span>/);
 
 	const badgeBaseMatch = /const badgeVariants = cva\(\s*"([^"]+)"/.exec(badgeTsx);
 	assert.ok(badgeBaseMatch, "badge.tsx must define badgeVariants base classes");
@@ -150,7 +149,6 @@ test("unified Task status capsule stays inside --chat-header-h and never overlap
 		}
 	}
 	assert.ok(!capsuleBaseTokens.includes("flex-wrap"), ".chat-status-capsule must stay single-line");
-	assert.match(capsuleInner, /\bmin-w-0\b[^\n]*[\s\S]*?\btruncate\b/);
 
 	const capsuleLineBoxPx = maxLineHeightPx + capsulePy * 2 + borderPx;
 	const capsuleBottom = headerPt + avatarH + capsuleMt + Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights);

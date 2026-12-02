@@ -7,9 +7,8 @@ import PanelView from "./PanelView";
 import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./Sidebar";
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
-import InboxDialog from "./InboxDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Bell, Check, Inbox, Lock, Moon, PanelRight, Sun, X } from "lucide-react";
+import { Moon, PanelRight, Sun } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -18,25 +17,19 @@ import ThreadContextPanel, { THREAD_CONTEXT_DRAWER_QUERY } from "./ThreadContext
 import { projectThreadContext } from "./threadContextModel";
 import { useThreadContextEvents } from "./useThreadContextEvents";
 import SearchDialog from "./SearchDialog";
-import TaskBallMenu from "./TaskBallMenu";
 import TaskDetail from "./TaskDetail";
 import ThreadView from "./ThreadView";
 import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
-import { Avatar, Icon, TaskBall } from "./ui";
-import { patchAutomation, reanchorAutomation } from "./api";
-import type { Approval, AutomationItem, ThreadApprovalView } from "./api";
-import { taskBallColor } from "./demoTasks";
-import { AUTOMATION_PROMPT_TEMPLATE } from "./promptTemplates";
-import { buildApprovalQuoteContext, buildHiddenReconcileApprovals, folderDisplayName } from "./v5WorkspaceModel";
-import type { ApprovalQuoteContext, PendingApprovalItem } from "./v5WorkspaceModel";
+import { Avatar, Icon } from "./ui";
+import type { Approval, ThreadApprovalView } from "./api";
+import { buildApprovalQuoteContext } from "./v5WorkspaceModel";
+import type { ApprovalQuoteContext } from "./v5WorkspaceModel";
 import {
 	SIDEBAR_WIDTH_KEY,
 	applyColorTheme,
-	approvalPreview,
 	clampSidebarWidth,
-	errorText,
 	readColorTheme,
 	readSidebarWidth,
 	readTheme,
@@ -49,14 +42,7 @@ import { useWorkspace } from "./useWorkspace";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Item, ItemContent } from "@/components/ui/item";
 
-const ACTIVE = new Set(["open", "running", "waiting_user"]);
 type SidebarView = "chat" | NavTarget | "task" | "thread" | "panel";
 export type AppRoute =
 	| { kind: "chat" }
@@ -66,7 +52,6 @@ export type AppRoute =
 	| { kind: "panel"; panelId: string };
 const PAGE_TITLES: Record<NavTarget, string> = {
 	library: "空间与历史",
-	automation: "自动化",
 	connectors: "连接器",
 	plugins: "插件",
 };
@@ -76,18 +61,14 @@ export default function App() {
 	const [collapsed, setCollapsed] = useState(() => window.matchMedia("(max-width: 760px)").matches);
 	const [mailCardId, setMailCardId] = useState<string | null>(null);
 	const [settings, setSettings] = useState<SettingsPage | null>(null);
-	const [inboxOpen, setInboxOpen] = useState(false);
 	const [workersOpen, setWorkersOpen] = useState(false);
-	const [approvalsOpen, setApprovalsOpen] = useState(false);
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
 	const [approvalQuote, setApprovalQuote] = useState<ApprovalQuoteContext | null>(null);
 	const [docPath, setDocPath] = useState<string | null>(null);
 	const [panelMaximized, setPanelMaximized] = useState(false);
-	const [background, setBackground] = useState<string | null>(null);
 	const [browserClosed, setBrowserClosed] = useState(false);
 	const [sending, setSending] = useState(false);
-	const [stopping, setStopping] = useState(false);
 	const [view, setView] = useState<SidebarView>("chat");
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 	const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -251,18 +232,6 @@ export default function App() {
 	const state: BotState = thinking ? "thinking" : data.conversation.failed || data.pending.some(card => ["attention", "connection", "error"].includes(card.kind)) ? "stuck"
 		: running || data.conversation.working ? "working" : data.pending.length || data.conversation.waiting ? "waiting" : "idle";
 	const { count: approvalCount, waiting: approvalDot } = data.approvalAttention;
-	const activeTasks = useMemo(() => data.tasks.filter(item => ACTIVE.has(item.task.status)
-		&& (item.task.status === "running" || item.runs.some(run => run.status === "running" || run.status === "pending"))), [data.tasks]);
-	const topBallsVisible = collapsed && activeTasks.length > 0;
-	const [renderTopBalls, setRenderTopBalls] = useState(topBallsVisible);
-	useEffect(() => {
-		if (topBallsVisible) {
-			setRenderTopBalls(true);
-			return;
-		}
-		const timer = window.setTimeout(() => setRenderTopBalls(false), 150);
-		return () => window.clearTimeout(timer);
-	}, [topBallsVisible]);
 
 	const browserActive = useMemo(() => {
 		let active = false;
@@ -293,16 +262,6 @@ export default function App() {
 		[data.threads, selectedThreadId],
 	);
 	const selectedThreadDetail = selectedThreadId ? data.threadDetails[selectedThreadId] ?? null : null;
-	const selectedThread = selectedThreadDetail ?? selectedThreadSummary;
-	const selectedThreadFolder = useMemo(() => {
-		if (!selectedThread) return null;
-		return data.folders.find(item => item.id === selectedThread.folder_id) ?? null;
-	}, [data.folders, selectedThread]);
-	const selectedThreadFolderName = selectedThreadDetail?.root_path
-		? folderDisplayName(selectedThreadDetail.root_path)
-		: selectedThreadFolder
-			? folderDisplayName(selectedThreadFolder.root_path)
-			: null;
 	const selectedPanel = useMemo(
 		() => (selectedPanelId ? data.panels.find(item => item.id === selectedPanelId) ?? null : null),
 		[data.panels, selectedPanelId],
@@ -404,70 +363,6 @@ export default function App() {
 		switchView("chat");
 	}
 
-	async function handleQuickApproval(item: PendingApprovalItem, action: "approve" | "reject") {
-		if (data.busyApprovalIds[item.approval.id] || data.reconcileFailedApprovalIds.has(item.approval.id)) return;
-		setActionError(null);
-		try {
-			await data.decide(item.approval, action, { surface: "topbar" });
-		} catch (exc) {
-			setActionError(errorText(exc));
-		}
-	}
-
-	function handleCreateFromTopBar() {
-		startPrompt(AUTOMATION_PROMPT_TEMPLATE);
-	}
-
-	async function toggleAutomation(item: AutomationItem) {
-		setActionError(null);
-		try {
-			await patchAutomation(item.id, { enabled: !item.enabled });
-			await data.refresh();
-		} catch (exc) {
-			setActionError(errorText(exc));
-		}
-	}
-	async function editDeterministicRule(item: AutomationItem, deterministic: boolean) {
-		const source = item.trigger.source;
-		if (item.trigger_kind !== "event" || typeof source !== "string") return;
-		await patchAutomation(item.id, { trigger: { ...item.trigger, source, deterministic } });
-		await data.refresh();
-	}
-	async function reanchorAutomationRule(item: AutomationItem) {
-		if (!item.reanchor_message_id) return;
-		if (!window.confirm(`确认将“${item.reanchor_quote ?? ""}”绑定为自动化设定吗？`)) return;
-		setActionError(null);
-		try {
-			await reanchorAutomation(item.id, item.reanchor_message_id);
-			await data.refresh();
-		} catch (exc) {
-			setActionError(errorText(exc));
-		}
-	}
-	async function convertAutomationToReminder(item: AutomationItem) {
-		setActionError(null);
-		try {
-			const prompt = typeof item.action.prompt === "string" ? item.action.prompt : item.name;
-			const conversationId = [item.action.conversation_id, item.trigger.conversation_id]
-				.find((id): id is string => typeof id === "string" && Boolean(id.trim()));
-			await patchAutomation(item.id, {
-				action: { text: prompt, conversation_id: conversationId },
-			});
-			await data.refresh();
-		} catch (exc) {
-			setActionError(errorText(exc));
-		}
-	}
-	async function stop() {
-		if (!running || stopping) return;
-		setStopping(true); setActionError(null);
-		try { await data.act(running.task.id, { action: "cancel" }); }
-		catch (exc) { setActionError(errorText(exc)); }
-		finally { setStopping(false); }
-	}
-
-	// Center x of the chat column within <main> so the single Router avatar
-	// tracks the chat column cleanly even when RightPanel is open.
 	// Center x of the chat column within <main> so the single Router avatar
 	// tracks the chat column cleanly even when a split RightPanel is open.
 	// Single-Task progress floats cleanly on the right without splitting the grid.
@@ -482,53 +377,12 @@ export default function App() {
 	const avatarStyle: CSSProperties = view === "chat"
 		? { left: chatCenterLeft, top: 14, width: 44, height: 44 }
 		: { left: `calc(100% - ${cornerRight} - 28px)`, top: 10, width: 28, height: 28 };
-	const topCreateVisible = view === "automation";
-	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0) + (topCreateVisible ? 36 : 0);
+	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0);
 	const topBarRightReserve = splitRightPanel
 		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
 		: `${rightPanelHeaderReserve}px`;
-	const foregroundTask = running && background !== running.task.id ? running : null;
-	const hasWorkContent = Boolean(running || state !== "idle");
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 	const hasNonChatBanner = view !== "chat" && Boolean(data.coreUnresponsive || showChatConnectionStatus || actionError);
-	async function handleReconcileApproval(approval: Approval) {
-		setActionError(null);
-		try {
-			await data.reconcileApproval(approval);
-		} catch (exc) {
-			setActionError(errorText(exc));
-		}
-	}
-	const hiddenReconcileApprovals = useMemo(
-		() =>
-			buildHiddenReconcileApprovals({
-				reconcileFailedIds: data.reconcileFailedApprovalIds,
-				visibleApprovalIds: new Set(data.pendingApprovals.map(item => item.approval.id)),
-				approvalById: data.approvalState.byId,
-				approvalHints: data.approvalHints,
-				decided: { ...data.approvalState.decided, ...data.decisions },
-			}),
-		[
-			data.approvalHints,
-			data.approvalState.byId,
-			data.approvalState.decided,
-			data.decisions,
-			data.pendingApprovals,
-			data.reconcileFailedApprovalIds,
-		],
-	);
-	async function handleReconcileHiddenApprovals() {
-		setActionError(null);
-		let firstError: string | null = null;
-		for (const apr of hiddenReconcileApprovals) {
-			try {
-				await data.reconcileApproval(apr);
-			} catch (exc) {
-				if (!firstError) firstError = errorText(exc);
-			}
-		}
-		if (firstError) setActionError(firstError);
-	}
 
 	return <div
 		className={`app ${collapsed ? "sidebar-collapsed" : "sidebar-expanded"} ${resizingSidebar ? "sidebar-resizing" : ""} ${searchOpen ? "search-open" : ""}`}
@@ -566,8 +420,8 @@ export default function App() {
 			workersCount={data.activeWorkerCount}
 			selectedThreadId={selectedThreadId} selectedPanelId={selectedPanelId}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
-			automations={data.automations} pendingCards={data.pending}
-			activeTasks={activeTasks} selectedTaskId={selectedTaskId}
+			pendingCards={data.pending}
+			selectedTaskId={selectedTaskId}
 			searchOpen={searchOpen} onOpenSearchChange={setSearchOpen}
 			onGoChat={() => switchView("chat")}
 			onNavigate={switchView} onSelectTask={openTask}
@@ -599,10 +453,6 @@ export default function App() {
 						className="sidebar-top-search mr-1.5 text-muted-foreground hover:text-foreground">
 						<Icon name="search" size={16} />
 					</Button>}
-					<Button type="button" variant="ghost" size="icon-sm" aria-label="收件箱" onClick={() => { setInboxOpen(true); void data.refresh(); }}
-						className="text-muted-foreground hover:text-foreground">
-						<Inbox className="size-4" aria-hidden="true" />
-					</Button>
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
 						className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-2">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
@@ -610,23 +460,15 @@ export default function App() {
 							Lavender
 						</Button>
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={16} />
+						<Avatar state={selectedTask.status === "running" && !usagePauses.has(selectedTask.id) ? "working" : "idle"} size={16} />
 						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-destructive">用量暂停</span>}
 					</div>}
-					{view === "thread" && <div className="task-title-enter flex min-w-0 max-w-[460px] shrink items-center gap-1.5">
+					{view === "thread" && <div className="task-title-enter flex min-w-0 shrink items-center gap-1.5">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
 							className="text-muted-foreground hover:text-foreground">
 							Lavender
 						</Button>
-						{selectedThreadFolderName && <>
-							<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-							<span className="max-w-[140px] shrink truncate text-sm text-muted-foreground">{selectedThreadFolderName}</span>
-						</>}
-						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">
-							{selectedThread?.goal ?? "线程"}
-						</h1>
 						<Button ref={threadContextOpener} type="button" variant="ghost" size="icon-sm" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
 							className="text-muted-foreground hover:text-foreground">
 							<PanelRight className="size-4" aria-hidden="true" />
@@ -654,203 +496,9 @@ export default function App() {
 							{PAGE_TITLES[view]}
 						</h1>
 					</div>}
-					{renderTopBalls && <div className={`transition-opacity duration-150 ease-out ${topBallsVisible ? "task-balls-fade-in opacity-100" : "pointer-events-none opacity-0"}`}>
-						<TaskBallMenu activeTasks={activeTasks} details={data.details} events={data.events} onSelectTask={openTask} />
-					</div>}
 				</div>
 				<div className="pointer-events-auto h-full min-w-3 flex-1" data-tauri-drag-region={desktop || undefined} aria-hidden="true" />
 				<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
-					<DropdownMenu open={approvalsOpen} onOpenChange={setApprovalsOpen}>
-						<DropdownMenuTrigger asChild>
-							<Button
-								type="button"
-								variant={data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads) || hiddenReconcileApprovals.length > 0 ? "secondary" : "outline"}
-								size="xs"
-								aria-label={`待确认 (${data.pendingApprovalGap.totalCount})`}
-								data-pending-approvals={data.pendingApprovalGap.totalCount}
-								className="tabular-nums"
-							>
-								<Bell className="size-3.5" strokeWidth={1.75} />
-								<span>待确认 ({data.pendingApprovalGap.totalCount})</span>
-							</Button>
-						</DropdownMenuTrigger>
-						<DropdownMenuContent align="end" className="w-96 max-w-[calc(100%-24px)]">
-							<div className="flex flex-col gap-2 p-2">
-								<div className="flex items-center justify-between px-1">
-									<span className="text-xs font-semibold text-foreground">
-										待确认审批 ({data.pendingApprovalGap.totalCount})
-									</span>
-									<span className="text-xs text-muted-foreground">点击直接处理或问 R</span>
-								</div>
-								{(data.resourceErrors.threads || data.pendingApprovalGap.unresolvedThreads.length > 0) && (
-									<Alert role="status">
-										<AlertDescription className="text-xs text-foreground">
-											<div className="flex w-full flex-col gap-1.5">
-												<div className="flex w-full items-center justify-between gap-2">
-													<span className="min-w-0 flex-1 font-semibold">
-														{data.resourceErrors.threads
-															? `线程列表同步失败：${data.resourceErrors.threads.message}`
-															: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
-													</span>
-													<Button type="button" variant="outline" size="xs" onClick={() => void data.refresh()}>
-														重试
-													</Button>
-												</div>
-												{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
-													<div className="flex flex-wrap gap-1.5">
-														{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
-															<Button
-																key={thread.id}
-																type="button"
-																variant="secondary"
-																size="xs"
-																onClick={() => {
-																	setApprovalsOpen(false);
-																	openThread(thread.id);
-																}}
-																className="max-w-full"
-															>
-																<span className="truncate">{thread.goal}</span>
-																<span className="shrink-0 text-muted-foreground">
-																	({missingCount} · {reason === "error" ? "失败" : "同步中"})
-																</span>
-															</Button>
-														))}
-													</div>
-												)}
-											</div>
-										</AlertDescription>
-									</Alert>
-								)}
-								{hiddenReconcileApprovals.length > 0 && (
-									<Alert variant="destructive">
-										<AlertDescription className="text-xs">
-											<div className="flex w-full items-center justify-between gap-2">
-												<span className="min-w-0 flex-1">
-													有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
-												</span>
-												<Button type="button" variant="outline" size="xs" onClick={() => void handleReconcileHiddenApprovals()}>
-													刷新状态
-												</Button>
-											</div>
-										</AlertDescription>
-									</Alert>
-								)}
-								{data.pendingApprovals.length === 0 ? (
-									data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads && hiddenReconcileApprovals.length === 0 ? (
-										<div className="flex flex-col items-center justify-center gap-1 py-8 text-center text-xs text-muted-foreground">
-											暂无待确认事项
-										</div>
-									) : null
-								) : (
-									<div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-0.5">
-										{data.pendingApprovals.map((item) => {
-											const preview = approvalPreview(item.approval);
-											const summary = preview.subject || preview.recipient || preview.draft || preview.description || item.approval.tool_name;
-											const sourceLabel = item.folderName && item.threadGoal
-												? `${item.folderName} · ${item.threadGoal}`
-												: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
-											const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
-											const isReconcileFailed = data.reconcileFailedApprovalIds.has(item.approval.id);
-											return (
-												<Item key={item.approval.id} variant="outline" size="sm">
-													<ItemContent>
-														<div className="flex items-center justify-between gap-2">
-															<span className="min-w-0 truncate text-xs font-semibold text-foreground">
-																{sourceLabel}
-															</span>
-															<div className="flex shrink-0 items-center gap-1">
-																{item.approval.user_only && (
-																	<Badge variant="secondary" aria-label="仅限本人亲手确认">
-																		<Lock strokeWidth={1.75} />
-																		<span>本人</span>
-																	</Badge>
-																)}
-																<Badge variant="outline" className="font-mono">
-																	{item.approval.tool_name}
-																</Badge>
-															</div>
-														</div>
-														<p className="line-clamp-2 break-words text-xs text-muted-foreground">
-															{summary}
-														</p>
-														<div className="mt-1 flex flex-wrap items-center gap-1.5">
-															<Button
-																type="button"
-																size="xs"
-																disabled={isBusy || isReconcileFailed}
-																onClick={() => void handleQuickApproval(item, "approve")}
-															>
-																<Check strokeWidth={2} />
-																<span>{isBusy ? "提交中…" : "批准"}</span>
-															</Button>
-															<Button
-																type="button"
-																variant="outline"
-																size="xs"
-																disabled={isBusy || isReconcileFailed}
-																onClick={() => void handleQuickApproval(item, "reject")}
-															>
-																<X strokeWidth={2} />
-																<span>拒绝</span>
-															</Button>
-															<Button
-																type="button"
-																variant="ghost"
-																size="xs"
-																onClick={() => {
-																	setApprovalsOpen(false);
-																	handleAskAboutApproval(item.approval, {
-																		folderName: item.folderName,
-																		threadGoal: item.threadGoal,
-																	});
-																}}
-																className="text-muted-foreground hover:text-foreground"
-															>
-																问 R
-															</Button>
-															{item.threadId && (
-																<Button
-																	type="button"
-																	variant="ghost"
-																	size="xs"
-																	onClick={() => {
-																		setApprovalsOpen(false);
-																		openThread(item.threadId!);
-																	}}
-																	className="text-muted-foreground hover:text-foreground"
-																>
-																	打开线程
-																</Button>
-															)}
-														</div>
-														{isReconcileFailed && (
-															<Alert variant="destructive" className="mt-1.5">
-																<AlertDescription className="text-xs">
-																	<div className="flex w-full items-center justify-between gap-2">
-																		<span>状态同步失败，请刷新确认</span>
-																		<Button
-																			type="button"
-																			variant="outline"
-																			size="xs"
-																			onClick={() => void handleReconcileApproval(item.approval)}
-																		>
-																			刷新状态
-																		</Button>
-																	</div>
-																</AlertDescription>
-															</Alert>
-														)}
-													</ItemContent>
-												</Item>
-											);
-										})}
-									</div>
-								)}
-							</div>
-						</DropdownMenuContent>
-					</DropdownMenu>
-
 					{view === "chat" && (() => {
 						const nextMode: ThemeMode = theme === "dark" ? "light" : "dark";
 						const canToggleVariant = themeSupportsMode(colorTheme, nextMode);
@@ -896,17 +544,6 @@ export default function App() {
 						<Avatar state={approvalDot ? "waiting" : state} size={26} badge={approvalCount} dot={approvalDot} />
 					</Button>}
 			</div>
-
-			{/* Top-bar "+" create action (TASK-31): placed in the window top bar
-			    on pages that support creation; inserts a prompt template into Chat. */}
-			{topCreateVisible && <div style={{ "--top-create-right": `calc(${cornerRight} + 36px)` } as CSSProperties}
-				className="bar-fade-enter absolute top-2 right-[var(--top-create-right)] z-50 flex h-8 items-center">
-				<Button type="button" variant="ghost" size="icon-sm" aria-label="新建自动化"
-					onClick={handleCreateFromTopBar}
-					className="text-muted-foreground hover:text-foreground">
-					<Icon name="plus" size={16} />
-				</Button>
-			</div>}
 
 			{view === "chat" && showChatConnectionStatus && (
 				<div
@@ -975,13 +612,10 @@ export default function App() {
 			)}
 
 			<div className={`grid min-h-0 flex-1 min-w-0 ${splitRightPanel ? panelMaximized ? "grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]" : "grid-cols-[minmax(0,1fr)_320px]" : "grid-cols-[minmax(0,1fr)]"}`}>
-				{(view === "library" || view === "automation" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
+				{(view === "library" || view === "connectors") && <PageView key={view} kind={view} tasks={data.tasks}
 					archivedTasks={data.archivedTasks} automations={data.automations}
 					hasTopBanner={hasNonChatBanner}
-					onTask={openTask} onToggleAutomation={item => void toggleAutomation(item)}
-					onReanchorAutomation={item => void reanchorAutomationRule(item)}
-					onConvertAutomationToReminder={item => void convertAutomationToReminder(item)}
-					onDeterministicRule={editDeterministicRule} />}
+					onTask={openTask} />}
 				{view === "panel" && selectedPanelId && (
 					<PanelView
 						panelId={selectedPanelId}
@@ -1053,31 +687,13 @@ export default function App() {
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
 						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
 						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
-					<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card">
-						{!hasWorkContent ? <>
+						<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card">
+							{state !== "idle" && <span className="breathe size-1.5 shrink-0 rounded-full bg-status-running" aria-hidden="true" />}
 							<span className="font-semibold text-foreground">Lavender</span>
 							<span className="text-muted-foreground" aria-hidden="true">·</span>
 							<span className="text-muted-foreground" role="status">{stateLabels[state]}</span>
-						</> : <>
-							<span className="breathe size-1.5 shrink-0 rounded-full bg-status-running" aria-hidden="true" />
-							{foregroundTask ? <Button type="button" variant="ghost" size="xs" onClick={() => openTask(foregroundTask.task.id)}
-								className="min-w-0 max-w-60 shrink">
-								<span className="truncate">{foregroundTask.task.goal}</span>
-							</Button> : running ? <Button type="button" variant="ghost" size="xs" onClick={() => openTask(running.task.id)}
-								className="min-w-0 max-w-52 shrink">
-								<span className="truncate">{running.task.goal}</span>
-							</Button> : null}
-							<span className="shrink-0 text-muted-foreground" role="status">
-								{running ? (foregroundTask ? `· ${stateLabels[state]}` : "· 后台中") : stateLabels[state]}
-							</span>
-							{running && <>
-								<span aria-hidden="true" className="shrink-0 text-muted-foreground/40">|</span>
-								{foregroundTask && <Button type="button" variant="ghost" size="xs" onClick={() => setBackground(running.task.id)}>转后台</Button>}
-								<Button type="button" variant="ghost" size="xs" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</Button>
-							</>}
-						</>}
-					</Badge>
-				</header>
+						</Badge>
+					</header>
 					<Chat
 						visible={view === "chat"}
 						events={data.events}
@@ -1134,9 +750,7 @@ export default function App() {
 				<AlertDescription className="text-xs">核心无响应，请重启</AlertDescription>
 			</Alert>
 		</div>}
-		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={async () => { await data.refresh(); }}
-			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}
-		{settings && <SettingsDialog page={settings} connected={data.connected} demoEnabled={data.demoEnabled} onToggleDemo={data.setDemoEnabled} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
+		{settings && <SettingsDialog page={settings} connected={data.connected} theme={theme} onChangeTheme={handleThemeChange} colorTheme={colorTheme} onChangeColorTheme={handleColorThemeChange} onClose={() => setSettings(null)} />}
 		<WorkersDialog open={workersOpen} onOpenChange={setWorkersOpen}
 			workers={data.workers} activeCount={data.activeWorkerCount}
 			loading={data.loading} loadError={data.resourceErrors.workers} onRetry={async () => { await data.refresh(); }}
@@ -1145,7 +759,7 @@ export default function App() {
 		<SearchDialog open={searchOpen} collapsed={collapsed} onOpenChange={setSearchOpen}
 			folders={data.folders} threads={data.threads}
 			tasks={data.tasks} archivedTasks={data.archivedTasks}
-			automations={data.automations} events={data.events}
+			events={data.events}
 			onSelectThread={openThread}
 			onSelectTask={openTask} onNavigate={switchView}
 			onGoChat={() => switchView("chat")} onOpenSettings={setSettings} />
