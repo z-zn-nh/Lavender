@@ -30,7 +30,7 @@ test("top bar shows at most 4 colored bouncing Task balls plus +N overflow (TASK
 	assert.match(taskBallMenu, /const MAX_TOP_TASK_BALLS = 4;/);
 	assert.match(taskBallMenu, /const topTasks = activeTasks\.slice\(0, MAX_TOP_TASK_BALLS\);/);
 	assert.match(taskBallMenu, /const overflowTasks = activeTasks\.length - topTasks\.length;/);
-	assert.match(taskBallMenu, /\{overflowTasks > 0 && <button[\s\S]*?className="task-ball-overflow/);
+	assert.match(taskBallMenu, /\{overflowTasks > 0 && <Button[\s\S]*?className="task-ball-overflow"/);
 	assert.match(taskBallMenu, /\+\{overflowTasks\}/);
 	assert.match(ui, /export function TaskBall/);
 	assert.match(css, /@keyframes lav-ball-bounce/);

@@ -11,18 +11,18 @@ export function ApprovalBody({ approval }: { approval: Approval }) {
 	return <div className="text-sm">
 		{preview.outbound ? <>
 			<div className="mb-2 flex flex-col gap-0.5">
-				<span className="text-xs text-dim">收件人</span>
-				<strong className="break-words text-sm font-normal text-ink">{preview.recipient || "此操作未提供收件人"}</strong>
+				<span className="text-xs text-muted-foreground">收件人</span>
+				<strong className="break-words text-sm font-normal text-foreground">{preview.recipient || "此操作未提供收件人"}</strong>
 			</div>
-			{preview.subject && <p className="mb-1.5 text-sm font-medium text-ink">{preview.subject}</p>}
-			<p className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs leading-relaxed text-dim">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
+			{preview.subject && <p className="mb-1.5 text-sm font-medium text-foreground">{preview.subject}</p>}
+			<p className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
 		</> : <>
 			{approval.tool_name === "automation_launch" ? <>
-				<span className="text-xs text-dim">自动化触发的新档案袋</span>
-				<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{String(approval.arguments.user_setting ?? "")}<br />本次自动化任务：{String(approval.arguments.goal ?? "")}</p>
+				<span className="text-xs text-muted-foreground">自动化触发的新档案袋</span>
+				<p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">{String(approval.arguments.user_setting ?? "")}<br />本次自动化任务：{String(approval.arguments.goal ?? "")}</p>
 			</> : <>
-			<span className="text-xs text-dim">{approval.tool_name === "workspace_delivery" ? "落盘提议" : approval.tool_name}</span>
-			<p className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{preview.description || "请确认是否允许这项操作。"}</p>
+			<span className="text-xs text-muted-foreground">{approval.tool_name === "workspace_delivery" ? "落盘提议" : approval.tool_name}</span>
+			<p className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">{preview.description || "请确认是否允许这项操作。"}</p>
 			</>}
 		</>}
 	</div>;

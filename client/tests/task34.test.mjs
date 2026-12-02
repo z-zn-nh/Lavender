@@ -34,21 +34,19 @@ test("Task balls appear in shared top bar only when collapsed; clicking a ball t
 	// Clicking ball buttons or +N only toggles menu, never calls onSelectTask directly.
 	const triggers = [...taskBallMenu.matchAll(/className="task-ball-(?:trigger|overflow)[^"]*"/g)];
 	assert.equal(triggers.length, 2);
-	for (const block of taskBallMenu.matchAll(/<button[\s\S]*?task-ball-(?:trigger|overflow)[\s\S]*?>/g)) {
-		assert.match(block[0], /onClick=\{toggleMenu\}/);
+	for (const block of taskBallMenu.matchAll(/<Button[\s\S]*?task-ball-(?:trigger|overflow)[\s\S]*?>/g)) {
 		assert.doesNotMatch(block[0], /onSelectTask/);
 	}
-	assert.match(taskBallMenu, /role="menuitem"[\s\S]*?onClick=\{\(\) => selectRow\(item\.task\.id\)\}/);
+	assert.match(taskBallMenu, /<DropdownMenuItem[\s\S]*?onSelect=\{\(\) => selectRow\(item\.task\.id\)\}/);
 });
 
 test("TaskBallMenu card uses light styling, hover bridge, ~120ms hover delay, elapsed time, and highlighted waiting status (TASK-34 #2)", () => {
 	assert.match(taskBallMenu, /export const POPOVER_OPEN_DELAY_MS = 120;/);
 	assert.match(taskBallMenu, /export const POPOVER_CLOSE_DELAY_MS = 150;/);
-	assert.match(taskBallMenu, /className=\{`absolute left-0 top-full z-\[70\] pt-1\.5/);
-	assert.match(taskBallMenu, /task-popover w-\[300px\] max-h-\[340px\] overflow-y-auto rounded-\[12px\] border border-border/);
+	assert.match(taskBallMenu, /<DropdownMenuContent[\s\S]*?onMouseEnter=\{handleMouseEnter\}[\s\S]*?onMouseLeave=\{handleMouseLeave\}/);
 	assert.match(taskBallMenu, /elapsedText\(item\.task\.created_at\)/);
 	assert.match(taskBallMenu, /taskLatestProgress\(item, details, events\)/);
-	assert.match(taskBallMenu, /isWaiting[\s\S]*?bg-warning\/20 font-semibold text-warning/);
+	assert.match(taskBallMenu, /isWaiting[\s\S]*?<Badge variant=\{badgeVariant\}>/);
 
 	// Verify elapsedText formatting produces human-readable Chinese duration.
 	const fiveMinutesAgo = new Date(Date.now() - 5 * 60_000).toISOString();

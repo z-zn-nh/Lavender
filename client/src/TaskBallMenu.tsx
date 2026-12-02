@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { InboxDetail, LavenderEvent, TaskView } from "./api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { taskBallColor } from "./demoTasks";
 import { TaskBall } from "./ui";
 import { elapsedText, record, taskStatusLabels, text } from "./workspaceModel";
@@ -52,8 +62,6 @@ export default function TaskBallMenu({
 }) {
 	const [open, setOpen] = useState(false);
 	const areaRef = useRef<HTMLDivElement>(null);
-	const menuRef = useRef<HTMLDivElement>(null);
-	const firstTriggerRef = useRef<HTMLButtonElement>(null);
 	const openTimer = useRef<number | null>(null);
 	const closeTimer = useRef<number | null>(null);
 
@@ -69,18 +77,6 @@ export default function TaskBallMenu({
 	}, []);
 
 	useEffect(() => () => clearTimers(), [clearTimers]);
-
-	useEffect(() => {
-		if (!open) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (areaRef.current && !areaRef.current.contains(event.target as Node)) {
-				clearTimers();
-				setOpen(false);
-			}
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		return () => document.removeEventListener("pointerdown", onPointerDown);
-	}, [clearTimers, open]);
 
 	if (activeTasks.length === 0) return null;
 
@@ -111,6 +107,11 @@ export default function TaskBallMenu({
 		}, POPOVER_CLOSE_DELAY_MS);
 	}
 
+	function handleOpenChange(next: boolean) {
+		clearTimers();
+		setOpen(next);
+	}
+
 	function toggleMenu() {
 		clearTimers();
 		setOpen(value => !value);
@@ -122,115 +123,94 @@ export default function TaskBallMenu({
 		onSelectTask(taskId);
 	}
 
-	function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-		if (event.key === "Escape" && open) {
+	function handleTriggerKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+		if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !open) {
 			event.preventDefault();
 			clearTimers();
-			setOpen(false);
-			firstTriggerRef.current?.focus();
-			return;
-		}
-		if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-			event.preventDefault();
-			if (!open) {
-				clearTimers();
-				setOpen(true);
-				requestAnimationFrame(() => {
-					const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
-					const target = event.key === "ArrowUp" ? items?.[items.length - 1] : items?.[0];
-					target?.focus();
-				});
-				return;
-			}
-			const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
-			if (items.length === 0) return;
-			const currentIndex = items.findIndex(el => el === document.activeElement);
-			const nextIndex = currentIndex === -1
-				? (event.key === "ArrowDown" ? 0 : items.length - 1)
-				: (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-			items[nextIndex]?.focus();
+			setOpen(true);
 		}
 	}
 
-	return <div
-		ref={areaRef}
-		className="task-ball-menu relative inline-flex shrink-0 items-center"
-		onMouseEnter={handleMouseEnter}
-		onMouseLeave={handleMouseLeave}
-		onKeyDown={handleKeyDown}>
-		<div className="flex items-center gap-1">
-			{topTasks.map((item, index) => <button
-				key={item.task.id}
-				ref={index === 0 ? firstTriggerRef : undefined}
-				type="button"
-				onClick={toggleMenu}
-				aria-haspopup="menu"
-				aria-expanded={open}
-				aria-label={`${item.task.goal} · 查看全部进行中任务`}
-				className="task-ball-trigger flex size-6 items-center justify-center rounded-full outline-none transition-opacity duration-150 hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring">
-				<TaskBall working={item.task.status === "running"} color={taskBallColor(item.task.id)} size={15} index={index} />
-			</button>)}
-			{overflowTasks > 0 && <button
-				type="button"
-				onClick={toggleMenu}
-				aria-haspopup="menu"
-				aria-expanded={open}
-				aria-label={`查看全部 ${activeTasks.length} 个进行中任务`}
-				className="task-ball-overflow rounded-full px-1 py-0.5 text-xs font-medium text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink focus-visible:ring-2 focus-visible:ring-ring">
-				+{overflowTasks}
-			</button>}
-		</div>
-
-		{/* Transparent pt-1.5 bridge inside areaRef keeps hover active between trigger and card. */}
-		<div className={`absolute left-0 top-full z-[70] pt-1.5 ${open ? "pointer-events-auto" : "pointer-events-none"}`}>
-			<div
-				ref={menuRef}
-				role="menu"
-				aria-label="全部进行中任务"
-				data-state={open ? "open" : "closed"}
-				inert={!open}
-				aria-hidden={!open}
-				className="task-popover w-[300px] max-h-[340px] overflow-y-auto rounded-[12px] border border-border bg-popover p-1.5 shadow-[var(--popover-shadow)]">
-				<div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium tracking-[0.04em] text-dim">
-					进行中的 Task（{activeTasks.length}）
-				</div>
-				<div className="flex flex-col gap-0.5">
-					{activeTasks.map((item, index) => {
-						const working = item.task.status === "running";
-						const status = item.task.status;
-						const isWaiting = status === "waiting_user";
-						const badgeClass = isWaiting
-							? "bg-warning/20 font-semibold text-warning"
-							: status === "running"
-								? "bg-lav/15 text-bot"
-								: "bg-foreground/[0.07] text-dim";
-						const summary = taskLatestProgress(item, details, events);
-						const elapsed = elapsedText(item.task.created_at);
-						return <button
-							key={item.task.id}
-							type="button"
-							role="menuitem"
-							onClick={() => selectRow(item.task.id)}
-							className="flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-foreground/[0.06] focus-visible:bg-foreground/[0.06] focus-visible:outline-none">
-							<span className="pt-0.5">
-								<TaskBall working={working} color={taskBallColor(item.task.id)} size={16} index={index} />
-							</span>
-							<span className="flex min-w-0 flex-1 flex-col gap-0.5">
-								<span className="flex items-center justify-between gap-2">
-									<span className="truncate text-[13px] font-medium text-ink">{item.task.goal}</span>
-									<span className="shrink-0 text-[11px] text-dim">{elapsed}</span>
-								</span>
-								<span className="flex items-center gap-1.5">
-									<span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none ${badgeClass}`}>
-										{taskStatusLabels[status] ?? status}
-									</span>
-									<span className="truncate text-xs text-dim">{summary}</span>
-								</span>
-							</span>
-						</button>;
-					})}
-				</div>
+	return <DropdownMenu open={open} onOpenChange={handleOpenChange}>
+		<div
+			ref={areaRef}
+			className="task-ball-menu relative inline-flex shrink-0 items-center"
+			onMouseEnter={handleMouseEnter}
+			onMouseLeave={handleMouseLeave}
+			onKeyDown={handleTriggerKeyDown}>
+			<div className="flex items-center gap-1">
+				{topTasks.map((item, index) => {
+					const triggerButton = <Button
+						key={item.task.id}
+						type="button"
+						variant="ghost"
+						size="icon-xs"
+						onClick={index === 0 ? undefined : toggleMenu}
+						aria-haspopup="menu"
+						aria-expanded={open}
+						aria-label={`${item.task.goal} · 查看全部进行中任务`}
+						className="task-ball-trigger">
+						<TaskBall working={item.task.status === "running"} color={taskBallColor(item.task.id)} size={16} index={index} />
+					</Button>;
+					return index === 0
+						? <DropdownMenuTrigger key={item.task.id} asChild>{triggerButton}</DropdownMenuTrigger>
+						: triggerButton;
+				})}
+				{overflowTasks > 0 && <Button
+					type="button"
+					variant="ghost"
+					size="xs"
+					onClick={toggleMenu}
+					aria-haspopup="menu"
+					aria-expanded={open}
+					aria-label={`查看全部 ${activeTasks.length} 个进行中任务`}
+					className="task-ball-overflow">
+					+{overflowTasks}
+				</Button>}
 			</div>
 		</div>
-	</div>;
+
+		<DropdownMenuContent
+			align="start"
+			className="w-72 max-h-80"
+			onMouseEnter={handleMouseEnter}
+			onMouseLeave={handleMouseLeave}
+			onPointerDownOutside={event => {
+				if (areaRef.current?.contains(event.target as Node)) event.preventDefault();
+			}}>
+			<DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+				进行中的 Task（{activeTasks.length}）
+			</DropdownMenuLabel>
+			<DropdownMenuGroup>
+				{activeTasks.map((item, index) => {
+					const working = item.task.status === "running";
+					const status = item.task.status;
+					const isWaiting = status === "waiting_user";
+					const badgeVariant = isWaiting ? "default" : status === "running" ? "secondary" : "outline";
+					const summary = taskLatestProgress(item, details, events);
+					const elapsed = elapsedText(item.task.created_at);
+					return <DropdownMenuItem
+						key={item.task.id}
+						onSelect={() => selectRow(item.task.id)}
+						className="items-start">
+						<span className="pt-0.5">
+							<TaskBall working={working} color={taskBallColor(item.task.id)} size={16} index={index} />
+						</span>
+						<span className="flex min-w-0 flex-1 flex-col gap-0.5">
+							<span className="flex items-center justify-between gap-2">
+								<span className="truncate text-sm font-medium text-foreground">{item.task.goal}</span>
+								<span className="shrink-0 text-xs text-muted-foreground">{elapsed}</span>
+							</span>
+							<span className="flex items-center gap-1.5">
+								<Badge variant={badgeVariant}>
+									{taskStatusLabels[status] ?? status}
+								</Badge>
+								<span className="truncate text-xs text-muted-foreground">{summary}</span>
+							</span>
+						</span>
+					</DropdownMenuItem>;
+				})}
+			</DropdownMenuGroup>
+		</DropdownMenuContent>
+	</DropdownMenu>;
 }

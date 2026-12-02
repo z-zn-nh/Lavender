@@ -53,7 +53,7 @@ test("Sidebar places thread time in tooltip, top-bar aligns ball gap with search
 	// Collapsed Search adds mr-1.5 so first TaskBall matches 20px icon-to-icon spacing with toggle <-> search
 	assert.match(app, /collapsed && <button type="button" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="mr-1\.5 flex size-8/);
 	assert.match(taskBallMenu, /<div className="flex items-center gap-1">/);
-	assert.match(taskBallMenu, /task-ball-trigger flex size-6/);
+	assert.match(taskBallMenu, /className="task-ball-trigger"/);
 
 	// Animated left-docked Search drawer (CAD prototype) wired to sidebar, top bar and Ctrl/Cmd+K
 	const searchMount = /(?:^|[\r\n>])[ \t]*(?:\{\s*searchOpen\s*&&\s*)?(<SearchDialog\b[\s\S]*?\/>)/.exec(app);

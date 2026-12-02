@@ -122,11 +122,10 @@ test("sidebar width is draggable within 220-320px, resets to 256px on double cli
 
 test("top bar Task balls open accessible hover/keyboard dropdown listing all active tasks (TASK-33 #5 / TASK-34 #2)", () => {
 	assert.match(taskBallMenu, /const POPOVER_CLOSE_DELAY_MS = 150;/);
-	assert.match(taskBallMenu, /onMouseEnter=\{handleMouseEnter\}\s*onMouseLeave=\{handleMouseLeave\}\s*onKeyDown=\{handleKeyDown\}/);
-	assert.match(taskBallMenu, /role="menu"\s*aria-label="全部进行中任务"/);
-	assert.match(taskBallMenu, /data-state=\{open \? "open" : "closed"\}/);
+	assert.match(taskBallMenu, /onMouseEnter=\{handleMouseEnter\}\s*onMouseLeave=\{handleMouseLeave\}/);
+	assert.match(taskBallMenu, /<DropdownMenu open=\{open\} onOpenChange=\{handleOpenChange\}>/);
+	assert.match(taskBallMenu, /<DropdownMenuContent[\s\S]*?<DropdownMenuItem/);
 	assert.match(taskBallMenu, /activeTasks\.map\(\(item, index\) =>/);
-	assert.match(taskBallMenu, /event\.key === "Escape"/);
 	assert.match(taskBallMenu, /event\.key === "ArrowDown" \|\| event\.key === "ArrowUp"/);
 	assert.match(css, /\.task-popover\s*\{[\s\S]*?transition:\s*opacity 150ms ease-out,\s*transform 150ms ease-out;/);
 });

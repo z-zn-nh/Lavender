@@ -161,7 +161,7 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 			</g>
 		</svg>
 		{badge > 0 ? <span className="avatar-badge">{badge}</span>
-			: dot && state === "waiting" && <span className="absolute right-0 top-0 size-2 rounded-full bg-lav ring-1 ring-background" />}
+			: dot && state === "waiting" && <span className="absolute right-0 top-0 size-2 rounded-full bg-status-attention ring-1 ring-background" />}
 	</span>;
 }
 

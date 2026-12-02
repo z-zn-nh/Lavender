@@ -111,8 +111,8 @@
 	--sidebar-foreground: #18181b;
 	--sidebar-folder: #3f3f46;
 	--sidebar-item: #3f3f46;
-	--sidebar-primary: #8f744f;
-	--sidebar-primary-foreground: #faf9f7;
+	--sidebar-primary: #18181b;
+	--sidebar-primary-foreground: #fafafa;
 	--sidebar-accent: rgba(24, 24, 27, 0.075);
 	--sidebar-accent-foreground: #18181b;
 	--sidebar-active: rgba(24, 24, 27, 0.075);
@@ -124,7 +124,7 @@
 	--sidebar-divider: rgba(24, 24, 27, 0.06);
 	--sidebar-tree-guide: rgba(24, 24, 27, 0.08);
 	--sidebar-tree-guide-hover: rgba(24, 24, 27, 0.16);
-	--sidebar-ring: #8f744f;
+	--sidebar-ring: #18181b;
 	--switcher-track: rgba(24, 24, 27, 0.055);
 	--switcher-thumb: #ffffff;
 	--switcher-thumb-shadow:
@@ -238,8 +238,8 @@
 	--sidebar-foreground: #f4f4f5;
 	--sidebar-folder: #a1a1aa;
 	--sidebar-item: #c4c4cc;
-	--sidebar-primary: #a68c67;
-	--sidebar-primary-foreground: #1a1815;
+	--sidebar-primary: #fafafa;
+	--sidebar-primary-foreground: #09090b;
 	--sidebar-accent: rgba(255, 255, 255, 0.09);
 	--sidebar-accent-foreground: #f4f4f5;
 	--sidebar-active: rgba(255, 255, 255, 0.09);
@@ -251,7 +251,7 @@
 	--sidebar-divider: rgba(255, 255, 255, 0.06);
 	--sidebar-tree-guide: rgba(255, 255, 255, 0.07);
 	--sidebar-tree-guide-hover: rgba(255, 255, 255, 0.16);
-	--sidebar-ring: #a68c67;
+	--sidebar-ring: #d4d4d8;
 	--switcher-track: rgba(255, 255, 255, 0.055);
 	--switcher-thumb: #222226;
 	--switcher-thumb-shadow:
