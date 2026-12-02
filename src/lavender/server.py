@@ -38,7 +38,6 @@ from lavender.events.sources.gmail_oauth import GmailOAuth, OAuthUnavailable
 from lavender.events.sources.local_dir import LocalDirectoryWatch
 from lavender.events.sources.rss import poll as poll_rss_feed
 from lavender.external_fetch import parse_url as parse_fetch_url
-from lavender.folder_registry import validate_folder_root
 from lavender.memory import MemoryStore
 from lavender.memory.dreaming import Dreamer, DreamError
 from lavender.memory.tools import memory_tools
@@ -58,13 +57,15 @@ from lavender.models.api import (
     ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, PanelsResponse, ProfileRevertRequest,
     RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
     ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadDiffResponse,
-    ThreadPromptRequest, ThreadPromptResponse, ThreadRuntimesResponse, ThreadsResponse, ThreadView,
+    ThreadHistoryResponse, ThreadPromptRequest, ThreadPromptResponse, ThreadRuntimesResponse, ThreadSettings,
+    ThreadState, ThreadUsageView, ThreadsResponse, ThreadView,
     LocalDirectoryWatchRequest, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
 from lavender.router import Router, Tool
 from lavender.router.approvals import approval_tools
+from lavender.router.thread_tools import thread_tools
 from lavender.router.security import (
     list_trash, list_versions, load_policy, restore_trash, restore_version,
 )
@@ -74,7 +75,7 @@ from lavender.router.workspace import (
     ensure_workspace, list_directory, read_file, relative_path, safe_workspace_path,
     router_workspace as resolve_router_workspace, workspace_tools,
 )
-from lavender.tasks import Scheduler, worker_capabilities
+from lavender.tasks import Scheduler
 from lavender.constants import WORKSPACE_DELIVERY_TOOL
 from lavender.tasks.cooldown_actions import CARD, CHOSEN, SPEND_TOOL, approve_spend, choose
 from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL
@@ -82,6 +83,7 @@ from lavender.tasks.dossier import dossier_state
 from lavender.tasks.lifecycle import stage as dossier_stage
 from lavender.tasks.pi_lifecycle import pi_brief
 from lavender.tasks.schedule import next_fire
+from lavender.tasks.thread_service import ThreadError, ThreadService
 from lavender.tasks.tools import (
     _answer_task, _cancel_task, _give_feedback, _retry_task, background_task_tools,
     script_task_tools, worker_task_tools,
@@ -1015,12 +1017,15 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         router = Router(repo, chosen,
                         [*tools, *script_task_tools(), *worker_task_tools(), *background_task_tools(),
                          *workspace_tools(), *memory_tools(), *persona_tools(),
-                         *approval_tools()], workspace,
+                         *approval_tools(), *thread_tools()], workspace,
                         plugins=[browser.plugin()] if browser.status()["enabled"] else [],
                         scheduler=task_scheduler, memory=memory, router_workspace=router_home)
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
+        app.state.thread_service = router.thread_service = ThreadService(
+            repo, task_scheduler, workspace, memory.root, router_home,
+        )
         refresh_local_dir_watches()
         app.state.dreamer = Dreamer(repo, chosen, memory)
         heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
@@ -1344,12 +1349,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         if action not in {"approve", "reject"}:
             raise HTTPException(status_code=422, detail="Expected approve or reject")
         try:
-            decided = app.state.scheduler.decide_thread_approval(
-                approval, "approved" if action == "approve" else "denied",
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from None
-        return ThreadApprovalView.model_validate(app.state.repo.thread_approval_view(thread, decided))
+            return app.state.thread_service.decide(thread["id"], approval.id, "approved" if action == "approve" else "denied")
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.post("/conversations/{conversation_id}/approvals/{approval_id}/actions")
     async def conversation_approval(conversation_id: str, approval_id: str,
@@ -1549,17 +1551,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         return FoldersResponse(folders=[FolderView.model_validate(dict(row)) for row in rows])
 
     def checked_folder_root(value: str) -> str:
-        router = app.state.router
-        database = Path(workspace) / "core.db" if str(db_path) == ":memory:" else Path(db_path)
         try:
-            return validate_folder_root(
-                value, workspace=Path(workspace), db_path=database, memory=router.memory.root,
-                router_workspace=router.router_workspace, policy=load_policy(workspace, create=False),
-            )
-        except (OSError, RuntimeError):
-            raise HTTPException(status_code=422, detail="Folder root is not an accessible directory") from None
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from None
+            return app.state.thread_service.folder_root(value)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.post("/folders", response_model=FolderView, responses={403: {"description": "Local user required"}})
     async def register_folder(body: FolderRegistrationRequest, request: Request) -> FolderView:
@@ -1583,62 +1578,22 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         return Response(status_code=204)
 
     @app.get("/threads", response_model=ThreadsResponse, responses={403: {"description": "Local user required"}})
-    async def get_threads(request: Request) -> ThreadsResponse:
-        """List registered threads by folder ID and thread ID without exposing adapter session state."""
+    async def get_threads(request: Request, state: ThreadState | None = None,
+                          include_archived: bool = False) -> ThreadsResponse:
         _require_local_user(request, detail="Only trusted local users can list threads")
-        return ThreadsResponse(threads=[ThreadView.model_validate(row) for row in app.state.repo.thread_statuses()])
+        return app.state.thread_service.list(state=state, include_archived=include_archived)
 
     def require_thread(thread_id: str) -> dict:
         try:
-            return app.state.repo.registered_thread(thread_id)
-        except KeyError:
-            raise HTTPException(status_code=404, detail="Thread not found") from None
-
-    def thread_approvals(thread: dict, task: Task) -> list[ThreadApprovalView]:
-        repo = app.state.repo
-        return [ThreadApprovalView.model_validate(repo.thread_approval_view(thread, approval))
-                for approval in repo.list(Approval, task_id=task.id, conversation_id=task.conversation_id)]
-
-    def thread_detail(thread_id: str) -> ThreadDetail:
-        entry = require_thread(thread_id)
-        repo = app.state.repo
-        task = repo.get(Task, entry["task_id"])
-        caps = worker_capabilities(entry["adapter"])
-        return ThreadDetail.model_validate({
-            **repo.thread_statuses(thread_id)[0],
-            "root_path": entry["root_path"], "has_session": entry["session_id"] is not None,
-            "directory_mode": entry["directory_mode"],
-            "capabilities": dict(caps) if caps is not None else None,
-            "approvals": thread_approvals(entry, task),
-        })
+            return app.state.thread_service.get(thread_id)[0]
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.get("/thread-runtimes", response_model=ThreadRuntimesResponse)
     async def get_thread_runtimes(request: Request) -> ThreadRuntimesResponse:
         _require_local_user(request, detail="Thread runtime availability is local only")
         from lavender.tasks.runtime_probe import probe_runtimes
         return ThreadRuntimesResponse(runtimes=probe_runtimes())
-
-    def worktree_sandbox_reason(adapter: str) -> str | None:
-        if os.name != "nt":
-            return None
-        from lavender.worker.external import sandbox_enabled
-        if sandbox_enabled(os.environ):
-            return None
-        if adapter == "pi_rpc" and os.environ.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") == "1":
-            return None
-        return "Windows 沙箱配置不允许此运行时使用独立 worktree。"
-
-    async def thread_worktree_base(root: str, adapter: str) -> str:
-        if adapter not in {"pi_rpc", "codex_app_server"}:
-            raise HTTPException(status_code=422, detail="此运行时不支持独立 worktree。")
-        if reason := worktree_sandbox_reason(adapter):
-            raise HTTPException(status_code=422, detail=reason)
-        from subprocess import TimeoutExpired
-        from lavender.tasks.worktree import capture_base_commit
-        try:
-            return await asyncio.to_thread(capture_base_commit, root, workspace=workspace)
-        except (OSError, ValueError, RuntimeError, TimeoutExpired):
-            raise HTTPException(status_code=422, detail="独立 worktree 需要有效的 Git 仓库根目录和至少一次提交。") from None
 
     @app.get("/folders/{folder_id}/thread-directory-options")
     async def get_thread_directory_options(folder_id: str, adapter: Annotated[str, Query(max_length=32)],
@@ -1652,12 +1607,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         shared_reason = worktree_reason = None
         if os.name == "nt" and adapter == "pi_rpc":
             from lavender.worker.external import sandbox_enabled
-            if sandbox_enabled(os.environ) or os.environ.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
+            if (os.environ.get("LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED") != "1"
+                    and (sandbox_enabled(os.environ) or os.environ.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1")):
                 shared_reason = "当前 Windows Pi 沙箱不支持共享目录。"
         try:
-            await thread_worktree_base(root, adapter)
-        except HTTPException as exc:
-            worktree_reason = exc.detail
+            await app.state.thread_service.worktree_base(root, adapter)
+        except ThreadError as exc:
+            worktree_reason = str(exc)
         response.headers["Cache-Control"] = "no-store"
         return {"shared_reason": shared_reason, "worktree_reason": worktree_reason}
 
@@ -1665,32 +1621,54 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
               responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"}})
     async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can create threads")
-        if "adapter" in body.model_fields_set and body.adapter != "gemini_acp":
-            from lavender.tasks.runtime_probe import runtime_available
-            if not runtime_available(body.adapter):
-                raise HTTPException(status_code=409, detail=f"{body.adapter} CLI is unavailable")
-        repo = app.state.repo
         try:
-            folder = repo.registered_folder(body.folder_id)
-            root = checked_folder_root(folder["root_path"])
-            directory_mode = body.directory_mode
-            worktree_repo = worktree_base = None
-            if directory_mode == "worktree":
-                worktree_repo = str(Path(root).resolve())
-                worktree_base = await thread_worktree_base(worktree_repo, body.adapter)
-            thread_id = repo.create_thread(body.folder_id, goal=body.goal, role=body.role,
-                                           conversation_id=body.conversation_id, adapter=body.adapter,
-                                           directory_mode=directory_mode, worktree_repo=worktree_repo,
-                                           worktree_base=worktree_base)
-        except KeyError:
-            raise HTTPException(status_code=404, detail="Folder not found") from None
-        return thread_detail(thread_id)
+            return await app.state.thread_service.create(body)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.get("/threads/{thread_id}", response_model=ThreadDetail,
              responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})
     async def get_thread(thread_id: str, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can read threads")
-        return thread_detail(thread_id)
+        try:
+            return app.state.thread_service.detail(thread_id)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    @app.get("/threads/{thread_id}/history", response_model=ThreadHistoryResponse)
+    async def get_thread_history(thread_id: str, request: Request, response: Response,
+                                 limit: Annotated[int, Query(ge=1, le=200)] = 20,
+                                 final_only: bool = False, mark_read: bool = True) -> ThreadHistoryResponse:
+        _require_local_user(request, detail="Thread history is local only")
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return app.state.thread_service.history(thread_id, limit=limit, final_only=final_only, mark_read=mark_read)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    @app.patch("/threads/{thread_id}/settings", response_model=ThreadSettings)
+    async def patch_thread_settings(thread_id: str, body: ThreadSettings, request: Request) -> ThreadSettings:
+        _require_local_user(request, detail="Thread settings are local only")
+        try:
+            return app.state.thread_service.settings(thread_id, body)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    @app.post("/threads/{thread_id}/archive", response_model=ThreadView)
+    async def post_thread_archive(thread_id: str, request: Request) -> ThreadView:
+        _require_local_user(request, detail="Thread archival is local only")
+        try:
+            return app.state.thread_service.archive(thread_id)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    @app.get("/threads/{thread_id}/usage", response_model=ThreadUsageView)
+    async def get_thread_usage(thread_id: str, request: Request) -> ThreadUsageView:
+        _require_local_user(request, detail="Thread usage is local only")
+        try:
+            return app.state.thread_service.usage(thread_id)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     thread_diff_slots = asyncio.Semaphore(2)
 
@@ -1733,7 +1711,9 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_thread_approvals(thread_id: str, request: Request) -> ThreadApprovalsResponse:
         _require_local_user(request, detail="Thread approvals are local only")
         thread = require_thread(thread_id)
-        return ThreadApprovalsResponse(approvals=thread_approvals(thread, app.state.repo.get(Task, thread["task_id"])))
+        return ThreadApprovalsResponse(approvals=app.state.thread_service.approvals(
+            thread, app.state.repo.get(Task, thread["task_id"]),
+        ))
 
     @app.post("/threads/{thread_id}/approvals/{approval_id}/actions", response_model=ThreadApprovalView,
               responses={403: {"description": "Local user required"}, 404: {"description": "Approval not found"},
@@ -1757,12 +1737,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                          409: {"description": "Thread cannot accept a prompt"}})
     async def prompt_thread(thread_id: str, body: ThreadPromptRequest, request: Request) -> ThreadPromptResponse:
         _require_local_user(request, detail="Only trusted local users can prompt threads")
-        thread = require_thread(thread_id)
         try:
-            mode, run_id = app.state.scheduler.prompt_thread(thread["task_id"], body.text)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from None
-        return ThreadPromptResponse(mode=mode, run_id=run_id)
+            return app.state.thread_service.prompt(thread_id, body)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.post("/threads/{thread_id}/cancel", response_model=ThreadCancelResponse,
               responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"},
@@ -1770,18 +1748,10 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def cancel_thread(thread_id: str, request: Request, body: ThreadCancelRequest | None = None
                             ) -> ThreadCancelResponse:
         _require_local_user(request, detail="Only trusted local users can cancel threads")
-        task_id = require_thread(thread_id)["task_id"]
-        whole = body is not None and body.cancel_thread
-        scheduler = app.state.scheduler
         try:
-            if whole:
-                await scheduler.cancel_task(task_id, trust="user_typed")
-                cancelled = True
-            else:
-                cancelled = await scheduler.cancel_run(task_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from None
-        return ThreadCancelResponse(cancelled=cancelled, cancel_thread=whole)
+            return await app.state.thread_service.stop(thread_id, whole=body is not None and body.cancel_thread)
+        except ThreadError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     @app.get("/workers", response_model=WorkersResponse, responses={403: {"description": "Local user required"}})
     async def get_workers(request: Request) -> WorkersResponse:

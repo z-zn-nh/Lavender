@@ -209,6 +209,37 @@ def _argv(workspace: Path, env, *, sandboxed=False, write=None, session_ref: str
     return argv
 
 
+def _thread_selection(env, settings: dict):
+    model, effort = settings.get("model"), settings.get("reasoning_effort")
+    if model is None and effort is None:
+        return env
+    raw = env.get("LAVENDER_PI_RPC_ARGV")
+    args = json.loads(raw) if raw is not None else DEFAULT_PI_ARGV
+    if not isinstance(args, list) or not args or not all(isinstance(arg, str) and arg for arg in args):
+        raise ValueError("LAVENDER_PI_RPC_ARGV must be a non-empty JSON argv list")
+    overrides = {}
+    values = dict(env)
+    if model is not None:
+        provider, sep, selector = model.partition("/")
+        overrides["--model"] = selector if sep else model
+        if sep:
+            overrides["--provider"] = provider
+    if effort is not None:
+        overrides["--thinking"] = effort
+    filtered = [args[0]]
+    tail = iter(args[1:])
+    for arg in tail:
+        flag, equals, _ = arg.partition("=")
+        if flag in overrides:
+            if not equals:
+                next(tail, None)
+        else:
+            filtered.append(arg)
+    filtered.extend(item for pair in overrides.items() for item in pair)
+    values["LAVENDER_PI_RPC_ARGV"] = json.dumps(filtered)
+    return values
+
+
 def _sandbox_options(workspace: Path, env, *, plain_thread: bool = False) -> dict:
     if os.name != "nt":
         return {"start_new_session": True}
@@ -1145,6 +1176,7 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
                     raise PiThreadAuthError("Pi thread configuration must be outside the registered folder")
                 if ticket.context.get("pi_subscription"):
                     raise PiThreadAuthError("Pi threads do not support subscription OAuth; configure an API-key provider")
+                values = _thread_selection(values, _fields(ticket.context.get("thread_settings")))
                 provider, model = model_selection_from_env(values)
                 selected_provider = validate_api_key_route(source, values, provider, model)
                 if not provider:

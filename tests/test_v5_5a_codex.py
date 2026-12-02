@@ -146,13 +146,15 @@ def drain(client, scheduler):
 def test_codex_normal_turn(api, monkeypatch):
     app, client, core, folder = api
     records = configure(core, monkeypatch, "ok")
-    thread = create(client, folder, adapter="codex_app_server")
+    thread = create(client, folder, adapter="codex_app_server", model="gpt-fixture", reasoning_effort="medium")
     path = f"/threads/{thread['id']}"
     run_next(client, app)
     detail = client.get(path).json()
     assert detail["adapter"] == "codex_app_server" and detail["generation"] == 1, events(client, path, "run.failed")
     assert detail["latest_run"]["status"] == "delivered" and not detail["active"]
     assert [r.get("method") for r in records()] == ["initialize", "initialized", "thread/start", "turn/start"]
+    assert records()[-1]["params"]["model"] == "gpt-fixture"
+    assert records()[-1]["params"]["effort"] == "medium"
     assert events(client, path, "worker.progress")[0]["message"] == "Streamed text"
     summary, = events(client, path, "thread.turn_summary")
     assert summary["summary"] == "Final Codex summary"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 from contextlib import suppress
 from pathlib import Path
@@ -20,13 +21,15 @@ from types import MappingProxyType
 from uuid import UUID, uuid4
 
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket
+from lavender.models.common import Usage
+from lavender.models.worker import UsageEvent
 from lavender.redaction import redact_line
 from lavender.worker.control_file import CONTROL_PATH, ControlFile
 
 CAPABILITIES = MappingProxyType({
     "supports_resume": True,
     "supports_steer": "queue_only",
-    "supports_usage": False,
+    "supports_usage": True,
     "supports_pre_tool_hook": True,
 })
 POLL_S = 0.05
@@ -134,6 +137,19 @@ def _transcript_exists(session_id: str, env: dict[str, str]) -> bool:
     except OSError:
         pass
     return False
+
+
+def _result_usage(frame: dict) -> Usage | None:
+    usage = frame.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+    inp, write, cached, out = (usage.get(key, 0 if "cache_" in key else None) for key in keys)
+    if not all(type(n) is int and 0 <= n <= 2**63 - 1 for n in (inp, write, cached, out)):
+        return None
+    cost = frame.get("total_cost_usd")
+    cost = cost if type(cost) in (float, int) and 0 <= cost <= 1e9 and math.isfinite(cost) else 0
+    return Usage(input_tokens=inp + write + cached, cached_tokens=cached, output_tokens=out, cost_usd=cost)
 
 
 class Bridge:
@@ -249,6 +265,10 @@ class Bridge:
         if self.stopping:
             return FailedReport(reason="Claude turn interrupted before submission", retryable=False)
         argv = build_cli_argv(binary, self.session_id, self.resume, mailbox)
+        settings = self.ticket.context.get("thread_settings", {})
+        for flag, key in (("--model", "model"), ("--effort", "reasoning_effort")):
+            if settings.get(key) is not None:
+                argv.extend((flag, settings[key]))
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv, cwd=self.cwd, env=env, stdin=asyncio.subprocess.PIPE,
@@ -324,6 +344,8 @@ class Bridge:
                     final = frame
             returncode = await process.wait()
             stderr = (await stderr_task).decode("utf-8", "replace")[-4000:]
+            if final is not None and (usage := _result_usage(final)) is not None:
+                emit(UsageEvent(usage=usage))
             errors = final.get("errors") if isinstance(final, dict) else []
             reason = " ".join(str(error) for error in errors) if isinstance(errors, list) else ""
             reason = reason or (str(final.get("result") or "") if isinstance(final, dict) else "") or stderr

@@ -77,7 +77,13 @@ async def _approve_on_behalf(context, arguments):
         if router.scheduler is None:
             return _refusal(approval_id, "Thread scheduler is unavailable")
         try:
-            decided = router.scheduler.decide_thread_approval_on_behalf(approval, decision)
+            service = getattr(router, "thread_service", None)
+            if service is not None:
+                thread = repo.thread_for_task(approval.task_id)
+                decided = service.decide(thread["id"], approval_id, decision, speaker="R",
+                                         conversation_id=context.conversation_id)
+            else:
+                decided = router.scheduler.decide_thread_approval_on_behalf(approval, decision)
         except ValueError as exc:
             return _refusal(approval_id, str(exc))
         return {"submitted": True, "approved": decided.status == "approved", "decision": decided.status,

@@ -1388,7 +1388,8 @@ class Repository:
         return updated
 
     def _queue_thread_approval_resume(self, approval: Approval, run: Run, receipt: dict) -> None:
-        self._add_in_transaction(run)
+        if not self.list(Run, id=run.id):
+            self._add_in_transaction(run)
         self._update_task_in_transaction(run.task_id, status="open")
         self._event(approval.conversation_id, "pi.approval_applied", {
             "approval_id": approval.id, "task_id": run.task_id, "run_id": run.id,
@@ -1406,11 +1407,17 @@ class Repository:
                 or pi_owner_unconfirmed(self, task)):
             return None
         runs = self.list(Run, task_id=task.id)
-        if (not runs or runs[-1].status != "stuck" or runs[-1].id != args.get("run_id")
-                or any(run.status in {"pending", "running"} for run in runs)):
+        pending = [run for run in runs if run.status == "pending"]
+        prior = [run for run in runs if run.status != "pending"]
+        if (not prior or prior[-1].status != "stuck" or prior[-1].id != args.get("run_id")
+                or any(run.status == "running" for run in runs) or len(pending) > 1):
             return None
         brief = self.current_brief(task.id)
-        return Run(task_id=task.id, brief_id=brief.id) if pi_brief(brief) else None
+        if not pi_brief(brief):
+            return None
+        if pending:
+            return pending[0] if self.thread_queued_inputs(task, pending[0].id) else None
+        return Run(task_id=task.id, brief_id=brief.id)
 
     def _decide_approval_in_transaction(self, approval: Approval, status: str, trust: Trust, *,
                                         receipt: dict | None = None) -> Approval:
@@ -1914,7 +1921,8 @@ class Repository:
 
     def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str,
                       adapter: str = "pi_rpc", directory_mode: str = "auto",
-                      worktree_repo: str | None = None, worktree_base: str | None = None) -> str:
+                      worktree_repo: str | None = None, worktree_base: str | None = None,
+                      speaker: str = "user", message: str | None = None, settings: dict | None = None) -> str:
         from lavender.tasks.pi_lifecycle import thread_permissions
         from lavender.tasks.thread_backends import LIVE_THREAD_BACKENDS, THREAD_BACKENDS
 
@@ -1930,8 +1938,9 @@ class Repository:
         if adapter in LIVE_THREAD_BACKENDS:
             permissions = thread_permissions("reviewer")
 
+        trust = "user_typed" if speaker == "user" else "core"
         task = Task(conversation_id=conversation_id, goal=goal, kind="single_step", one_shot=True)
-        brief = Brief(task_id=task.id, version=1, goal=goal, created_by="user_typed",
+        brief = Brief(task_id=task.id, version=1, goal=goal, created_by=trust,
                       permissions=Permissions(**permissions),
                       context={"worker": {"kind": adapter}, "thread": {"folder_id": folder_id, "role": role}})
         thread_id = new_id()
@@ -1949,8 +1958,20 @@ class Repository:
                 "adapter": adapter, "role": role, "generation": 0,
                 "directory_mode": directory_mode,
                 "worktree_base": worktree_base,
-            }, "user_typed")
-            self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
+            }, trust)
+            run = self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
+            self._event(conversation_id, "thread.message", {
+                "thread_id": thread_id, "task_id": task.id, "run_id": run.id,
+                "speaker": speaker, "text": redact(message if message is not None else goal),
+            }, trust)
+            if message is not None and message != goal:
+                feedback = Feedback(task_id=task.id, text=redact(message), trust=trust)
+                self._insert(feedback)
+                self._event(conversation_id, "feedback.created", feedback.model_dump(mode="json"), trust)
+            if settings:
+                self._event(conversation_id, "thread.settings_changed", {
+                    "thread_id": thread_id, "task_id": task.id, **settings,
+                }, trust)
         return thread_id
 
     def registered_thread(self, thread_id: str) -> dict:
@@ -2020,11 +2041,11 @@ class Repository:
             "SELECT runs.id FROM runs JOIN threads ON threads.task_id = runs.task_id"
         )}
 
-    def queue_thread_prompt(self, task_id: str, text: str, *, after_run_id: str | None = None) -> Run:
-        from lavender.redaction import redact
+    def queue_thread_prompt(self, task_id: str, text: str, *, after_run_id: str | None = None,
+                            speaker: str = "user") -> Run:
         from lavender.tasks.pi_lifecycle import pi_owner_unconfirmed
-        from lavender.tasks.thread_backends import CLAUDE
 
+        trust = "user_typed" if speaker == "user" else "core"
         if not text.strip():
             raise ValueError("text must not be blank")
         with self.task_creation_transaction():
@@ -2036,15 +2057,15 @@ class Repository:
                 raise ValueError("Pi process ownership is unconfirmed")
             runs = self.list(Run, task_id=task_id)
             if after_run_id is not None:
-                if (thread["adapter"] not in {CLAUDE, "gemini_acp"} or task.status != "running"
-                        or [r.id for r in runs if r.status == "running"] != [after_run_id]
+                if ([r.id for r in runs if r.status == "running"] != [after_run_id]
                         or any(r.status == "pending" for r in runs)):
                     raise ValueError("Cannot queue a prompt behind this Run")
                 brief = self.current_brief(task_id)
                 queued = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
                 self._event(task.conversation_id, "thread.prompt_queued", {
-                    "task_id": task_id, "run_id": queued.id, "text": redact(text),
-                }, "user_typed")
+                    "thread_id": thread["id"], "task_id": task_id, "run_id": queued.id,
+                    "text": redact(text), "speaker": speaker,
+                }, trust)
                 return queued
             if any(run.status in {"pending", "running"} for run in runs):
                 raise ValueError("This thread already has an active Run")
@@ -2057,7 +2078,7 @@ class Repository:
             self._close_workspace_delivery_approvals_in_transaction(task)
             if task.archived_at is not None:
                 self.connection.execute("UPDATE threads SET checkpoint = NULL WHERE task_id = ?", (task.id,))
-            feedback = Feedback(task_id=task_id, text=redact(text), trust="user_typed")
+            feedback = Feedback(task_id=task_id, text=redact(text), trust=trust)
             self._insert(feedback)
             self._event(task.conversation_id, "feedback.created", feedback.model_dump(mode="json"), feedback.trust)
             opened = task.model_copy(update={"status": "open", "archived_at": None,
@@ -2066,17 +2087,25 @@ class Repository:
                 self._update(opened)
                 self._event(task.conversation_id, "task.updated", opened.model_dump(mode="json"))
             run = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
+            self._event(task.conversation_id, "thread.message", {
+                "thread_id": thread["id"], "task_id": task_id, "run_id": run.id,
+                "text": feedback.text, "speaker": speaker,
+            }, trust)
         return run
 
-    def thread_statuses(self, thread_id: str | None = None) -> list[dict]:
+    def thread_statuses(self, thread_id: str | None = None, *, conversation_id: str | None = None) -> list[dict]:
         """Project sidebar state in one query, without reading folders or adapter checkpoints."""
         rows = self.connection.execute("""
             SELECT threads.id, threads.folder_id, threads.task_id, threads.adapter, threads.role, threads.generation,
-                   tasks.goal, tasks.status, tasks.created_at,
-                   EXISTS (SELECT 1 FROM runs WHERE task_id = tasks.id AND status IN ('pending', 'running'))
-                   OR EXISTS (SELECT 1 FROM events WHERE conversation_id = tasks.conversation_id
-                              AND kind = 'pi.owner_unconfirmed' AND trust = 'core'
-                              AND json_extract(payload, '$.task_id') = tasks.id) AS active,
+                   tasks.goal, tasks.status, tasks.created_at, tasks.archived_at IS NOT NULL AS archived,
+                   EXISTS (SELECT 1 FROM events WHERE conversation_id = tasks.conversation_id
+                           AND kind = 'thread.read' AND trust IN ('core', 'user_typed')
+                           AND json_extract(payload, '$.task_id') = tasks.id
+                           AND json_extract(payload, '$.run_id') = latest.id) AS result_read,
+                   EXISTS (SELECT 1 FROM events WHERE conversation_id = tasks.conversation_id
+                           AND kind = 'pi.owner_unconfirmed' AND trust = 'core'
+                           AND json_extract(payload, '$.task_id') = tasks.id) AS owner_unconfirmed,
+                   EXISTS (SELECT 1 FROM runs WHERE task_id = tasks.id AND status IN ('pending', 'running')) AS active,
                    (SELECT count(*) FROM approvals WHERE task_id = tasks.id AND status = 'pending'
                     AND conversation_id = tasks.conversation_id) AS pending_approvals,
                    latest.id AS run_id, latest.status AS run_status, latest.created_at AS run_created_at
@@ -2084,10 +2113,38 @@ class Repository:
             LEFT JOIN runs AS latest ON latest.rowid = (
                 SELECT rowid FROM runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1
             )
-            WHERE (? IS NULL OR threads.id = ?)
+            WHERE (? IS NULL OR threads.id = ?) AND (? IS NULL OR tasks.conversation_id = ?)
             ORDER BY threads.folder_id, threads.id
-        """, (thread_id, thread_id))
-        return [self._status_with_latest_run(row) for row in rows]
+        """, (thread_id, thread_id, conversation_id, conversation_id))
+        entries = []
+        for row in rows:
+            owner_unconfirmed = row["owner_unconfirmed"]
+            entry = self._status_with_latest_run(row)
+            archived = entry["archived"] = bool(entry["archived"])
+            entry["active"] |= bool(owner_unconfirmed)
+            if archived or entry["status"] == "cancelled":
+                state = "idle"
+            elif entry["pending_approvals"] or owner_unconfirmed:
+                state = "needs_you"
+            elif entry["active"]:
+                state = "working"
+            elif row["run_status"] in {"failed", "stuck"}:
+                state = "needs_you"
+            elif row["run_status"] == "delivered" and not row["result_read"]:
+                state = "done_unread"
+            else:
+                state = "idle"
+            entry.pop("result_read")
+            entry.pop("owner_unconfirmed")
+            entries.append({**entry, "state": state})
+        return entries
+
+    def thread_queued_inputs(self, task: Task, run_id: str) -> list[dict]:
+        return [json.loads(row[0]) for row in self.connection.execute("""
+            SELECT payload FROM events WHERE conversation_id = ? AND kind = 'thread.prompt_queued'
+            AND trust IN ('core', 'user_typed') AND json_extract(payload, '$.task_id') = ?
+            AND json_extract(payload, '$.run_id') = ? ORDER BY id
+        """, (task.conversation_id, task.id, run_id))]
 
     @staticmethod
     def _status_with_latest_run(row: sqlite3.Row) -> dict:
@@ -2100,6 +2157,64 @@ class Repository:
             {"id": run_id, "status": run_status, "created_at": run_created_at} if run_id is not None else None
         )
         return entry
+
+    def thread_settings(self, thread_id: str, task: Task) -> dict:
+        row = self.connection.execute("""
+            SELECT payload FROM events WHERE conversation_id = ? AND kind = 'thread.settings_changed'
+            AND trust IN ('core', 'user_typed') AND json_extract(payload, '$.task_id') = ?
+            AND json_extract(payload, '$.thread_id') = ? ORDER BY id DESC LIMIT 1
+        """, (task.conversation_id, task.id, thread_id)).fetchone()
+        payload = json.loads(row[0]) if row else {}
+        return {key: payload.get(key) for key in ("model", "reasoning_effort")}
+
+    def thread_history(self, thread: dict, task: Task, *, limit: int, final_only: bool) -> list[dict]:
+        rows = self.connection.execute("""
+            SELECT id, kind, trust, payload, created_at,
+                CASE WHEN kind = 'thread.turn_summary' THEN (
+                    SELECT substr(summary, 1, 8000) FROM results WHERE task_id = :task
+                    AND run_id = json_extract(events.payload, '$.run_id') ORDER BY rowid DESC LIMIT 1
+                ) END AS final_text
+            FROM events WHERE conversation_id = :conversation AND json_extract(payload, '$.task_id') = :task
+            AND ((kind = 'thread.turn_summary' AND trust = 'untrusted')
+                 OR (:final = 0 AND ((kind IN ('thread.message', 'thread.prompt_queued', 'pi.steer')
+                                     AND trust IN ('core', 'user_typed'))
+                                    OR (kind = 'thread.state_changed' AND trust = 'core'
+                                        AND json_extract(payload, '$.reason') = 'question'))))
+            AND (:final = 0 OR json_extract(payload, '$.run_id') = (
+                SELECT id FROM runs WHERE task_id = :task ORDER BY rowid DESC LIMIT 1))
+            ORDER BY id DESC LIMIT :limit
+        """, {"conversation": task.conversation_id, "task": task.id, "final": final_only, "limit": 1 if final_only else limit})
+        entries = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if row["kind"] == "thread.turn_summary":
+                kind = "error" if payload["status"] == "failed" else "result"
+                speaker, text = "adapter", row["final_text"] or payload["summary"]
+            elif row["kind"] == "thread.state_changed":
+                kind, speaker, text = "question", "adapter", payload.get("summary", "")
+            else:
+                kind, speaker, text = "message", payload.get("speaker", "user"), payload.get("text", "")
+            entries.append(dict(event_id=row["id"], kind=kind, speaker=speaker, run_id=payload.get("run_id"),
+                                created_at=row["created_at"], text=redact(text)[:8000]))
+        return entries[::-1]
+
+    def archive_thread(self, thread: dict, task: Task, *, trust: Trust) -> None:
+        with self.task_creation_transaction():
+            view = self.thread_statuses(thread["id"])[0]
+            if view["active"] or view["pending_approvals"]:
+                raise ValueError("Stop the thread and resolve pending approvals before archiving")
+            if not view["archived"]:
+                self._update_task_in_transaction(task.id, archived_at=utcnow())
+                self._event(task.conversation_id, "thread.archived", {"thread_id": thread["id"], "task_id": task.id}, trust)
+
+    def _thread_state_transition(self, thread: dict, task: Task, run: Run, previous: str, *,
+                                 reason: str, summary: str = "") -> None:
+        state = self.thread_statuses(thread["id"])[0]["state"]
+        if state in {"needs_you", "done_unread"} and state != previous:
+            self._event(task.conversation_id, "thread.state_changed", {
+                "thread_id": thread["id"], "task_id": task.id, "run_id": run.id,
+                "state": state, "reason": reason, "summary": redact_summary(summary),
+            })
 
     def set_worker_paused(self, worker_id: str, *, paused: bool) -> dict:
         from lavender.automations import parse_time_trigger
@@ -3210,7 +3325,10 @@ class Repository:
                     or thread["adapter"] not in LIVE_THREAD_BACKENDS
                     or (thread["adapter"] not in LIVE_SESSIONLESS_APPROVALS and not thread["session_id"])):
                 raise ValueError("Cannot create a live approval outside its owning Run")
-            return self._forward_thread_approval(run, task, report, live_adapter=thread["adapter"])
+            previous = self.thread_statuses(thread["id"])[0]["state"]
+            approval = self._forward_thread_approval(run, task, report, live_adapter=thread["adapter"])
+            self._thread_state_transition(thread, task, run, previous, reason="approval")
+            return approval
 
     def withdraw_live_thread_approval(self, run_id: str, approval_id: str) -> None:
         with self.task_creation_transaction():
@@ -3275,7 +3393,8 @@ class Repository:
                    workspace_delivery: tuple[Result, dict, list[Approval]] | None = None,
                    pi_owner_lost: bool = False, thread_steer_ids: tuple[str, ...] = (),
                    thread_approval: StuckReport | None = None,
-                   thread_result: tuple[Result, dict] | None = None, failure_reason: str | None = None) -> Run:
+                   thread_result: tuple[Result, dict] | None = None, failure_reason: str | None = None,
+                   thread_question: str | None = None) -> Run:
         if status not in {"delivered", "stuck", "failed", "cancelled"}:
             raise ValueError(f"Invalid terminal run status {status}")
         with self.connection:
@@ -3283,13 +3402,14 @@ class Repository:
                 # Read the terminal transition under the write lock; a replay cannot emit another summary.
                 self.connection.execute("BEGIN IMMEDIATE")
             run = self.get(Run, run_id)
-            thread = self.thread_for_task(run.task_id) if status in {"delivered", "failed"} else None
+            thread = self.thread_for_task(run.task_id)
+            previous = self.thread_statuses(thread["id"])[0]["state"] if thread is not None else None
             if thread_result is not None:
                 result, _ = thread_result
                 if (thread is None or status != "delivered" or workspace_delivery is not None
                         or result.task_id != run.task_id or result.run_id != run.id):
                     raise ValueError("Result does not belong to this thread Run")
-            if thread is not None and run.status == status:
+            if thread is not None and status in {"delivered", "failed"} and run.status == status:
                 return run
             if thread_approval is not None:
                 task = self.get(Task, run.task_id)
@@ -3389,9 +3509,9 @@ class Repository:
                     })
             if thread_approval is not None:
                 self._forward_thread_approval(run, self.get(Task, run.task_id), thread_approval)
-            if thread is not None:
+            if thread is not None and status in {"delivered", "failed"}:
                 task = self.get(Task, run.task_id)
-                text = failure_reason if status == "failed" else None
+                text = (failure_reason or "Thread turn failed.") if status == "failed" else None
                 if thread_result is not None:
                     result, payload = thread_result
                     self._insert(result)
@@ -3409,6 +3529,11 @@ class Repository:
                         "task_id": task.id, "run_id": run.id, "status": status, "source": "thread_turn",
                         "summary": summary or "Thread turn delivered.",
                     }, "untrusted")
+            if thread is not None:
+                task = self.get(Task, run.task_id)
+                reason = "approval" if thread_approval is not None else "question" if status == "stuck" else status
+                self._thread_state_transition(thread, task, run, previous, reason=reason,
+                                              summary=thread_question or failure_reason or "")
         self._notify()
         return finished
 
@@ -3732,6 +3857,8 @@ class Repository:
         return [event for event in events if event.id not in consumed and (
             event.kind in TERMINAL_EVENTS
             or (event.kind == "result.created" and event.payload.get("task_id") not in thread_tasks)
+            or (event.kind == "thread.state_changed" and event.trust == "core"
+                and event.payload.get("reason") == "question")
             or (event.kind in {"approvals.created", "approval.decided"} and event.payload.get("thread_id"))
         )]
 

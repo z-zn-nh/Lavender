@@ -97,12 +97,12 @@ async def test_three_blocks_are_scoped_safe_and_keep_legacy_context(core, repo, 
     by_thread = {row["thread_id"]: row for row in summary["threads"]}
     assert set(by_thread) == {thread["id"], completed["id"], started["id"]}
     row = by_thread[thread["id"]]
-    assert row["status"] == "waiting_approval" and row["folder_id"] == thread["folder_id"]
+    assert row["status"] == "needs_you" and row["folder_id"] == thread["folder_id"]
     assert row["adapter"] == "[untrusted] pi_rpc" and row["role"] == "reviewer"
     assert row["folder_name"] == "[untrusted] folder secret=[REDACTED] INJECT"
     assert row["latest_summary"] == "[untrusted] Earlier thread result [REDACTED]"
-    assert by_thread[started["id"]]["status"] == "running"
-    assert by_thread[completed["id"]]["status"] == "completed"
+    assert by_thread[started["id"]]["status"] == "working"
+    assert by_thread[completed["id"]]["status"] == "done_unread"
     assert by_thread[completed["id"]]["latest_summary"] == "[untrusted] Latest turn finished"
     entries = {row["type"]: row for row in summary["background_activity"]}
     assert len(summary["background_activity"]) == len(entries) == 3

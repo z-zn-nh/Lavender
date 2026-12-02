@@ -18,6 +18,8 @@ from uuid import uuid4
 
 from lavender.artifacts import internal_path
 from lavender.models import DeliveredReport, FailedReport, ProgressEvent, Ticket
+from lavender.models.common import Usage
+from lavender.models.worker import UsageEvent
 from lavender.tasks.snapshots import safe_task_path
 from lavender.worker.pi_rpc import _ControlFile
 
@@ -105,6 +107,17 @@ def read_grant(params, cwd):
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
     return relative, {"fileSystem": {"read": [str(path)]}}
+
+
+def _turn_usage(params: dict) -> Usage | None:
+    usage = params.get("tokenUsage")
+    last = usage.get("last") if isinstance(usage, dict) else None
+    if not isinstance(last, dict):
+        return None
+    inp, cached, out = (last.get(name) for name in ("inputTokens", "cachedInputTokens", "outputTokens"))
+    if not all(type(n) is int and 0 <= n <= 2**63 - 1 for n in (inp, cached, out)) or cached > inp:
+        return None
+    return Usage(input_tokens=inp, cached_tokens=cached, output_tokens=out)
 
 
 class Bridge:
@@ -266,7 +279,10 @@ class Bridge:
         if self.stopping:
             raise ValueError("Codex turn interrupted before submission")
         input_text = context["codex_prompt"]
-        response = await self.rpc("turn/start", {**policy, "threadId": self.thread_id, "cwd": str(self.cwd),
+        turn_settings = context.get("thread_settings", {})
+        overrides = {key: turn_settings[field] for key, field in (("model", "model"), ("effort", "reasoning_effort"))
+                     if turn_settings.get(field) is not None}
+        response = await self.rpc("turn/start", {**policy, **overrides, "threadId": self.thread_id, "cwd": str(self.cwd),
                                                  "sandboxPolicy": SANDBOX_POLICY,
                                                  "input": [{"type": "text", "text": input_text}]})
         self.turn_id = response["turn"]["id"]
@@ -274,6 +290,7 @@ class Bridge:
             raise ValueError("Invalid Codex turn identity")
         if self.stopping:
             await self.interrupt()
+        usage = None
         while True:
             deferred = bool(self.deferred)
             frame = self.deferred.popleft() if deferred else await self.read()
@@ -302,6 +319,8 @@ class Bridge:
                 turn = params["turn"]
                 if turn["id"] != self.turn_id:
                     continue
+                if usage is not None:
+                    emit(UsageEvent(usage=usage))
                 if turn["status"] != "completed" or self.stopping:
                     error = turn.get("error") or {}
                     return FailedReport(reason=f"Codex turn {turn['status']}: {str(error.get('message') or 'no further detail')[:1000]}",
@@ -313,7 +332,9 @@ class Bridge:
                 return DeliveredReport(summary=summary)
             if params.get("turnId") != self.turn_id:
                 continue
-            if method == "item/agentMessage/delta":
+            if method == "thread/tokenUsage/updated":
+                usage = _turn_usage(params) or usage
+            elif method == "item/agentMessage/delta":
                 delta, item_id = params["delta"], params["itemId"]
                 self.text[item_id] = (self.text.get(item_id, "") + delta)[:MAX_TEXT]
                 if delta:

@@ -49,7 +49,7 @@ def test_lists_stable_public_metadata_without_writes(registry, tmp_path):
             folders.append({"id": folder_id, "root_path": path})
             threads.append({"id": f"thread-{folder_id}", "folder_id": folder_id, "task_id": task.id,
                             "adapter": "pi_rpc", "role": role, "generation": 2, "goal": task.goal,
-                            "status": "open", "active": False, "pending_approvals": 0,
+                            "status": "open", "state": "idle", "archived": False, "active": False, "pending_approvals": 0,
                             "created_at": task.model_dump(mode="json")["created_at"], "latest_run": None})
         return folders, threads[::-1]
 
@@ -94,6 +94,6 @@ def test_openapi_describes_registry_lists(registry):
         assert props[field]["items"]["$ref"] == f"#/components/schemas/{view}"
     assert set(spec["components"]["schemas"]["ThreadView"]["properties"]) == {
         "id", "folder_id", "task_id", "adapter", "role", "generation",
-        "goal", "status", "active", "pending_approvals", "created_at", "latest_run",
+        "goal", "status", "state", "archived", "active", "pending_approvals", "created_at", "latest_run",
     }
     assert set(spec["components"]["schemas"]["FolderView"]["properties"]) == {"id", "root_path"}

@@ -245,6 +245,9 @@ class PiDispatch:
             ]))
             return
         if thread is not None:
+            facts.extend({"kind": "thread_message", "trust": "user_typed" if queued.get("speaker", "user") == "user" else "core",
+                          "speaker": queued.get("speaker", "user"), "text": queued["text"]}
+                         for queued in repo.thread_queued_inputs(task, run.id))
             checkpoint = json.loads(thread["checkpoint"]) if thread["checkpoint"] else {}
         path = session_file(workdir)
         resume = (not run.retry_count and prior is not None and prior.status in {"stuck", "delivered"}

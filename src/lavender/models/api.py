@@ -29,6 +29,10 @@ class WorkerRunView(Model):
     created_at: AwareDatetime
 
 
+ThreadState = Literal["working", "needs_you", "done_unread", "idle"]
+ThreadSpeaker = Literal["user", "R"]
+
+
 class ThreadView(Model):
     id: str
     folder_id: str
@@ -37,7 +41,9 @@ class ThreadView(Model):
     role: Literal["writer", "reviewer"]
     generation: int = Field(ge=0)
     goal: str
-    status: str = Field(description="Backing Task status; see latest_run for Run status.")
+    status: str = Field(description="Legacy backing Task status; use state for thread status.")
+    state: ThreadState
+    archived: bool
     active: bool
     pending_approvals: int = Field(ge=0)
     created_at: AwareDatetime
@@ -59,9 +65,16 @@ class ThreadRuntimesResponse(Model):
 class ThreadsResponse(Model):
     threads: list[ThreadView]
 
-class ThreadCreateRequest(Model):
+class ThreadSettings(Model):
+    model: str | None = Field(default=None, min_length=1, max_length=200,
+                              pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]*$")
+    reasoning_effort: str | None = Field(default=None, max_length=32)
+
+
+class ThreadCreateRequest(ThreadSettings):
     folder_id: str
-    goal: str = Field(max_length=100_000)
+    goal: str | None = Field(default=None, max_length=100_000)
+    message: str | None = Field(default=None, max_length=100_000)
     adapter: str = "pi_rpc"
     role: Literal["writer", "reviewer"] = "writer"
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
@@ -77,12 +90,20 @@ class ThreadCreateRequest(Model):
             raise ValueError("Unsupported thread runtime")
         return value
 
-    @field_validator("goal", "conversation_id")
+    @field_validator("goal", "conversation_id", "message")
     @classmethod
-    def nonblank(cls, value: str, info: ValidationInfo) -> str:
+    def nonblank(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
         if not value.strip():
             raise ValueError(f"{info.field_name} must not be blank")
         return value.strip()
+
+    @model_validator(mode="after")
+    def initial_input(self) -> Self:
+        if self.goal is None and self.message is None:
+            raise ValueError("goal or message is required")
+        return self
 
 
 class LocalDirectoryWatchRequest(Model):
@@ -100,6 +121,7 @@ class LocalDirectoryWatchView(Model):
     generation: int
 class ThreadPromptRequest(Model):
     text: str = Field(max_length=100_000)
+    mode: Literal["auto", "queue", "steer"] = "auto"
 
     @field_validator("text")
     @classmethod
@@ -167,6 +189,39 @@ class ThreadDetail(ThreadView):
     capabilities: ThreadCapabilities | None
     directory_mode: Literal["shared", "worktree", "auto"] = "auto"
     approvals: list[ThreadApprovalView]
+    settings: ThreadSettings = Field(default_factory=ThreadSettings)
+    supported_reasoning_efforts: list[str] = Field(default_factory=list)
+    supports_model_selection: bool = False
+
+
+class ThreadHistoryRequest(Model):
+    limit: int = Field(default=20, ge=1, le=200)
+    final_only: bool = False
+    mark_read: bool = True
+
+
+class ThreadHistoryEntry(Model):
+    event_id: int
+    run_id: str | None
+    kind: Literal["message", "result", "error", "question"]
+    speaker: Literal["user", "R", "adapter"]
+    text: str
+    created_at: AwareDatetime
+
+
+class ThreadHistoryResponse(Model):
+    entries: list[ThreadHistoryEntry]
+    state: ThreadState
+
+
+class ThreadUsageView(Model):
+    input_tokens: int | None = None
+    cached_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    observed_runs: int
+    unobserved_runs: int
+    unpriced_runs: int
 
 
 class ThreadDiffFile(Model):

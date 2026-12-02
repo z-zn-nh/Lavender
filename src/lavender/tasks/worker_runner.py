@@ -640,12 +640,9 @@ class LiveThreadDispatch:
         if facts:
             prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
                       + json.dumps(facts, ensure_ascii=False))
-        if self.claude or self.gemini:
-            queued = next((event.payload["text"] for event in repo.events(conversation_id=task.conversation_id)
-                           if event.kind == "thread.prompt_queued" and event.trust == "user_typed"
-                           and event.payload.get("task_id") == task.id and event.payload.get("run_id") == run.id), None)
-            if queued is not None:
-                prompt += f"\nUser follow-up for this turn:\n{queued}"
+        for queued in repo.thread_queued_inputs(task, run.id):
+            prompt += "\n" + ("User" if queued.get("speaker", "user") == "user" else "R") + \
+                      " follow-up for this turn:\n" + queued["text"]
         self.context = {self.prefix + "session_id": self.session_id, self.prefix + "prompt": prompt}
         self.submitted = False
         self.reserved_id: str | None = None
@@ -1025,7 +1022,7 @@ class WorkerRunner(ScriptRunner):
         control.stop()
         return True
 
-    def steer(self, task_id: str, text: str) -> bool:
+    def steer(self, task_id: str, text: str, *, speaker: str = "user") -> bool:
         control = self._pi_controls.get(task_id)
         if control is None or not control.accepting_steers or control.stop_deadline is not None:
             return False
@@ -1037,7 +1034,8 @@ class WorkerRunner(ScriptRunner):
         control.steers[steer_id] = text
         task = self.repo.get(Task, task_id)
         self.repo.append_event(task.conversation_id, "pi.steer", {
-            "task_id": task.id, "steer_id": steer_id, "text": redact(text),
+            "task_id": task.id, "run_id": control.run_id, "steer_id": steer_id, "text": redact(text),
+            "speaker": speaker,
         }, "core")
         return True
 
@@ -1801,6 +1799,10 @@ class WorkerRunner(ScriptRunner):
                 ticket.context["outline_policy"] = "before_delegate"
             elif approved:
                 ticket.context["outline_policy"] = "approved"
+            if thread is not None:
+                ticket.context["thread_settings"] = self.repo.thread_settings(thread["id"], task)
+            else:
+                ticket.context.pop("thread_settings", None)
             options = {} if os.name == "nt" else {"start_new_session": True}
             options["env"] = self._worker_env(brief, credentials=model_session is None, pi_thread=thread is not None)
             # These are core-owned, not Brief context parameters.
@@ -2746,7 +2748,7 @@ class WorkerRunner(ScriptRunner):
         if report.need in {"approval", "permission"} and self.repo.thread_for_task(task.id) is not None:
             return self.repo.finish_run(run.id, "stuck", thread_approval=report, **finish_options)
         try:
-            finished = self.repo.finish_run(run.id, "stuck", **finish_options)
+            finished = self.repo.finish_run(run.id, "stuck", thread_question=report.question, **finish_options)
         except ValueError:
             finished = self.repo.get(Run, run.id)
         if finished.status != "stuck":

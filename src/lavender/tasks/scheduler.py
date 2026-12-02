@@ -596,7 +596,7 @@ class Scheduler:
                 self.repo.list(Run, task_id=task.id, status="running"))):
             raise ValueError("Pi process ownership is unconfirmed")
 
-    def prompt_thread(self, task_id: str, text: str) -> tuple[str, str]:
+    def prompt_thread(self, task_id: str, text: str, *, speaker: str = "user", mode: str = "auto") -> tuple[str, str]:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must not be blank")
         task = self.repo.get(Task, task_id)
@@ -610,16 +610,18 @@ class Scheduler:
             raise ValueError("This thread already has a pending Run")
         running = self.repo.list(Run, task_id=task_id, status="running")
         if running:
-            if thread["adapter"] in {CLAUDE, GEMINI}:
-                active = self.worker_runner.active_thread_run_id(task_id)
-                if active != running[-1].id:
-                    raise ValueError("The active Run cannot accept a queued prompt")
-                return "queued_run", self.repo.queue_thread_prompt(task_id, text, after_run_id=active).id
             active = self.active_pi_run_id(task_id)
-            if active != running[-1].id or not self.steer_run(task_id, text):
-                raise ValueError("The active Run cannot accept a queued prompt")
-            return "queued_steer", active
-        return "queued_run", self.repo.queue_thread_prompt(task_id, text).id
+            if (mode != "queue" and thread["adapter"] == "pi_rpc" and active == running[-1].id
+                    and self.worker_runner.steer(task_id, text, speaker=speaker)):
+                return "queued_steer", active
+            if mode == "steer" or (mode == "auto" and thread["adapter"] == "pi_rpc"):
+                raise ValueError("This Run cannot accept a live steer; use queue")
+            return "queued_run", self.repo.queue_thread_prompt(
+                task_id, text, after_run_id=running[-1].id, speaker=speaker,
+            ).id
+        if mode == "steer":
+            raise ValueError("No active Run to steer")
+        return "queued_run", self.repo.queue_thread_prompt(task_id, text, speaker=speaker).id
 
     def steer_run(self, task_id: str, text: str) -> bool:
         """Queue a tune for opaque adapters; otherwise use Pi's live control."""
@@ -969,6 +971,9 @@ class Scheduler:
         thread = self.repo.thread_for_task(task.id)
         lane = None
         if thread is not None:
+            if any(a.arguments.get("thread_id") == thread["id"]
+                   for a in self.repo.list(Approval, task_id=task.id, status="pending")):
+                return
             lane = "model"
         elif worker is not None:
             if not worker.allows(task, brief):

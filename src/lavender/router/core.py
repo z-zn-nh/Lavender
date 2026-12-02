@@ -154,6 +154,13 @@ class Router:
                 if event.kind == "approvals.created":
                     fields["parameter_summary"] = self._approval_args_summary(payload.get("arguments"))
                 event = event.model_copy(update={"payload": fields})
+            elif event.kind == "thread.state_changed":
+                if event.trust != "core" or payload.get("reason") != "question":
+                    continue
+                event = event.model_copy(update={"payload": {
+                    "thread_id": payload.get("thread_id"), "state": "needs_you",
+                    "summary": self._untrusted(payload.get("summary")),
+                }})
             elif event.kind != "thread.turn_summary" and (
                 event.kind in INBOX_ONLY_EVENTS or event.kind == "thread.summary_reviewed"
                 or self._is_thread_task(payload.get("task_id"), thread_tasks)
@@ -265,16 +272,15 @@ class Router:
     def _v5_summary(self, conversation_id: str, tasks: list[Task], hot_ids: set[str], handles: list[Handle]) -> dict:
         approvals = self.repo.list(Approval, conversation_id=conversation_id, status="pending")
         auth_states = self.repo.pending_authorization_states(conversation_id, approvals)
-        pending_tasks = {approval.task_id for approval in approvals}
         registered = self.repo.conversation_threads(conversation_id)
         threads_by_task = {row["task_id"]: row["id"] for row in registered}
+        states = {row["id"]: row for row in self.repo.thread_statuses(conversation_id=conversation_id)}
         threads = []
         for row in registered:
-            state = row["status"]
-            if state not in {"cancelled", "completed"}:
-                state = ({"pending": "queued", "running": "running", "failed": "failed"}.get(row["run_status"])
-                         or ("waiting_approval" if row["task_id"] in pending_tasks else
-                             "waiting_user" if state == "waiting_user" else "idle" if state == "open" else state))
+            view = states[row["id"]]
+            if view["archived"]:
+                continue
+            state = view["state"]
             threads.append({
                 "thread_id": row["id"], "folder_id": row["folder_id"],
                 "folder_name": self._untrusted(Path(row["root_path"]).name),
