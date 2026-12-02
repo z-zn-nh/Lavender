@@ -310,6 +310,44 @@ export interface ThreadDiffFile {
   patch: string | null;
 }
 
+export interface LocalDirWatchView {
+  id: string;
+  folder_id: string;
+  alias: string;
+  enabled: boolean;
+  interval_seconds: number;
+  generation: number;
+}
+
+export interface EnvironmentDirectoryWatch {
+  alias: string;
+  enabled: true;
+  interval_seconds: number;
+  read_only: true;
+}
+
+export interface LocalDirWatchesResponse {
+  watches: LocalDirWatchView[];
+  environment: EnvironmentDirectoryWatch[];
+}
+
+export function getLocalDirWatches(signal?: AbortSignal): Promise<LocalDirWatchesResponse> {
+  return request<LocalDirWatchesResponse>("/sources/local-dir/watches", { cache: "no-store", signal });
+}
+
+export interface LocalDirWatchRequest {
+  folder_id: string;
+  alias: string;
+  enabled: boolean;
+  interval_seconds: number;
+}
+
+export function setLocalDirWatch(body: LocalDirWatchRequest): Promise<LocalDirWatchView> {
+  return request<LocalDirWatchView>("/sources/local-dir/watches", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
 export interface ThreadDiffResponse {
   thread_id: string;
   scope: "worktree" | "shared";

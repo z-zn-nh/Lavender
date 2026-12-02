@@ -115,10 +115,12 @@ async def ingest(repo: Repository, event: SourceEvent, *,
             except ModelError:
                 reason = "event screening failed"
             except asyncio.CancelledError:
-                repo.finish_source_event(key, phase, verdict="uncertain judge outcome; not replayed", inbox=True)
+                allowed = _delivery_allowed is None or _delivery_allowed()
+                repo.finish_source_event(key, phase, verdict="uncertain judge outcome; not replayed" if allowed
+                                         else "source authorization ended before delivery", inbox=allowed)
                 raise
-            if _delivery_allowed is not None and not _delivery_allowed():
-                return repo.finish_source_event(key, phase, verdict="source authorization ended before delivery")
+        if _delivery_allowed is not None and not _delivery_allowed():
+            return repo.finish_source_event(key, phase, verdict="source authorization ended before delivery")
 
         for index, (rule, snapshot, setting_id) in enumerate(ordinary, 1):
             if index in selected:

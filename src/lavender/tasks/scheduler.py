@@ -349,9 +349,10 @@ class Scheduler:
         for watch in tuple(self.local_dir_watches):
             if len(self._source_polls) >= MAX_SOURCE_POLLS:
                 break
-            if watch.due(current) and self._queue_source_poll((watch.name, watch.alias), lambda watch=watch: watch.poll(
+            if watch.due(current) and self._queue_source_poll((watch.name, watch.scheduling_key), lambda watch=watch: watch.poll(
                     self.repo, judge=self.event_judge, main_judge=self.main_event_judge, now=current,
-                    should_continue=lambda: not self._closing)):
+                    should_continue=lambda: not self._closing and (watch.watch_id is None
+                        or self.repo.local_dir_watch_active(watch.watch_id, watch.generation)))):
                 self.local_dir_watches.remove(watch)
                 self.local_dir_watches.append(watch)  # Rotate successful admissions behind other watches.
 

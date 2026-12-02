@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 34.
+then regenerate this document. Schema version: 35.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -1092,4 +1092,20 @@ ALTER TABLE threads ADD COLUMN directory_mode TEXT NOT NULL DEFAULT 'auto'
 ALTER TABLE threads ADD COLUMN worktree_repo TEXT;
 ALTER TABLE threads ADD COLUMN worktree_base TEXT
     CHECK (worktree_base IS NULL OR (length(worktree_base) IN (40, 64) AND worktree_base NOT GLOB '*[^0-9a-f]*'));
+```
+
+## Migration 35
+
+```sql
+-- V5-7b: explicit local-user directory watch registrations, scoped to folders.
+CREATE TABLE local_dir_watches (
+    id TEXT PRIMARY KEY NOT NULL,
+    folder_id TEXT NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE,
+    alias TEXT NOT NULL UNIQUE CHECK (length(alias) BETWEEN 1 AND 64),
+    interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 10 AND 86400),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 ```

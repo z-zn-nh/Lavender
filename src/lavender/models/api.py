@@ -85,6 +85,19 @@ class ThreadCreateRequest(Model):
         return value.strip()
 
 
+class LocalDirectoryWatchRequest(Model):
+    folder_id: str = Field(min_length=1, max_length=128)
+    alias: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+    enabled: bool
+    interval_seconds: int = Field(default=30, ge=10, le=86400)
+
+class LocalDirectoryWatchView(Model):
+    id: str
+    folder_id: str
+    alias: str
+    enabled: bool
+    interval_seconds: int
+    generation: int
 class ThreadPromptRequest(Model):
     text: str = Field(max_length=100_000)
 

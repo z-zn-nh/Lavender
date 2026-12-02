@@ -59,7 +59,7 @@ from lavender.models.api import (
     RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
     ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadDiffResponse,
     ThreadPromptRequest, ThreadPromptResponse, ThreadRuntimesResponse, ThreadsResponse, ThreadView,
-    VersionRestoreRequest, WorkersResponse, WorkerStatusView,
+    LocalDirectoryWatchRequest, VersionRestoreRequest, WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -954,6 +954,19 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                scheduler: Scheduler | None = None) -> FastAPI:
     github_source: GitHubNotificationsSource | None = None
 
+    def refresh_local_dir_watches() -> None:
+        scheduler = app.state.scheduler
+        environment = app.state.local_dir_environment_watches
+        rows = [row for row in app.state.repo.local_dir_watches(enabled_only=True)
+                if not any(watch.describes(row["root_path"], row["alias"]) for watch in environment)]
+        existing = {(watch.watch_id, watch.generation): watch for watch in scheduler.local_dir_watches}
+        managed = LocalDirectoryWatch.from_registered(
+            rows, app.state.local_dir_db_path, app.state.local_dir_data_dirs, check_root=checked_folder_root,
+        )
+        active = [*environment, *(existing.get((watch.watch_id, watch.generation), watch) for watch in managed)]
+        scheduler.local_dir_watches = [watch for watch in scheduler.local_dir_watches if watch in active]
+        scheduler.local_dir_watches.extend(watch for watch in active if watch not in scheduler.local_dir_watches)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal github_source
@@ -988,11 +1001,13 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         task_scheduler.main_event_judge = app.state.main_event_judge
         router_home = resolve_router_workspace(workspace)
         workspace_path = Path(workspace)
-        task_scheduler.local_dir_watches = LocalDirectoryWatch.from_env(
-            Path(db_path), (memory.root, router_home, *(workspace_path / name for name in (
-                ".lavender", ".lavender-cli-tmp", ".lavender-worktrees", ".failed_runs", "tasks", "memory",
-            ))),
-        )
+        local_dir_data_dirs = (memory.root, router_home, *(workspace_path / name for name in (
+            ".lavender", ".lavender-cli-tmp", ".lavender-worktrees", ".failed_runs", "tasks", "memory",
+        )))
+        app.state.local_dir_data_dirs = local_dir_data_dirs
+        app.state.local_dir_db_path = Path(db_path)
+        app.state.local_dir_environment_watches = LocalDirectoryWatch.from_env(Path(db_path), local_dir_data_dirs)
+        task_scheduler.local_dir_watches = list(app.state.local_dir_environment_watches)
         ensure_workspace(router_home)
         browser = Browser(workspace_path, router_workspace=router_home, repository=repo)
         app.state.browser = browser
@@ -1005,6 +1020,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         app.state.repo = repo
         app.state.router = router
         app.state.scheduler = task_scheduler
+        refresh_local_dir_watches()
         app.state.dreamer = Dreamer(repo, chosen, memory)
         heartbeat = app.state.heartbeat = LoopHeartbeat(asyncio.get_running_loop())
         attachment_root = (
@@ -1562,6 +1578,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
             raise HTTPException(status_code=404, detail="Folder not found") from None
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
+        refresh_local_dir_watches()
         return Response(status_code=204)
 
     @app.get("/threads", response_model=ThreadsResponse, responses={403: {"description": "Local user required"}})
@@ -2051,6 +2068,37 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     @app.get("/sources/github/bindings")
     async def get_github_bindings() -> dict:
         return {"bindings": [binding.model_dump(mode="json") for binding in app.state.repo.github_bindings()]}
+
+    @app.get("/sources/local-dir/watches")
+    async def get_local_dir_watches(request: Request, response: Response) -> dict:
+        _require_local_user(request, detail="Local directory watch management requires a local user")
+        response.headers["Cache-Control"] = "no-store"
+        watches = [{key: item[key] for key in ("id", "folder_id", "alias", "enabled", "interval_seconds", "generation")}
+                   for item in app.state.repo.local_dir_watches()]
+        environment = [{"alias": watch.alias, "enabled": True, "interval_seconds": watch.interval_seconds,
+                        "read_only": True} for watch in app.state.local_dir_environment_watches]
+        return {"watches": watches, "environment": environment}
+
+
+    @app.post("/sources/local-dir/watches")
+    async def set_local_dir_watch(body: LocalDirectoryWatchRequest, request: Request) -> dict:
+        _require_local_user(request, detail="Local directory watch management requires a local user")
+        try:
+            folder = app.state.repo.registered_folder(body.folder_id)
+            if body.enabled:
+                root = checked_folder_root(folder["root_path"])
+                LocalDirectoryWatch.validate_registered(root, app.state.local_dir_db_path, app.state.local_dir_data_dirs)
+                env_watches = app.state.local_dir_environment_watches
+                if any(watch.describes(root, body.alias) for watch in env_watches):
+                    raise HTTPException(status_code=409, detail="Directory is already watched by read-only environment configuration")
+            saved = app.state.repo.set_local_dir_watch(body.folder_id, body.alias, enabled=body.enabled,
+                                                       interval_seconds=body.interval_seconds)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Folder not found") from None
+        except (OSError, ValueError):
+            raise HTTPException(status_code=422, detail="Registered directory is unavailable, protected, or conflicts") from None
+        refresh_local_dir_watches()
+        return {key: saved[key] for key in ("id", "folder_id", "alias", "enabled", "interval_seconds", "generation")}
 
     @app.post("/sources/github/bindings")
     async def set_github_binding(request: GitHubBindingRequest, http_request: Request) -> dict:

@@ -1907,6 +1907,9 @@ class Repository:
             self.registered_folder(folder_id)
             if self.connection.execute("SELECT 1 FROM threads WHERE folder_id = ? LIMIT 1", (folder_id,)).fetchone():
                 raise ValueError("Folder still has registered threads")
+            self.connection.execute(
+                "DELETE FROM local_dir_poll_state WHERE watch_key = ("
+                "SELECT 'managed:' || id || ':' || generation FROM local_dir_watches WHERE folder_id = ?)", (folder_id,))
             self.connection.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
 
     def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str,
@@ -2963,6 +2966,45 @@ class Repository:
                 "INSERT INTO local_dir_poll_state(watch_key, state) VALUES (?, ?)"
                 " ON CONFLICT(watch_key) DO UPDATE SET state = excluded.state",
                 (watch_key, state.model_dump_json()))
+
+    def local_dir_watches(self, *, enabled_only: bool = False) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT w.*, f.root_path FROM local_dir_watches w JOIN folders f ON f.id = w.folder_id "
+            "WHERE (? = 0 OR w.enabled = 1) ORDER BY w.alias", (int(enabled_only),))
+        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+    def set_local_dir_watch(self, folder_id: str, alias: str, *, enabled: bool, interval_seconds: int) -> dict:
+        self.registered_folder(folder_id)
+        existing = self.connection.execute("SELECT * FROM local_dir_watches WHERE folder_id = ?", (folder_id,)).fetchone()
+        conflict = self.connection.execute("SELECT 1 FROM local_dir_watches WHERE alias = ? AND folder_id <> ?",
+                                            (alias, folder_id)).fetchone()
+        if conflict:
+            raise ValueError("Directory watch alias is already in use")
+        now = utcnow().isoformat()
+        identifier = existing["id"] if existing is not None else new_id()
+        changed = existing is not None and (alias, interval_seconds, int(enabled)) != (
+            existing["alias"], existing["interval_seconds"], existing["enabled"])
+        with self.connection:
+            if changed:
+                self.connection.execute("DELETE FROM local_dir_poll_state WHERE watch_key = ?",
+                                        (f"managed:{identifier}:{existing['generation']}",))
+            self.connection.execute(
+                "INSERT INTO local_dir_watches(id, folder_id, alias, interval_seconds, enabled, generation, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(folder_id) DO UPDATE SET"
+                " generation = local_dir_watches.generation + CASE WHEN local_dir_watches.alias <> excluded.alias"
+                " OR local_dir_watches.interval_seconds <> excluded.interval_seconds OR local_dir_watches.enabled <> excluded.enabled"
+                " THEN 1 ELSE 0 END, alias = excluded.alias, interval_seconds = excluded.interval_seconds,"
+                " enabled = excluded.enabled, updated_at = excluded.updated_at",
+                (identifier, folder_id, alias, interval_seconds, int(enabled), now, now))
+        row = self.connection.execute(
+            "SELECT w.*, f.root_path FROM local_dir_watches w JOIN folders f ON f.id = w.folder_id WHERE w.id = ?",
+            (identifier,)).fetchone()
+        return {**dict(row), "enabled": bool(row["enabled"])}
+
+    def local_dir_watch_active(self, watch_id: str, generation: int) -> bool:
+        row = self.connection.execute(
+            "SELECT enabled FROM local_dir_watches WHERE id = ? AND generation = ?", (watch_id, generation)).fetchone()
+        return row is not None and bool(row["enabled"])
 
     def mail_poll_state(self) -> MailPollState:
         row = self.connection.execute("SELECT state FROM mail_poll_state WHERE slot = 1").fetchone()

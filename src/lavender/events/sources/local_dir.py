@@ -347,13 +347,18 @@ class LocalDirectoryWatch:
     name = "local_dir"
 
     def __init__(self, alias: str, root: Path, policy: _PathPolicy, interval: int,
-                 patterns: tuple[str, ...]) -> None:
+                 patterns: tuple[str, ...], *, watch_id: str | None = None, generation: int = 0,
+                 check_root: Callable[[str], str] | None = None) -> None:
         self.alias = alias
         self._root = root
         self._policy = policy
         self._patterns = patterns
         self._interval = max(MIN_INTERVAL, interval)
-        self._key = _digest([alias, os.path.normcase(str(root)), patterns])
+        self.watch_id = watch_id
+        self.generation = generation
+        self._key = (f"managed:{watch_id}:{generation}" if watch_id is not None
+                     else _digest([alias, os.path.normcase(str(root)), patterns]))
+        self._check_root = check_root
         self._next_at: datetime | None = None
         self._failures = 0
         self._warned_truncated = False
@@ -381,8 +386,8 @@ class LocalDirectoryWatch:
         except (ValueError, RecursionError):
             LOG.warning("Local directory watcher configuration ignored")
             return []
-        patterns = DEFAULT_IGNORES + tuple(extra)
-        patterns = tuple(sorted({p.casefold() if os.name == "nt" else p for p in patterns}))
+        patterns = tuple(sorted({p.casefold() if os.name == "nt" else p
+                                  for p in (*DEFAULT_IGNORES, *extra)}))
         policy = _PathPolicy(db_path, data_dirs, values)
         watches = []
         for alias, raw_path in roots.items():
@@ -397,6 +402,49 @@ class LocalDirectoryWatch:
                 continue
             watches.append(cls(alias, root, policy, interval, patterns))
         return watches
+
+    @classmethod
+    def validate_registered(cls, root_path: str, db_path: Path, data_dirs: tuple[Path, ...],
+                            env: Mapping[str, str] | None = None) -> Path:
+        values = os.environ if env is None else env
+        root = _normalized(root_path)
+        _PathPolicy(db_path, data_dirs, values).check(root)
+        if not root.is_dir():
+            raise ValueError("registered directory is unavailable")
+        return root
+
+    @classmethod
+    def from_registered(cls, watches: list[dict], db_path: Path, data_dirs: tuple[Path, ...], *,
+                        check_root: Callable[[str], str]) -> list[LocalDirectoryWatch]:
+        policy = _PathPolicy(db_path, data_dirs, os.environ)
+        patterns = tuple(sorted({p.casefold() if os.name == "nt" else p for p in DEFAULT_IGNORES}))
+        result = []
+        for item in watches:
+            if not item["enabled"]:
+                continue
+            try:
+                root = _normalized(item["root_path"])
+                policy.check(root)
+                result.append(cls(item["alias"], root, policy, item["interval_seconds"], patterns,
+                                  watch_id=item["id"], generation=item["generation"], check_root=check_root))
+            except (OSError, ValueError):
+                LOG.warning("Registered local directory watch is unavailable: %s", item["alias"])
+        return result
+
+    @property
+    def scheduling_key(self) -> str:
+        return f"managed:{self.watch_id}" if self.watch_id is not None else self.alias
+
+    def describes(self, root: str, alias: str) -> bool:
+        return self.alias == alias or self._root == Path(root)
+
+    @property
+    def interval_seconds(self) -> int:
+        return self._interval
+
+    def _verify_managed_root(self) -> None:
+        if self._check_root is not None and Path(self._check_root(str(self._root))) != self._root:
+            raise ValueError("Registered directory changed")
 
     def due(self, now: datetime) -> bool:
         return not self._polling and (self._next_at is None or now >= self._next_at)
@@ -418,9 +466,12 @@ class LocalDirectoryWatch:
                 if not should_continue():
                     return False
                 try:
-                    record = await ingest(repo, event, judge=judge, main_judge=main_judge, now=event.received_at)
+                    record = await ingest(repo, event, judge=judge, main_judge=main_judge, now=event.received_at,
+                                          _delivery_allowed=should_continue if self.watch_id is not None else None)
                 except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
                     continue  # The pipeline has persisted the explicit retry.
+                if not should_continue():
+                    return False
                 if record.stage != "dropped":
                     records.append(record)
             state.pending.clear()
@@ -428,12 +479,14 @@ class LocalDirectoryWatch:
             return True
 
         try:
+            self._verify_managed_root()
             state = repo.local_dir_poll_state(self._key)
             if not await drain(state) or not should_continue():
                 return records
             files, incomplete, unreadable = await asyncio.to_thread(_scan, self._root, self._policy, self._patterns)
             if not should_continue():
                 return records
+            self._verify_managed_root()
             if unreadable and not self._warned_unreadable:
                 LOG.warning("Local directory snapshot skipped unreadable entries: %s", self.alias)
                 self._warned_unreadable = True
@@ -442,7 +495,8 @@ class LocalDirectoryWatch:
                 self._warned_truncated = True
             state = _transition(state, files, incomplete, alias=self.alias, key=self._key, now=now)
             repo.save_local_dir_poll_state(self._key, state)
-            await drain(state)
+            if not await drain(state):
+                return records
             self._failures = 0
         except Exception:
             if should_continue():

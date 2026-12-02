@@ -761,8 +761,20 @@ ALTER TABLE threads ADD COLUMN worktree_repo TEXT;
 ALTER TABLE threads ADD COLUMN worktree_base TEXT
     CHECK (worktree_base IS NULL OR (length(worktree_base) IN (40, 64) AND worktree_base NOT GLOB '*[^0-9a-f]*'));
 """,
+    """
+-- V5-7b: explicit local-user directory watch registrations, scoped to folders.
+CREATE TABLE local_dir_watches (
+    id TEXT PRIMARY KEY NOT NULL,
+    folder_id TEXT NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE,
+    alias TEXT NOT NULL UNIQUE CHECK (length(alias) BETWEEN 1 AND 64),
+    interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 10 AND 86400),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+""",
 ]
-
 
 def migrate(connection: sqlite3.Connection) -> None:
     connection.create_function("archive_han_bigrams", 1, _archive_han_bigrams, deterministic=True)
