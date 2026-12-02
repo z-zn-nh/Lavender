@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getLegacyBindings, getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
 import type { AutomationItem, LegacyBinding, RssBinding, TaskView } from "./api";
+import { RssRebindDialog } from "./RssRebindDialog";
 import { GitHubConnector } from "./GitHubConnector";
 import { LocalDirectoryConnector } from "./LocalDirectoryConnector";
 import { MailConnector } from "./MailConnector";
@@ -319,7 +320,10 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 				{legacyBindings.map(binding => <div key={`${binding.source}:${binding.thread_key}`} className="border-b border-border py-2 text-xs">
 					<p className="text-ink">{binding.source} · {binding.thread_key}</p>
 					<p className="mt-1 text-dim">原目标：{binding.target ?? "目标已不存在"} · {binding.reason}</p>
-					<button type="button" onClick={() => { setFilter("全部"); setRssUrl(""); setRssScope(""); setRssItem(""); setRssTask(""); }} className="mt-1 text-ink underline underline-offset-2">手动重绑到 RSS 资源</button>
+					<RssRebindDialog initialUrl={binding.rss_feed_url ?? ""} targets={rssTargets} onSaved={saved => {
+						setRssBindings(current => [...current.filter(item => item.feed_url !== saved.feed_url || item.item_id !== saved.item_id), saved]);
+						setFilter("全部");
+					}} />
 				</div>)}
 			</div>}
 			{showBindings && <div className="mt-5 border-t border-border pt-3">

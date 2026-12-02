@@ -67,18 +67,21 @@ let createElement;
 let createRoot;
 let CreateThreadDialog;
 let RegisterFolderDialog;
+let RssRebindDialog;
 try {
-	const [reactMod, reactDomClientMod, createThreadMod, registerFolderMod] = await Promise.all([
+	const [reactMod, reactDomClientMod, createThreadMod, registerFolderMod, rssRebindMod] = await Promise.all([
 		import("react"),
 		import("react-dom/client"),
 		import("../src/CreateThreadDialog.tsx"),
 		import("../src/RegisterFolderDialog.tsx"),
+		import("../src/RssRebindDialog.tsx"),
 	]);
 	act = reactMod.act;
 	createElement = reactMod.createElement;
 	createRoot = reactDomClientMod.createRoot;
 	CreateThreadDialog = createThreadMod.CreateThreadDialog;
 	RegisterFolderDialog = registerFolderMod.RegisterFolderDialog;
+	RssRebindDialog = rssRebindMod.RssRebindDialog;
 } finally {
 	hooks.deregister();
 	bootstrapDom.window.close();
@@ -378,4 +381,62 @@ test("RegisterFolderDialog: reopening via controlled open prop clears stale regi
 
 	const alertAfterReopen = doc.querySelector('[role="alert"]');
 	assert.equal(alertAfterReopen, null, "reopening RegisterFolderDialog must clear stale error");
+});
+
+test("RSS rebind requires explicit choices, keeps the draft on error and retries only binding", async (t) => {
+	const env = setupDom(t);
+	const doc = env.window.document;
+	const feed = "https://feed.test/rebind.xml";
+	const targets = new Map([["target-1", { task: { id: "target-1", goal: "Replacement dossier" } }]]);
+	const attempts = [];
+	const saved = [];
+	let rejectFirst;
+	t.after(env.setGlobal("fetch", async (url, init) => {
+		assert.equal(new URL(String(url)).pathname, "/sources/rss/bindings");
+		assert.equal(init.method, "POST");
+		const payload = JSON.parse(init.body);
+		attempts.push(payload);
+		if (attempts.length === 1) return new Promise(resolve => { rejectFirst = resolve; });
+		return Response.json({ ...payload, created_at: "2026-12-02T00:00:00Z" });
+	}));
+	const click = element => act(async () => { element.click(); });
+	const button = label => findButtonByText(doc, label);
+	const render = initialUrl => env.render(createElement(RssRebindDialog, { initialUrl, targets,
+		onSaved: binding => saved.push(binding) }));
+	await render(feed);
+	await click(button("手动重绑到 RSS 资源"));
+	assert.equal(doc.querySelector('input[type="url"]').value, feed);
+	assert.equal(doc.querySelector('[role="radio"][aria-checked="true"]'), null);
+	assert.ok(button("选择有效目标卷宗"));
+	assert.equal(button("确认并保存重绑").disabled, true);
+	assert.deepEqual(attempts, []);
+	await click(doc.querySelector('[role="radio"][value="item"]'));
+	await act(async () => {
+		button("选择有效目标卷宗").dispatchEvent(new env.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+	});
+	await click(doc.querySelector('[role="menuitemradio"]'));
+	assert.equal(button("确认并保存重绑").disabled, true);
+	await act(async () => {
+		setControlValue(env.window, doc.querySelector('input[id$="-item-id"]'), " article-7 ");
+	});
+	await click(button("确认并保存重绑"));
+	assert.equal(button("保存中…").disabled, true);
+	assert.equal(button("取消").disabled, true);
+	const payload = { feed_url: feed, scope: "item", task_id: "target-1", item_id: "article-7" };
+	assert.deepEqual(attempts, [payload]);
+	await act(async () => { rejectFirst(Response.json({ detail: "Target temporarily unavailable" }, { status: 422 })); });
+	assert.match(doc.querySelector('[role="alert"]').textContent, /Target temporarily unavailable/);
+	assert.equal(doc.querySelector('input[type="url"]').value, feed);
+	assert.equal(doc.querySelector('input[id$="-item-id"]').value, " article-7 ");
+	assert.ok(button("Replacement dossier"));
+	assert.deepEqual(saved, []);
+	await click(button("确认并保存重绑"));
+	assert.equal(doc.querySelector('[role="dialog"]'), null);
+	assert.deepEqual(attempts, [payload, payload]);
+	assert.deepEqual(saved, [{ ...payload, created_at: "2026-12-02T00:00:00Z" }]);
+	await render("");
+	await click(button("手动重绑到 RSS 资源"));
+	assert.equal(doc.querySelector('input[type="url"]').value, "");
+	assert.equal(doc.querySelector('[role="radio"][aria-checked="true"]'), null);
+	assert.equal(button("确认并保存重绑").disabled, true);
 });

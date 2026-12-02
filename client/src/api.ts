@@ -629,6 +629,7 @@ export interface LegacyBinding {
   created_at: string;
   target: string | null;
   reason: string;
+  rss_feed_url: string | null;
   disabled: true;
 }
 
