@@ -156,6 +156,24 @@ class ThreadDetail(ThreadView):
     approvals: list[ThreadApprovalView]
 
 
+class ThreadDiffFile(Model):
+    path: str
+    change: Literal["added", "deleted", "modified", "untracked"]
+    content: Literal["text", "binary", "omitted", "metadata"]
+    patch: str | None = None
+
+
+class ThreadDiffResponse(Model):
+    thread_id: str
+    scope: Literal["worktree", "shared"]
+    state: Literal["ready", "not_ready", "unavailable"] = "ready"
+    reason: Literal["no_git", "no_baseline", "worktree_missing"] | None = None
+    base_commit: str | None = None
+    files: list[ThreadDiffFile] = Field(default_factory=list)
+    truncated: bool = False
+
+
+
 class WorkerStatusView(Model):
     id: str
     kind: Literal["async", "schedule", "subscribe"]

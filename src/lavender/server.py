@@ -57,9 +57,9 @@ from lavender.models.api import (
     AutomationPatch, AutomationReanchorRequest, AutomationRequest, CreateTaskRequest, EventScreeningSettings,
     ExternalInboxItem, FolderRegistrationRequest, FoldersResponse, FolderView, PanelsResponse, ProfileRevertRequest,
     RssPanelResponse, RssWatchRequest, ThreadApprovalActionRequest, ThreadApprovalsResponse, ThreadApprovalView,
-    ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadPromptRequest,
-    ThreadPromptResponse, ThreadRuntimesResponse, ThreadsResponse, ThreadView, VersionRestoreRequest, WorkersResponse,
-    WorkerStatusView,
+    ThreadCancelRequest, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadDiffResponse,
+    ThreadPromptRequest, ThreadPromptResponse, ThreadRuntimesResponse, ThreadsResponse, ThreadView,
+    VersionRestoreRequest, WorkersResponse, WorkerStatusView,
 )
 from lavender.models.common import new_id, utcnow
 from lavender.persona import SOUL_LIMIT, persona_tools
@@ -1643,6 +1643,32 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
     async def get_thread(thread_id: str, request: Request) -> ThreadDetail:
         _require_local_user(request, detail="Only trusted local users can read threads")
         return thread_detail(thread_id)
+
+    thread_diff_slots = asyncio.Semaphore(2)
+
+
+    @app.get("/threads/{thread_id}/diff", response_model=ThreadDiffResponse)
+    async def get_thread_diff(thread_id: str, request: Request, response: Response) -> ThreadDiffResponse:
+        _require_local_user(request, detail="Thread diffs are local only")
+        if request.query_params:
+            raise HTTPException(status_code=422, detail="Thread diff does not accept query parameters")
+        thread = require_thread(thread_id)
+        registered = Path(checked_folder_root(thread["root_path"]))
+        if registered != Path(thread["root_path"]):
+            raise HTTPException(status_code=409, detail="Registered folder root has changed")
+        if thread_diff_slots.locked():
+            raise HTTPException(status_code=429, detail="Thread diff reader is busy")
+        from lavender.tasks.thread_diff import read_thread_diff
+
+        async with thread_diff_slots:
+            try:
+                diff = await asyncio.to_thread(read_thread_diff, thread, registered, Path(workspace).resolve(),
+                                               load_policy(workspace, create=False))
+            except (ValueError, OSError, RuntimeError):
+                raise HTTPException(status_code=409, detail="Thread checkout could not be verified for diff") from None
+        response.headers["Cache-Control"] = "no-store"
+        return diff
+
 
     @app.get("/threads/{thread_id}/events", response_model=EventsResponse,
              responses={403: {"description": "Local user required"}, 404: {"description": "Thread not found"}})

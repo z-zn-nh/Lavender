@@ -303,6 +303,23 @@ export interface ThreadDetail extends ThreadView {
   approvals: ThreadApprovalView[];
 }
 
+export interface ThreadDiffFile {
+  path: string;
+  change: "added" | "deleted" | "modified" | "untracked";
+  content: "text" | "binary" | "omitted" | "metadata";
+  patch: string | null;
+}
+
+export interface ThreadDiffResponse {
+  thread_id: string;
+  scope: "worktree" | "shared";
+  state: "ready" | "not_ready" | "unavailable";
+  reason: "no_git" | "no_baseline" | "worktree_missing" | null;
+  base_commit: string | null;
+  files: ThreadDiffFile[];
+  truncated: boolean;
+}
+
 export type WorkerKind = "async" | "schedule" | "subscribe";
 
 export interface WorkerStatusView {
@@ -1199,6 +1216,11 @@ export function createThread(payload: ThreadCreateRequest): Promise<ThreadDetail
 export function getThread(threadId: string): Promise<ThreadDetail> {
   return request<ThreadDetail>(`/threads/${encodeURIComponent(threadId)}`);
 }
+
+export function getThreadDiff(threadId: string, signal?: AbortSignal): Promise<ThreadDiffResponse> {
+  return request<ThreadDiffResponse>(`/threads/${encodeURIComponent(threadId)}/diff`, { cache: "no-store", signal });
+}
+
 
 export function getThreadEvents(
   threadId: string,
