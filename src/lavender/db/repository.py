@@ -1960,12 +1960,14 @@ class Repository:
                 "worktree_base": worktree_base,
             }, trust)
             run = self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
+            feedback = (Feedback(task_id=task.id, text=redact(message), trust=trust)
+                        if message is not None and message != goal else None)
             self._event(conversation_id, "thread.message", {
                 "thread_id": thread_id, "task_id": task.id, "run_id": run.id,
                 "speaker": speaker, "text": redact(message if message is not None else goal),
+                **({"feedback_id": feedback.id} if feedback is not None else {}),
             }, trust)
-            if message is not None and message != goal:
-                feedback = Feedback(task_id=task.id, text=redact(message), trust=trust)
+            if feedback is not None:
                 self._insert(feedback)
                 self._event(conversation_id, "feedback.created", feedback.model_dump(mode="json"), trust)
             if settings:
@@ -2089,7 +2091,7 @@ class Repository:
             run = self._add_in_transaction(Run(task_id=task_id, brief_id=brief.id))
             self._event(task.conversation_id, "thread.message", {
                 "thread_id": thread["id"], "task_id": task_id, "run_id": run.id,
-                "text": feedback.text, "speaker": speaker,
+                "text": feedback.text, "speaker": speaker, "feedback_id": feedback.id,
             }, trust)
         return run
 

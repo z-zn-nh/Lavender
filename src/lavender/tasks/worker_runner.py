@@ -69,7 +69,7 @@ from .snapshots import (
 from .cooldown_actions import is_paid, paid_run_authorized
 from .pi_lifecycle import (
     PiDispatch, fallback_note, handoff_from_pi, pi_brief, pi_owner_unconfirmed, prior_run, session_dir,
-    thread_permissions, unread_facts,
+    thread_input_sections, thread_permissions, thread_turn_inputs, unread_facts,
 )
 from .runtime_state import cleanup_cli_state
 from .subscriptions import SubscriptionLedger
@@ -637,14 +637,8 @@ class LiveThreadDispatch:
         self.label = {CLAUDE: "Claude", CODEX: "Codex", GEMINI: "Gemini"}[self.adapter]
         self.prefix = self.label.lower() + "_"
         self.session_id = thread["session_id"]
-        _, self.cursor, facts, self.feedback_ids = unread_facts(repo, task)
-        prompt = brief.goal
-        if facts:
-            prompt = (f"Thread goal: {brief.goal}\nNew inbox facts (with provenance):\n"
-                      + json.dumps(facts, ensure_ascii=False))
-        for queued in repo.thread_queued_inputs(task, run.id):
-            prompt += "\n" + ("User" if queued.get("speaker", "user") == "user" else "R") + \
-                      " follow-up for this turn:\n" + queued["text"]
+        self.cursor, facts, self.feedback_ids, messages = thread_turn_inputs(repo, task, run, thread)
+        prompt = "\n\n".join([f"Thread goal: {brief.goal}", *thread_input_sections(messages, facts)])
         self.context = {self.prefix + "session_id": self.session_id, self.prefix + "prompt": prompt}
         self.submitted = False
         self.reserved_id: str | None = None
@@ -1050,9 +1044,12 @@ class WorkerRunner(ScriptRunner):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("steer text must not be empty")
         steer_id = uuid4().hex
-        if not control.try_append({"cmd": "steer", "text": text, "steer_id": steer_id}):
+        wire_text = text
+        if self.repo.thread_for_task(task_id) is not None:
+            wire_text = thread_input_sections([{"speaker": speaker, "text": text}], [])[0]
+        if not control.try_append({"cmd": "steer", "text": wire_text, "steer_id": steer_id}):
             return False
-        control.steers[steer_id] = text
+        control.steers[steer_id] = wire_text
         task = self.repo.get(Task, task_id)
         self.repo.append_event(task.conversation_id, "thread.steer" if codex else "pi.steer", {
             "task_id": task.id, "run_id": control.run_id, "steer_id": steer_id, "text": redact(text),

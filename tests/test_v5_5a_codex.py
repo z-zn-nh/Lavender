@@ -195,8 +195,11 @@ def test_codex_live_steer_is_bound_to_turn_and_never_retried(api, monkeypatch, r
         assert client.post(path + "/cancel").json()["cancelled"]
     drain(client, scheduler)
     [steer] = [f["params"] for f in records() if f.get("method") == "turn/steer"]
-    assert steer == {"threadId": "session-1", "expectedTurnId": "turn-1",
-                     "input": [{"type": "text", "text": "Current turn only"}]}
+    assert steer["threadId"] == "session-1" and steer["expectedTurnId"] == "turn-1"
+    [item] = steer["input"]
+    assert item["type"] == "text"
+    assert item["text"].startswith("Direct thread instructions from user or R")
+    assert json.loads(item["text"].splitlines()[-1]) == [{"speaker": "user", "text": "Current turn only"}]
     [result] = events(client, path, "thread.steer_result")
     assert result["accepted"] is not rejected
     assert run_ids(app, client, thread["task_id"]) == [thread["latest_run"]["id"]]
