@@ -17,9 +17,13 @@ import type {
   ThreadCancelResponse,
   ThreadDetail,
   ThreadPromptResponse,
+  ThreadDiffResponse,
   ThreadView as ThreadViewType,
 } from "./api";
 import { getThreadEvents } from "./api";
+import { getThreadDiff } from "./api";
+import { parseDiff } from "./panel";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import ThreadApprovalCard from "./ThreadApprovalCard";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
@@ -39,7 +43,7 @@ import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } fr
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
@@ -136,6 +140,12 @@ export default function ThreadView({
   const folderName = rootPath ? folderDisplayName(rootPath) || rootPath : null;
 
   const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
+  const [threadDiff, setThreadDiff] = useState<ThreadDiffResponse | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffRetry, setDiffRetry] = useState(0);
+  const diffThreadIdRef = useRef(threadId);
+  diffThreadIdRef.current = threadId;
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
@@ -237,6 +247,22 @@ export default function ThreadView({
       }
     };
   }, [onLoadDetail, threadId]);
+  useEffect(() => {
+    if (!thread) return;
+    const controller = new AbortController();
+    const activeId = threadId;
+    setThreadDiff(null);
+    setDiffError(null);
+    setDiffLoading(true);
+    void getThreadDiff(activeId, controller.signal).then(result => {
+      if (!controller.signal.aborted && diffThreadIdRef.current === activeId) setThreadDiff(result);
+    }).catch(() => {
+      if (!controller.signal.aborted && diffThreadIdRef.current === activeId) setDiffError("无法读取线程差异。");
+    }).finally(() => {
+      if (!controller.signal.aborted && diffThreadIdRef.current === activeId) setDiffLoading(false);
+    });
+    return () => controller.abort();
+  }, [threadId, detail?.directory_mode, detail?.has_session, thread?.latest_run?.id, diffRetry]);
 
   // Reconcile missed events when WS connection drops and reconnects.
   useEffect(() => {
@@ -791,6 +817,33 @@ export default function ThreadView({
               ))}
             </div>
           )}
+
+          <Card className="gap-3 py-4">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
+              <CardTitle className="text-xs font-semibold">文件差异</CardTitle>
+              <div className="flex items-center gap-2">
+                {threadDiff && <Badge variant="secondary">{threadDiff.scope === "shared" ? "登记目录" : "独立 worktree"}</Badge>}
+                <Button type="button" variant="outline" size="xs" disabled={diffLoading}
+                  onClick={() => setDiffRetry(value => value + 1)}>{diffLoading ? "读取中…" : "刷新差异"}</Button>
+              </div>
+            </CardHeader>
+            <CardContent className="px-4">
+              {diffError && <Alert variant="destructive"><AlertDescription>{diffError}</AlertDescription>
+                <Button type="button" variant="outline" size="xs" onClick={() => setDiffRetry(value => value + 1)}>重试</Button></Alert>}
+              {diffLoading && !threadDiff && <p role="status">正在读取有界差异…</p>}
+              {threadDiff?.state !== "ready" && !diffLoading && threadDiff && <Alert><AlertDescription>{threadDiff.reason === "no_git" ? "登记目录不是 Git 仓库。" : threadDiff.reason === "worktree_missing" ? "独立 worktree 尚未创建；等待线程首次运行。" : threadDiff.reason === "no_baseline" ? "线程没有可验证的 Git 基线。" : "差异暂不可用。"}</AlertDescription></Alert>}
+              {threadDiff?.state === "ready" && threadDiff.files.length === 0 && <p>当前没有文件差异。</p>}
+              {threadDiff?.truncated && <Alert><AlertDescription>差异已截断；部分文件或内容未显示。</AlertDescription></Alert>}
+              {threadDiff?.files.map(file => <Card key={file.path}>
+                <CardHeader><CardTitle className="text-xs font-mono break-all">{file.path}</CardTitle>
+                  <CardDescription>{file.change} · {file.content}</CardDescription></CardHeader>
+                <CardContent>
+                  {file.patch ? <ScrollArea className="max-h-64"><pre>{parseDiff(file.patch).map((line, index) => <span key={index}>{line.text}{"\n"}</span>)}</pre></ScrollArea>
+                    : <CardDescription>{file.content === "binary" ? "二进制文件，未读取内容。" : file.content === "omitted" ? "文件过大或结果已截断。" : file.content === "metadata" ? "文件已变更，仅显示元数据。" : "未跟踪文件，不读取内容。"}</CardDescription>}
+                </CardContent>
+              </Card>)}
+            </CardContent>
+          </Card>
 
           <Card className="gap-3 py-4">
             <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
