@@ -1221,6 +1221,19 @@ export function getFolders(): Promise<FoldersResponse> {
   return request<FoldersResponse>("/folders");
 }
 
+export interface ThreadDirectoryOptions {
+  shared_reason: string | null;
+  worktree_reason: string | null;
+}
+
+export function getThreadDirectoryOptions(folderId: string, adapter: NonNullable<ThreadCreateRequest["adapter"]>,
+  signal?: AbortSignal): Promise<ThreadDirectoryOptions> {
+  return request<ThreadDirectoryOptions>(
+    `/folders/${encodeURIComponent(folderId)}/thread-directory-options?${new URLSearchParams({ adapter })}`,
+    { cache: "no-store", signal },
+  );
+}
+
 export function getThreadRuntimes(): Promise<ThreadRuntimesResponse> {
   return request<ThreadRuntimesResponse>("/thread-runtimes");
 }

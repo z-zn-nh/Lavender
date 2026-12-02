@@ -1617,6 +1617,49 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         from lavender.tasks.runtime_probe import probe_runtimes
         return ThreadRuntimesResponse(runtimes=probe_runtimes())
 
+    def worktree_sandbox_reason(adapter: str) -> str | None:
+        if os.name != "nt":
+            return None
+        from lavender.worker.external import sandbox_enabled
+        if sandbox_enabled(os.environ):
+            return None
+        if adapter == "pi_rpc" and os.environ.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") == "1":
+            return None
+        return "Windows 沙箱配置不允许此运行时使用独立 worktree。"
+
+    async def thread_worktree_base(root: str, adapter: str) -> str:
+        if adapter not in {"pi_rpc", "codex_app_server"}:
+            raise HTTPException(status_code=422, detail="此运行时不支持独立 worktree。")
+        if reason := worktree_sandbox_reason(adapter):
+            raise HTTPException(status_code=422, detail=reason)
+        from subprocess import TimeoutExpired
+        from lavender.tasks.worktree import capture_base_commit
+        try:
+            return await asyncio.to_thread(capture_base_commit, root, workspace=workspace)
+        except (OSError, ValueError, RuntimeError, TimeoutExpired):
+            raise HTTPException(status_code=422, detail="独立 worktree 需要有效的 Git 仓库根目录和至少一次提交。") from None
+
+    @app.get("/folders/{folder_id}/thread-directory-options")
+    async def get_thread_directory_options(folder_id: str, adapter: Annotated[str, Query(max_length=32)],
+                                           request: Request, response: Response) -> dict[str, str | None]:
+        _require_local_user(request, detail="Thread directory options are local only")
+        try:
+            folder = app.state.repo.registered_folder(folder_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Folder not found") from None
+        root = checked_folder_root(folder["root_path"])
+        shared_reason = worktree_reason = None
+        if os.name == "nt" and adapter == "pi_rpc":
+            from lavender.worker.external import sandbox_enabled
+            if sandbox_enabled(os.environ) or os.environ.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
+                shared_reason = "当前 Windows Pi 沙箱不支持共享目录。"
+        try:
+            await thread_worktree_base(root, adapter)
+        except HTTPException as exc:
+            worktree_reason = exc.detail
+        response.headers["Cache-Control"] = "no-store"
+        return {"shared_reason": shared_reason, "worktree_reason": worktree_reason}
+
     @app.post("/threads", response_model=ThreadDetail, status_code=201,
               responses={403: {"description": "Local user required"}, 404: {"description": "Folder not found"}})
     async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadDetail:
@@ -1628,25 +1671,12 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         repo = app.state.repo
         try:
             folder = repo.registered_folder(body.folder_id)
-            checked_folder_root(folder["root_path"])
+            root = checked_folder_root(folder["root_path"])
             directory_mode = body.directory_mode
             worktree_repo = worktree_base = None
             if directory_mode == "worktree":
-                if body.adapter not in {"pi_rpc", "codex_app_server"}:
-                    raise HTTPException(status_code=422, detail="This runtime does not support managed thread worktrees")
-                from lavender.tasks.worktree import capture_base_commit
-                try:
-                    worktree_repo = str(Path(folder["root_path"]).resolve())
-                    worktree_base = capture_base_commit(worktree_repo, workspace=workspace)
-                except (OSError, ValueError, RuntimeError):
-                    raise HTTPException(status_code=422, detail="A valid Git repository with a commit is required") from None
-                if os.name == "nt":
-                    from lavender.worker.external import sandbox_enabled
-                    env = os.environ
-                    if body.adapter == "pi_rpc" and not sandbox_enabled(env) and env.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
-                        raise HTTPException(status_code=422, detail="Windows sandbox policy does not allow this worktree")
-                    if body.adapter == "codex_app_server" and not sandbox_enabled(env):
-                        raise HTTPException(status_code=422, detail="Windows sandbox policy does not allow this worktree")
+                worktree_repo = str(Path(root).resolve())
+                worktree_base = await thread_worktree_base(worktree_repo, body.adapter)
             thread_id = repo.create_thread(body.folder_id, goal=body.goal, role=body.role,
                                            conversation_id=body.conversation_id, adapter=body.adapter,
                                            directory_mode=directory_mode, worktree_repo=worktree_repo,
