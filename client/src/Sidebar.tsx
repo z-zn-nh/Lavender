@@ -15,13 +15,12 @@ import {
 	Plus,
 	Search,
 	Settings,
-	Trash2,
 	Zap,
 } from "lucide-react";
 import type { ThreadView } from "./api";
 import { desktop } from "./WindowControls";
-import { elapsedText, errorText } from "./workspaceModel";
-import { folderDisplayName, groupThreadsByFolder, threadMetaLabel } from "./v5WorkspaceModel";
+import { elapsedText } from "./workspaceModel";
+import { folderDisplayName, groupThreadsByFolder, threadMetaLabel, threadStatusKind } from "./v5WorkspaceModel";
 import { threadRuntimeLabel } from "./threadRuntimeModel";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -81,6 +80,8 @@ const ROLE_LABELS: Record<string, string> = {
 	reviewer: "审",
 };
 
+const TERMINAL_THREAD_STATUSES = new Set(["completed", "cancelled", "failed"]);
+
 function formatThreadRuntime(thread: Pick<ThreadView, "adapter" | "role">): string {
 	const adapter = thread.adapter ?? "pi_rpc";
 	const normalized = adapter.trim().toLowerCase();
@@ -99,6 +100,21 @@ function compareUnassignedThreads(a: ThreadView, b: ThreadView): number {
 		return bMs - aMs;
 	}
 	return b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id);
+}
+
+function threadSortRank(thread: ThreadView): number {
+	const kind = threadStatusKind(thread);
+	if (kind === "waiting") return 0;
+	if (kind === "running") return 1;
+	if (!TERMINAL_THREAD_STATUSES.has(thread.status)) return 2;
+	if (kind === "error") return 3;
+	return 4;
+}
+
+function compareSidebarThreads(a: ThreadView, b: ThreadView): number {
+	const rankDiff = threadSortRank(a) - threadSortRank(b);
+	if (rankDiff !== 0) return rankDiff;
+	return compareUnassignedThreads(a, b);
 }
 
 function SidebarInner({
@@ -120,7 +136,6 @@ function SidebarInner({
 	onOpenSettings,
 	onOpenWorkers,
 	onRegisterFolder,
-	onRemoveFolder,
 	onCreateThread,
 	onResizeStart,
 	onResizeReset,
@@ -129,7 +144,6 @@ function SidebarInner({
 	const [projectScope, setProjectScope] = useState<ProjectScope>("all");
 	const [registerOpen, setRegisterOpen] = useState(false);
 	const [createThreadState, setCreateThreadState] = useState<{ open: boolean; folderId?: string }>({ open: false });
-	const [folderActionError, setFolderActionError] = useState<string | null>(null);
 
 	const closeMobileDrawer = () => {
 		if (isMobile || (typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches)) {
@@ -154,6 +168,16 @@ function SidebarInner({
 		return groups.find((group) => group.folder.id === resolvedScope) ?? null;
 	}, [groups, resolvedScope]);
 
+	const visibleThreads = useMemo(() => {
+		if (resolvedScope === "all") {
+			return [...threads].sort(compareSidebarThreads);
+		}
+		if (resolvedScope === "none") {
+			return unassignedThreads;
+		}
+		return selectedFolderGroup?.threads ?? [];
+	}, [resolvedScope, selectedFolderGroup, threads, unassignedThreads]);
+
 	const scopeLabel =
 		resolvedScope === "all"
 			? "All projects"
@@ -169,17 +193,6 @@ function SidebarInner({
 			folderId ?? (resolvedScope !== "all" && resolvedScope !== "none" ? resolvedScope : undefined);
 		setCreateThreadState({ open: true, folderId: targetFolderId });
 	};
-
-	async function handleDeleteFolder(folderId: string) {
-		if (!onRemoveFolder) return;
-		setFolderActionError(null);
-		try {
-			await onRemoveFolder(folderId);
-			if (projectScope === folderId) setProjectScope("all");
-		} catch (exc) {
-			setFolderActionError(errorText(exc));
-		}
-	}
 
 	const renderThreadItem = (thread: ThreadView) => {
 		const isActive = view === "thread" && selectedThreadId === thread.id;
@@ -203,18 +216,18 @@ function SidebarInner({
 					</span>
 					<ItemContent className="min-w-0 gap-0">
 						<ItemHeader className="w-full min-w-0 basis-auto">
-							<ItemTitle className="block min-w-0 flex-1 truncate font-medium leading-tight">
+							<ItemTitle className="block min-w-0 flex-1 truncate font-semibold leading-tight">
 								{thread.goal}
 							</ItemTitle>
 							<span className="shrink-0 text-xs font-normal leading-tight tabular-nums text-sidebar-muted">
 								{timeText}
 							</span>
 						</ItemHeader>
-						<ItemDescription className="line-clamp-none block w-full min-w-0 font-mono text-xs leading-tight text-sidebar-muted">
+						<ItemDescription className="line-clamp-none block w-full min-w-0 text-xs leading-tight text-sidebar-muted">
 							<span className="flex w-full min-w-0 items-center gap-1 whitespace-nowrap">
 								<span className="min-w-0 truncate">{runtimeText}</span>
 								{pendingCount > 0 && (
-									<span className="inline-flex shrink-0 items-center gap-1 text-warning">
+									<span className="inline-flex shrink-0 items-center gap-1 text-destructive">
 										<span aria-hidden="true">·</span>
 										<GitPullRequest className="size-3" strokeWidth={1.5} />
 										<span>{pendingCount}</span>
@@ -447,24 +460,6 @@ function SidebarInner({
 					</SidebarGroupLabel>
 
 					<SidebarGroupContent>
-						{folderActionError && (
-							<Alert variant="destructive" className="mb-2">
-								<AlertDescription className="text-xs">
-									<div className="flex w-full items-center justify-between gap-2">
-										<span className="min-w-0 flex-1 truncate">{folderActionError}</span>
-										<Button
-											type="button"
-											variant="outline"
-											size="xs"
-											onClick={() => setFolderActionError(null)}
-										>
-											关闭
-										</Button>
-									</div>
-								</AlertDescription>
-							</Alert>
-						)}
-
 						{foldersOrThreadsError && (
 							<Alert variant="destructive" className="mb-2">
 								<AlertDescription className="text-xs">
@@ -487,74 +482,18 @@ function SidebarInner({
 							</Alert>
 						)}
 
-						{resolvedScope === "all" ? (
-							<div className="flex flex-col gap-3">
-								{groups.map((group) => (
-									<SidebarGroup key={group.folder.id} className="group/folder p-0">
-										<SidebarGroupLabel>
-											<Folder strokeWidth={1.5} />
-											<span className="mr-auto min-w-0 truncate">{group.displayName}</span>
-											<Button
-												type="button"
-												variant="ghost"
-												size="icon-xs"
-												aria-label={`在 ${group.displayName} 中新建线程`}
-												onClick={() => openCreateThreadDialog(group.folder.id)}
-												className="opacity-0 transition-opacity group-hover/folder:opacity-100 focus-visible:opacity-100"
-											>
-												<Plus strokeWidth={1.5} />
-											</Button>
-											{group.threads.length === 0 && (
-												<Button
-													type="button"
-													variant="ghost"
-													size="icon-xs"
-													aria-label={`移除文件夹 ${group.displayName}`}
-													onClick={() => void handleDeleteFolder(group.folder.id)}
-													className="text-destructive opacity-0 transition-opacity group-hover/folder:opacity-100 focus-visible:opacity-100"
-												>
-													<Trash2 strokeWidth={1.5} />
-												</Button>
-											)}
-										</SidebarGroupLabel>
-										<SidebarGroupContent>
-											{group.threads.length === 0 ? (
-												renderEmptyThreadsRow("暂无线程 · 点击新建", () =>
-													openCreateThreadDialog(group.folder.id),
-												)
-											) : (
-												<SidebarMenu>{group.threads.map(renderThreadItem)}</SidebarMenu>
-											)}
-										</SidebarGroupContent>
-									</SidebarGroup>
-								))}
-
-								{unassignedThreads.length > 0 && (
-									<SidebarGroup className="p-0">
-										<SidebarGroupLabel>
-											<Inbox strokeWidth={1.5} />
-											<span className="truncate">No project</span>
-										</SidebarGroupLabel>
-										<SidebarGroupContent>
-											<SidebarMenu>{unassignedThreads.map(renderThreadItem)}</SidebarMenu>
-										</SidebarGroupContent>
-									</SidebarGroup>
-								)}
-
-								{groups.length === 0 &&
-									unassignedThreads.length === 0 &&
-									renderEmptyThreadsRow("暂无线程 · 登记文件夹", () => setRegisterOpen(true))}
-							</div>
-						) : resolvedScope === "none" ? (
-							unassignedThreads.length === 0 ? (
+						{visibleThreads.length === 0 ? (
+							resolvedScope === "none" ? (
 								renderEmptyThreadsRow("暂无线程")
+							) : resolvedScope === "all" && folders.length === 0 ? (
+								renderEmptyThreadsRow("暂无线程 · 登记文件夹", () => setRegisterOpen(true))
 							) : (
-								<SidebarMenu>{unassignedThreads.map(renderThreadItem)}</SidebarMenu>
+								renderEmptyThreadsRow("暂无线程 · 点击新建", () =>
+									openCreateThreadDialog(resolvedScope === "all" ? undefined : resolvedScope),
+								)
 							)
-						) : !selectedFolderGroup || selectedFolderGroup.threads.length === 0 ? (
-							renderEmptyThreadsRow("暂无线程 · 点击新建", () => openCreateThreadDialog(resolvedScope))
 						) : (
-							<SidebarMenu>{selectedFolderGroup.threads.map(renderThreadItem)}</SidebarMenu>
+							<SidebarMenu>{visibleThreads.map(renderThreadItem)}</SidebarMenu>
 						)}
 					</SidebarGroupContent>
 				</SidebarGroup>

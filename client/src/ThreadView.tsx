@@ -669,7 +669,7 @@ export default function ThreadView({
                         <span>{folderName}</span>
                       </Badge>
                     )}
-                    <Badge variant="secondary" className="font-mono text-[11px]">
+                    <Badge variant="secondary">
                       {metaLabel}
                     </Badge>
                     <Badge
@@ -686,12 +686,12 @@ export default function ThreadView({
                       {statusLabel}
                     </Badge>
                     {thread && (
-                      <Badge variant="outline" className="font-mono text-[11px] tabular-nums">
+                      <Badge variant="outline" className="tabular-nums">
                         Gen {thread.generation}
                       </Badge>
                     )}
                     {detail && (
-                      <span className="text-[11px] text-muted-foreground">
+                      <span className="text-xs text-muted-foreground">
                         {detail.has_session ? "会话已建立" : "尚未建立会话"}
                       </span>
                     )}
@@ -799,7 +799,7 @@ export default function ThreadView({
           {stickyApprovals.length > 0 && (
             <div
               aria-label="线程待批与回执"
-              className="sticky top-0 z-20 -mx-1 flex flex-col gap-2 rounded-xl bg-background/92 px-1 py-1.5 backdrop-blur-md"
+              className="sticky top-0 z-20 -mx-1 flex flex-col gap-2 rounded-xl bg-background px-1 py-1.5"
             >
               {stickyApprovals.map((approval) => (
                 <ThreadApprovalCard
@@ -851,7 +851,7 @@ export default function ThreadView({
           <Card className="gap-3 py-4">
             <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
               <CardTitle className="text-xs font-semibold">线程事件流水</CardTitle>
-              <span className="text-[11px] text-muted-foreground tabular-nums">
+              <span className="text-xs text-muted-foreground tabular-nums">
                 {eventsLoading ? "同步中…" : `${threadEvents.length} 条${hasMoreEvents ? "+" : ""}`}
               </span>
             </CardHeader>
@@ -897,18 +897,18 @@ export default function ThreadView({
                             />
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-medium text-foreground">{display.title}</span>
-                                <span className="font-mono text-[10.5px] text-muted-foreground">
+                                <span className="font-semibold text-foreground">{display.title}</span>
+                                <span className="font-mono text-xs text-muted-foreground">
                                   {ev.kind}
                                 </span>
                                 {ev.trust === "untrusted" && (
-                                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                                  <Badge variant="outline" className="px-1.5 py-0 text-xs">
                                     untrusted
                                   </Badge>
                                 )}
                               </div>
                               {display.detail && (
-                                <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
+                                <p className="mt-0.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
                                   {display.detail}
                                 </p>
                               )}
@@ -916,7 +916,7 @@ export default function ThreadView({
                           </div>
                           <time
                             dateTime={ev.created_at}
-                            className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
+                            className="shrink-0 text-xs text-muted-foreground tabular-nums"
                           >
                             {formatTime(ev.created_at)}
                           </time>
@@ -953,14 +953,14 @@ export default function ThreadView({
           {steerHint.hintText && !isCancelled && (
             <div
               role="status"
-              className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground"
+              className="flex items-center gap-1.5 text-xs text-muted-foreground"
             >
               <AlertCircle className="size-3.5 shrink-0" strokeWidth={1.75} />
               <span>{steerHint.hintText}</span>
             </div>
           )}
           {isCancelled && (
-            <p role="status" className="text-[11.5px] text-muted-foreground">
+            <p role="status" className="text-xs text-muted-foreground">
               线程已取消，无法继续发送指令。
             </p>
           )}

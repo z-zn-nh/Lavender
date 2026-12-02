@@ -90,7 +90,7 @@ export default function PanelView({
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <CardTitle className="truncate text-[14px] font-medium">
+                  <CardTitle className="truncate text-sm font-semibold">
                     RSS 订阅面板 · {panel?.id ?? panelId}
                   </CardTitle>
                   <Badge variant={panel?.enabled ? "default" : "secondary"}>
@@ -98,7 +98,7 @@ export default function PanelView({
                   </Badge>
                 </div>
                 <CardDescription className="mt-0.5 truncate text-xs tabular-nums">
-                  维护 Worker：{panel?.worker_id ?? "—"} · 共 {items.length} 条记录 · 只读面板
+                  维护 Worker：{panel?.worker_id ?? "未绑定"} · 共 {items.length} 条记录 · 只读面板
                 </CardDescription>
               </div>
             </div>
@@ -151,7 +151,7 @@ export default function PanelView({
 
         {items.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border px-6 py-12 text-center">
-            <p className="text-sm font-medium text-foreground">
+            <p className="text-sm font-semibold text-foreground">
               {loading
                 ? "正在加载面板内容…"
                 : activeError
@@ -170,8 +170,8 @@ export default function PanelView({
               <li key={`${item.source_event_id}-${item.received_at}`}>
                 <Card className="gap-1.5 py-3">
                   <CardContent className="flex flex-col gap-1.5 px-4">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                      <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
+                    <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <Badge variant="outline" className="px-1.5 py-0 text-xs">
                         <ShieldAlert className="size-3" strokeWidth={1.75} />
                         <span>外部来源 · {item.trust}</span>
                       </Badge>
@@ -179,7 +179,7 @@ export default function PanelView({
                         {formatItemTime(item.received_at)}
                       </time>
                     </div>
-                    <p className="break-words text-[13.5px] leading-snug text-foreground">
+                    <p className="break-words text-sm leading-snug text-foreground">
                       {item.title}
                     </p>
                   </CardContent>

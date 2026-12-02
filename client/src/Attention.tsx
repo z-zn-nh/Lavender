@@ -14,7 +14,7 @@ export function ApprovalBody({ approval }: { approval: Approval }) {
 				<span className="text-xs text-muted-foreground">收件人</span>
 				<strong className="break-words text-sm font-normal text-foreground">{preview.recipient || "此操作未提供收件人"}</strong>
 			</div>
-			{preview.subject && <p className="mb-1.5 text-sm font-medium text-foreground">{preview.subject}</p>}
+			{preview.subject && <p className="mb-1.5 text-sm font-semibold text-foreground">{preview.subject}</p>}
 			<p className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground">{preview.draft || preview.description || "此操作未提供草稿预览。"}</p>
 		</> : <>
 			{approval.tool_name === "automation_launch" ? <>

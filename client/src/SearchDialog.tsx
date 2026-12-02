@@ -58,7 +58,7 @@ function highlightMatch(value: string, query: string) {
 	const end = idx + query.length;
 	return <>
 		{value.slice(0, idx)}
-		<mark className="rounded-[3px] bg-bot/25 px-0.5 text-ink">{value.slice(idx, end)}</mark>
+		<mark className="rounded-[3px] bg-accent px-0.5 text-foreground">{value.slice(idx, end)}</mark>
 		{value.slice(end)}
 	</>;
 }
@@ -369,7 +369,7 @@ export default function SearchDialog({
 		{/* CAD Top row: capsule 搜索框 + adjacent small circular close button */}
 		<div className="flex shrink-0 items-center gap-2">
 			<div className="search-pill flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-border bg-foreground/[0.04] px-3.5 transition-colors focus-within:border-ring/60 focus-within:bg-background/60">
-				<Icon name="search" size={14} className="shrink-0 text-dim" />
+				<Icon name="search" size={14} className="shrink-0 text-muted-foreground" />
 				<input
 					ref={inputRef}
 					type="text"
@@ -378,13 +378,13 @@ export default function SearchDialog({
 					placeholder="搜索…"
 					onChange={event => { setQuery(event.currentTarget.value); setActiveIndex(0); }}
 					onKeyDown={handleInputKeyDown}
-					className="h-full min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-dim"
+					className="h-full min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
 				/>
 				{trimmed && <button
 					type="button"
 					aria-label="清空关键词"
 					onClick={() => { setQuery(""); inputRef.current?.focus(); }}
-					className="flex size-5 shrink-0 items-center justify-center rounded-full text-dim transition-colors hover:bg-foreground/[0.08] hover:text-ink">
+					className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground">
 					<Icon name="close" size={11} />
 				</button>}
 			</div>
@@ -392,27 +392,27 @@ export default function SearchDialog({
 				type="button"
 				aria-label="关闭搜索"
 				onClick={() => onOpenChange(false)}
-				className="search-close-circle flex size-9 shrink-0 items-center justify-center rounded-full border border-border bg-foreground/[0.04] text-dim transition-colors hover:bg-foreground/[0.08] hover:text-ink">
+				className="search-close-circle flex size-9 shrink-0 items-center justify-center rounded-full border border-border bg-foreground/[0.04] text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground">
 				<Icon name="close" size={14} />
 			</button>
 		</div>
 
-		{selectedDate && <div className="flex shrink-0 items-center justify-between rounded-full border border-border bg-foreground/[0.04] px-3 py-1 text-[11px]">
-			<span className="truncate text-ink">日期：{selectedDate}</span>
+		{selectedDate && <div className="flex shrink-0 items-center justify-between rounded-full border border-border bg-foreground/[0.04] px-3 py-1 text-xs">
+			<span className="truncate text-foreground">日期：{selectedDate}</span>
 			<button type="button" onClick={() => setSelectedDate(null)}
-				className="shrink-0 text-bot transition-colors hover:text-ink">清除</button>
+				className="shrink-0 text-foreground transition-colors hover:text-muted-foreground">清除</button>
 		</div>}
 
 		{/* Scrollable results list */}
 		<div className="min-h-0 flex-1 overflow-y-auto py-0.5" role="listbox" aria-label="搜索结果">
 			{results.length === 0 ? <div className="flex h-full min-h-[120px] flex-col items-center justify-center px-3 text-center">
-				<p className="text-xs text-dim">没有找到匹配的内容</p>
+				<p className="text-xs text-muted-foreground">没有找到匹配的内容</p>
 			</div> : results.map((item, idx) => {
 				const selected = idx === activeIndex;
 				const prevGroup = idx > 0 ? results[idx - 1].group : null;
 				const showHeader = item.group !== prevGroup;
 				return <div key={item.id}>
-					{showHeader && <div className="px-2 pb-1 pt-2 text-[10px] font-medium tracking-wide text-dim first:pt-0.5">
+					{showHeader && <div className="px-2 pb-1 pt-2 text-xs font-semibold text-muted-foreground first:pt-0.5">
 						{item.group}
 					</div>}
 					<button
@@ -422,17 +422,17 @@ export default function SearchDialog({
 						aria-selected={selected}
 						onMouseEnter={() => setActiveIndex(idx)}
 						onClick={item.onSelect}
-						className={`search-result-row flex w-full items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors duration-100 ${selected ? "bg-foreground/[0.08] text-ink" : "text-dim hover:bg-foreground/[0.05] hover:text-ink"}`}>
+						className={`search-result-row flex w-full items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors duration-100 ${selected ? "bg-foreground/[0.08] text-foreground" : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"}`}>
 						{item.badgeColor
 							? <TaskBall working={Boolean(item.working)} color={item.badgeColor} size={16} />
-							: <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-foreground/[0.05] text-dim">
+							: <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-foreground/[0.05] text-muted-foreground">
 								<Icon name={item.icon === "chat" ? "sparkle" : (item.icon ?? "search")} size={12} />
 							</span>}
 						<span className="min-w-0 flex-1">
-							<span className="block truncate text-xs text-ink">{highlightMatch(item.title, trimmed)}</span>
-							{item.subtitle && <span className="block truncate text-[10px] text-dim">{item.subtitle}</span>}
+							<span className="block truncate text-xs text-foreground">{highlightMatch(item.title, trimmed)}</span>
+							{item.subtitle && <span className="block truncate text-xs text-muted-foreground">{item.subtitle}</span>}
 						</span>
-						{item.trailing && <span className="shrink-0 text-[10px] tabular-nums text-dim">{item.trailing}</span>}
+						{item.trailing && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{item.trailing}</span>}
 					</button>
 				</div>;
 			})}
@@ -441,19 +441,19 @@ export default function SearchDialog({
 		{/* CAD Bottom-left card: compact monthly 日期选择器 */}
 		<section aria-label="日期选择器" className="search-date-picker shrink-0 rounded-[14px] border border-border bg-foreground/[0.03] p-2.5">
 			<div className="mb-1.5 flex items-center justify-between px-0.5">
-				<span className="text-[11px] font-medium text-ink">{monthCursor.year}年{monthCursor.month + 1}月</span>
+				<span className="text-xs font-semibold text-foreground">{monthCursor.year}年{monthCursor.month + 1}月</span>
 				<div className="flex items-center gap-0.5">
 					<button type="button" aria-label="上个月" onClick={() => stepMonth(-1)}
-						className="flex size-6 items-center justify-center rounded-full text-dim transition-colors hover:bg-foreground/[0.06] hover:text-ink">
+						className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
 						<Icon name="back" size={12} />
 					</button>
 					<button type="button" aria-label="下个月" onClick={() => stepMonth(1)}
-						className="flex size-6 items-center justify-center rounded-full text-dim transition-colors hover:bg-foreground/[0.06] hover:text-ink">
+						className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
 						<Icon name="back" size={12} className="rotate-180" />
 					</button>
 				</div>
 			</div>
-			<div className="mb-1 grid grid-cols-7 text-center text-[10px] text-dim">
+			<div className="mb-1 grid grid-cols-7 text-center text-xs text-muted-foreground">
 				{WEEKDAYS.map(w => <span key={w}>{w}</span>)}
 			</div>
 			<div className="grid grid-cols-7 gap-0.5">
@@ -468,9 +468,9 @@ export default function SearchDialog({
 						aria-label={cell.key}
 						aria-pressed={isSelected}
 						onClick={() => setSelectedDate(prev => (prev === cell.key ? null : cell.key))}
-						className={`relative flex h-6 w-full items-center justify-center rounded-full text-[11px] tabular-nums transition-colors ${isSelected ? "bg-primary font-medium text-primary-foreground" : isToday ? "ring-1 ring-bot/50 text-ink hover:bg-foreground/[0.06]" : "text-dim hover:bg-foreground/[0.06] hover:text-ink"}`}>
+						className={`relative flex h-6 w-full items-center justify-center rounded-full text-xs tabular-nums transition-colors ${isSelected ? "bg-primary font-semibold text-primary-foreground" : isToday ? "ring-1 ring-ring/50 text-foreground hover:bg-foreground/[0.06]" : "text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"}`}>
 						<span>{cell.day}</span>
-						{hasActivity && !isSelected && <span aria-hidden="true" className="absolute bottom-0.5 size-1 rounded-full bg-bot" />}
+						{hasActivity && !isSelected && <span aria-hidden="true" className="absolute bottom-0.5 size-1 rounded-full bg-primary" />}
 					</button>;
 				})}
 			</div>

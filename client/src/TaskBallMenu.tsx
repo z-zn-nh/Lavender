@@ -178,7 +178,7 @@ export default function TaskBallMenu({
 			onPointerDownOutside={event => {
 				if (areaRef.current?.contains(event.target as Node)) event.preventDefault();
 			}}>
-			<DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+			<DropdownMenuLabel className="text-xs font-semibold text-muted-foreground">
 				进行中的 Task（{activeTasks.length}）
 			</DropdownMenuLabel>
 			<DropdownMenuGroup>
@@ -198,7 +198,7 @@ export default function TaskBallMenu({
 						</span>
 						<span className="flex min-w-0 flex-1 flex-col gap-0.5">
 							<span className="flex items-center justify-between gap-2">
-								<span className="truncate text-sm font-medium text-foreground">{item.task.goal}</span>
+								<span className="truncate text-sm font-semibold text-foreground">{item.task.goal}</span>
 								<span className="shrink-0 text-xs text-muted-foreground">{elapsed}</span>
 							</span>
 							<span className="flex items-center gap-1.5">

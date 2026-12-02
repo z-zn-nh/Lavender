@@ -612,7 +612,7 @@ export default function App() {
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
 						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={16} />
 						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">{selectedTask.goal}</h1>
-						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-warning">用量暂停</span>}
+						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-destructive">用量暂停</span>}
 					</div>}
 					{view === "thread" && <div className="task-title-enter flex min-w-0 max-w-[460px] shrink items-center gap-1.5">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
@@ -687,7 +687,7 @@ export default function App() {
 										<AlertDescription className="text-xs text-foreground">
 											<div className="flex w-full flex-col gap-1.5">
 												<div className="flex w-full items-center justify-between gap-2">
-													<span className="min-w-0 flex-1 font-medium">
+													<span className="min-w-0 flex-1 font-semibold">
 														{data.resourceErrors.threads
 															? `线程列表同步失败：${data.resourceErrors.threads.message}`
 															: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
@@ -756,7 +756,7 @@ export default function App() {
 												<Item key={item.approval.id} variant="outline" size="sm">
 													<ItemContent>
 														<div className="flex items-center justify-between gap-2">
-															<span className="min-w-0 truncate text-xs font-medium text-foreground">
+															<span className="min-w-0 truncate text-xs font-semibold text-foreground">
 																{sourceLabel}
 															</span>
 															<div className="flex shrink-0 items-center gap-1">
@@ -914,7 +914,7 @@ export default function App() {
 						data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"
 					}`}
 				>
-					<Alert role="status" className="pointer-events-auto w-auto max-w-full shadow-md">
+					<Alert role="status" className="pointer-events-auto w-auto max-w-full">
 						<AlertDescription className="text-xs">
 							<div className="flex items-center gap-3">
 								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
@@ -931,7 +931,7 @@ export default function App() {
 						data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]"
 					}`}
 				>
-					<Alert variant="destructive" className="pointer-events-auto w-auto max-w-full shadow-md">
+					<Alert variant="destructive" className="pointer-events-auto w-auto max-w-full">
 						<AlertDescription className="text-xs">
 							<div className="flex items-center gap-2">
 								<span className="min-w-0 truncate">{actionError}</span>
@@ -952,7 +952,7 @@ export default function App() {
 						<div aria-hidden="true" className="h-7 shrink-0" />
 					)}
 					{showChatConnectionStatus && (
-						<Alert role="status" className="w-auto max-w-full shadow-sm">
+						<Alert role="status" className="w-auto max-w-full">
 							<AlertDescription className="text-xs">
 								<div className="flex items-center gap-3">
 									<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
@@ -962,7 +962,7 @@ export default function App() {
 						</Alert>
 					)}
 					{actionError && (
-						<Alert variant="destructive" className="w-auto max-w-full shadow-sm">
+						<Alert variant="destructive" className="w-auto max-w-full">
 							<AlertDescription className="text-xs">
 								<div className="flex items-center gap-2">
 									<span className="min-w-0 truncate">{actionError}</span>
@@ -1032,7 +1032,7 @@ export default function App() {
 				)}
 				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
 					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center gap-1 py-8 text-center">
-						<p className="text-sm font-medium text-foreground">插件</p>
+						<p className="text-sm font-semibold text-foreground">插件</p>
 						<p className="text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
 					</div>
 				</section>}
@@ -1053,9 +1053,9 @@ export default function App() {
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
 						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
 						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
-					<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card shadow-xs">
+					<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card">
 						{!hasWorkContent ? <>
-							<span className="font-medium text-foreground">Lavender</span>
+							<span className="font-semibold text-foreground">Lavender</span>
 							<span className="text-muted-foreground" aria-hidden="true">·</span>
 							<span className="text-muted-foreground" role="status">{stateLabels[state]}</span>
 						</> : <>
@@ -1130,7 +1130,7 @@ export default function App() {
 			</div>
 		</main>
 		{data.coreUnresponsive && <div className={`pointer-events-none absolute inset-x-0 z-[80] col-start-2 row-start-1 flex justify-center px-3 ${view === "chat" ? "top-[var(--chat-header-h)]" : "top-[var(--titlebar-h)]"}`}>
-			<Alert role="status" className="w-auto shadow-md">
+			<Alert role="status" className="w-auto">
 				<AlertDescription className="text-xs">核心无响应，请重启</AlertDescription>
 			</Alert>
 		</div>}

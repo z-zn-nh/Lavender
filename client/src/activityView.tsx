@@ -26,7 +26,7 @@ function StreamOutput({ item }: { item: ActivityItem }) {
 		if (node) node.scrollTop = node.scrollHeight;
 	}, [item.output]);
 	return <pre ref={ref} aria-label={`${item.summary} 的输出`}
-		className="mt-1 max-h-[240px] overflow-auto rounded-md border border-border bg-[var(--surface-code-deep)] p-2 font-mono text-[11px] leading-5 text-ink/90">
+		className="mt-1 max-h-[240px] overflow-auto rounded-md border border-border bg-muted p-2 font-mono text-xs leading-5 text-foreground/90">
 		{item.output || "（暂无输出）"}
 	</pre>;
 }
@@ -34,7 +34,7 @@ function StreamOutput({ item }: { item: ActivityItem }) {
 export function OutputBlock({ item }: { item: ActivityItem }) {
 	if (item.tool === "run_command" || item.output !== "") return <StreamOutput item={item} />;
 	return item.shortResult
-		? <p className="mt-1 whitespace-pre-wrap break-words rounded-md border border-border bg-[var(--surface-code)] px-2 py-1 text-[11px] leading-5 text-dim">{item.shortResult}</p>
+		? <p className="mt-1 whitespace-pre-wrap break-words rounded-md border border-border bg-muted px-2 py-1 text-xs leading-5 text-muted-foreground">{item.shortResult}</p>
 		: null;
 }
 
@@ -43,9 +43,9 @@ function RunningRow({ item, now }: { item: ActivityItem; now: number }) {
 	return <div className="rounded-md">
 		<button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
 			className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-foreground/[0.05]">
-			<i className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
-			<span className="truncate text-xs text-dim">{item.summary || "工作中"}</span>
-			<span className="ml-auto shrink-0 text-[11px] tabular-nums text-dim">{elapsedSeconds(item, now).toFixed(1)}s</span>
+			<i className="breathe size-1.5 shrink-0 rounded-full bg-foreground" aria-hidden="true" />
+			<span className="truncate text-xs text-muted-foreground">{item.summary || "工作中"}</span>
+			<span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">{elapsedSeconds(item, now).toFixed(1)}s</span>
 		</button>
 		{expanded && <div className="px-2 pb-1"><OutputBlock item={item} /></div>}
 	</div>;
@@ -63,9 +63,9 @@ export function ActivityStrip({ items }: { items: ActivityItem[] }) {
 	const { visible, hidden } = visibleRunning(items);
 	if (visible.length === 0) return null;
 	const now = Date.now();
-	return <div className="mb-2 flex flex-col gap-0.5 rounded-[10px] border border-border bg-[var(--surface-subtle)] p-1" role="status" aria-label="Lavender 正在进行的操作">
+	return <div className="mb-2 flex flex-col gap-0.5 rounded-[10px] border border-border bg-muted/40 p-1" role="status" aria-label="Lavender 正在进行的操作">
 		{visible.map(item => <RunningRow key={item.id} item={item} now={now} />)}
-		{hidden > 0 && <span className="px-2 pb-0.5 text-[11px] text-dim">+{hidden}</span>}
+		{hidden > 0 && <span className="px-2 pb-0.5 text-xs text-muted-foreground">+{hidden}</span>}
 	</div>;
 }
 
@@ -75,9 +75,9 @@ function FinishedRow({ item }: { item: ActivityItem }) {
 	return <div className="flex flex-col">
 		<button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
 			className="flex max-w-full items-center gap-1.5 self-start rounded-md px-1 py-0.5 text-left transition-colors hover:bg-foreground/[0.05]">
-			<span aria-hidden="true" className={ok ? "text-dim" : "text-destructive"}>{ok ? "✓" : "✕"}</span>
-			<span className="truncate text-xs text-dim">{item.summary || item.shortResult || "已完成"}</span>
-			{item.durationMs !== null && <span className="shrink-0 text-[11px] tabular-nums text-dim">· {formatDuration(item.durationMs)}</span>}
+			<span aria-hidden="true" className={ok ? "text-muted-foreground" : "text-destructive"}>{ok ? "✓" : "✕"}</span>
+			<span className="truncate text-xs text-muted-foreground">{item.summary || item.shortResult || "已完成"}</span>
+			{item.durationMs !== null && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">· {formatDuration(item.durationMs)}</span>}
 		</button>
 		{expanded && <div className="pl-4"><OutputBlock item={item} /></div>}
 	</div>;
@@ -133,9 +133,9 @@ export function toolLucideIcon(tool?: string): LucideIcon {
 }
 
 function StatusMark({ item }: { item: ActivityItem }) {
-	if (item.status === "running") return <i className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-label="进行中" />;
+	if (item.status === "running") return <i className="breathe size-1.5 shrink-0 rounded-full bg-foreground" aria-label="进行中" />;
 	return <span aria-label={item.status === "ok" ? "已完成" : "失败"}
-		className={`shrink-0 text-xs ${item.status === "ok" ? "text-dim" : "text-red-400/70"}`}>{item.status === "ok" ? "✓" : "✕"}</span>;
+		className={`shrink-0 text-xs ${item.status === "ok" ? "text-muted-foreground" : "text-destructive"}`}>{item.status === "ok" ? "✓" : "✕"}</span>;
 }
 
 /**
@@ -155,14 +155,14 @@ const CardRow = memo(function CardRow({ item, now, onOpenArtifact }: { item: Act
 	return <div className="flex flex-col">
 		<button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
 			className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-foreground/[0.05]">
-			<Icon name={toolIcon(item.tool)} size={13} className="shrink-0 text-dim" />
-			<span className="min-w-0 flex-1 truncate text-xs text-dim">{item.summary || "工作中"}</span>
-			{duration && <span className="shrink-0 text-[11px] tabular-nums text-dim">{duration}</span>}
+			<Icon name={toolIcon(item.tool)} size={13} className="shrink-0 text-muted-foreground" />
+			<span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{item.summary || "工作中"}</span>
+			{duration && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{duration}</span>}
 			<StatusMark item={item} />
 		</button>
 		{expanded && <div className="px-2 pb-1"><OutputBlock item={item} /></div>}
 		{path && <button type="button" onClick={() => onOpenArtifact(path)} aria-label={`预览 ${artifactName(path)}`}
-			className="ml-7 mt-1 flex max-w-[calc(100%-1.75rem)] items-center gap-1.5 self-start rounded-full border border-border bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] text-dim transition-colors hover:border-foreground/20 hover:text-ink">
+			className="ml-7 mt-1 flex max-w-[calc(100%-1.75rem)] items-center gap-1.5 self-start rounded-full border border-border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground">
 			<Icon name="file" size={12} className="shrink-0" /><span className="truncate">{artifactName(path)}</span>
 		</button>}
 	</div>;
@@ -197,7 +197,7 @@ export function LiveActivityCard({ items, thinking, onOpenArtifact }: {
 		if (!thinking) return null;
 		return <div className="appear flex items-center gap-2.5" role="status" aria-label="Lavender 正在思考">
 			<span className="mt-0.5 shrink-0"><Avatar state="thinking" size={24} /></span>
-			<span className="flex items-center gap-1 py-1"><i className="thinking-dot" /><i className="thinking-dot" /><i className="thinking-dot" /><span className="ml-1.5 text-xs text-dim">想一想…</span></span>
+			<span className="flex items-center gap-1 py-1"><i className="thinking-dot" /><i className="thinking-dot" /><i className="thinking-dot" /><span className="ml-1.5 text-xs text-muted-foreground">想一想…</span></span>
 		</div>;
 	}
 
@@ -210,19 +210,19 @@ export function LiveActivityCard({ items, thinking, onOpenArtifact }: {
 	return <div className="appear flex min-w-0 max-w-full gap-2.5 justify-start" data-live-activity="true">
 		<span className="mt-0.5 shrink-0"><Avatar state={active ? "working" : "idle"} size={24} /></span>
 		<div className="min-w-0 flex-1">
-			<div className="rounded-[10px] border border-border bg-[var(--surface-subtle)] p-1" role="status" aria-label="Lavender 正在进行的操作">
+			<div className="rounded-[10px] border border-border bg-muted/40 p-1" role="status" aria-label="Lavender 正在进行的操作">
 				<button type="button" aria-expanded={show} onClick={() => setOverride(!show)}
 					className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-foreground/[0.05]">
 					{active
 						? <>
-							<i className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
-							<span className="min-w-0 flex-1 truncate text-xs text-ink">{latest?.summary ? `正在${latest.summary}…` : "工作中…"}</span>
+							<i className="breathe size-1.5 shrink-0 rounded-full bg-foreground" aria-hidden="true" />
+							<span className="min-w-0 flex-1 truncate text-xs text-foreground">{latest?.summary ? `正在${latest.summary}…` : "工作中…"}</span>
 						</>
 						: <>
-							<span className="shrink-0 text-xs text-dim" aria-hidden="true">✓</span>
-							<span className="min-w-0 flex-1 truncate text-xs text-dim">已完成 {ordered.length} 步 · {chain}</span>
+							<span className="shrink-0 text-xs text-muted-foreground" aria-hidden="true">✓</span>
+							<span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">已完成 {ordered.length} 步 · {chain}</span>
 						</>}
-					<Icon name="chevron" size={12} className={`shrink-0 text-dim transition-transform ${show ? "rotate-180" : ""}`} />
+					<Icon name="chevron" size={12} className={`shrink-0 text-muted-foreground transition-transform ${show ? "rotate-180" : ""}`} />
 				</button>
 				{show && <div className="mt-0.5 flex flex-col gap-0.5">
 					{ordered.map(item => <CardRow key={item.id} item={item} now={item.status === "running" ? now : 0} onOpenArtifact={onOpenArtifact} />)}

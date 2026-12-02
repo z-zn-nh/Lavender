@@ -98,7 +98,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "pdf",
 			extBadge: ext || "PDF",
 			typeLabel: "PDF 文档",
-			iconTileClass: "bg-red-500/14 text-red-600 dark:bg-red-500/20 dark:text-red-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -112,7 +112,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "spreadsheet",
 			extBadge: ext || "XLS",
 			typeLabel: "表格",
-			iconTileClass: "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -127,7 +127,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "archive",
 			extBadge: ext || "ZIP",
 			typeLabel: "压缩包",
-			iconTileClass: "bg-amber-500/15 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -143,7 +143,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "code",
 			extBadge: ext || "CODE",
 			typeLabel: "代码",
-			iconTileClass: "bg-violet-500/12 text-violet-700 dark:bg-violet-400/20 dark:text-violet-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -159,7 +159,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "document",
 			extBadge: ext || "DOC",
 			typeLabel: "文档",
-			iconTileClass: "bg-blue-500/14 text-blue-600 dark:bg-blue-500/20 dark:text-blue-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -168,7 +168,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "audio",
 			extBadge: ext || "AUDIO",
 			typeLabel: "音频",
-			iconTileClass: "bg-cyan-500/14 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -177,7 +177,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 			category: "video",
 			extBadge: ext || "VIDEO",
 			typeLabel: "视频",
-			iconTileClass: "bg-pink-500/14 text-pink-600 dark:bg-pink-500/20 dark:text-pink-300",
+			iconTileClass: "bg-muted text-foreground/80",
 		};
 	}
 
@@ -185,7 +185,7 @@ export function classifyFileVisual(mediaType?: string, filename?: string): FileV
 		category: "other",
 		extBadge: ext || "FILE",
 		typeLabel: "文件",
-		iconTileClass: "bg-muted text-foreground/80 dark:bg-white/12 dark:text-foreground",
+		iconTileClass: "bg-muted text-foreground/80",
 	};
 }
 

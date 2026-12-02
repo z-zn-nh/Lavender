@@ -16,5 +16,5 @@ export function visibleThreadRuntimes(runtimes: ThreadRuntime[]): ThreadRuntime[
 }
 
 export function threadRuntimeOptionText(runtime: ThreadRuntime): string {
-  return `${runtime.label}${runtime.version ? ` · ${runtime.version}` : ""}${runtime.reason ? ` — ${runtime.reason}` : ""}`;
+  return `${runtime.label}${runtime.version ? ` · ${runtime.version}` : ""}${runtime.reason ? ` · ${runtime.reason}` : ""}`;
 }

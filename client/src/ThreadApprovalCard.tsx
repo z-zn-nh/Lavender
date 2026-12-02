@@ -187,15 +187,15 @@ export default function ThreadApprovalCard({
               <span>{summary.headline}</span>
             </Badge>
             {summary.continuationText && (
-              <CardDescription className="text-[11px]">
+              <CardDescription className="text-xs">
                 {summary.continuationText}
               </CardDescription>
             )}
-            <Badge variant="outline" className="font-mono text-[10.5px]">
+            <Badge variant="outline" className="font-mono">
               {effective.tool_name}
             </Badge>
           </div>
-          <CardAction className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <CardAction className="flex items-center gap-2 text-xs text-muted-foreground">
             <span className="max-w-[180px] truncate">{sourceLabel}</span>
             {timeText && <span className="tabular-nums">{timeText}</span>}
             {surface === "chat" && effective.thread_id && onOpenThread && (
@@ -204,7 +204,7 @@ export default function ThreadApprovalCard({
                 variant="link"
                 size="xs"
                 onClick={() => onOpenThread(effective.thread_id!)}
-                className="h-auto p-0 text-[11px]"
+                className="h-auto p-0 text-xs"
               >
                 查看线程
               </Button>
@@ -222,7 +222,7 @@ export default function ThreadApprovalCard({
                 </Button>
               </CollapsibleTrigger>
               <CollapsibleContent>
-                <blockquote className="mt-1.5 whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-foreground">
+                <blockquote className="mt-1.5 whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-xs leading-relaxed text-foreground">
                   “{summary.proxyQuote}”
                 </blockquote>
               </CollapsibleContent>
@@ -243,25 +243,25 @@ export default function ThreadApprovalCard({
       <CardHeader className="px-4">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Avatar state="waiting" size={20} className="shrink-0" />
-          <CardTitle className="text-sm font-medium text-ink">
+          <CardTitle className="text-sm font-semibold text-foreground">
             {threadCancelled ? "线程审批已失效" : "需要你的确认"}
           </CardTitle>
           <Badge variant="secondary" className="max-w-[240px]">
             <span className="truncate">{sourceLabel}</span>
           </Badge>
-          <Badge variant="outline" className="font-mono text-[11px]">
+          <Badge variant="outline" className="font-mono">
             {effective.tool_name}
           </Badge>
         </div>
         <CardAction className="flex flex-wrap items-center gap-1.5">
           {effective.action_tiers.map((tier) => (
-            <Badge key={tier} variant="outline" className="text-[10.5px]">
+            <Badge key={tier} variant="outline">
               <ShieldAlert className="size-3" strokeWidth={1.75} />
               <span>{TIER_LABELS[tier] ?? tier}</span>
             </Badge>
           ))}
           {effective.user_only && (
-            <Badge variant="secondary" className="text-[10.5px]">
+            <Badge variant="secondary">
               <Lock className="size-3" strokeWidth={1.75} />
               <span>仅限本人亲手确认</span>
             </Badge>
@@ -275,10 +275,10 @@ export default function ThreadApprovalCard({
         {diff.length > 0 && (
           <pre
             aria-label="改动"
-            className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-[var(--surface-code)] py-1.5 font-mono text-[11px] leading-5"
+            className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5"
           >
             {diff.map((line, index) => (
-              <div key={index} className="whitespace-pre px-2 text-dim">
+              <div key={index} className="whitespace-pre px-2 text-muted-foreground">
                 {line.text || " "}
               </div>
             ))}

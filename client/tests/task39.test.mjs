@@ -74,7 +74,7 @@ test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar aligns b
 
 	// Single unified Muse-style chat header capsule & higher avatar: shows Lavender name only when there is no work content
 	assert.match(app, /const hasWorkContent = Boolean\(running \|\| state !== "idle"\);/);
-	assert.match(app, /<Badge variant="outline" className="chat-status-capsule[\s\S]*?bg-card shadow-xs">/);
+	assert.match(app, /<Badge variant="outline" className="chat-status-capsule[\s\S]*?bg-card">/);
 	assert.match(app, /\{!hasWorkContent \? <>\s*<span[^>]*>Lavender<\/span>/);
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });

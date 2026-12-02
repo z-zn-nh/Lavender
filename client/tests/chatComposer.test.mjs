@@ -27,40 +27,41 @@ const css = read("../src/index.css");
 const cards = read("../src/components/chat/ChatAttachmentCards.tsx");
 const tauriConf = JSON.parse(read("../src-tauri/tauri.conf.json"));
 
-test("classifyFileVisual assigns distinct colored icon tiles, extensions, and type labels for non-image files", () => {
+test("classifyFileVisual assigns neutral theme icon tiles, extensions, and type labels for non-image files", () => {
 	const pdf = classifyFileVisual("application/pdf", "Q4财报.pdf");
 	assert.equal(pdf.category, "pdf");
 	assert.equal(pdf.extBadge, "PDF");
 	assert.equal(pdf.typeLabel, "PDF 文档");
-	assert.match(pdf.iconTileClass, /red-/);
+	assert.equal(pdf.iconTileClass, "bg-muted text-foreground/80");
 
 	const sheet = classifyFileVisual("", "预算表.xlsx");
 	assert.equal(sheet.category, "spreadsheet");
 	assert.equal(sheet.extBadge, "XLSX");
 	assert.equal(sheet.typeLabel, "表格");
-	assert.match(sheet.iconTileClass, /emerald-/);
+	assert.equal(sheet.iconTileClass, "bg-muted text-foreground/80");
 
 	const doc = classifyFileVisual("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "方案.docx");
 	assert.equal(doc.category, "document");
 	assert.equal(doc.extBadge, "DOCX");
 	assert.equal(doc.typeLabel, "文档");
-	assert.match(doc.iconTileClass, /blue-/);
+	assert.equal(doc.iconTileClass, "bg-muted text-foreground/80");
 
 	const zip = classifyFileVisual("application/zip", "release-bundle.tar.gz");
 	assert.equal(zip.category, "archive");
 	assert.equal(zip.typeLabel, "压缩包");
-	assert.match(zip.iconTileClass, /amber-/);
+	assert.equal(zip.iconTileClass, "bg-muted text-foreground/80");
 
 	const code = classifyFileVisual("text/plain", "markdown.ts");
 	assert.equal(code.category, "code");
 	assert.equal(code.extBadge, "TS");
 	assert.equal(code.typeLabel, "代码");
-	assert.match(code.iconTileClass, /violet-/);
+	assert.equal(code.iconTileClass, "bg-muted text-foreground/80");
 
 	const other = classifyFileVisual("application/octet-stream", "archive_data.bin");
 	assert.equal(other.category, "other");
 	assert.equal(other.extBadge, "BIN");
 	assert.equal(other.typeLabel, "文件");
+	assert.equal(other.iconTileClass, "bg-muted text-foreground/80");
 });
 
 test("formatFileSize and extension/image helpers format cleanly", () => {

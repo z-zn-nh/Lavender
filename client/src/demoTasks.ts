@@ -3,12 +3,12 @@ import type { Approval, InboxDetail, LavenderEvent, TaskView } from "./api";
 export const DEMO_STORAGE_KEY = "lavender.demo";
 
 export const TASK_BALL_COLORS = [
-	"#bfa0fa",
-	"#7dd3fc",
-	"#86efac",
-	"#fcd34d",
-	"#fca5a5",
-	"#f9a8d4",
+	"#e4e4e7",
+	"#d4d4d8",
+	"#a1a1aa",
+	"#71717a",
+	"#52525b",
+	"#3f3f46",
 ] as const;
 
 export function taskBallColor(taskId: string): string {

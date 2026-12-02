@@ -9,16 +9,20 @@ const css = read("../src/index.css");
 const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 
-test("expanded sidebar renders v5 folder-grouped 2-line fix39 threads and wires folders/threads in App (fix39 + V5)", () => {
+test("expanded sidebar puts v5 folders in All projects dropdown and renders flat 2-line fix39 threads under Threads (fix39 + V5)", () => {
 	assert.match(sidebar, /groupThreadsByFolder\(folders,\s*threads\)/);
 	assert.doesNotMatch(sidebar, /sortedTasks[\s\S]*?(?:MAX_SIDEBAR_TASKS|\.slice\()/);
+	assert.match(
+		sidebar,
+		/<span>All projects<\/span>[\s\S]*?<span>No project<\/span>[\s\S]*?folders\.map\(\(folder\) =>[\s\S]*?<DropdownMenuRadioItem key=\{folder\.id\} value=\{folder\.id\}/,
+	);
 
 	const threadsTreeMatch = /aria-label="Threads"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
 	assert.ok(threadsTreeMatch, "Sidebar renders Threads view");
 	const threadsTree = threadsTreeMatch[0];
 	assert.doesNotMatch(threadsTree, /还没有 Task/);
-	assert.match(threadsTree, /groups\.map\(\(group\) =>/);
-	assert.match(threadsTree, /group\.threads\.map\(renderThreadItem\)/);
+	assert.doesNotMatch(threadsTree, /groups\.map\(/);
+	assert.match(threadsTree, /visibleThreads\.map\(renderThreadItem\)/);
 	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
 	assert.match(sidebar, /const isActive = view === "thread" && selectedThreadId === thread\.id;/);
 	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);

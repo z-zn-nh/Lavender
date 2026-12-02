@@ -3,7 +3,7 @@ import { createElement, Fragment, useEffect, useRef, useState, type ReactNode } 
 import { splitTaskMentions } from "./chatMentions.ts";
 
 export const MENTION_CHIP_CLASS =
-	"mx-0.5 inline-flex items-center rounded-md bg-[var(--selection-bg)] px-1.5 py-0.5 text-[13px] font-medium text-foreground ring-1 ring-primary/20";
+	"mx-0.5 inline-flex items-center rounded-md bg-[var(--selection-bg)] px-1.5 py-0.5 text-sm font-semibold text-foreground ring-1 ring-primary/20";
 
 /**
  * Markdown renderer for Lavender chat replies.
@@ -759,9 +759,9 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 }
 
 const headingClass = (level: number): string => {
-	if (level === 1) return "mt-3.5 mb-1.5 text-base font-semibold leading-snug text-ink first:mt-0";
-	if (level === 2) return "mt-3 mb-1 text-[15px] font-semibold leading-snug text-ink first:mt-0";
-	return "mt-2.5 mb-1 text-sm font-semibold leading-snug text-ink first:mt-0";
+	if (level === 1) return "mt-3.5 mb-1.5 text-base font-semibold leading-snug text-foreground first:mt-0";
+	if (level === 2) return "mt-3 mb-1 text-base font-semibold leading-snug text-foreground first:mt-0";
+	return "mt-2.5 mb-1 text-sm font-semibold leading-snug text-foreground first:mt-0";
 };
 
 const headingTag = (level: number): "h1" | "h2" | "h3" | "h4" => {
@@ -835,15 +835,15 @@ function CodeBlockView({ lang, value }: { lang?: string; value: string }) {
 		"div",
 		{
 			"data-slot": "markdown-code-block",
-			className: "my-2 overflow-hidden rounded-lg border border-border bg-[var(--surface-code)]",
+			className: "my-2 overflow-hidden rounded-lg border border-border bg-muted",
 		},
 		createElement(
 			"div",
 			{
 				className:
-					"flex items-center justify-between gap-2 border-b border-border/70 bg-[var(--surface-code-deep)] px-3 py-1 text-[11px] text-dim",
+					"flex items-center justify-between gap-2 border-b border-border/70 bg-muted px-3 py-1 text-xs text-muted-foreground",
 			},
-			createElement("span", { className: "font-mono lowercase tracking-wide" }, lang || "code"),
+			createElement("span", { className: "font-mono lowercase" }, lang || "code"),
 			createElement(
 				"button",
 				{
@@ -851,7 +851,7 @@ function CodeBlockView({ lang, value }: { lang?: string; value: string }) {
 					onClick: handleCopy,
 					"aria-label": copied ? "已复制代码" : "复制代码",
 					className:
-						"rounded px-1.5 py-0.5 text-[11px] font-medium text-dim transition-colors hover:bg-accent hover:text-ink",
+						"rounded px-1.5 py-0.5 text-xs font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
 				},
 				copied ? "已复制" : "复制",
 			),
@@ -859,7 +859,7 @@ function CodeBlockView({ lang, value }: { lang?: string; value: string }) {
 		createElement(
 			"pre",
 			{ className: "overflow-x-auto px-3 py-2.5 text-[0.82em] leading-relaxed" },
-			createElement("code", { className: "font-mono whitespace-pre text-ink" }, value),
+			createElement("code", { className: "font-mono whitespace-pre text-foreground" }, value),
 		),
 	);
 }
@@ -933,7 +933,7 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: r
 				"code",
 				{
 					key,
-					className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-ink",
+					className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-foreground",
 				},
 				token.value,
 			);
@@ -943,19 +943,19 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: r
 					return createElement("code", {
 						key,
 						"data-slot": "markdown-math-inline",
-						className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-ink",
+						className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-foreground",
 					}, `$${token.value}$`);
 				}
 				return createElement("span", {
 					key,
 					"data-slot": "markdown-math-inline",
-					className: "text-ink align-baseline",
+					className: "text-foreground align-baseline",
 					dangerouslySetInnerHTML: { __html: html },
 				});
 			}
-			case "strong": return createElement("strong", { key, className: "font-semibold text-ink" }, inlineNodes(token.children, key, mentionTitles));
+			case "strong": return createElement("strong", { key, className: "font-semibold text-foreground" }, inlineNodes(token.children, key, mentionTitles));
 			case "em": return createElement("em", { key }, inlineNodes(token.children, key, mentionTitles));
-			case "del": return createElement("del", { key, className: "text-dim line-through" }, inlineNodes(token.children, key, mentionTitles));
+			case "del": return createElement("del", { key, className: "text-muted-foreground line-through" }, inlineNodes(token.children, key, mentionTitles));
 			case "link": return createElement("a", {
 				key, href: token.href, target: "_blank", rel: "noreferrer",
 				className: "text-link underline decoration-link/40 underline-offset-2 transition-colors hover:decoration-link",
@@ -966,7 +966,7 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: r
 
 export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?: readonly string[] }) {
 	const blocks = parseMarkdown(text);
-	return createElement("div", { className: "markdown min-w-0 space-y-1.5 text-sm leading-[1.7] text-ink" },
+	return createElement("div", { className: "markdown min-w-0 space-y-1.5 text-sm leading-[1.7] text-foreground" },
 		blocks.map((block, index): ReactNode => {
 			const key = `b${index}`;
 			switch (block.type) {
@@ -978,13 +978,13 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 						return createElement("pre", {
 							key,
 							"data-slot": "markdown-math-block",
-							className: "my-2 max-w-full overflow-x-auto rounded-lg border border-border bg-[var(--surface-code)] px-3 py-2 font-mono text-[0.82em] text-ink",
+							className: "my-2 max-w-full overflow-x-auto rounded-lg border border-border bg-muted px-3 py-2 font-mono text-[0.82em] text-foreground",
 						}, block.value);
 					}
 					return createElement("div", {
 						key,
 						"data-slot": "markdown-math-block",
-						className: "my-2 max-w-full overflow-x-auto py-1 text-center text-ink",
+						className: "my-2 max-w-full overflow-x-auto py-1 text-center text-foreground",
 						dangerouslySetInnerHTML: { __html: html },
 					});
 				}
@@ -1002,10 +1002,10 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 						},
 						createElement(
 							"table",
-							{ className: "w-full border-collapse text-[13px] leading-snug" },
+							{ className: "w-full border-collapse text-sm leading-snug" },
 							createElement(
 								"thead",
-								{ className: "border-b border-border bg-[var(--surface-subtle)]" },
+								{ className: "border-b border-border bg-muted/40" },
 								createElement(
 									"tr",
 									null,
@@ -1014,7 +1014,7 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 											"th",
 											{
 												key: colIndex,
-												className: `px-3 py-1.5 font-medium text-ink ${alignClass(block.alignments[colIndex] ?? "left")}`,
+												className: `px-3 py-1.5 font-semibold text-foreground ${alignClass(block.alignments[colIndex] ?? "left")}`,
 											},
 											inlineNodes(cell, `${key}-h-${colIndex}`, mentionTitles),
 										),
@@ -1028,13 +1028,13 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 										block.rows.map((row, rowIndex) =>
 											createElement(
 												"tr",
-												{ key: rowIndex, className: "transition-colors hover:bg-[var(--surface-subtle)]" },
+												{ key: rowIndex, className: "transition-colors hover:bg-muted/40" },
 												row.map((cell, colIndex) =>
 													createElement(
 														"td",
 														{
 															key: colIndex,
-															className: `px-3 py-1.5 align-top text-ink/90 ${alignClass(block.alignments[colIndex] ?? "left")}`,
+															className: `px-3 py-1.5 align-top text-foreground/90 ${alignClass(block.alignments[colIndex] ?? "left")}`,
 														},
 														inlineNodes(cell, `${key}-r${rowIndex}-c${colIndex}`, mentionTitles),
 													),
@@ -1059,7 +1059,7 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 								createElement(TaskCheckIcon, { checked: item.checked }),
 								createElement(
 									"span",
-									{ className: item.checked ? "min-w-0 flex-1 text-dim line-through" : "min-w-0 flex-1" },
+									{ className: item.checked ? "min-w-0 flex-1 text-muted-foreground line-through" : "min-w-0 flex-1" },
 									body,
 								),
 							);
@@ -1084,7 +1084,7 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 							);
 				}
 				case "quote":
-					return createElement("blockquote", { key, className: "my-2 border-l-2 border-marker/50 pl-3 text-dim" },
+					return createElement("blockquote", { key, className: "my-2 border-l-2 border-marker/50 pl-3 text-muted-foreground" },
 						block.lines.map((entry, entryIndex) => createElement("p", {
 							key: entryIndex, className: "whitespace-pre-wrap break-words [overflow-wrap:anywhere]",
 						}, inlineNodes(entry, `${key}-${entryIndex}`, mentionTitles))));

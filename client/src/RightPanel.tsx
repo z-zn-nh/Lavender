@@ -15,14 +15,14 @@ function diffClass(line: DiffLine): string {
 	switch (line.type) {
 		case "add": return "bg-[var(--diff-add-bg)] text-[var(--diff-add-fg)]";
 		case "del": return "bg-[var(--diff-del-bg)] text-[var(--diff-del-fg)]";
-		case "hunk": return "text-bot/80";
-		default: return "text-dim";
+		case "hunk": return "text-foreground/80";
+		default: return "text-muted-foreground";
 	}
 }
 
 export function DiffBlock({ diff }: { diff: DiffLine[] }) {
 	if (diff.length === 0) return null;
-	return <pre aria-label="改动" className="mt-2 max-h-[240px] overflow-auto rounded-md border border-border bg-[var(--surface-code)] py-1.5 font-mono text-[11px] leading-5">
+	return <pre aria-label="改动" className="mt-2 max-h-[240px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5">
 		{diff.map((line, index) => <div key={index} className={`whitespace-pre px-2 ${diffClass(line)}`}>{line.text || " "}</div>)}
 	</pre>;
 }
@@ -31,7 +31,7 @@ function ArtifactPills({ paths, onOpenArtifact }: { paths: string[]; onOpenArtif
 	if (paths.length === 0) return null;
 	return <div className="mt-2 flex flex-wrap gap-1.5">
 		{paths.map(path => <button key={path} onClick={() => onOpenArtifact(path)}
-			className="flex max-w-full items-center gap-1.5 rounded-full border border-border bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] text-dim transition-colors hover:border-foreground/20 hover:text-ink">
+			className="flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground">
 			<Icon name="file" size={12} /><span className="truncate">{artifactName(path)}</span>
 		</button>)}
 	</div>;
@@ -51,8 +51,8 @@ function ApprovalDecision({ approval, onDecide }: {
 	}
 	return <>
 		<Button size="sm" disabled={busy} className="h-8 rounded-full px-3.5 text-xs" onClick={() => void decide("approve")}>{busy ? "…" : "同意"}</Button>
-		<Button size="sm" variant="ghost" disabled={busy} className="h-8 rounded-full px-3 text-xs font-normal text-dim hover:text-ink" onClick={() => void decide("reject")}>拒绝</Button>
-		{error && <span role="alert" className="w-full text-[11px] text-ink">{error}</span>}
+		<Button size="sm" variant="ghost" disabled={busy} className="h-8 rounded-full px-3 text-xs font-normal text-muted-foreground hover:text-foreground" onClick={() => void decide("reject")}>拒绝</Button>
+		{error && <span role="alert" className="w-full text-xs text-foreground">{error}</span>}
 	</>;
 }
 
@@ -66,9 +66,9 @@ function MailDetail({ card, onDecide, onConnect, onOpenArtifact }: {
 	const isApproval = card.kind === "approval" && Boolean(card.approval);
 	const diff = isApproval ? parseDiff(String(card.approval?.arguments.diff ?? "")) : [];
 	return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
-		<span className="text-[11px] text-dim">{cardKindLabel(card.kind)} · {new Date(card.createdAt).toLocaleString("zh-CN")}</span>
-		<h3 className="mt-1 break-words text-sm font-medium leading-snug text-ink">{card.title}</h3>
-		<p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-dim">{card.body || "这条内容没有更多说明。"}</p>
+		<span className="text-xs text-muted-foreground">{cardKindLabel(card.kind)} · {new Date(card.createdAt).toLocaleString("zh-CN")}</span>
+		<h3 className="mt-1 break-words text-sm font-semibold leading-snug text-foreground">{card.title}</h3>
+		<p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">{card.body || "这条内容没有更多说明。"}</p>
 		{isApproval && card.approval && <div className="mt-3 border-t border-border pt-3"><ApprovalBody approval={card.approval} /></div>}
 		<DiffBlock diff={diff} />
 		<ArtifactPills paths={card.artifacts ?? []} onOpenArtifact={onOpenArtifact} />
@@ -95,8 +95,8 @@ const runStepLabels: Record<string, string> = {
 
 /** Step dot per base.css `.c` / `.c.d` / `.spin` — static, no infinite animation. */
 function StepDot({ state }: { state: "done" | "cur" | "todo" }) {
-	if (state === "done") return <span className="size-3.5 shrink-0 rounded-full border-[1.5px] border-success bg-success" aria-hidden="true" />;
-	if (state === "cur") return <span className="size-3 shrink-0 rounded-full border-2 border-foreground/20 border-t-bot" aria-hidden="true" />;
+	if (state === "done") return <span className="size-3.5 shrink-0 rounded-full border-[1.5px] border-foreground bg-foreground" aria-hidden="true" />;
+	if (state === "cur") return <span className="size-3 shrink-0 rounded-full border-2 border-foreground/20 border-t-foreground" aria-hidden="true" />;
 	return <span className="size-3.5 shrink-0 rounded-full border-[1.5px] border-foreground/25" aria-hidden="true" />;
 }
 
@@ -178,7 +178,7 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const currentTask = detail?.task ?? (task?.task.id === taskId ? task.task : null);
-	if (!currentTask) return <p className="pt-6 text-center text-xs text-dim">正在加载当前 Task 进度…</p>;
+	if (!currentTask) return <p className="pt-6 text-center text-xs text-muted-foreground">正在加载当前 Task 进度…</p>;
 
 	const rawRuns = detail?.runs?.length ? detail.runs : (task?.task.id === taskId ? task.runs : []);
 	const runsAsc = [...rawRuns].sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -203,37 +203,37 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
 	const pendingApprovals = collectPendingApprovals(taskId, detail, liveEvents, decisions);
 
 	return <div className="pointer-events-auto flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-0.5" data-task-progress={currentTask.id}>
-		<article aria-label="运行记录" className="rounded-[12px] border border-border bg-card/95 p-3 shadow-[var(--popover-shadow)] backdrop-blur-md">
+		<article aria-label="运行记录" className="rounded-[12px] border border-border bg-card p-3">
 			<div className="flex items-center justify-between gap-2">
-				<span className="flex min-w-0 items-center gap-2 text-xs font-medium text-ink">
+				<span className="flex min-w-0 items-center gap-2 text-xs font-semibold text-foreground">
 					<StepDot state={statusDot} />
 					<span className="truncate">{statusText}</span>
 				</span>
-				<span className="shrink-0 text-[11px] text-dim">{elapsedText(currentTask.created_at)}</span>
+				<span className="shrink-0 text-xs text-muted-foreground">{elapsedText(currentTask.created_at)}</span>
 			</div>
 			<div className="mt-2.5 h-1.5 rounded-full bg-foreground/[0.08]" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-				<div className="h-full rounded-full bg-gradient-to-r from-lav to-bot transition-[width] duration-300" style={{ width: `${percent}%` }} />
+				<div className="h-full rounded-full bg-primary transition-[width] duration-300" style={{ width: `${percent}%` }} />
 			</div>
-			<div className="mt-2 flex items-center justify-between gap-2 text-[11.5px] text-dim">
+			<div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
 				<span className="truncate">{runSummary}</span>
 				{latestRun && latestRun.retry_count > 0 && <span className="shrink-0">重试 {latestRun.retry_count}</span>}
 			</div>
 		</article>
 
-		{recentSteps.length > 0 && <article aria-label="步骤" className="rounded-[12px] border border-border bg-card/95 p-3 shadow-[var(--popover-shadow)] backdrop-blur-md">
-			<h3 className="mb-2 text-[11px] font-medium text-dim">关键步骤</h3>
+		{recentSteps.length > 0 && <article aria-label="步骤" className="rounded-[12px] border border-border bg-card p-3">
+			<h3 className="mb-2 text-xs font-semibold text-muted-foreground">关键步骤</h3>
 			<div className="flex flex-col gap-2">
-				{recentSteps.map((step, index) => <div key={`${step.label}:${index}`} className={`flex items-start gap-2 text-xs ${step.state === "cur" ? "text-ink" : "text-dim"}`}>
+				{recentSteps.map((step, index) => <div key={`${step.label}:${index}`} className={`flex items-start gap-2 text-xs ${step.state === "cur" ? "text-foreground" : "text-muted-foreground"}`}>
 					<span className="pt-0.5"><StepDot state={step.state} /></span>
 					<span className="min-w-0 line-clamp-2 leading-snug">{step.label}</span>
 				</div>)}
 			</div>
 		</article>}
 
-		{pendingApprovals.length > 0 && <article aria-label="待审批" className="rounded-[12px] border border-border bg-card/95 p-3 shadow-[var(--popover-shadow)] backdrop-blur-md">
-			<h3 className="mb-2 text-[11px] font-medium text-warning">待审批（{pendingApprovals.length}）</h3>
+		{pendingApprovals.length > 0 && <article aria-label="待审批" className="rounded-[12px] border border-border bg-card p-3">
+			<h3 className="mb-2 text-xs font-semibold text-destructive">待审批（{pendingApprovals.length}）</h3>
 			<div className="flex flex-col gap-2.5">
-				{pendingApprovals.map(approval => <div key={approval.id} className="rounded-[8px] border border-border bg-[var(--surface-subtle)] px-2.5 py-2">
+				{pendingApprovals.map(approval => <div key={approval.id} className="rounded-[8px] border border-border bg-muted/40 px-2.5 py-2">
 					<ApprovalBody approval={approval} />
 					<div className="mt-2 flex flex-wrap items-center gap-1.5">
 						<ApprovalDecision approval={approval} onDecide={onDecide} />
@@ -250,10 +250,10 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
  * starts emitting, the live view mounts here without another layout change.
  */
 function BrowserPanel() {
-	return <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-dim">
+	return <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
 		<Icon name="globe" size={26} />
-		<p className="text-xs text-dim">浏览器画面会显示在这里</p>
-		<span className="text-[11px] leading-relaxed text-dim/80">浏览器插件还没接入，这里先留好位置和事件入口。</span>
+		<p className="text-xs text-muted-foreground">浏览器画面会显示在这里</p>
+		<span className="text-xs leading-relaxed text-muted-foreground/80">浏览器插件还没接入，这里先留好位置和事件入口。</span>
 	</div>;
 }
 
@@ -272,38 +272,38 @@ export function DocumentPanel({ path }: { path: string }) {
 	}, [path, kind]);
 
 	if (kind === "image") {
-		return <div className="min-h-0 flex-1 overflow-auto bg-[var(--surface-media)] p-4">
+		return <div className="min-h-0 flex-1 overflow-auto bg-muted p-4">
 			<img src={workspaceRawUrl(path)} alt={artifactName(path)} className="mx-auto max-w-full rounded-md" />
 		</div>;
 	}
 	if (kind === "pdf") {
-		return <iframe title={artifactName(path)} src={workspaceRawUrl(path)} className="min-h-0 w-full flex-1 bg-[var(--surface-media)]" />;
+		return <iframe title={artifactName(path)} src={workspaceRawUrl(path)} className="min-h-0 w-full flex-1 bg-muted" />;
 	}
 	if (error) {
 		return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-			<p className="pt-4 text-xs text-ink" role="alert">{error}</p>
+			<p className="pt-4 text-xs text-foreground" role="alert">{error}</p>
 		</div>;
 	}
-	if (!file) return <p className="pt-6 text-center text-xs text-dim">正在打开…</p>;
+	if (!file) return <p className="pt-6 text-center text-xs text-muted-foreground">正在打开…</p>;
 	return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
 		{kind === "markdown"
 			? <Markdown text={file.content} />
-			: <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-6 text-ink/90">{file.content}</pre>}
-		{file.truncated && <p className="pt-3 text-[11px] text-dim">内容较长，仅显示前一部分。</p>}
+			: <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-6 text-foreground/90">{file.content}</pre>}
+		{file.truncated && <p className="pt-3 text-xs text-muted-foreground">内容较长，仅显示前一部分。</p>}
 	</div>;
 }
 
 function PanelTitle({ content }: { content: ExistingPanelContent }) {
 	if (content.kind === "task") return <div className="flex min-w-0 flex-1 items-center gap-1.5">
-		<Icon name="clock" size={14} className="shrink-0 text-dim" />
-		<h2 className="truncate text-[13px] font-medium text-ink">任务进度</h2>
+		<Icon name="clock" size={14} className="shrink-0 text-muted-foreground" />
+		<h2 className="truncate text-sm font-semibold text-foreground">任务进度</h2>
 	</div>;
-	if (content.kind === "browser") return <><Icon name="globe" size={14} className="shrink-0 text-dim" /><h2 className="min-w-0 flex-1 truncate text-sm font-medium text-ink">浏览器</h2></>;
+	if (content.kind === "browser") return <><Icon name="globe" size={14} className="shrink-0 text-muted-foreground" /><h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">浏览器</h2></>;
 	const title = content.kind === "document" ? artifactName(content.path) : content.card.title;
 	const ext = content.kind === "document" ? artifactExt(content.path) : "";
 	return <>
-		{ext && <span className="grid h-6 w-5 shrink-0 place-items-center rounded-[5px] bg-lav/15 text-[8px] font-bold uppercase text-bot" aria-hidden="true">{ext}</span>}
-		<h2 className="min-w-0 flex-1 truncate px-1 text-sm font-medium text-ink">{title}</h2>
+		{ext && <span className="grid h-6 w-5 shrink-0 place-items-center rounded-[5px] bg-muted text-xs font-semibold text-foreground" aria-hidden="true">{ext}</span>}
+		<h2 className="min-w-0 flex-1 truncate px-1 text-sm font-semibold text-foreground">{title}</h2>
 	</>;
 }
 
@@ -337,11 +337,11 @@ export default function RightPanel({ content, task, detail, liveEvents = [], dec
 		{!isTask && <header className="mt-2 flex h-8 shrink-0 items-center gap-1.5 pl-3" style={{ paddingRight }} data-tauri-drag-region={desktop || undefined}>
 			<PanelTitle content={content} />
 			{content.kind === "document" && <button type="button" aria-label={maximized ? "还原面板" : "放大幅度"} aria-pressed={maximized} onClick={onToggleMaximize}
-				className="flex size-8 shrink-0 items-center justify-center rounded-md text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink">
+				className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground">
 				<Icon name={maximized ? "minimize" : "maximize"} size={14} />
 			</button>}
 			{closable && <button type="button" aria-label="关闭面板" onClick={onClose}
-				className="flex size-8 shrink-0 items-center justify-center rounded-md text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink">
+				className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground">
 				<Icon name="close" size={15} />
 			</button>}
 		</header>}

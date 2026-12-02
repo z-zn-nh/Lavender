@@ -1018,7 +1018,7 @@ function ChatBubbleRow({
 			<Message align={align}>
 				<MessageContent className={topSlot ? "gap-2.5" : "gap-1.5"}>
 					{entry.timestamp && showTimestamp && (
-						<MessageHeader className={isUser ? "appear justify-end text-[11px]" : "appear text-[11px]"}>
+						<MessageHeader className={isUser ? "appear justify-end text-xs" : "appear text-xs"}>
 							{entry.timestamp}
 						</MessageHeader>
 					)}
@@ -1198,7 +1198,7 @@ export function ActionApprovalCard({
 	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
 		const cooldownSwitch = approval.tool_name === "external_outsource" && Boolean(text(approval.arguments.cooldown_episode));
 		const delivery = approval.tool_name === "workspace_delivery";
-		return <p className="mt-2 text-xs text-dim" role="status">
+		return <p className="mt-2 text-xs text-muted-foreground" role="status">
 			{decision === "router_approved" ? "已由 Lavender 代为确认"
 				: decision === "approved" ? (cooldownSwitch || delivery ? "已同意" : "已同意 · 继续执行")
 					: delivery ? "已拒绝 · 未落盘" : "已拒绝 · 已取消这一步"}
@@ -1206,18 +1206,18 @@ export function ActionApprovalCard({
 	}
 
 	if (cancelled) {
-		return <p className="mt-2 text-xs text-dim" role="status">已取消 · 审批已失效</p>;
+		return <p className="mt-2 text-xs text-muted-foreground" role="status">已取消 · 审批已失效</p>;
 	}
 
 	return <div className="mt-2 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground" data-approval-card="action">
 		<div className="mb-1.5 flex items-center gap-2">
 			<Avatar state="idle" size={20} className="shrink-0" />
-			<h4 className="text-sm font-medium text-ink">需要你的确认</h4>
-			{approval.action_tiers.length > 0 && <span className="text-[11px] text-dim">{approval.action_tiers.join(" · ")}</span>}
+			<h4 className="text-sm font-semibold text-foreground">需要你的确认</h4>
+			{approval.action_tiers.length > 0 && <span className="text-xs text-muted-foreground">{approval.action_tiers.join(" · ")}</span>}
 		</div>
 		<ApprovalBody approval={approval} />
-		{diff.length > 0 && <pre aria-label="改动" className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-[var(--surface-code)] py-1.5 font-mono text-[11px] leading-5">
-			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-dim">{line.text || " "}</div>)}
+		{diff.length > 0 && <pre aria-label="改动" className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5">
+			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-muted-foreground">{line.text || " "}</div>)}
 		</pre>}
 		<div className="mt-2.5 flex flex-wrap items-center gap-1.5">
 			<Button size="sm" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
@@ -1229,9 +1229,9 @@ export function ActionApprovalCard({
 			)}
 		</div>
 		{reconcileFailed && (
-			<p className="mt-2 text-xs text-ink" role="alert">状态同步失败，请刷新确认</p>
+			<p className="mt-2 text-xs text-foreground" role="alert">状态同步失败，请刷新确认</p>
 		)}
-		{error && <p className="mt-2 text-xs text-ink" role="alert">{error}</p>}
+		{error && <p className="mt-2 text-xs text-foreground" role="alert">{error}</p>}
 	</div>;
 }
 
@@ -1256,9 +1256,9 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 	const feedback = cooldownFeedback(card, submission);
 	const disabled = busy || card.closed || feedback.pending || feedback.queued;
 	return <section data-adapter-cooldown className="min-w-0 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground">
-		<p className="text-sm font-medium">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
-		{card.configFix ? <p className="text-xs text-dim">请先修正订阅配置</p> : card.resetAt &&
-			<p className="text-xs text-dim">重置时间：{new Date(card.resetAt).toLocaleString()}</p>}
+		<p className="text-sm font-semibold">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
+		{card.configFix ? <p className="text-xs text-muted-foreground">请先修正订阅配置</p> : card.resetAt &&
+			<p className="text-xs text-muted-foreground">重置时间：{new Date(card.resetAt).toLocaleString()}</p>}
 		<div className="mt-2 flex flex-wrap items-center gap-2">
 			<Button size="sm" variant="outline" disabled={disabled || !card.wait} onClick={() => void choose("cooldown_wait")}>等待重置</Button>
 			{card.adapters.length > 1 && <select aria-label="外部适配器" value={adapter} disabled={disabled}
@@ -1268,8 +1268,8 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 			<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>切换适配器</Button>
 			<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}</Button>
 		</div>
-		{feedback.message && <p role="status" className="mt-1 text-xs text-dim">{feedback.message}</p>}
-		{error && <p role="alert" className="mt-1 break-words text-xs text-dim">{error}</p>}
+		{feedback.message && <p role="status" className="mt-1 text-xs text-muted-foreground">{feedback.message}</p>}
+		{error && <p role="alert" className="mt-1 break-words text-xs text-muted-foreground">{error}</p>}
 	</section>;
 }
 
@@ -1277,7 +1277,7 @@ export function AttachmentPill({ path, onOpen }: { path: string; onOpen: (path: 
 	const name = artifactName(path);
 	if (artifactKind(path) === "image") {
 		return <button type="button" onClick={() => onOpen(path)} aria-label={`查看图片 ${name}`}
-			className="block max-w-[260px] overflow-hidden rounded-xl border border-border bg-[var(--surface-media)] transition-opacity hover:opacity-90">
+			className="block max-w-[260px] overflow-hidden rounded-xl border border-border bg-muted transition-opacity hover:opacity-90">
 			<img src={workspaceRawUrl(path)} alt={name} className="max-h-[180px] w-full object-cover" />
 		</button>;
 	}
@@ -1298,7 +1298,7 @@ function ProviderWaitRow({ wait }: { wait: ProviderWait }) {
 			setState("error");
 		}
 	}
-	return <li className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-dim">
+	return <li className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-muted-foreground">
 		<span className="min-w-0 break-all" role="status">{label}
 			{state === "cancelled" && " · 已取消等待"}{state === "gone" && " · 已不在队列"}</span>
 		<Button type="button" variant="ghost" size="xs"
@@ -1343,7 +1343,7 @@ export function HandlePromotionRow({
 	}
 
 	return <li data-handle-promotion={handle.id} data-promotion-state={effectiveState}
-		className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-dim">
+		className="flex flex-wrap items-center justify-between gap-x-2 py-0.5 text-xs text-muted-foreground">
 		<span className="min-w-0 break-all" role="status">
 			{handle.label}
 			{effectiveState !== "error" && feedback.statusText && ` · ${feedback.statusText}`}
@@ -1669,7 +1669,7 @@ const MessageList = memo(function MessageList({
 			{renderEntryContent(entry)}
 			<div className="flex flex-wrap gap-1.5 pl-1">
 				{threadIds.map(id => <Button key={id} type="button" variant="outline" size="sm" aria-haspopup="dialog"
-					className="min-w-0 max-w-full text-xs text-dim"
+					className="min-w-0 max-w-full text-xs text-muted-foreground"
 					onClick={event => onOpenThreadContext?.(id, event.currentTarget)}>
 					<span className="truncate">查看线程状态 · {threadNames.get(id)?.trim() || "未命名线程"}</span>
 				</Button>)}
@@ -3195,7 +3195,7 @@ export default function Chat({
 						<div className="flex flex-1 flex-col items-center justify-center pb-12 text-center">
 							<div className="flex w-full max-w-[440px] flex-col items-center px-6 py-6">
 								<span className="text-xs text-muted-foreground">留一点空间，给想做的事</span>
-								<h1 className="mt-2.5 text-[22px] font-medium tracking-tight text-foreground">
+								<h1 className="mt-2.5 text-xl font-semibold text-foreground">
 									今天，想一起做点什么？
 								</h1>
 								<p className="mt-2 text-sm leading-relaxed text-muted-foreground">
@@ -3279,7 +3279,7 @@ export default function Chat({
 							size="sm"
 							aria-label="回到底部"
 							onClick={() => snapLogToBottom("smooth")}
-							className="pointer-events-auto h-8 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 text-xs font-medium text-foreground shadow-[var(--capsule-shadow)] backdrop-blur-md transition-all hover:bg-accent"
+							className="pointer-events-auto h-8 rounded-full border border-border bg-card px-3.5 text-xs font-semibold text-foreground transition-colors hover:bg-accent"
 						>
 							<ArrowDown className="size-3.5" aria-hidden="true" />
 							<span>{hasUnreadBelow ? "有新消息 · 回到底部" : "回到底部"}</span>
@@ -3289,7 +3289,7 @@ export default function Chat({
 				<div className="chat-column flex flex-col gap-2">
 					{visibleHandles.length > 0 && (
 						<section className="rounded-xl border border-border bg-card px-3 py-2" aria-label="轻后台操作">
-							<h3 className="text-xs font-medium text-foreground">正在执行的轻后台操作</h3>
+							<h3 className="text-xs font-semibold text-foreground">正在执行的轻后台操作</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{visibleHandles.map(handle => (
 									<HandlePromotionRow
@@ -3304,7 +3304,7 @@ export default function Chat({
 
 					{providerWaits.length > 0 && (
 						<section className="rounded-xl border border-border bg-card px-3 py-2" aria-label="供应商排队">
-							<h3 className="text-xs font-medium text-foreground">供应商排队中</h3>
+							<h3 className="text-xs font-semibold text-foreground">供应商排队中</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{providerWaits.map(wait => <ProviderWaitRow key={wait.id} wait={wait} />)}
 							</ul>
@@ -3320,16 +3320,16 @@ export default function Chat({
 					{approvalQuote && (
 						<div
 							data-slot="approval-quote-preview"
-							className="flex w-full min-w-0 items-start gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--status-attention)_35%,var(--border))] bg-secondary/75 px-3.5 py-2 backdrop-blur-xl"
+							className="flex w-full min-w-0 items-start gap-2 rounded-2xl border border-destructive/35 bg-secondary px-3.5 py-2"
 						>
 							<div className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
-								<div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+								<div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-muted-foreground">
 									<span>引用待确认审批 · {approvalQuote.sourceLabel}</span>
-									<span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[10.5px] text-foreground">
+									<span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-xs text-foreground">
 										{approvalQuote.approval.tool_name}
 									</span>
 									{approvalQuote.approval.user_only && (
-										<span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground">
+										<span className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground">
 											仅限本人确认
 										</span>
 									)}
@@ -3353,7 +3353,7 @@ export default function Chat({
 					{pendingReply && pendingQuote && (
 						<div
 							data-slot="quote-preview-bar"
-							className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-border/60 bg-secondary/75 px-3.5 py-2 opacity-80 backdrop-blur-xl transition-opacity hover:opacity-95"
+							className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-border/60 bg-secondary px-3.5 py-2 opacity-80 transition-opacity hover:opacity-95"
 						>
 							<button
 								type="button"
@@ -3361,7 +3361,7 @@ export default function Chat({
 								aria-label={`定位原消息：${pendingQuote.rawText}`}
 								className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none"
 							>
-								<span className="text-[11px] font-medium text-muted-foreground">
+								<span className="text-xs font-semibold text-muted-foreground">
 									回复 {pendingQuote.author}
 								</span>
 								<span className="line-clamp-2 text-xs leading-snug text-foreground/85">
@@ -3521,11 +3521,11 @@ export default function Chat({
 							sideOffset={8}
 							onOpenAutoFocus={event => event.preventDefault()}
 							onCloseAutoFocus={event => event.preventDefault()}
-							className="w-72 max-w-[var(--radix-popover-content-available-width,100%)] rounded-xl border border-border bg-popover/95 p-1.5 text-popover-foreground shadow-lg backdrop-blur-xl"
+							className="w-72 max-w-[var(--radix-popover-content-available-width,100%)] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground"
 						>
-							<div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
+							<div className="flex items-center justify-between px-2 py-1 text-xs font-semibold text-muted-foreground">
 								<span className="flex items-center gap-1">
-									<span className="font-mono">@</span>
+									<span>@</span>
 									<span>提及任务</span>
 								</span>
 								{activeMention?.query ? (
@@ -3579,9 +3579,9 @@ export default function Chat({
 														className="size-2.5 shrink-0 fill-current text-muted-foreground/70"
 														aria-hidden="true"
 													/>
-													<span className="truncate font-medium">{task.title}</span>
+													<span className="truncate font-semibold">{task.title}</span>
 												</span>
-												<span className="shrink-0 text-[11px] text-muted-foreground">
+												<span className="shrink-0 text-xs text-muted-foreground">
 													{task.meta}
 												</span>
 											</button>

@@ -100,8 +100,8 @@ test("enhanced markdown renders tables, task lists, strikethrough, hr and code b
 	assert.ok(html.includes("<del"), "strikethrough renders as <del>");
 	assert.ok(html.includes("<hr"), "horizontal rule renders as <hr>");
 	assert.ok(html.includes("<table"), "GFM table renders as <table>");
-	assert.ok(html.includes('class="px-3 py-1.5 font-medium text-ink text-center"'), "table center alignment applies");
-	assert.ok(html.includes('class="px-3 py-1.5 font-medium text-ink text-right"'), "table right alignment applies");
+	assert.ok(html.includes('class="px-3 py-1.5 font-semibold text-foreground text-center"'), "table center alignment applies");
+	assert.ok(html.includes('class="px-3 py-1.5 font-semibold text-foreground text-right"'), "table right alignment applies");
 	assert.ok(html.includes("a | b"), "escaped pipe inside table cell is unescaped cleanly");
 	assert.ok(html.includes('data-slot="markdown-code-block"'), "fenced code block renders wrapper");
 	assert.ok(html.includes(">typescript<"), "fenced code block displays language badge");

@@ -55,9 +55,7 @@
 	--color-inline-code: var(--inline-code);
 	--color-marker: var(--marker);
 
-	/* Neutral semantic aliases kept for existing views (no brand purple). */
-	--color-lav: var(--lav);
-	--color-bot: var(--bot);
+	/* Neutral semantic aliases kept solely for PageView WIP & task39 test compatibility. */
 	--color-ink: var(--ink);
 	--color-dim: var(--dim);
 	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
@@ -79,7 +77,7 @@
 :root[data-theme="light"],
 :root[data-theme="white"] {
 	color-scheme: light;
-	--font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI",
+	--font-sans: "Segoe UI Variable Text", "Segoe UI",
 		"PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
 	--font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 	--radius: 0.625rem;
@@ -100,9 +98,9 @@
 	--accent: #f4f4f5;
 	--accent-foreground: #18181b;
 	--destructive: oklch(0.577 0.245 27.325);
-	--warning: #b45309;
+	--warning: var(--destructive);
 	--warning-foreground: #ffffff;
-	--success: #047857;
+	--success: var(--foreground);
 	--border: #e4e4e7;
 	--input: #d4d4d8;
 	--ring: #18181b;
@@ -125,19 +123,14 @@
 	--sidebar-tree-guide: rgba(24, 24, 27, 0.08);
 	--sidebar-tree-guide-hover: rgba(24, 24, 27, 0.16);
 	--sidebar-ring: #18181b;
-	--switcher-track: rgba(24, 24, 27, 0.055);
-	--switcher-thumb: #ffffff;
-	--switcher-thumb-shadow:
-		0 1px 2px rgba(0, 0, 0, 0.06),
-		0 0 0 0.5px rgba(0, 0, 0, 0.06);
 
-	/* Unified Semantic Status Palette */
-	--status-running: #0d9488;
-	--status-running-soft: rgba(13, 148, 136, 0.14);
-	--status-attention: #d97706;
-	--status-attention-soft: rgba(217, 119, 6, 0.14);
-	--status-error: #dc2626;
-	--status-error-soft: rgba(220, 38, 38, 0.12);
+	/* Unified Semantic Status Palette (neutral + destructive only) */
+	--status-running: var(--foreground);
+	--status-running-soft: rgba(24, 24, 27, 0.10);
+	--status-attention: var(--destructive);
+	--status-attention-soft: color-mix(in srgb, var(--destructive) 14%, transparent);
+	--status-error: var(--destructive);
+	--status-error-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
 	--status-idle: rgba(24, 24, 27, 0.22);
 
 	--bubble-agent: #f1f1f2;
@@ -145,30 +138,19 @@
 	--inline-code: #f4f4f5;
 	--marker: #71717a;
 
-	--lav: #18181b;
-	--bot: #18181b;
 	--ink: #09090b;
 	--dim: #71717a;
 
-	--surface-subtle: rgb(9 9 11 / 3%);
-	--surface-card: #ffffff;
-	--surface-code: #f4f4f5;
-	--surface-code-deep: #ececef;
-	--surface-media: #f4f4f5;
-	--diff-add-bg: rgb(5 150 105 / 11%);
-	--diff-add-fg: #065f46;
-	--diff-del-bg: rgb(220 38 38 / 10%);
-	--diff-del-fg: #991b1b;
+	--diff-add-bg: color-mix(in srgb, var(--foreground) 7%, transparent);
+	--diff-add-fg: var(--foreground);
+	--diff-del-bg: color-mix(in srgb, var(--destructive) 10%, transparent);
+	--diff-del-fg: var(--destructive);
 	--composer-bg: #ffffff;
 	--composer-border: #e4e4e7;
 	--composer-focus-border: #a1a1aa;
 	--composer-focus-ring: rgb(24 24 27 / 8%);
 	--veil-solid: #ffffff;
 	--veil-transparent: rgb(255 255 255 / 0%);
-	--capsule-bg: #ffffff;
-	--capsule-border: #e4e4e7;
-	--capsule-shadow: 0 4px 16px rgb(9 9 11 / 6%);
-	--popover-shadow: 0 10px 28px rgb(9 9 11 / 10%);
 	--scrim: rgb(9 9 11 / 22%);
 	--selection-bg: rgb(24 24 27 / 14%);
 	--avatar-eyes: #ffffff;
@@ -227,9 +209,9 @@
 	--accent: rgba(255, 255, 255, 0.1);
 	--accent-foreground: #fafafa;
 	--destructive: oklch(0.704 0.191 22.216);
-	--warning: oklch(0.828 0.189 84.429);
-	--warning-foreground: oklch(0.205 0 0);
-	--success: oklch(0.696 0.17 162.48);
+	--warning: var(--destructive);
+	--warning-foreground: #fafafa;
+	--success: var(--foreground);
 	--border: rgba(255, 255, 255, 0.09);
 	--input: rgba(255, 255, 255, 0.15);
 	--ring: #d4d4d8;
@@ -252,19 +234,14 @@
 	--sidebar-tree-guide: rgba(255, 255, 255, 0.07);
 	--sidebar-tree-guide-hover: rgba(255, 255, 255, 0.16);
 	--sidebar-ring: #d4d4d8;
-	--switcher-track: rgba(255, 255, 255, 0.055);
-	--switcher-thumb: #222226;
-	--switcher-thumb-shadow:
-		inset 0 1px 0 rgba(255, 255, 255, 0.08),
-		0 1px 2px rgba(0, 0, 0, 0.35);
 
-	/* Unified Semantic Status Palette */
-	--status-running: #2dd4bf;
-	--status-running-soft: rgba(45, 212, 191, 0.16);
-	--status-attention: #f59e0b;
-	--status-attention-soft: rgba(245, 158, 11, 0.16);
-	--status-error: #f87171;
-	--status-error-soft: rgba(248, 113, 113, 0.16);
+	/* Unified Semantic Status Palette (neutral + destructive only) */
+	--status-running: var(--foreground);
+	--status-running-soft: rgba(255, 255, 255, 0.12);
+	--status-attention: var(--destructive);
+	--status-attention-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
+	--status-error: var(--destructive);
+	--status-error-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
 	--status-idle: rgba(255, 255, 255, 0.20);
 
 	--bubble-agent: rgba(30, 31, 36, 0.94);
@@ -272,30 +249,19 @@
 	--inline-code: rgba(255, 255, 255, 0.08);
 	--marker: #b4b4bc;
 
-	--lav: #fafafa;
-	--bot: #e4e4e7;
 	--ink: #fafafa;
 	--dim: #b4b4bc;
 
-	--surface-subtle: rgb(255 255 255 / 4%);
-	--surface-card: #1b1c20;
-	--surface-code: rgb(0 0 0 / 50%);
-	--surface-code-deep: rgb(0 0 0 / 60%);
-	--surface-media: rgb(0 0 0 / 40%);
-	--diff-add-bg: rgb(16 185 129 / 10%);
-	--diff-add-fg: rgb(167 243 208 / 90%);
-	--diff-del-bg: rgb(239 68 68 / 10%);
-	--diff-del-fg: rgb(254 202 202 / 90%);
+	--diff-add-bg: color-mix(in srgb, var(--foreground) 9%, transparent);
+	--diff-add-fg: var(--foreground);
+	--diff-del-bg: color-mix(in srgb, var(--destructive) 12%, transparent);
+	--diff-del-fg: var(--destructive);
 	--composer-bg: rgba(24, 24, 28, 0.84);
 	--composer-border: rgba(255, 255, 255, 0.12);
 	--composer-focus-border: rgba(255, 255, 255, 0.24);
 	--composer-focus-ring: rgba(255, 255, 255, 0.08);
 	--veil-solid: #151517;
 	--veil-transparent: rgb(21 21 23 / 0%);
-	--capsule-bg: rgba(22, 22, 26, 0.82);
-	--capsule-border: rgba(255, 255, 255, 0.12);
-	--capsule-shadow: 0 6px 20px rgb(0 0 0 / 35%);
-	--popover-shadow: 0 8px 24px rgb(0 0 0 / 45%);
 	--scrim: rgb(0 0 0 / 50%);
 	--selection-bg: rgb(255 255 255 / 22%);
 	--avatar-eyes: #09090b;
@@ -322,8 +288,6 @@
 	--sidebar-divider: var(--sidebar-border);
 	--sidebar-tree-guide: color-mix(in srgb, var(--sidebar-foreground) 12%, transparent);
 	--sidebar-tree-guide-hover: color-mix(in srgb, var(--sidebar-foreground) 24%, transparent);
-	--switcher-track: var(--sidebar-hover);
-	--switcher-thumb: var(--card);
 }
 
 @layer base {
@@ -848,11 +812,9 @@
 		border: 1px solid var(--composer-border);
 		border-radius: 9999px;
 		background: var(--composer-bg);
-		box-shadow: 0 2px 14px rgb(0 0 0 / 12%);
 		transition:
 			border-radius 180ms ease-out,
 			border-color 160ms ease-out,
-			box-shadow 160ms ease-out,
 			background-color 160ms ease-out;
 	}
 
@@ -862,7 +824,6 @@
 
 	.composer:focus-within {
 		border-color: var(--composer-focus-border);
-		box-shadow: 0 0 0 1px var(--composer-focus-ring), 0 6px 24px rgb(0 0 0 / 18%);
 	}
 
 	.composer textarea {
@@ -874,8 +835,8 @@
 		font-size: 12px;
 		padding: 1px 4px;
 		border-radius: 4px;
-		background: var(--surface-card);
-		color: var(--dim);
+		background: var(--card);
+		color: var(--muted-foreground);
 	}
 
 	/* The design keeps every scrollbar hidden. */
@@ -1063,7 +1024,7 @@
 		background: var(--primary);
 		color: var(--primary-foreground);
 		font-size: calc(var(--badge-size) * 0.58);
-		font-weight: 650;
+		font-weight: 600;
 		line-height: 1;
 	}
 
@@ -1084,7 +1045,7 @@
 		width: 4px;
 		height: 4px;
 		border-radius: 50%;
-		background: var(--dim);
+		background: var(--muted-foreground);
 		animation: lav-thinking 1.3s ease-in-out infinite;
 	}
 

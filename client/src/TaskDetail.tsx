@@ -142,22 +142,22 @@ export default function TaskDetail({
 			onScroll={() => { const log = logRef.current; if (log) nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < 100; }}>
 			<div className="chat-column flex min-h-full flex-col pt-[calc(var(--titlebar-h)+18px)]">
 				{!task
-					? <div className="flex flex-1 items-center justify-center pb-16 text-sm text-dim">正在加载 Task…</div>
+					? <div className="flex flex-1 items-center justify-center pb-16 text-sm text-muted-foreground">正在加载 Task…</div>
 					: <>
 						<article aria-label="任务布置" className="task-brief-card mb-5 rounded-[12px] border border-border bg-secondary px-4 py-3.5">
-							<div className="flex items-center gap-1.5 text-[11px] font-medium text-dim">
+							<div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
 								<Avatar state="idle" size={16} />
 								<span>任务布置{initialBrief ? ` · v${initialBrief.version}` : ""}</span>
 							</div>
-							<h2 className="mt-1.5 break-words text-[15px] font-semibold leading-snug text-ink">{initialBrief?.goal || task.goal}</h2>
-							{assignmentNote && <p className="mt-1.5 whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink/85">{assignmentNote}</p>}
+							<h2 className="mt-1.5 break-words text-base font-semibold leading-snug text-foreground">{initialBrief?.goal || task.goal}</h2>
+							{assignmentNote && <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/85">{assignmentNote}</p>}
 							{verifyLines.length > 0 && <div className="mt-2.5 flex flex-wrap gap-1.5">
-								{verifyLines.map((line, i) => <span key={i} className="rounded-md border border-border bg-background/50 px-2 py-0.5 text-[11px] text-dim">{line}</span>)}
+								{verifyLines.map((line, i) => <span key={i} className="rounded-md border border-border bg-background/50 px-2 py-0.5 text-xs text-muted-foreground">{line}</span>)}
 							</div>}
 						</article>
 
 						{collabStream.length === 0
-							? <p className="py-6 text-center text-xs text-dim">已布置任务，等待协作者汇报进度…</p>
+							? <p className="py-6 text-center text-xs text-muted-foreground">已布置任务，等待协作者汇报进度…</p>
 							: <div className="flex flex-col gap-4 pb-6">
 								{collabStream.map(item => {
 									if (item.sender === "user") {
@@ -170,10 +170,10 @@ export default function TaskDetail({
 									if (item.sender === "router") {
 										return <div key={item.id} className="task-msg task-msg-router flex flex-col items-end gap-1.5">
 											<div className="flex items-center gap-2">
-												<span className="text-xs font-medium text-dim">{item.senderLabel}</span>
+												<span className="text-xs font-semibold text-muted-foreground">{item.senderLabel}</span>
 												<Avatar state="idle" size={18} />
 											</div>
-											<div className="max-w-[78%] rounded-[18px] border border-border bg-secondary px-4 py-2.5 text-ink">
+											<div className="max-w-[78%] rounded-[18px] border border-border bg-secondary px-4 py-2.5 text-foreground">
 												{item.cooldown && <AdapterCooldownCard card={item.cooldown} />}
 												{item.text && <Markdown text={item.text} />}
 												{item.artifacts && item.artifacts.length > 0 && <div className="mt-2.5 flex flex-wrap gap-2">
@@ -188,11 +188,11 @@ export default function TaskDetail({
 									return <div key={item.id} className={`task-msg task-msg-${item.sender} flex flex-col items-start gap-1.5`}>
 										<div className="flex items-center gap-2">
 											{item.sender === "coordinator"
-												? <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-foreground/[0.08] text-ink/90">
+												? <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-foreground/[0.08] text-foreground/90">
 													<Icon name="sparkle" size={11} />
 												</span>
 												: <Avatar state={item.workerActive ? "working" : "idle"} size={18} color={taskBallColor(item.workerKey ?? `${taskId}:worker:${item.workerIndex ?? 1}`)} />}
-											<span className="text-xs font-medium text-dim">{item.senderLabel}</span>
+											<span className="text-xs font-semibold text-muted-foreground">{item.senderLabel}</span>
 										</div>
 										<div className="min-w-0 max-w-full pl-[26px]">
 											{item.text && <Markdown text={item.text} />}
@@ -212,15 +212,15 @@ export default function TaskDetail({
 
 		<div className="shrink-0 min-w-0 pb-5 pt-2">
 			<div className="chat-column">
-				{error && <div className="mb-2 rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs text-ink" role="alert">{error}</div>}
+				{error && <div className="mb-2 rounded-md border border-border bg-foreground/[0.04] px-3 py-2 text-xs text-foreground" role="alert">{error}</div>}
 				<form className={`composer flex min-h-[46px] items-end gap-1.5 ${cancelled ? "opacity-60" : ""}`}
 					onSubmit={event => { event.preventDefault(); void send(); }}>
 					<textarea ref={inputRef} value={draft} aria-label="追加指令" rows={1} disabled={sending || cancelled}
 						placeholder={placeholder}
-						className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent px-2 py-1 text-sm leading-6 text-ink outline-none placeholder:text-dim disabled:cursor-not-allowed"
+						className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent px-2 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
 						onChange={event => setDraft(event.currentTarget.value)} onKeyDown={handleKey} />
 					<button type="submit" disabled={!canSend} aria-label="发送指令"
-						className={`flex size-8 shrink-0 items-center justify-center rounded-full transition-all duration-200 ease-out ${canSend ? "scale-100 bg-primary text-primary-foreground hover:bg-primary/85" : "scale-95 bg-foreground/[0.07] text-dim opacity-70"}`}>
+						className={`flex size-8 shrink-0 items-center justify-center rounded-full transition-all duration-200 ease-out ${canSend ? "scale-100 bg-primary text-primary-foreground hover:bg-primary/85" : "scale-95 bg-foreground/[0.07] text-muted-foreground opacity-70"}`}>
 						<Icon name="send" size={15} />
 					</button>
 				</form>

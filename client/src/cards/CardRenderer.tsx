@@ -137,7 +137,7 @@ function formatDateDisplay(
   }
   const toDate = parseIsoSafe(val.to)
   if (!toDate) return format(fromDate, "M 月 d 日")
-  return `${format(fromDate, "M 月 d 日")} — ${format(toDate, "M 月 d 日")}`
+  return `${format(fromDate, "M 月 d 日")} 至 ${format(toDate, "M 月 d 日")}`
 }
 
 function parseMermaidLabels(source: string): string[] {
@@ -177,7 +177,7 @@ function RenderBlock({
       return (
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-col gap-1">
-            <CardTitle className="text-[15.5px] font-semibold leading-snug tracking-[-0.01em]">
+            <CardTitle className="text-base font-semibold leading-snug">
               {block.title}
             </CardTitle>
             {block.subtitle && (
@@ -1010,7 +1010,7 @@ function RenderBlock({
               )}
             </FieldContent>
             <FieldTitle>
-              {`${pre}${val[0].toLocaleString()}${suf} — ${pre}${val[1].toLocaleString()}${suf}`}
+              {`${pre}${val[0].toLocaleString()}${suf} 至 ${pre}${val[1].toLocaleString()}${suf}`}
             </FieldTitle>
           </div>
           <Slider
@@ -1493,7 +1493,7 @@ export function CardRenderer({
               bodyNode || hasFooter ? "border-b border-border pb-4" : undefined
             }
           >
-            <CardTitle className="text-[15.5px] font-semibold leading-snug tracking-[-0.01em]">
+            <CardTitle className="text-base font-semibold leading-snug">
               {leadingHeading.title}
             </CardTitle>
             {leadingHeading.subtitle && (

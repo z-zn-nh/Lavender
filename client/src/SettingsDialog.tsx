@@ -105,7 +105,7 @@ export default function SettingsDialog({
 					<span className="flex items-center gap-2 text-muted-foreground">
 						<span>外观</span>
 						{(!themeSupportsMode(colorTheme, "dark") || !themeSupportsMode(colorTheme, "light")) && (
-							<span className="text-[11px] text-muted-foreground/80">
+							<span className="text-xs text-muted-foreground/80">
 								（{activeThemeName}仅支持{theme === "dark" ? "暗色" : "亮色"}）
 							</span>
 						)}
@@ -164,7 +164,7 @@ export default function SettingsDialog({
 										<span className="truncate text-xs">{item.name}</span>
 									</span>
 									{preview.modeLabel && (
-										<span className="shrink-0 text-[10px] text-muted-foreground">{preview.modeLabel}</span>
+										<span className="shrink-0 text-xs text-muted-foreground">{preview.modeLabel}</span>
 									)}
 								</Button>;
 							})}
@@ -181,7 +181,7 @@ export default function SettingsDialog({
 						aria-label="演示 Task 动画"
 						onClick={() => onToggleDemo?.(!demoEnabled)}
 						className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${demoEnabled ? "bg-primary" : "bg-foreground/[0.14]"}`}>
-						<span className={`pointer-events-none block size-4 rounded-full bg-background shadow-xs transition-transform duration-150 ${demoEnabled ? "translate-x-4" : "translate-x-0.5"}`} />
+						<span className={`pointer-events-none block size-4 rounded-full bg-background transition-transform duration-150 ${demoEnabled ? "translate-x-4" : "translate-x-0.5"}`} />
 					</button>
 				</div>
 				<label className="flex items-center justify-between gap-3 py-2.5 text-sm text-muted-foreground">
@@ -191,10 +191,10 @@ export default function SettingsDialog({
 						disabled={!connected || allowMainModel === null || screeningBusy}
 						onClick={() => void saveScreening(!allowMainModel)}
 						className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${allowMainModel ? "bg-primary" : "bg-foreground/[0.14]"}`}>
-						<span className={`pointer-events-none block size-4 rounded-full bg-background shadow-xs transition-transform duration-150 ${allowMainModel ? "translate-x-4" : "translate-x-0.5"}`} />
+						<span className={`pointer-events-none block size-4 rounded-full bg-background transition-transform duration-150 ${allowMainModel ? "translate-x-4" : "translate-x-0.5"}`} />
 					</button>
 				</label>
-				{screeningError && <p role="alert" className="text-xs text-warning">{screeningError}</p>}
+				{screeningError && <p role="alert" className="text-xs text-destructive">{screeningError}</p>}
 				<div className="flex items-center justify-between py-2.5 text-sm"><span className="text-muted-foreground">应用</span><strong className="font-normal text-foreground">Lavender</strong></div>
 			</div>}
 		</DialogContent>

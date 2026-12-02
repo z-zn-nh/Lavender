@@ -25,5 +25,5 @@ test("only Pi, Codex and Claude are exposed in the runtime selector", () => {
 test("unavailable selector option includes its reason", () => {
   assert.equal(threadRuntimeOptionText(runtime("claude_agent_sdk", {
     label: "Claude", available: false, version: null, reason: "CLI 未找到",
-  })), "Claude — CLI 未找到");
+  })), "Claude · CLI 未找到");
 });

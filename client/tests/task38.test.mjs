@@ -18,12 +18,12 @@ test("expanded SidebarFooter shows Settings + Workers pill while collapsed shows
 	assert.match(sidebar, /onOpenWorkers\(\)/);
 });
 
-test("sidebar v5 thread items keep 2-line truncation guards, runtime metadata, and real map calls (fix39 + V5)", () => {
+test("sidebar v5 thread items keep 2-line truncation guards, runtime metadata, and flat thread rows under Threads (fix39 + V5)", () => {
 	const threadsTreeMatch = /aria-label="Threads"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
 	assert.ok(threadsTreeMatch, "Sidebar renders Threads section");
 	const threadsTree = threadsTreeMatch[0];
-	assert.match(threadsTree, /groups\.map\(\(group\) =>/);
-	assert.match(threadsTree, /group\.threads\.map\(renderThreadItem\)/);
+	assert.doesNotMatch(threadsTree, /groups\.map\(/);
+	assert.match(threadsTree, /visibleThreads\.map\(renderThreadItem\)/);
 	assert.match(sidebar, /size="lg"/);
 	assert.match(sidebar, /<ThreadStatusBall thread=\{thread\} \/>/);
 	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
@@ -41,9 +41,9 @@ test("RightPanel TaskProgressPanel uses simplified rounded cards without divider
 	assert.ok(panelBodyMatch, "TaskProgressPanel is defined in RightPanel");
 	assert.doesNotMatch(panelBodyMatch[0], /border-t border-white/);
 	assert.doesNotMatch(panelBodyMatch[0], /currentTask\.goal/);
-	assert.match(panelBodyMatch[0], /<article aria-label="运行记录" className="rounded-\[12px\] border border-border bg-card\/95 p-3/);
-	assert.match(panelBodyMatch[0], /<article aria-label="步骤" className="rounded-\[12px\] border border-border bg-card\/95 p-3/);
+	assert.match(panelBodyMatch[0], /<article aria-label="运行记录" className="rounded-\[12px\] border border-border bg-card p-3/);
+	assert.match(panelBodyMatch[0], /<article aria-label="步骤" className="rounded-\[12px\] border border-border bg-card p-3/);
 	assert.match(panelBodyMatch[0], /steps\.slice\(-4\)/);
 	assert.match(panelBodyMatch[0], /line-clamp-2/);
-	assert.match(panelBodyMatch[0], /<article aria-label="待审批" className="rounded-\[12px\] border border-border bg-card\/95 p-3/);
+	assert.match(panelBodyMatch[0], /<article aria-label="待审批" className="rounded-\[12px\] border border-border bg-card p-3/);
 });

@@ -7,7 +7,7 @@ import type { DailyUsageWarning, UsagePause } from "./usageGuardModel";
 import { errorText } from "./workspaceModel";
 
 const SHOWN_DAY = "lavender.usageGuard.shownDay";
-const notice = "rounded-lg border border-border bg-popover p-3 text-xs text-ink shadow-md";
+const notice = "rounded-lg border border-border bg-popover p-3 text-xs text-foreground";
 
 function PauseCard({ pause }: { pause: UsagePause }) {
   const [submitting, setSubmitting] = useState(false);
@@ -24,16 +24,16 @@ function PauseCard({ pause }: { pause: UsagePause }) {
     }
   };
   return <article className={notice} aria-label="任务用量暂停">
-    <h2 className="flex items-center gap-1.5 font-semibold text-warning"><PauseCircle size={14} /> 任务用量暂停</h2>
-    <p className="mt-1.5 break-all font-medium">{pause.goal}</p>
-    <ul className="mt-1 flex flex-col gap-0.5 text-dim">
+    <h2 className="flex items-center gap-1.5 font-semibold text-destructive"><PauseCircle size={14} /> 任务用量暂停</h2>
+    <p className="mt-1.5 break-all font-semibold">{pause.goal}</p>
+    <ul className="mt-1 flex flex-col gap-0.5 text-muted-foreground">
       {pause.reasons.map(reason => <li key={reason}>{reason}</li>)}
     </ul>
     {error && <p className="mt-1 break-all text-destructive" role="alert">{error}</p>}
     <div className="mt-2 flex justify-end gap-2">
       <button type="button" className="rounded px-2.5 py-1 text-destructive hover:bg-secondary disabled:opacity-50"
         disabled={submitting} onClick={() => void submit("usage_stop")}>停止</button>
-      <button type="button" className="rounded bg-secondary px-2.5 py-1 font-medium hover:bg-accent disabled:opacity-50"
+      <button type="button" className="rounded bg-secondary px-2.5 py-1 font-semibold hover:bg-accent disabled:opacity-50"
         disabled={submitting} onClick={() => void submit("usage_continue")}>继续</button>
     </div>
   </article>;
@@ -57,9 +57,9 @@ export default function UsageGuardNotices({ pauses, events }: { pauses: Map<stri
     {warning && <article className={`${notice} flex items-start gap-2`}>
       <div className="min-w-0 flex-1" role="status">
         <h2 className="font-semibold">今日全局用量提醒</h2>
-        <p className="mt-1 text-dim">北京时间今日用量已达 {warning.tokens.toLocaleString("zh-CN")} Token，超过提醒线 {warning.limit.toLocaleString("zh-CN")}。模型请求不受影响。</p>
+        <p className="mt-1 text-muted-foreground">北京时间今日用量已达 {warning.tokens.toLocaleString("zh-CN")} Token，超过提醒线 {warning.limit.toLocaleString("zh-CN")}。模型请求不受影响。</p>
       </div>
-      <button type="button" className="rounded p-1 text-dim hover:bg-secondary" aria-label="关闭今日用量提醒"
+      <button type="button" className="rounded p-1 text-muted-foreground hover:bg-secondary" aria-label="关闭今日用量提醒"
         title="关闭今日用量提醒" onClick={() => setWarning(null)}><X size={14} /></button>
     </article>}
     {[...pauses.values()].map(pause => <PauseCard key={pause.episode} pause={pause} />)}
