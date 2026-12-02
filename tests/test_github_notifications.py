@@ -271,3 +271,31 @@ def test_server_config_status_and_scheduler_use_existing_tick(tmp_path, fake_htt
         notification, = client.get("/inbox").json()["external_events"]
         assert notification["thread_key"] == "123" and notification["url"].endswith("/issues/42")
         assert len(fake_http.sent) == 2
+
+
+def test_github_binding_api_accepts_only_valid_available_targets(tmp_path, fake_http, monkeypatch):
+    monkeypatch.delenv("LAVENDER_GITHUB_TOKEN", raising=False)
+    app = create_app(tmp_path / "binding.db", workspace=tmp_path, model=FakeModelClient([]))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 8001)) as client:
+        def seed():
+            repo = app.state.repo
+            ready = repo.add(Task(conversation_id="test", goal="Ready Lead"))
+            missing_brief = repo.add(Task(conversation_id="test", goal="No Brief"))
+            failed = repo.add(Task(conversation_id="test", goal="Failed Lead", status="failed"))
+            for task in (ready, failed):
+                repo.add(Brief(task_id=task.id, version=1, goal=task.goal))
+            return ready.id, missing_brief.id, failed.id
+
+        ready, missing_brief, failed = client.portal.call(seed)
+        route = "/sources/github/bindings"
+        assert client.get("/sources/github/status").json()["reason"] == "missing_token"
+        for task_id, status in [("missing", 404), (missing_brief, 422), (failed, 422)]:
+            assert client.post(route, json={"thread_id": "123", "task_id": task_id}).status_code == status
+        assert client.post(route, json={"thread_id": "#123", "task_id": ready}).status_code == 422
+        assert client.get(route).json() == {"bindings": []}
+
+        payload = {"thread_id": "123", "task_id": ready}
+        saved = client.post(route, json=payload)
+        assert saved.status_code == 200 and saved.json().items() >= payload.items()
+        assert client.get(route).json() == {"bindings": [saved.json()]}
+        assert not fake_http.sent

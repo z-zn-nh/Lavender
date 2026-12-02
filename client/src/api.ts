@@ -495,6 +495,39 @@ export interface CreateAutomationRequest {
   action_kind?: "remind" | "router_work";
 }
 
+export interface GitHubSourceStatus {
+  enabled: boolean;
+  status: string;
+  participating: boolean;
+  reason?: "missing_token" | "invalid_token_config";
+  next_poll_at?: string | null;
+}
+
+export interface GitHubBindingRequest {
+  thread_id: string;
+  task_id: string;
+}
+
+export interface GitHubBinding extends GitHubBindingRequest {
+  created_at: string;
+}
+
+export function getGitHubSourceStatus(signal?: AbortSignal): Promise<GitHubSourceStatus> {
+  return request<GitHubSourceStatus>("/sources/github/status", { cache: "no-store", signal });
+}
+
+export function getGitHubBindings(signal?: AbortSignal): Promise<{ bindings: GitHubBinding[] }> {
+  return request<{ bindings: GitHubBinding[] }>("/sources/github/bindings", { cache: "no-store", signal });
+}
+
+export function setGitHubBinding({ thread_id, task_id }: GitHubBindingRequest): Promise<GitHubBinding> {
+  return request<GitHubBinding>("/sources/github/bindings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ thread_id, task_id }),
+  });
+}
+
 export interface RssWatchRequest {
   feed_url: string;
   enabled: boolean;
