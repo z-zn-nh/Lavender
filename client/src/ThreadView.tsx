@@ -36,7 +36,11 @@ import {
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
 import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Textarea } from "@/components/ui/textarea";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
@@ -627,164 +631,143 @@ export default function ThreadView({
     >
       <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-3">
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
-          <div className="rounded-[12px] border border-border bg-card p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  {folderName && (
-                    <span className="inline-flex items-center gap-1 rounded bg-secondary px-2 py-0.5 text-secondary-foreground">
-                      <FolderGit2 className="size-3" strokeWidth={1.75} />
-                      <span>{folderName}</span>
-                    </span>
-                  )}
-                  <span className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
-                    {metaLabel}
-                  </span>
-                  <span
-                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor:
-                        statusKind === "running"
-                          ? "var(--status-running-soft)"
-                          : statusKind === "waiting"
-                            ? "var(--status-attention-soft)"
-                            : statusKind === "error"
-                              ? "var(--status-error-soft)"
-                              : "var(--sidebar-hover)",
-                      color:
-                        statusKind === "running"
-                          ? "var(--status-running)"
-                          : statusKind === "waiting"
-                            ? "var(--status-attention)"
-                            : statusKind === "error"
-                              ? "var(--status-error)"
-                              : "var(--sidebar-muted)",
-                    }}
-                  >
-                    {statusLabel}
-                  </span>
-                  {thread && (
-                    <span className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      Gen {thread.generation}
-                    </span>
-                  )}
-                  {detail && (
-                    <span className="text-[11px] text-muted-foreground">
-                      {detail.has_session ? "会话已建立" : "尚未建立会话"}
-                    </span>
+          <Card className="py-5">
+            <CardContent className="px-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    {folderName && (
+                      <Badge variant="secondary">
+                        <FolderGit2 className="size-3" strokeWidth={1.75} />
+                        <span>{folderName}</span>
+                      </Badge>
+                    )}
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {metaLabel}
+                    </Badge>
+                    <Badge
+                      variant={
+                        statusKind === "error"
+                          ? "destructive"
+                          : statusKind === "running"
+                            ? "default"
+                            : statusKind === "waiting"
+                              ? "outline"
+                              : "secondary"
+                      }
+                    >
+                      {statusLabel}
+                    </Badge>
+                    {thread && (
+                      <Badge variant="outline" className="font-mono text-[11px] tabular-nums">
+                        Gen {thread.generation}
+                      </Badge>
+                    )}
+                    {detail && (
+                      <span className="text-[11px] text-muted-foreground">
+                        {detail.has_session ? "会话已建立" : "尚未建立会话"}
+                      </span>
+                    )}
+                  </div>
+
+                  <h2 className="mt-2.5 text-base font-semibold text-foreground">
+                    {thread?.goal ?? threadId}
+                  </h2>
+                  {rootPath && (
+                    <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                      {rootPath}
+                    </p>
                   )}
                 </div>
 
-                <h2 className="mt-2.5 text-base font-semibold text-foreground">
-                  {thread?.goal ?? threadId}
-                </h2>
-                {rootPath && (
-                  <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-                    {rootPath}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    void onLoadDetail(threadId).catch(() => {});
-                    void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
-                  }}
-                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  <RefreshCw className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-                  <span>刷新</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    onAskRouter(
-                      `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
-                    )
-                  }
-                  className="h-8 gap-1.5 px-2.5 text-xs"
-                >
-                  <MessageSquareShare className="size-3.5" strokeWidth={1.75} />
-                  <span>在主聊与 R 讨论</span>
-                </Button>
-                {isBusyRun && !isCancelled && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={cancelBusy !== null}
-                    onClick={() => void handleStopRun()}
-                    className="h-8 gap-1 px-2.5 text-xs"
-                  >
-                    <Square className="size-3" strokeWidth={1.75} />
-                    <span>{cancelBusy === "run" ? "停止中…" : "停止本轮"}</span>
-                  </Button>
-                )}
-                {thread && !isCancelled && (
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    disabled={cancelBusy !== null}
-                    onClick={() => void handleCancelThread()}
-                    className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:bg-[var(--status-error-soft)] hover:text-[var(--status-error)]"
+                    onClick={() => {
+                      void onLoadDetail(threadId).catch(() => {});
+                      void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
+                    }}
+                    className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
-                    <ShieldX className="size-3.5" strokeWidth={1.75} />
-                    <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
+                    <RefreshCw className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                    <span>刷新</span>
                   </Button>
-                )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      onAskRouter(
+                        `关于线程「${thread?.goal ?? threadId}」（thread_id: ${threadId}${folderName ? `，文件夹：${folderName}` : ""}）：`,
+                      )
+                    }
+                    className="h-8 gap-1.5 px-2.5 text-xs"
+                  >
+                    <MessageSquareShare className="size-3.5" strokeWidth={1.75} />
+                    <span>在主聊与 R 讨论</span>
+                  </Button>
+                  {isBusyRun && !isCancelled && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={cancelBusy !== null}
+                      onClick={() => void handleStopRun()}
+                      className="h-8 gap-1 px-2.5 text-xs"
+                    >
+                      <Square className="size-3" strokeWidth={1.75} />
+                      <span>{cancelBusy === "run" ? "停止中…" : "停止本轮"}</span>
+                    </Button>
+                  )}
+                  {thread && !isCancelled && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={cancelBusy !== null}
+                      onClick={() => void handleCancelThread()}
+                      className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                    >
+                      <ShieldX className="size-3.5" strokeWidth={1.75} />
+                      <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
 
-            {detailError && (
-              <div
-                role="alert"
-                className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
-              >
-                <span className="min-w-0 truncate">{detailError.message}</span>
-                <button
-                  type="button"
-                  onClick={() => void onLoadDetail(threadId).catch(() => {})}
-                  className="shrink-0 underline underline-offset-2"
-                >
-                  重试
-                </button>
-              </div>
-            )}
+              {detailError && (
+                <Alert variant="destructive" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
+                    {detailError.message}
+                  </AlertDescription>
+                  <Button type="button" variant="link" size="xs" onClick={() => void onLoadDetail(threadId).catch(() => {})} className="h-auto shrink-0 p-0">
+                    重试
+                  </Button>
+                </Alert>
+              )}
 
-            {hiddenReconcileApprovals.length > 0 && onRefreshApprovalState && (
-              <div
-                role="alert"
-                className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
-              >
-                <span className="min-w-0 truncate">
-                  有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleRefreshHiddenReconcileApprovals()}
-                  className="shrink-0 font-medium underline underline-offset-2"
-                >
-                  刷新状态
-                </button>
-              </div>
-            )}
+              {hiddenReconcileApprovals.length > 0 && onRefreshApprovalState && (
+                <Alert variant="destructive" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
+                    有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+                  </AlertDescription>
+                  <Button type="button" variant="link" size="xs" onClick={() => void handleRefreshHiddenReconcileApprovals()} className="h-auto shrink-0 p-0">
+                    刷新状态
+                  </Button>
+                </Alert>
+              )}
 
-            {actionError && (
-              <p
-                role="alert"
-                className="mt-3 rounded-lg bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
-              >
-                {actionError}
-              </p>
-            )}
-          </div>
+              {actionError && (
+                <Alert variant="destructive" className="mt-3 px-3 py-2 text-xs">
+                  <AlertDescription className="col-start-1 text-xs">
+                    {actionError}
+                  </AlertDescription>
+                </Alert>
+              )}
+            </CardContent>
+          </Card>
 
           {stickyApprovals.length > 0 && (
             <div
@@ -811,110 +794,103 @@ export default function ThreadView({
             </div>
           )}
 
-          <div className="rounded-[12px] border border-border bg-card p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-foreground">线程事件流水</h3>
+          <Card className="gap-3 py-4">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
+              <CardTitle className="text-xs font-semibold">线程事件流水</CardTitle>
               <span className="text-[11px] text-muted-foreground tabular-nums">
                 {eventsLoading ? "同步中…" : `${threadEvents.length} 条${hasMoreEvents ? "+" : ""}`}
               </span>
-            </div>
+            </CardHeader>
 
-            {eventsError && (
-              <div
-                role="alert"
-                className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-3 py-2 text-xs text-[var(--status-error)]"
-              >
-                <span className="min-w-0 truncate">{eventsError}</span>
-                <button
-                  type="button"
-                  onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")}
-                  className="shrink-0 underline underline-offset-2"
-                >
-                  重试
-                </button>
-              </div>
-            )}
+            <CardContent className="px-4">
+              {eventsError && (
+                <Alert variant="destructive" className="mb-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <AlertDescription className="col-start-1 min-w-0 truncate text-xs">
+                    {eventsError}
+                  </AlertDescription>
+                  <Button type="button" variant="link" size="xs" onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")} className="h-auto shrink-0 p-0">
+                    重试
+                  </Button>
+                </Alert>
+              )}
 
-            {threadEvents.length === 0 ? (
-              <p className="py-6 text-center text-xs text-muted-foreground">
-                {eventsLoading ? "正在读取线程事件…" : eventsError ? "无法读取线程事件" : "暂无线程事件记录"}
-              </p>
-            ) : (
-              <>
-                <ul className="flex flex-col gap-2">
-                  {threadEvents.map((ev) => {
-                    const display = formatThreadEventSummary(ev);
-                    const dotColor =
-                      display.tone === "running"
-                        ? "var(--status-running)"
-                        : display.tone === "attention"
-                          ? "var(--status-attention)"
-                          : display.tone === "error"
-                            ? "var(--status-error)"
-                            : display.tone === "success"
-                              ? "var(--status-running)"
-                              : "var(--status-idle)";
-                    return (
-                      <li
-                        key={ev.id}
-                        className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
-                      >
-                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="mt-1.5 size-2 shrink-0 rounded-full"
-                            style={{ backgroundColor: dotColor }}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-foreground">{display.title}</span>
-                              <span className="font-mono text-[10.5px] text-muted-foreground">
-                                {ev.kind}
-                              </span>
-                              {ev.trust === "untrusted" && (
-                                <span className="rounded bg-[var(--status-attention-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-attention)]">
-                                  untrusted
+              {threadEvents.length === 0 ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">
+                  {eventsLoading ? "正在读取线程事件…" : eventsError ? "无法读取线程事件" : "暂无线程事件记录"}
+                </p>
+              ) : (
+                <>
+                  <ul className="flex flex-col gap-2">
+                    {threadEvents.map((ev) => {
+                      const display = formatThreadEventSummary(ev);
+                      const dotClass =
+                        display.tone === "running" || display.tone === "success"
+                          ? "bg-[var(--status-running)]"
+                          : display.tone === "attention"
+                            ? "bg-[var(--status-attention)]"
+                            : display.tone === "error"
+                              ? "bg-[var(--status-error)]"
+                              : "bg-[var(--status-idle)]";
+                      return (
+                        <li
+                          key={ev.id}
+                          className="flex items-start justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className={`mt-1.5 size-2 shrink-0 rounded-full ${dotClass}`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-foreground">{display.title}</span>
+                                <span className="font-mono text-[10.5px] text-muted-foreground">
+                                  {ev.kind}
                                 </span>
+                                {ev.trust === "untrusted" && (
+                                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                                    untrusted
+                                  </Badge>
+                                )}
+                              </div>
+                              {display.detail && (
+                                <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
+                                  {display.detail}
+                                </p>
                               )}
                             </div>
-                            {display.detail && (
-                              <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-muted-foreground">
-                                {display.detail}
-                              </p>
-                            )}
                           </div>
-                        </div>
-                        <time
-                          dateTime={ev.created_at}
-                          className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
-                        >
-                          {formatTime(ev.created_at)}
-                        </time>
-                      </li>
-                    );
-                  })}
-                </ul>
-                {hasMoreEvents && (
-                  <div
-                    role="status"
-                    className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
-                  >
-                    <span>已加载 {threadEvents.length} 条事件，还有后续事件未加载完。</span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={eventsLoading}
-                      onClick={() => void fetchEvents("incremental")}
-                      className="h-7 shrink-0 px-2.5 text-xs"
-                    >
-                      {eventsLoading ? "加载中…" : "继续加载"}
-                    </Button>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+                          <time
+                            dateTime={ev.created_at}
+                            className="shrink-0 text-[11px] text-muted-foreground tabular-nums"
+                          >
+                            {formatTime(ev.created_at)}
+                          </time>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {hasMoreEvents && (
+                    <Alert role="status" className="mt-3 flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <AlertDescription className="col-start-1 text-xs">
+                        已加载 {threadEvents.length} 条事件，还有后续事件未加载完。
+                      </AlertDescription>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={eventsLoading}
+                        onClick={() => void fetchEvents("incremental")}
+                        className="h-7 shrink-0 px-2.5 text-xs"
+                      >
+                        {eventsLoading ? "加载中…" : "继续加载"}
+                      </Button>
+                    </Alert>
+                  )}
+                </>
+              )}
+            </CardContent>
+          </Card>
         </div>
       </div>
 
@@ -940,16 +916,18 @@ export default function ThreadView({
             </p>
           )}
           {promptError && (
-            <p role="alert" className="text-xs text-[var(--status-error)]">
-              {promptError}
-            </p>
+            <Alert variant="destructive" className="px-3 py-2 text-xs">
+              <AlertDescription className="col-start-1 text-xs">
+                {promptError}
+              </AlertDescription>
+            </Alert>
           )}
 
           <form
             onSubmit={(event) => void submitPrompt(event)}
-            className="flex items-end gap-2 rounded-2xl border border-input bg-card px-3.5 py-2 focus-within:border-ring"
+            className="flex items-end gap-2"
           >
-            <textarea
+            <Textarea
               rows={2}
               value={promptDraft}
               disabled={promptBusy || isCancelled}
@@ -969,7 +947,7 @@ export default function ThreadView({
                     : "直接向该线程发送指令或反馈…（Enter 发送，Shift+Enter 换行）"
               }
               aria-label="向线程发送指令"
-              className="max-h-40 min-h-[38px] flex-1 resize-none bg-transparent py-1 text-sm leading-5 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
+              className="max-h-40 min-h-[38px] flex-1 resize-none"
             />
             <Button
               type="submit"

@@ -46,6 +46,8 @@ import type { BotState, ThemeMode } from "./workspaceModel";
 import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
 import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -623,10 +625,10 @@ export default function App() {
 						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
 							{selectedThread?.goal ?? "线程"}
 						</h1>
-						<button ref={threadContextOpener} type="button" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
-							className="flex size-8 shrink-0 items-center justify-center rounded-md text-dim hover:bg-foreground/[0.07] hover:text-ink">
-							<PanelRight size={15} aria-hidden="true" />
-						</button>
+						<Button ref={threadContextOpener} type="button" variant="ghost" size="icon-sm" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
+							className="text-dim hover:text-ink">
+							<PanelRight className="size-[15px]" aria-hidden="true" />
+						</Button>
 					</div>}
 					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
 						<button type="button" onClick={() => switchView("chat")}
@@ -658,19 +660,17 @@ export default function App() {
 				<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
 					<DropdownMenu open={approvalsOpen} onOpenChange={setApprovalsOpen}>
 						<DropdownMenuTrigger asChild>
-							<button
+							<Button
 								type="button"
+								variant={data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads) || hiddenReconcileApprovals.length > 0 ? "secondary" : "outline"}
+								size="xs"
 								aria-label={`待确认 (${data.pendingApprovalGap.totalCount})`}
 								data-pending-approvals={data.pendingApprovalGap.totalCount}
-								className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium tabular-nums transition-colors ${
-									data.pendingApprovalGap.totalCount > 0 || Boolean(data.resourceErrors.threads) || hiddenReconcileApprovals.length > 0
-										? "border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[var(--status-attention-soft)] text-[var(--status-attention)] hover:brightness-95"
-										: "border-border bg-background/75 text-dim hover:bg-foreground/[0.06] hover:text-ink"
-								}`}
+								className="h-7 rounded-full tabular-nums"
 							>
-								<Bell className="size-3.5 shrink-0" strokeWidth={1.75} />
+								<Bell className="size-3.5" strokeWidth={1.75} />
 								<span>待确认 ({data.pendingApprovalGap.totalCount})</span>
-							</button>
+							</Button>
 						</DropdownMenuTrigger>
 						<DropdownMenuContent align="end" className="w-[360px] max-w-[calc(100%-24px)] p-2.5">
 							<div className="mb-2 flex items-center justify-between px-1">
@@ -680,62 +680,52 @@ export default function App() {
 								<span className="text-[11px] text-muted-foreground">点击直接处理或问 R</span>
 							</div>
 							{(data.resourceErrors.threads || data.pendingApprovalGap.unresolvedThreads.length > 0) && (
-								<div
-									role="status"
-									className="mb-2 flex flex-col gap-1.5 rounded-lg border border-border bg-[var(--status-attention-soft)] px-2.5 py-2 text-[11.5px] text-foreground"
-								>
-									<div className="flex items-center justify-between gap-2">
-										<span className="min-w-0 flex-1 font-medium">
-											{data.resourceErrors.threads
-												? `线程列表同步失败：${data.resourceErrors.threads.message}`
-												: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
-										</span>
-										<button
-											type="button"
-											onClick={() => void data.refresh()}
-											className="shrink-0 font-medium underline underline-offset-2"
-										>
-											重试
-										</button>
-									</div>
-									{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
-										<div className="flex flex-wrap gap-1.5">
-											{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
-												<button
-													key={thread.id}
-													type="button"
-													onClick={() => {
-														setApprovalsOpen(false);
-														openThread(thread.id);
-													}}
-													className="inline-flex max-w-full items-center gap-1 rounded bg-background/80 px-2 py-0.5 text-[11px] text-foreground underline-offset-2 hover:underline"
-												>
-													<span className="truncate">{thread.goal}</span>
-													<span className="shrink-0 text-muted-foreground">
-														({missingCount} · {reason === "error" ? "失败" : "同步中"})
-													</span>
-												</button>
-											))}
+								<Alert role="status" className="mb-2 px-2.5 py-2 text-[11.5px]">
+									<AlertDescription className="col-start-1 flex w-full flex-col gap-1.5 text-[11.5px] text-foreground">
+										<div className="flex w-full items-center justify-between gap-2">
+											<span className="min-w-0 flex-1 font-medium">
+												{data.resourceErrors.threads
+													? `线程列表同步失败：${data.resourceErrors.threads.message}`
+													: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
+											</span>
+											<Button type="button" variant="link" size="xs" onClick={() => void data.refresh()} className="h-auto shrink-0 p-0">
+												重试
+											</Button>
 										</div>
-									)}
-								</div>
+										{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
+											<div className="flex flex-wrap gap-1.5">
+												{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
+													<Button
+														key={thread.id}
+														type="button"
+														variant="secondary"
+														size="xs"
+														onClick={() => {
+															setApprovalsOpen(false);
+															openThread(thread.id);
+														}}
+														className="h-6 max-w-full px-2 text-[11px]"
+													>
+														<span className="truncate">{thread.goal}</span>
+														<span className="shrink-0 text-muted-foreground">
+															({missingCount} · {reason === "error" ? "失败" : "同步中"})
+														</span>
+													</Button>
+												))}
+											</div>
+										)}
+									</AlertDescription>
+								</Alert>
 							)}
 							{hiddenReconcileApprovals.length > 0 && (
-								<div
-									role="alert"
-									className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-2.5 py-2 text-[11.5px] text-[var(--status-error)]"
-								>
-									<span className="min-w-0 flex-1">
+								<Alert variant="destructive" className="mb-2 flex items-center justify-between gap-2 px-2.5 py-2 text-[11.5px]">
+									<AlertDescription className="col-start-1 min-w-0 flex-1 text-[11.5px]">
 										有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
-									</span>
-									<button
-										type="button"
-										onClick={() => void handleReconcileHiddenApprovals()}
-										className="shrink-0 font-medium underline underline-offset-2"
-									>
+									</AlertDescription>
+									<Button type="button" variant="link" size="xs" onClick={() => void handleReconcileHiddenApprovals()} className="h-auto shrink-0 p-0">
 										刷新状态
-									</button>
-								</div>
+									</Button>
+								</Alert>
 							)}
 							{data.pendingApprovals.length === 0 ? (
 								data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads && hiddenReconcileApprovals.length === 0 ? (
@@ -764,17 +754,14 @@ export default function App() {
 													</span>
 													<div className="flex shrink-0 items-center gap-1">
 														{item.approval.user_only && (
-															<span
-																aria-label="仅限本人亲手确认"
-																className="inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground"
-															>
+															<Badge variant="secondary" aria-label="仅限本人亲手确认" className="px-1.5 py-0 text-[10px]">
 																<Lock className="size-2.5" strokeWidth={1.75} />
 																<span>本人</span>
-															</span>
+															</Badge>
 														)}
-														<span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+														<Badge variant="outline" className="px-1.5 py-0 font-mono text-[10.5px]">
 															{item.approval.tool_name}
-														</span>
+														</Badge>
 													</div>
 												</div>
 												<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">

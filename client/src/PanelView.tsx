@@ -4,7 +4,10 @@ import type { RssPanelResponse } from "./api";
 import { ApiError, getPanel } from "./api";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 function formatItemTime(iso: string): string {
   const parsed = new Date(iso);
@@ -79,78 +82,72 @@ export default function PanelView({
       className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasTopBanner ? "pt-3" : "pt-[calc(var(--titlebar-h)+16px)]"}`}
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-border bg-card px-4 py-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--sidebar-hover)] text-foreground">
-              <Newspaper className="size-[18px]" strokeWidth={1.75} />
-            </span>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="truncate text-[14px] font-medium text-foreground">
-                  RSS 订阅面板 · {panel?.id ?? panelId}
-                </h2>
-                <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: panel?.enabled ? "var(--status-running-soft)" : "var(--sidebar-hover)",
-                    color: panel?.enabled ? "var(--status-running)" : "var(--sidebar-muted)",
-                  }}
-                >
-                  {panel?.enabled ? "已启用" : "已停用"}
-                </span>
+        <Card className="py-3">
+          <CardHeader className="px-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--sidebar-hover)] text-foreground">
+                <Newspaper className="size-[18px]" strokeWidth={1.75} />
+              </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <CardTitle className="truncate text-[14px] font-medium">
+                    RSS 订阅面板 · {panel?.id ?? panelId}
+                  </CardTitle>
+                  <Badge variant={panel?.enabled ? "default" : "secondary"}>
+                    {panel?.enabled ? "已启用" : "已停用"}
+                  </Badge>
+                </div>
+                <CardDescription className="mt-0.5 truncate text-xs tabular-nums">
+                  维护 Worker：{panel?.worker_id ?? "—"} · 共 {items.length} 条记录 · 只读面板
+                </CardDescription>
               </div>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground tabular-nums">
-                维护 Worker：{panel?.worker_id ?? "—"} · 共 {items.length} 条记录 · 只读面板
-              </p>
             </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={loading}
-              onClick={() => void loadPanel()}
-              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-            >
-              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-              <span>刷新</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() =>
-                onAskRouter(`请帮我整理 RSS 面板（${panel?.id ?? panelId}）的最新内容并给出重点摘要。`)
-              }
-              className="h-8 gap-1.5 rounded-full px-3.5 text-xs"
-            >
-              <Sparkles className="size-3.5" strokeWidth={1.75} />
-              <span>让 R 整理此面板</span>
-            </Button>
-          </div>
-        </div>
+            <CardAction className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={loading}
+                onClick={() => void loadPanel()}
+                className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                <span>刷新</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() =>
+                  onAskRouter(`请帮我整理 RSS 面板（${panel?.id ?? panelId}）的最新内容并给出重点摘要。`)
+                }
+                className="h-8 gap-1.5 rounded-full px-3.5 text-xs"
+              >
+                <Sparkles className="size-3.5" strokeWidth={1.75} />
+                <span>让 R 整理此面板</span>
+              </Button>
+            </CardAction>
+          </CardHeader>
+        </Card>
 
         {activeError && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--status-error-soft)] px-4 py-2.5 text-xs text-[var(--status-error)]"
-          >
-            <span className="min-w-0 flex-1 break-words">
+          <Alert variant="destructive" className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
+            <AlertDescription className="col-start-1 min-w-0 flex-1 break-words text-xs">
               {activeError.message}
               {items.length > 0 ? "（当前展示上次缓存内容）" : ""}
-            </span>
-            <button
+            </AlertDescription>
+            <Button
               type="button"
+              variant="link"
+              size="xs"
               onClick={() => {
                 void loadPanel();
                 onRetryList?.();
               }}
-              className="shrink-0 underline underline-offset-2"
+              className="h-auto shrink-0 p-0"
             >
               重试
-            </button>
-          </div>
+            </Button>
+          </Alert>
         )}
 
         {items.length === 0 ? (
@@ -171,22 +168,23 @@ export default function PanelView({
         ) : (
           <ul className="flex flex-col gap-2">
             {items.map((item) => (
-              <li
-                key={`${item.source_event_id}-${item.received_at}`}
-                className="flex flex-col gap-1.5 rounded-[10px] border border-border bg-card px-4 py-3"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span className="inline-flex items-center gap-1 rounded bg-[var(--status-attention-soft)] px-1.5 py-0.5 font-medium text-[var(--status-attention)]">
-                    <ShieldAlert className="size-3" strokeWidth={1.75} />
-                    <span>外部来源 · {item.trust}</span>
-                  </span>
-                  <time dateTime={item.received_at} className="tabular-nums">
-                    {formatItemTime(item.received_at)}
-                  </time>
-                </div>
-                <p className="break-words text-[13.5px] leading-snug text-foreground">
-                  {item.title}
-                </p>
+              <li key={`${item.source_event_id}-${item.received_at}`}>
+                <Card className="gap-1.5 py-3">
+                  <CardContent className="flex flex-col gap-1.5 px-4">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <Badge variant="outline" className="px-1.5 py-0 text-[11px]">
+                        <ShieldAlert className="size-3" strokeWidth={1.75} />
+                        <span>外部来源 · {item.trust}</span>
+                      </Badge>
+                      <time dateTime={item.received_at} className="tabular-nums">
+                        {formatItemTime(item.received_at)}
+                      </time>
+                    </div>
+                    <p className="break-words text-[13.5px] leading-snug text-foreground">
+                      {item.title}
+                    </p>
+                  </CardContent>
+                </Card>
               </li>
             ))}
           </ul>

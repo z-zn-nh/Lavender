@@ -9,6 +9,8 @@ import {
 	CircleIcon,
 	Clock,
 	Copy,
+	CornerDownLeft,
+	CornerDownRight,
 	CornerUpLeft,
 	ExternalLink,
 	ImageIcon,
@@ -365,14 +367,16 @@ function ActionStepItemView({
 	const labelContent = (
 		<div className="flex min-w-0 items-center justify-between gap-2">
 			{hasExpandableOutput ? (
-				<button
+				<Button
 					type="button"
+					variant="ghost"
+					size="xs"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(prev => !prev)}
-					className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-foreground"
+					className="h-auto min-w-0 flex-1 justify-start gap-1.5 px-0 py-0 text-left font-normal hover:bg-transparent hover:text-foreground"
 				>
 					<span className="truncate">{step.label}</span>
-				</button>
+				</Button>
 			) : (
 				<span className="min-w-0 flex-1 truncate">{step.label}</span>
 			)}
@@ -571,15 +575,6 @@ function ActionChecklist({
 			? `正在${latestActive.label}… · ${elapsedSec} 秒`
 			: `工作中 · ${elapsedSec} 秒`;
 
-	const maskImage =
-		fadeState.top && fadeState.bottom
-			? "linear-gradient(to bottom, transparent 0%, black 26px, black calc(100% - 26px), transparent 100%)"
-			: fadeState.top
-				? "linear-gradient(to bottom, transparent 0%, black 26px, black 100%)"
-				: fadeState.bottom
-					? "linear-gradient(to bottom, black 0%, black calc(100% - 26px), transparent 100%)"
-					: undefined;
-
 	return (
 		<div className="flex flex-col gap-1.5">
 			<Trace>
@@ -591,10 +586,7 @@ function ActionChecklist({
 					</TraceCollapsibleTrigger>
 					<TraceCollapsibleContent>
 						<div ref={scrollRootRef} className="relative">
-							<ScrollArea
-								className="w-full [&_[data-slot=scroll-area-viewport]]:max-h-[240px]"
-								style={maskImage ? { maskImage, WebkitMaskImage: maskImage } : undefined}
-							>
+							<ScrollArea className="w-full [&_[data-slot=scroll-area-viewport]]:max-h-[240px]">
 								<div className="flex flex-col gap-2 py-1 pr-3">
 									{rows.map(row => (
 										<ActionStepItemView
@@ -666,13 +658,14 @@ function HarkQuoteClone({
 			: "bg-bubble-agent text-foreground";
 
 	return (
-		<button
+		<Button
 			type="button"
+			variant="ghost"
 			data-slot="hark-quote-clone"
 			onClick={onClick}
 			onPointerUp={event => event.stopPropagation()}
 			aria-label={`引用 ${quote.author} 的消息：${quote.rawText}`}
-			className={`w-fit max-w-[72%] cursor-pointer rounded-[24px] px-4 py-2.5 text-left text-sm leading-[1.5] opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${bubbleBg} ${
+			className={`h-auto w-fit max-w-[72%] cursor-pointer justify-start rounded-[24px] px-4 py-2.5 text-left text-sm font-normal leading-[1.5] whitespace-normal opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 ${bubbleBg} ${
 				align === "end" ? "self-end" : "self-start"
 			}`}
 		>
@@ -690,30 +683,21 @@ function HarkQuoteClone({
 			>
 				{quote.displayText}
 			</span>
-		</button>
+		</Button>
 	);
 }
 
 function HarkQuoteHook({ align }: { align: "start" | "end" }) {
+	const HookIcon = align === "end" ? CornerDownLeft : CornerDownRight;
 	return (
-		<svg
+		<HookIcon
 			data-slot="hark-quote-hook"
-			width="22"
-			height="15"
-			viewBox="0 0 22 15"
-			fill="none"
 			aria-hidden="true"
-			className={`my-0.5 shrink-0 text-foreground/45 ${
+			className={`my-0.5 size-4 shrink-0 text-foreground/45 ${
 				align === "end" ? "mr-6 self-end" : "ml-6 self-start"
 			}`}
-		>
-			<path
-				d={align === "end" ? "M2 2C12 2 17.5 5.5 17.5 13.5" : "M20 2C10 2 4.5 5.5 4.5 13.5"}
-				stroke="currentColor"
-				strokeWidth={2}
-				strokeLinecap="round"
-			/>
-		</svg>
+			strokeWidth={2}
+		/>
 	);
 }
 
@@ -775,12 +759,13 @@ function SentAttachmentsBlock({
 			{images.length > 0 && (
 				<div className={images.length === 1 ? "" : "flex flex-wrap gap-2"}>
 					{images.map((img, idx) => (
-						<button
+						<Button
 							key={img.id}
 							type="button"
+							variant="ghost"
 							onClick={() => onOpenImagePreview(gallery, idx)}
 							aria-label={`预览图片 ${img.filename}`}
-							className={`group relative block overflow-hidden rounded-xl bg-background/40 outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+							className={`group relative block h-auto overflow-hidden rounded-xl bg-background/40 p-0 ${
 								images.length === 1 ? "max-w-[260px]" : "size-[112px]"
 							}`}
 						>
@@ -793,7 +778,7 @@ function SentAttachmentsBlock({
 										: "size-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
 								}
 							/>
-						</button>
+						</Button>
 					))}
 				</div>
 			)}
