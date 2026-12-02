@@ -29,7 +29,7 @@ from lavender.automations import (
 )
 from lavender.db import Repository
 from lavender.events.judge import FlashJudge, judge_from_env
-from lavender.events.models import GitHubBindingRequest, RssBindingRequest, SourceEvent, SourceEventRecord
+from lavender.events.models import GitHubBindingRequest, RssBindingRequest, SourceEvent, SourceEventRecord, canonical_rss_feed
 from lavender.events.pipeline import ingest
 from lavender.events.sources.email import MailboxSource
 from lavender.events.sources.github import TOKEN_ENV as GITHUB_TOKEN_ENV, GitHubNotificationsSource
@@ -2173,8 +2173,14 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
                 target = repo.get(Task, owner.task_id)
                 reason = ("目标卷宗已冷却" if dossier_stage(repo, target, utcnow()) == "cold"
                           else "旧绑定键无法验证为受支持来源的资源身份")
+            rss_feed_url = None
+            if owner.source == "rss":
+                try:
+                    rss_feed_url = canonical_rss_feed(owner.thread_key)
+                except ValueError:
+                    pass
             bindings.append({**owner.model_dump(mode="json"), "target": task["goal"] if task else None,
-                             "reason": f"{reason}；需手动重绑", "disabled": True})
+                             "reason": f"{reason}；需手动重绑", "disabled": True, "rss_feed_url": rss_feed_url})
         return {"bindings": bindings}
 
     @app.get("/sources/rss/bindings")
