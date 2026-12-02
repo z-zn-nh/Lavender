@@ -69,9 +69,11 @@ test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar Search a
 	assert.match(css, /@keyframes lav-search-in/);
 	assert.match(css, /@keyframes lav-search-out/);
 
-	// Unified chat header capsule shows Lavender name without legacy running-task controls
-	assert.match(app, /<Badge variant="outline" className="chat-status-capsule[\s\S]*?bg-card">/);
+	// Single floating chat header pill shows 16px Avatar + Lavender name without lower task/status capsule
+	assert.match(app, /<Badge variant="secondary" className="chat-header-pill pointer-events-auto">/);
+	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
 	assert.match(app, /<span[^>]*>Lavender<\/span>/);
+	assert.doesNotMatch(app, /chat-status-capsule|size=\{44\}/, "old 44px avatar and second-row capsule removed");
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
 

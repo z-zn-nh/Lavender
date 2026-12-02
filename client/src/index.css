@@ -152,7 +152,7 @@
 	--titlebar-h: 40px;
 	--titlebar-x: 12px;
 	--inbox-card-w: 260px;
-	--chat-header-h: 102px;
+	--chat-header-h: 40px;
 	--chat-fade-h: 28px;
 	--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h));
 	--avatar-size: 32px;

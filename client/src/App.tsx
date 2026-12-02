@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import Chat from "./Chat";
 import type { DraftRequest } from "./Chat";
@@ -33,7 +33,6 @@ import {
 	readColorTheme,
 	readSidebarWidth,
 	readTheme,
-	stateLabels,
 } from "./workspaceModel";
 import type { BotState, ThemeMode } from "./workspaceModel";
 import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
@@ -110,9 +109,6 @@ export default function App() {
 		return () => query.removeEventListener("change", sync);
 	}, []);
 
-	const avatarRef = useRef<HTMLDivElement>(null);
-	const prevAvatarRect = useRef<DOMRect | null>(null);
-
 	const persistSidebarWidth = useCallback((nextWidth: number) => {
 		const clamped = clampSidebarWidth(nextWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH);
 		setSidebarWidth(clamped);
@@ -156,33 +152,7 @@ export default function App() {
 		setThreadContextId(null);
 		threadContextOpener.current = null;
 		threadContextReturnFocus.current = null;
-		prevAvatarRect.current = avatarRef.current?.getBoundingClientRect() ?? null;
 		setView(next);
-	}, [view]);
-
-	// FLIP transition for the single persistent Router avatar moving between
-	// chat-top center and main top-right corner (250ms ease-out).
-	useLayoutEffect(() => {
-		const el = avatarRef.current;
-		const prev = prevAvatarRect.current;
-		prevAvatarRect.current = null;
-		if (!el || !prev) return;
-		if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-		const next = el.getBoundingClientRect();
-		const dx = (prev.left + prev.width / 2) - (next.left + next.width / 2);
-		const dy = (prev.top + prev.height / 2) - (next.top + next.height / 2);
-		const scale = prev.width / Math.max(1, next.width);
-		el.style.transition = "none";
-		el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scale})`;
-		void el.offsetWidth;
-		el.style.transition = "transform 250ms cubic-bezier(0.16, 1, 0.3, 1)";
-		el.style.transform = "translate3d(0, 0, 0) scale(1)";
-		const timer = window.setTimeout(() => {
-			if (!avatarRef.current) return;
-			avatarRef.current.style.transition = "";
-			avatarRef.current.style.transform = "";
-		}, 270);
-		return () => window.clearTimeout(timer);
 	}, [view]);
 
 	useEffect(() => {
@@ -363,20 +333,9 @@ export default function App() {
 		switchView("chat");
 	}
 
-	// Center x of the chat column within <main> so the single Router avatar
-	// tracks the chat column cleanly even when a split RightPanel is open.
-	// Single-Task progress floats cleanly on the right without splitting the grid.
 	const threadContextDrawer = panelContent?.kind === "thread" && narrowThreadContext;
 	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task" && !threadContextDrawer);
-	const chatCenterLeft = splitRightPanel
-		? panelMaximized
-			? "calc(19.2308% - 22px)"
-			: "calc((100% - 320px) / 2 - 22px)"
-		: "calc(50% - 22px)";
 	const cornerRight = desktop ? "calc(12px + 8rem)" : "12px";
-	const avatarStyle: CSSProperties = view === "chat"
-		? { left: chatCenterLeft, top: 14, width: 44, height: 44 }
-		: { left: `calc(100% - ${cornerRight} - 28px)`, top: 10, width: 28, height: 28 };
 	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" ? 36 : 0);
 	const topBarRightReserve = splitRightPanel
 		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
@@ -531,19 +490,19 @@ export default function App() {
 				</div>
 			</div>
 
-			{/* Single persistent Router avatar (TASK-31 / TASK-32): glides smoothly
-			    via FLIP between chat-top center (44px, >=14px halo clearance from
-			    window top) and top-right aligned cleanly with window controls. */}
-			<div ref={avatarRef} style={avatarStyle}
-				className={`router-avatar-slot absolute z-50 flex items-center justify-center ${view === "chat" ? "pointer-events-none" : "pointer-events-auto"}`}>
-				{view === "chat"
-					? <Avatar state={state} size={44} badge={approvalCount} />
-					: <Button type="button" variant="ghost" size="icon-sm" className="router-avatar"
+			{/* Top-right Router return button on non-chat views, aligned cleanly with window controls. */}
+			{view !== "chat" && (
+				<div
+					style={{ right: cornerRight }}
+					className="router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center"
+				>
+					<Button type="button" variant="ghost" size="icon-sm" className="router-avatar"
 						aria-label={approvalCount ? `回到聊天，${approvalCount} 项逾期待审批` : approvalDot ? "回到聊天，有待审批" : "回到聊天"}
 						onClick={() => switchView("chat")}>
 						<Avatar state={approvalDot ? "waiting" : state} size={26} badge={approvalCount} dot={approvalDot} />
-					</Button>}
-			</div>
+					</Button>
+				</div>
+			)}
 
 			{view === "chat" && showChatConnectionStatus && (
 				<div
@@ -684,14 +643,10 @@ export default function App() {
 					aria-label="聊天"
 				>
 					<div data-chat-veil="" aria-hidden="true" className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]" />
-					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
-						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
-						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
-						<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card">
-							{state !== "idle" && <span className="breathe size-1.5 shrink-0 rounded-full bg-status-running" aria-hidden="true" />}
-							<span className="font-semibold text-foreground">Lavender</span>
-							<span className="text-muted-foreground" aria-hidden="true">·</span>
-							<span className="text-muted-foreground" role="status">{stateLabels[state]}</span>
+					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] items-center justify-center pt-2">
+						<Badge variant="secondary" className="chat-header-pill pointer-events-auto">
+							<Avatar state={approvalDot ? "waiting" : state} size={16} />
+							<span className="font-semibold">Lavender</span>
 						</Badge>
 					</header>
 					<Chat

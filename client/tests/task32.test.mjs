@@ -45,11 +45,12 @@ test("fix39 top nav entries (without v4 自动化), Threads menu Workers action,
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/, "collapsed bottom-left shows Settings only without Connectors");
 });
 
-test("chat avatar clears top edge without touching ceiling and top-right avatar centers with controls (TASK-32 #4)", () => {
-	assert.match(app, /view === "chat"\s*\?\s*\{\s*left:\s*chatCenterLeft,\s*top:\s*14,\s*width:\s*44,\s*height:\s*44\s*\}/);
-	assert.match(app, /:\s*\{\s*left:\s*`calc\(100% - \$\{cornerRight\} - 28px\)`,\s*top:\s*10,\s*width:\s*28,\s*height:\s*28\s*\}/);
-	// 44px avatar sits at top: 14 (>=14px halo clearance from window top) while top-right 28px avatar stays aligned with WindowControls.
-	assert.match(app, /size=\{44\}/);
+test("chat header renders floating 16px Lavender pill and top-right avatar centers with controls on non-chat views (TASK-32 #4)", () => {
+	assert.match(app, /<Badge variant="secondary" className="chat-header-pill/);
+	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
+	assert.doesNotMatch(app, /size=\{44\}/);
+	assert.match(app, /view !== "chat" && \(\s*<div\s+style=\{\{\s*right:\s*cornerRight\s*\}\}\s+className="router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center"/);
+	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
 });
 
 test("SettingsDialog omits removed v4 演示 Task 动画 toggle", () => {
