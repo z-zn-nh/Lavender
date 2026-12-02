@@ -624,7 +624,6 @@ export default function App() {
 					</div>
 				</section>}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
-					{!hasNonChatBanner && <div aria-hidden="true" className="titlebar-veil pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]" />}
 					<TaskDetail taskId={selectedTaskId} detail={selectedTaskDetail} taskView={selectedTaskView}
 						liveEvents={data.events} decisions={data.decisions}
 						onDecide={data.decide} onOpenArtifact={openArtifact}
@@ -636,7 +635,7 @@ export default function App() {
 					aria-hidden={view !== "chat" || undefined}
 					aria-label="聊天"
 				>
-					<div data-chat-veil="" aria-hidden="true" className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]" />
+					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background" />
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] items-center justify-center pt-2">
 						<Badge variant="secondary" className="chat-header-pill pointer-events-auto">
 							<Avatar state={approvalDot ? "waiting" : state} size={16} />

@@ -34,15 +34,15 @@ test("chat view uses solid theme background with zero background images while pr
 	assert.doesNotMatch(app, /PhotoBackground|AsciiBackdrop|ChatBackdrop/);
 	assert.doesNotMatch(app, /切换聊天背景|data-chat-bg/);
 	assert.match(app, /className="conversation[^"]*\bbg-background\b/);
-	assert.match(app, /data-chat-veil=""[^\n]*className="chat-veil/);
-	assert.match(css, /\.chat-veil\s*\{[^}]*background:\s*linear-gradient\([^;]*var\(--veil-solid\)/);
+	assert.match(app, /data-chat-veil=""[^\n]*className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background"/);
+	assert.doesNotMatch(app, /data-chat-veil=""[^\n]*\bborder-b\b/);
+	assert.doesNotMatch(css, /\.(?:chat-veil|titlebar-veil)\s*\{/);
 
 	assert.doesNotMatch(settings, /聊天背景图片|聊天背景预设|CHAT_WALLPAPERS|BG_SWATCH/);
 	assert.match(settings, /aria-label="外观模式"/);
 	assert.match(settings, /aria-label="配色主题"/);
 
 	assert.match(css, /\.conversation\s*\{\s*background:\s*var\(--background\);/);
-	assert.match(css, /\[data-chat-veil\]/);
 	assert.doesNotMatch(css, /data-chat-bg|chat-grain-overlay/);
 
 	assert.equal(existsSync(new URL("../src/components/photo-background.tsx", import.meta.url)), false);

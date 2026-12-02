@@ -70,8 +70,9 @@
 :root[data-theme="light"],
 :root[data-theme="white"] {
 	color-scheme: light;
-	--font-sans: "Segoe UI Variable Text", "Segoe UI",
-		"PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+	--font-sans: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+		-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI",
+		system-ui, sans-serif;
 	--font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 	--radius: 0.625rem;
 	--radius-xs: 5px;
@@ -79,22 +80,22 @@
 	--background: #ffffff;
 	--foreground: #09090b;
 	--card: #ffffff;
-	--card-foreground: #09090b;
+	--card-foreground: var(--foreground);
 	--popover: #ffffff;
-	--popover-foreground: #09090b;
+	--popover-foreground: var(--foreground);
 	--primary: #18181b;
-	--primary-foreground: #fafafa;
-	--secondary: #f4f4f5;
-	--secondary-foreground: #18181b;
-	--muted: #f4f4f5;
-	--muted-foreground: #71717a;
-	--accent: #f4f4f5;
-	--accent-foreground: #18181b;
+	--primary-foreground: var(--background);
+	--secondary: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
+	--secondary-foreground: color-mix(in srgb, var(--foreground) 94%, var(--background));
+	--muted: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
+	--muted-foreground: color-mix(in srgb, var(--foreground) 58%, var(--background));
+	--accent: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
+	--accent-foreground: color-mix(in srgb, var(--foreground) 94%, var(--background));
 	--destructive: oklch(0.577 0.245 27.325);
-	--border: #e4e4e7;
-	--input: #d4d4d8;
-	--ring: #18181b;
-	--link: #18181b;
+	--border: color-mix(in srgb, var(--foreground) 11%, var(--background));
+	--input: color-mix(in srgb, var(--foreground) 17%, var(--background));
+	--ring: var(--primary);
+	--link: var(--primary);
 	--sidebar: #f7f7f5;
 	--sidebar-foreground: #18181b;
 	--sidebar-folder: #3f3f46;
@@ -116,30 +117,28 @@
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
 	--status-running: var(--foreground);
-	--status-running-soft: rgba(24, 24, 27, 0.10);
+	--status-running-soft: color-mix(in srgb, var(--foreground) 10%, transparent);
 	--status-attention: var(--destructive);
 	--status-attention-soft: color-mix(in srgb, var(--destructive) 14%, transparent);
 	--status-error: var(--destructive);
 	--status-error-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
-	--status-idle: rgba(24, 24, 27, 0.22);
+	--status-idle: color-mix(in srgb, var(--foreground) 22%, transparent);
 
 	--bubble-agent: #f1f1f2;
 	--bubble-user: color-mix(in srgb, var(--foreground) 7%, var(--background));
-	--inline-code: #f4f4f5;
-	--marker: #71717a;
+	--inline-code: color-mix(in srgb, var(--foreground) 4%, var(--background));
+	--marker: var(--muted-foreground);
 
 	--diff-add-bg: color-mix(in srgb, var(--foreground) 7%, transparent);
 	--diff-add-fg: var(--foreground);
 	--diff-del-bg: color-mix(in srgb, var(--destructive) 10%, transparent);
 	--diff-del-fg: var(--destructive);
 	--composer-bg: #ffffff;
-	--composer-border: #e4e4e7;
+	--composer-border: color-mix(in srgb, var(--foreground) 11%, var(--background));
 	--composer-focus-border: #a1a1aa;
-	--veil-solid: #ffffff;
-	--veil-transparent: rgb(255 255 255 / 0%);
 	--scrim: rgb(9 9 11 / 22%);
-	--selection-bg: rgb(24 24 27 / 14%);
-	--avatar-eyes: #ffffff;
+	--selection-bg: color-mix(in srgb, var(--foreground) 14%, transparent);
+	--avatar-eyes: var(--background);
 
 	/* Soft-tray card surface tokens (derived from active Monochrome/Lotion palette). */
 	--card-tray-bg: color-mix(in srgb, var(--muted) 72%, color-mix(in srgb, var(--foreground) 5%, var(--background)));
@@ -178,22 +177,22 @@
 	--background: #151517;
 	--foreground: #fafafa;
 	--card: #1b1c20;
-	--card-foreground: #fafafa;
+	--card-foreground: var(--foreground);
 	--popover: #1c1d22;
-	--popover-foreground: #fafafa;
+	--popover-foreground: var(--foreground);
 	--primary: #fafafa;
-	--primary-foreground: #09090b;
-	--secondary: rgba(255, 255, 255, 0.08);
-	--secondary-foreground: #fafafa;
-	--muted: rgba(255, 255, 255, 0.08);
-	--muted-foreground: #b4b4bc;
-	--accent: rgba(255, 255, 255, 0.1);
-	--accent-foreground: #fafafa;
+	--primary-foreground: var(--background);
+	--secondary: color-mix(in srgb, var(--foreground) 8%, var(--background));
+	--secondary-foreground: var(--foreground);
+	--muted: color-mix(in srgb, var(--foreground) 8%, var(--background));
+	--muted-foreground: color-mix(in srgb, var(--foreground) 70%, var(--background));
+	--accent: color-mix(in srgb, var(--foreground) 10%, var(--background));
+	--accent-foreground: var(--foreground);
 	--destructive: oklch(0.704 0.191 22.216);
-	--border: rgba(255, 255, 255, 0.09);
-	--input: rgba(255, 255, 255, 0.15);
-	--ring: #d4d4d8;
-	--link: #fafafa;
+	--border: color-mix(in srgb, var(--foreground) 9%, var(--background));
+	--input: color-mix(in srgb, var(--foreground) 15%, var(--background));
+	--ring: color-mix(in srgb, var(--foreground) 84%, var(--background));
+	--link: var(--foreground);
 	--sidebar: #0f0f11;
 	--sidebar-foreground: #f4f4f5;
 	--sidebar-folder: #a1a1aa;
@@ -215,30 +214,28 @@
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
 	--status-running: var(--foreground);
-	--status-running-soft: rgba(255, 255, 255, 0.12);
+	--status-running-soft: color-mix(in srgb, var(--foreground) 12%, transparent);
 	--status-attention: var(--destructive);
 	--status-attention-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
 	--status-error: var(--destructive);
 	--status-error-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
-	--status-idle: rgba(255, 255, 255, 0.20);
+	--status-idle: color-mix(in srgb, var(--foreground) 20%, transparent);
 
 	--bubble-agent: rgba(30, 31, 36, 0.94);
 	--bubble-user: color-mix(in srgb, var(--foreground) 10%, var(--background));
-	--inline-code: rgba(255, 255, 255, 0.08);
-	--marker: #b4b4bc;
+	--inline-code: color-mix(in srgb, var(--foreground) 6%, var(--background));
+	--marker: var(--muted-foreground);
 
 	--diff-add-bg: color-mix(in srgb, var(--foreground) 9%, transparent);
 	--diff-add-fg: var(--foreground);
 	--diff-del-bg: color-mix(in srgb, var(--destructive) 12%, transparent);
 	--diff-del-fg: var(--destructive);
 	--composer-bg: rgba(24, 24, 28, 0.84);
-	--composer-border: rgba(255, 255, 255, 0.12);
+	--composer-border: color-mix(in srgb, var(--foreground) 9%, var(--background));
 	--composer-focus-border: rgba(255, 255, 255, 0.24);
-	--veil-solid: #151517;
-	--veil-transparent: rgb(21 21 23 / 0%);
 	--scrim: rgb(0 0 0 / 50%);
-	--selection-bg: rgb(255 255 255 / 22%);
-	--avatar-eyes: #09090b;
+	--selection-bg: color-mix(in srgb, var(--foreground) 22%, transparent);
+	--avatar-eyes: var(--background);
 
 	/* Dark mode separates outer soft tray from elevated inner card via flat theme-derived surface & border. */
 	--card-tray-bg: color-mix(in srgb, var(--background) 94%, var(--foreground));
@@ -302,16 +299,6 @@
 		outline-offset: 2px;
 	}
 
-	/* Scrollbars stay hidden while native wheel, touchpad and keyboard scrolling
-	   keep working. */
-	* {
-		scrollbar-width: none;
-	}
-
-	*::-webkit-scrollbar {
-		display: none;
-	}
-
 	::selection {
 		background: var(--selection-bg);
 	}
@@ -329,6 +316,21 @@
 
 /* Unified animation keyframes & utilities for Radix / shadcn / AI Elements surfaces
    (no tw-animate-css installed, so zero duplicate utility conflict). */
+@keyframes lav-pulse-steps {
+	0%,
+	100% {
+		opacity: 1;
+	}
+
+	50% {
+		opacity: 0.45;
+	}
+}
+
+@utility animate-pulse-steps {
+	animation: lav-pulse-steps 1.4s steps(6, end) infinite;
+}
+
 @keyframes accordion-down {
 	from {
 		height: 0;
@@ -777,9 +779,28 @@
 		color: var(--muted-foreground);
 	}
 
-	/* The design keeps every scrollbar hidden. */
-	[data-slot="scroll-area-scrollbar"] {
-		display: none;
+	.thread-scroll {
+		scrollbar-gutter: stable;
+		scrollbar-width: thin;
+		scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
+	}
+
+	.thread-scroll::-webkit-scrollbar {
+		width: 6px;
+		height: 6px;
+	}
+
+	.thread-scroll::-webkit-scrollbar-track {
+		background: transparent;
+	}
+
+	.thread-scroll::-webkit-scrollbar-thumb {
+		border-radius: 9999px;
+		background: color-mix(in srgb, var(--foreground) 18%, transparent);
+	}
+
+	.thread-scroll::-webkit-scrollbar-thumb:hover {
+		background: color-mix(in srgb, var(--foreground) 30%, transparent);
 	}
 
 	@media (max-width: 760px) {
@@ -837,8 +858,8 @@
 	}
 
 	.avatar-eyes {
-		fill: var(--avatar-eyes, #000);
-		stroke: var(--avatar-eyes, #000);
+		fill: var(--avatar-eyes, var(--background));
+		stroke: var(--avatar-eyes, var(--background));
 	}
 
 	.avatar-gaze {
@@ -962,19 +983,6 @@
 
 	.thinking-dot:nth-child(3) {
 		animation-delay: 0.36s;
-	}
-
-	/* Chat & task header veils. */
-	.titlebar-veil {
-		background: linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%);
-	}
-
-	.chat-veil {
-		background: linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--chat-header-h), var(--veil-transparent) var(--chat-content-top));
-	}
-
-	[data-chat-veil] {
-		transition: opacity 220ms ease-out;
 	}
 
 	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */

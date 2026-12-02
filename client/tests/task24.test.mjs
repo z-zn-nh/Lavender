@@ -24,9 +24,10 @@ test("no backdrop-filter is left on any full-width surface", () => {
   // re-run every frame while the window is dragged or resized.
   assert.doesNotMatch(app, /backdropFilter|WebkitBackdropFilter/, "App must not set a backdrop-filter");
   assert.doesNotMatch(dialog, /backdrop-blur/, "the modal overlay must not blur the whole window");
-  // The veil itself stays a plain gradient without inline style.
-  assert.match(app, /className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-\[var\(--chat-content-top\)\]"/, "the veil must use .chat-veil");
-  assert.match(css, /\.chat-veil\s*\{[^}]*background:\s*linear-gradient\(/, "the veil must stay a plain gradient");
+  // The chat header cover stays a solid opaque strip without backdrop-filter, border-b, or decorative gradients.
+  assert.match(app, /data-chat-veil=""[^>]*className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background"/, "the header cover must use pure solid bg-background without border-b");
+  assert.doesNotMatch(app, /data-chat-veil=""[^>]*\bborder-b\b/, "header cover must not add border-b");
+  assert.doesNotMatch(css, /\.(?:chat-veil|titlebar-veil)\s*\{[^}]*linear-gradient\(/, "decorative header gradient veils must stay removed");
 });
 
 test("the resting avatar carries no infinite animation or blurred halo", () => {

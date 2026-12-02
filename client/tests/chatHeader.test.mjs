@@ -143,38 +143,11 @@ const capsuleHeightBound = Math.max(capsuleLineBoxPx, ...capsuleExplicitHeights)
 const headerCenterY = headerPt + (headerH - headerPt) / 2;
 const PILL = [headerCenterY - capsuleHeightBound / 2, headerCenterY + capsuleHeightBound / 2];
 
-const veilSource = /\.chat-veil\s*\{[^}]*background:\s*([^;]+);/.exec(css);
-assert.ok(veilSource, "index.css must define .chat-veil background gradient");
-const veil = veilSource[1].trim();
+const veilCoverMatch = /<div\s+data-chat-veil=""\s+aria-hidden="true"\s+className="([^"]+)"\s*\/>/.exec(app);
+assert.ok(veilCoverMatch, "App.tsx must render the opaque header boundary strip with data-chat-veil");
+const veilCoverClasses = veilCoverMatch[1].split(/\s+/);
 
-const body = veil.replace(/^linear-gradient\(/, "").replace(/\)$/, "");
-const [direction, ...stops] = splitTop(body);
-
-const veilStops = stops.map(stop => {
-	// Stops use theme-aware CSS variables (`var(--veil-solid)` -> opaque,
-	// `var(--veil-transparent)` -> transparent) across dark and light themes.
-	const match = /^(var\(--veil-(?:solid|transparent)\)|#0b0b0e|rgba\(11,\s*11,\s*14,\s*0\))\s+(.+)$/.exec(stop);
-	assert.ok(match, `unsupported veil stop: ${stop}`);
-	const opaque = match[1] === "var(--veil-solid)" || match[1] === "#0b0b0e";
-	return { alpha: opaque ? 1 : 0, at: length(match[2]) };
-});
-
-function veilAlpha(y) {
-	if (y <= veilStops[0].at) return veilStops[0].alpha;
-	for (let i = 1; i < veilStops.length; i += 1) {
-		const from = veilStops[i - 1];
-		const to = veilStops[i];
-		if (y <= to.at) {
-			const t = (y - from.at) / (to.alpha === from.alpha ? Math.max(1, to.at - from.at) : (to.at - from.at));
-			return from.alpha + (to.alpha - from.alpha) * t;
-		}
-	}
-	return veilStops[veilStops.length - 1].alpha;
-}
-
-test("veil is opaque behind the centered Lavender header pill", () => {
-	assert.match(direction, /^to bottom$/, "the veil must fade downward");
-	assert.equal(veilStops[0].at, 0, "the veil must start at the top of the header");
+test("header boundary strip is solid and opaque behind the centered Lavender header pill", () => {
 	assert.match(app, /flex h-\[var\(--chat-header-h\)\] items-center justify-center pt-2/);
 	assert.doesNotMatch(app, /chat-status-capsule|size=\{44\}/, "old 44px avatar and second-row task capsule are removed");
 	assert.ok(!capsuleTokens.includes("flex-wrap"), ".chat-header-pill must stay single-line without flex-wrap");
@@ -183,25 +156,19 @@ test("veil is opaque behind the centered Lavender header pill", () => {
 	assert.ok(PILL[0] >= headerPt, `pill top (${PILL[0]}px) must sit within pt-2 (${headerPt}px)`);
 	assert.ok(PILL[1] <= headerH, `pill bottom (${PILL[1]}px) must sit within --chat-header-h (${headerH}px)`);
 	assert.ok(PILL[1] <= contentTop, `pill bottom (${PILL[1]}px) must sit above --chat-content-top (${contentTop}px)`);
-	// Opaque for at least the full header band: nothing may show through.
-	for (let y = 0; y <= headerH; y += 1) {
-		assert.equal(veilAlpha(y), 1, `veil must be opaque at y=${y}`);
-	}
-	for (const y of PILL) {
-		assert.equal(veilAlpha(y), 1, `veil must be opaque behind the header pill at y=${y}`);
-	}
+	assert.ok(veilCoverClasses.includes("bg-background"), "header cover must use opaque solid bg-background");
+	assert.ok(!veilCoverClasses.includes("border-b") && !veilCoverClasses.includes("border-border"),
+		"header cover must not add a border-b divider line");
+	assert.ok(veilCoverClasses.includes("h-10"), "header cover height must match 40px (--chat-header-h)");
+	assert.doesNotMatch(css, /\.(?:chat-veil|titlebar-veil)\s*\{[^}]*linear-gradient\(/,
+		"decorative header linear-gradient veils must stay removed from index.css");
 });
 
-test("veil fades out below the header, before the first message", () => {
-	assert.ok(fadeH > 0, "--chat-fade-h must create a fade band");
-	assert.equal(contentTop, headerH + fadeH, "--chat-content-top must be header + fade tail");
-	// There is a real ramp between the opaque header and the transparent tail.
-	assert.ok(veilAlpha(headerH + fadeH / 2) > 0 && veilAlpha(headerH + fadeH / 2) < 1,
-		"the veil must be partially transparent inside the fade band");
-	assert.equal(veilAlpha(headerH), 1, "the fade must not start inside the header band");
-	assert.equal(veilAlpha(contentTop), 0, "the veil must be fully transparent where the list starts");
-	assert.ok(veilStops[veilStops.length - 1].at >= contentTop,
-		"the fade must not finish above the top of the message list");
+test("solid header boundary avoids gradient veil fade tokens while keeping content clearance", () => {
+	assert.ok(fadeH > 0, "--chat-fade-h must create vertical clearance above the first message");
+	assert.equal(contentTop, headerH + fadeH, "--chat-content-top must be header + fade clearance");
+	assert.doesNotMatch(css, /--veil-(?:solid|transparent)/, "gradient veil stops must remain removed");
+	assert.doesNotMatch(app, /className="[^"]*\b(?:chat-veil|titlebar-veil)\b/, "decorative veil classes must remain removed from App.tsx");
 });
 
 test("message list padding puts the first message below the 40px header", () => {
@@ -219,14 +186,13 @@ test("header is a stacking layer above the message layer", () => {
 	assert.match(app, /className="conversation[^"]*\bisolate\b/, "the chat column must isolate its stacking context");
 	// Message list is pinned to the bottom of that context ...
 	assert.match(chat, /className="relative z-0[^"]*min-w-0[^"]*flex min-h-0 flex-1 flex-col"/, "the message layer must be z-0");
-	// ... the veil in the middle ...
-	const veilTag = /className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-\[var\(--chat-content-top\)\]"/;
-	assert.match(app, veilTag, "the veil must be z-40, span the chat column and cover header + fade band");
-	assert.match(css, /\.chat-veil\s*\{[^}]*background:\s*linear-gradient\(/, "the veil must carry the gradient");
+	// ... the solid header cover in the middle ...
+	const veilTag = /data-chat-veil=""[^>]*className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background"/;
+	assert.match(app, veilTag, "the solid header cover must be z-40, span the chat column and cover --chat-header-h (40px) without border-b");
 	// ... and the header content on top.
 	assert.match(app, /<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-\[var\(--chat-header-h\)\]/,
-		"the header content must be z-50 above the veil");
+		"the header content must be z-50 above the cover");
 	assert.match(chat, /createPortal\([\s\S]*?document\.body,/, "selection quote popup portals to document.body outside .conversation");
 	const chatWithoutPortal = chat.replace(/createPortal\([\s\S]*?document\.body,\s*\)/, "");
-	assert.doesNotMatch(chatWithoutPortal, /\bz-(?:4|5)\d\b/, "no message element may out-rank the veil");
+	assert.doesNotMatch(chatWithoutPortal, /\bz-(?:4|5)\d\b/, "no message element may out-rank the header cover");
 });

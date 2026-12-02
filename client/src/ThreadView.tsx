@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronDown,
+  ChevronRight,
   MessageSquareShare,
   MoreHorizontal,
   PanelRight,
@@ -55,6 +58,11 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -70,42 +78,21 @@ import {
   InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
-import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
-import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
-import { Message, MessageContent } from "@/components/ai-elements/message";
 import {
-  Trace,
-  TraceCollapsible,
-  TraceCollapsibleContent,
-  TraceCollapsibleTrigger,
-  TraceDescription,
-  TraceLine,
-  TraceTitle,
-} from "@/components/ai-elements/trace";
+  Item,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
+import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
+import { Message, MessageContent } from "@/components/ai-elements/message";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
 const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
 const EMPTY_DECISIONS: Record<string, string> = {};
-
-function formatTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-function stepStatusFromTone(
-  tone: "neutral" | "running" | "attention" | "error" | "success",
-  groupRunning: boolean,
-): "complete" | "active" | "pending" | "error" {
-  if (tone === "error") return "error";
-  if (tone === "running" && groupRunning) return "active";
-  return "complete";
-}
 
 export default function ThreadView({
   threadId,
@@ -940,7 +927,7 @@ export default function ThreadView({
         <div
           ref={scrollRef}
           onScroll={() => updateScrollFollow("scroll")}
-          className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+          className="thread-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4"
         >
           <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-4">
             {hasMoreEvents && (
@@ -1019,53 +1006,129 @@ export default function ThreadView({
                   }
 
                   if (item.kind === "work_group") {
-                    return (
-                      <Trace key={item.id}>
-                        <TraceCollapsible>
-                          <TraceCollapsibleTrigger>
-                            <TraceLine
-                              status={item.isRunning ? "running" : undefined}
+                    const latestStep = item.steps[item.steps.length - 1];
+                    if (!latestStep) return null;
+
+                    if (item.isRunning) {
+                      const latestIsError = latestStep.tone === "error";
+                      return (
+                        <Item
+                          key={item.id}
+                          variant="muted"
+                          size="sm"
+                          data-slot="thread-work-running"
+                          className="items-start"
+                        >
+                          <ItemMedia className="h-lh w-4 translate-y-0 self-start text-xs leading-snug">
+                            {latestIsError ? (
+                              <AlertCircle className="size-3.5 text-destructive" aria-hidden="true" />
+                            ) : (
+                              <span
+                                className="size-1.5 rounded-full bg-status-running animate-pulse-steps motion-reduce:animate-none"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </ItemMedia>
+                          <ItemContent className="min-w-0">
+                            <ItemTitle
+                              className={`w-full text-xs font-semibold leading-snug ${
+                                latestIsError
+                                  ? "text-destructive"
+                                  : "text-foreground animate-pulse-steps motion-reduce:animate-none"
+                              }`}
                             >
-                              <TraceTitle>工作记录</TraceTitle>
-                              <TraceDescription>{item.steps.length} 步</TraceDescription>
-                            </TraceLine>
-                          </TraceCollapsibleTrigger>
-                          <TraceCollapsibleContent>
-                            <div className="flex flex-col gap-2 py-1">
-                              {item.steps.map((step) => (
-                                <ChainOfThoughtStep
+                              {latestStep.title}
+                            </ItemTitle>
+                            {latestStep.detail && (
+                              <ItemDescription
+                                className={`line-clamp-2 text-xs ${
+                                  latestIsError ? "text-destructive" : "text-muted-foreground"
+                                }`}
+                              >
+                                {latestStep.detail}
+                              </ItemDescription>
+                            )}
+                          </ItemContent>
+                        </Item>
+                      );
+                    }
+
+                    return (
+                      <Collapsible
+                        key={item.id}
+                        defaultOpen={false}
+                        data-slot="thread-work-collapsible"
+                        className="flex w-full min-w-0 flex-col"
+                      >
+                        <CollapsibleTrigger className="group/work-trigger flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                          <span
+                            className="flex h-lh w-4 shrink-0 items-center justify-center"
+                            aria-hidden="true"
+                          >
+                            {item.hasError ? (
+                              <AlertCircle className="size-3.5 text-destructive" />
+                            ) : (
+                              <Check className="size-3 text-muted-foreground" />
+                            )}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            <span
+                              className={`font-semibold ${item.hasError ? "text-destructive" : "text-foreground"}`}
+                            >
+                              已完成 {item.steps.length} 步{item.hasError ? "（含异常）" : ""}
+                            </span>
+                            <span className="ml-2 text-muted-foreground">
+                              {latestStep.title}
+                            </span>
+                          </span>
+                          <span
+                            className="flex h-lh w-4 shrink-0 items-center justify-center"
+                            aria-hidden="true"
+                          >
+                            <ChevronRight className="size-3.5 transition-transform group-aria-expanded/work-trigger:rotate-90" />
+                          </span>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className="pt-1 pl-4">
+                          <ItemGroup className="gap-1 border-l border-border pl-2">
+                            {item.steps.map((step) => {
+                              const stepIsError = step.tone === "error";
+                              return (
+                                <Item
                                   key={step.id}
-                                  status={stepStatusFromTone(step.tone, item.isRunning)}
-                                  label={
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                      <span
-                                        className={`text-xs font-semibold ${step.tone === "error" ? "text-destructive" : "text-foreground"}`}
-                                      >
-                                        {step.title}
-                                      </span>
-                                      <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-                                        <span className="font-mono">{step.kind}</span>
-                                        <time dateTime={step.createdAt} className="tabular-nums">
-                                          {formatTime(step.createdAt)}
-                                        </time>
-                                      </div>
-                                    </div>
-                                  }
-                                  description={
-                                    step.detail ? (
-                                      <p
-                                        className={`whitespace-pre-wrap break-words text-xs ${step.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
+                                  size="sm"
+                                  className="items-start px-2 py-1.5"
+                                >
+                                  <ItemMedia className="h-lh w-4 translate-y-0 self-start text-xs leading-snug">
+                                    {stepIsError ? (
+                                      <AlertCircle className="size-3.5 text-destructive" aria-hidden="true" />
+                                    ) : (
+                                      <Check className="size-3 text-muted-foreground" aria-hidden="true" />
+                                    )}
+                                  </ItemMedia>
+                                  <ItemContent className="min-w-0">
+                                    <ItemTitle
+                                      className={`w-full text-xs font-semibold leading-snug ${
+                                        stepIsError ? "text-destructive" : "text-foreground"
+                                      }`}
+                                    >
+                                      {step.title}
+                                    </ItemTitle>
+                                    {step.detail && (
+                                      <ItemDescription
+                                        className={`line-clamp-none whitespace-pre-wrap break-words text-xs ${
+                                          stepIsError ? "text-destructive" : "text-muted-foreground"
+                                        }`}
                                       >
                                         {step.detail}
-                                      </p>
-                                    ) : undefined
-                                  }
-                                />
-                              ))}
-                            </div>
-                          </TraceCollapsibleContent>
-                        </TraceCollapsible>
-                      </Trace>
+                                      </ItemDescription>
+                                    )}
+                                  </ItemContent>
+                                </Item>
+                              );
+                            })}
+                          </ItemGroup>
+                        </CollapsibleContent>
+                      </Collapsible>
                     );
                   }
 

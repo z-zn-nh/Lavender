@@ -145,13 +145,20 @@ test("threadStatusKind and resolveThreadStatus map thread.status, latest_run.sta
 		{ kind: "idle", label: "已完成" },
 	);
 
-	// ThreadView UI cleanup contracts (merged header, no placeholder switch, no steer banner, muted TraceLine header).
+	// ThreadView UI cleanup contracts (merged header, no placeholder switch, no steer banner, Collapsible/Item work steps).
 	const threadViewSource = read("../src/ThreadView.tsx");
 	assert.doesNotMatch(threadViewSource, /ThreadApprovalPlaceholder/);
 	assert.doesNotMatch(threadViewSource, /steerHint\.hintText/);
 	assert.match(threadViewSource, /运行中，新消息会排到下一轮/);
-	assert.match(threadViewSource, /<TraceLine\s+status=\{item\.isRunning \? "running" : undefined\}/);
-	assert.match(threadViewSource, /step\.tone === "error" \? "text-destructive"/);
+	assert.match(threadViewSource, /data-slot="thread-work-running"/);
+	assert.match(threadViewSource, /data-slot="thread-work-collapsible"/);
+	assert.match(threadViewSource, /<Collapsible\b/);
+	assert.match(threadViewSource, /<Item\b/);
+	assert.match(threadViewSource, /h-lh/);
+	assert.match(threadViewSource, /animate-pulse-steps\s+motion-reduce:animate-none/);
+	assert.doesNotMatch(threadViewSource, /\bstep\.kind\b|\bformatTime\b/);
+	assert.match(threadViewSource, /step\.tone === "error"/);
+	assert.match(threadViewSource, /stepIsError\s*\?\s*"text-destructive"/);
 });
 
 test("threadMetaLabel maps adapter and role cleanly", () => {
