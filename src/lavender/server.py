@@ -199,29 +199,30 @@ _THREAD_PRIVATE_EVENT_KEYS = frozenset({
 })
 
 
-def _sanitize_payload_value(value, private_keys: frozenset[str] = frozenset()):
+def _sanitize_payload_value(value):
     if isinstance(value, list):
-        return [_sanitize_payload_value(item, private_keys) for item in value]
+        return [_sanitize_payload_value(item) for item in value]
     if isinstance(value, dict):
         sanitized: dict = {}
         for key, item in value.items():
-            if key in private_keys:
+            if key in _THREAD_PRIVATE_EVENT_KEYS:
                 continue
             if key == "attachments" and isinstance(item, list):
                 sanitized[key] = [
-                    {pub_key: entry[pub_key] for pub_key in _PUBLIC_ATTACHMENT_KEYS if pub_key in entry}
+                    {pub_key: _sanitize_payload_value(entry[pub_key])
+                     for pub_key in _PUBLIC_ATTACHMENT_KEYS if pub_key in entry}
                     if isinstance(entry, dict)
-                    else _sanitize_payload_value(entry, private_keys)
+                    else _sanitize_payload_value(entry)
                     for entry in item
                 ]
             else:
-                sanitized[key] = _sanitize_payload_value(item, private_keys)
+                sanitized[key] = _sanitize_payload_value(item)
         return sanitized
     return value
 
 
-def _public_event(event: Event, *, thread_scoped: bool = False) -> Event:
-    sanitized = _sanitize_payload_value(event.payload, _THREAD_PRIVATE_EVENT_KEYS if thread_scoped else frozenset())
+def _public_event(event: Event) -> Event:
+    sanitized = _sanitize_payload_value(event.payload)
     if sanitized == event.payload:
         return event
     return event.model_copy(update={"payload": sanitized})
@@ -1724,7 +1725,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         _require_local_user(request, detail="Thread events are local only")
         repo = app.state.repo
         task = repo.get(Task, require_thread(thread_id)["task_id"])
-        events = [_public_event(event, thread_scoped=True) for event in repo.thread_events(task, after=after, limit=limit)]
+        events = [_public_event(event) for event in repo.thread_events(task, after=after, limit=limit)]
         return EventsResponse(events=events, last_event_id=events[-1].id if events else after)
 
     @app.get("/threads/{thread_id}/approvals", response_model=ThreadApprovalsResponse,

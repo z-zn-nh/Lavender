@@ -422,6 +422,42 @@ def test_legacy_history_and_rss_panel_are_readable_without_cross_listing(roots, 
         assert fetch.call_count == 2
 
 
+def test_global_event_projections_redact_thread_private_payloads(roots):
+    with open_app(roots) as (app, client):
+        repo = app.state.repo
+        thread = create(client, roots[1])
+        run_id = thread["latest_run"]["id"]
+        private = {key: f"private-{key}" for key in (
+            "checkpoint", "session_id", "session_ref", "pi_session_ref", "snapshot_ref",
+            "params_digest", "handoff_ref", "stderr",
+        )}
+        public = {
+            "run_id": run_id,
+            "thread_id": thread["id"],
+            "items": [{"status": "ready"}],
+            "attachments": [{"id": "artifact", "filename": "report.txt"}],
+        }
+        payload = {**public, **private, "items": [{"status": "ready", **private}],
+                   "attachments": [{**public["attachments"][0], "storage_path": "internal-path"}]}
+
+        def append(kind):
+            return client.portal.call(repo.append_event, "default", kind, payload)
+
+        replay = append("pi.session_checkpoint")
+        with client.websocket_connect(f"/ws?after={replay.id - 1}") as ws:
+            assert ws_through(ws, replay.id)[0]["payload"] == public
+            assert ws.receive_json() == {"type": "replay_complete", "cursor": replay.id, "count": 1}
+            live = append("approval.authorization_bound")
+            assert ws_through(ws, live.id)[0]["payload"] == public
+
+        response = http_events(client, replay.id - 1)
+        assert response["last_event_id"] == live.id
+        assert [(e["id"], e["kind"], e["payload"]) for e in response["events"]] == [
+            (replay.id, replay.kind, public), (live.id, live.kind, public),
+        ]
+        assert [e.payload for e in client.portal.call(repo.events, replay.id - 1)] == [payload, payload]
+
+
 def test_thread_event_projection_filters_before_pagination_and_redacts(roots):
     with open_app(roots) as (app, client):
         repo = app.state.repo

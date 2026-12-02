@@ -120,7 +120,10 @@ def test_v5_registry_constraints_and_folder_normalization(repo, tmp_path):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
                 connection.execute(worker, ("bad", kind, trigger, budget, task.id))
 
-        thread = "INSERT INTO threads VALUES ('thread', ?, ?, 'pi_rpc', 'session', ?, ?, ?)"
+        thread = (
+            "INSERT INTO threads (id, folder_id, task_id, adapter, session_id, role, checkpoint, generation)"
+            " VALUES ('thread', ?, ?, 'pi_rpc', 'session', ?, ?, ?)"
+        )
         with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
             connection.execute(thread, ("missing", task.id, "writer", None, 0))
         for role, checkpoint, generation in [("owner", None, 0), ("writer", "[]", 0), ("writer", None, -1)]:

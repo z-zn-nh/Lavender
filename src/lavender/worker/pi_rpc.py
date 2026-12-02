@@ -209,15 +209,24 @@ def _argv(workspace: Path, env, *, sandboxed=False, write=None, session_ref: str
     return argv
 
 
-def _sandbox_options(workspace: Path, env) -> dict:
+def _sandbox_options(workspace: Path, env, *, plain_thread: bool = False) -> dict:
     if os.name != "nt":
         return {"start_new_session": True}
-    if not external.sandbox_enabled(env):
+    enabled = external.sandbox_enabled(env)
+    if plain_thread and env.get("LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED") == "1":
+        logging.getLogger(__name__).warning(UNSANDBOXED_WARNING)
+        return {}
+    if not enabled:
         if env.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
             raise ValueError("Windows Pi RPC requires the external sandbox; set "
                              "LAVENDER_PI_RPC_ALLOW_UNSANDBOXED=1 to explicitly opt out")
         logging.getLogger(__name__).warning(UNSANDBOXED_WARNING)
         return {}
+    if plain_thread:
+        # The Low-IL launcher labels the managed task tree. Never relabel a registered folder.
+        raise ValueError("Plain Windows folders are outside the task sandbox; an explicit Pi sandbox opt-out is required. "
+                         "Set LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED=1 for trusted folders (default: off), "
+                         "or use a managed worktree")
     root = env.get("LAVENDER_TASKS_ROOT")
     tasks_root = Path(root) if root else None
     workspace = validate_workspace(workspace, tasks_root)
@@ -1147,10 +1156,11 @@ async def pi_rpc_main(args: list[str], *, write=emit_event, env=None):
                         raise ValueError("Invalid private Pi thread state directory")
                     safe_task_path(tasks_root, state_root)
                 safe_task_path(state_root, state_root / CONTROL_PATH, expect_file=True)
-                if os.name == "nt" and state_root != workspace and external.sandbox_enabled(values):
-                    raise ValueError("Plain Windows folders are outside the task sandbox; an explicit Pi sandbox opt-out is required")
             preparing_sandbox = True
-            options = _sandbox_options(workspace, values)
+            if role is not None and state_root != workspace:
+                options = _sandbox_options(workspace, values, plain_thread=True)
+            else:
+                options = _sandbox_options(workspace, values)
             preparing_sandbox = False
             control = _ControlFile(state_root)
             prices = _prices(values)

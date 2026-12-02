@@ -21,6 +21,7 @@ from lavender.server import create_app
 from lavender.tasks import Scheduler, worker_capabilities, worker_runner
 from lavender.tasks.pi_lifecycle import CHECKPOINT, session_file, unread_facts
 from lavender.tasks.tools import _answer_task, _cancel_task, _give_feedback, _retry_task
+from lavender.worker import pi_rpc
 from conftest import classify
 from test_pi_rpc_runner import configure
 from test_pi_rpc_worker import FAKE_PI, records
@@ -581,12 +582,47 @@ async def test_threads_and_registered_workers_share_model_slots(roots, monkeypat
 def test_plain_windows_thread_never_silently_disables_sandbox(api, monkeypatch):
     app, client, core, folder = api
     fake_thread_pi(core.parent, monkeypatch, "thread-write")
+    monkeypatch.delenv("LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED", raising=False)
+    monkeypatch.setenv("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", "1")  # Not sufficient with the global sandbox on.
     detail = create(client, folder)
     run_next(client, app)
     assert client.get(f"/threads/{detail['id']}").json()["latest_run"]["status"] == "failed"
     assert not list(folder.iterdir())
     events = client.portal.call(app.state.repo.events)
-    assert any(e.kind == "run.failed" and "explicit Pi sandbox opt-out" in e.payload["reason"] for e in events)
+    assert any(e.kind == "run.failed" and "LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED=1" in e.payload["reason"]
+               for e in events)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows task sandbox only")
+def test_plain_windows_thread_opt_out_runs_in_registered_cwd(api, monkeypatch):
+    app, client, core, folder = api
+    fake_thread_pi(core.parent, monkeypatch, "thread-write")
+    monkeypatch.delenv("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED", raising=False)
+    monkeypatch.setenv("LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED", "1")
+    detail = create(client, folder)
+    run_next(client, app)
+    assert client.get(f"/threads/{detail['id']}").json()["latest_run"]["status"] == "delivered"
+    assert (folder / "doc.txt").read_text(encoding="utf-8") == "changed in Pi cwd"
+    assert not (folder / ".lavender").exists()
+    launch, = records(folder, "session-launches.jsonl")
+    assert Path(launch["path"]).is_relative_to(core / "tasks" / detail["task_id"] / "thread-state")
+    assert launch["argv"][launch["argv"].index("--tools") + 1] == "read,grep,find,ls,edit,write"
+    assert os.environ["LAVENDER_EXTERNAL_SANDBOX"] == "1"
+    events = client.portal.call(app.state.repo.events)
+    assert any(e.kind == "worker.progress" and e.payload["message"] == pi_rpc.UNSANDBOXED_WARNING for e in events)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows task sandbox only")
+def test_plain_thread_opt_out_does_not_change_managed_sandbox(tmp_path):
+    tasks_root = tmp_path / "tasks"
+    workspace = tasks_root / "task" / "worktree"
+    workspace.mkdir(parents=True)
+    with patch.object(pi_rpc, "prepare_workspace") as prepare:
+        assert pi_rpc._sandbox_options(workspace, {
+            "LAVENDER_TASKS_ROOT": str(tasks_root),
+            "LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED": "1",
+        }) == {"sandbox_workspace": workspace, "sandbox_tasks_root": tasks_root}
+    prepare.assert_called_once_with(workspace)
 
 
 def git(root, *args):

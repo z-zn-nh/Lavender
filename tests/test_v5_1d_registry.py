@@ -42,7 +42,8 @@ def test_lists_stable_public_metadata_without_writes(registry, tmp_path):
             with repo.connection:
                 repo.connection.execute("INSERT INTO folders VALUES (?, ?)", (folder_id, path))
                 repo.connection.execute(
-                    "INSERT INTO threads VALUES (?, ?, ?, 'pi_rpc', 'private-session', ?, ?, 2)",
+                    "INSERT INTO threads (id, folder_id, task_id, adapter, session_id, role, checkpoint, generation)"
+                    " VALUES (?, ?, ?, 'pi_rpc', 'private-session', ?, ?, 2)",
                     (f"thread-{folder_id}", folder_id, task.id, role, '{"path": "private-checkpoint"}'),
                 )
             folders.append({"id": folder_id, "root_path": path})

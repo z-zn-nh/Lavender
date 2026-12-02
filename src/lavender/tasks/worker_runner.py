@@ -1807,6 +1807,8 @@ class WorkerRunner(ScriptRunner):
             ticket.context.pop("pi_usage_mode", None)
             ticket.context.pop("external_usage_observe", None)
             ticket.context.pop("pi_watchdog_v1", None)
+            for key in ("pi_thread_role", "pi_thread_cwd", "pi_thread_state"):
+                ticket.context.pop(key, None)
             if is_pi:
                 ticket.context["pi_watchdog_v1"] = True
             if adapter_usage is not None:
@@ -3167,7 +3169,7 @@ class WorkerRunner(ScriptRunner):
                             "LAVENDER_PI_SESSION_SOFT_TOKENS", "LAVENDER_PI_SESSION_LONG_HISTORY_TOKENS",
                             "LAVENDER_PI_SESSION_IDLE_S", "LAVENDER_PI_COMPACT_TIMEOUT_S"})
             if pi_thread:
-                allowed.add("LAVENDER_PI_SUBSCRIPTION_PROFILE")
+                allowed.update({"LAVENDER_PI_SUBSCRIPTION_PROFILE", "LAVENDER_PI_THREAD_ALLOW_UNSANDBOXED"})
                 if credentials:
                     from lavender.worker.pi_thread_auth import API_KEY_ENV, PI_API_KEY_PREFIX
                     allowed.update(API_KEY_ENV)
