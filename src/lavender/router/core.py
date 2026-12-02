@@ -28,7 +28,7 @@ from lavender.persona import EDIT_TOOL, SoulStore
 from lavender.redaction import redact, redact_summary
 from lavender.tasks import Scheduler
 from lavender.tasks.cooldown_actions import apply_cooldown_switch
-from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL, apply_outsourcing_approval, resume_outline
+from lavender.tasks.delegate import OUTLINE_TOOL, OUTSOURCE_TOOL, apply_outsourcing_approval, resume_outline, user_approved
 from lavender.tasks.dossier import dossier_state
 from lavender.tasks.tools import PI_STOP_RUN_ARG, can_wait_for_pi_stop, pi_stop_target
 from lavender.tasks.workspace_delivery import WorkspaceDelivery
@@ -805,7 +805,7 @@ class Router:
                 self._block_for_approval(context, tiers, outcome, plugin_id=plugin_id)
             return
         if outcome.decision == "approve":
-            self._block_for_approval(context, outcome.tiers, outcome)
+            self._block_for_approval(context, self._tiers(context) | set(outcome.tiers), outcome)
         tiers = self._tiers(context)
         if tiers:
             self._block_for_approval(context, tiers, outcome)
@@ -990,9 +990,15 @@ class Router:
             return False
         context = ToolContext(self, approval.conversation_id, tool, approval.arguments,
                               list(approval.message_ids), TurnState(), handle_id=approval.handle_id)
-        self.security.inspect(context)
+        outcome = self.security.inspect(context)
+        if outcome.decision == "deny":
+            self.security.record_denied(context, outcome)
+            return False
+        if (tool.opaque_execution or user_only(approval, workspace=self.router_workspace, policy=self.security.policy)):
+            if self.repo.list(Approval, id=approval.id) != [approval] or not user_approved(self.repo, approval):
+                return False
         try:
-            raw = await tool.execute(context, approval.arguments)
+            await self._execute_fast(context, gated=True)
         except Exception as exc:  # noqa: BLE001 - report the failure, keep the core alive
             log.warning("could not apply the approved %s: %s", approval.tool_name, exc)
             self.repo.send_gate(approval.conversation_id,
@@ -1001,7 +1007,6 @@ class Router:
                                 list(approval.message_ids), trust="core",
                                 send_key=f"approval-result:{approval.id}:failed")
             return False
-        self.security.after(context, raw)
         self.security.reset_breaker()
         self.repo.send_gate(approval.conversation_id,
                             self._say(approval.conversation_id, "好了，按你说的做完了。",

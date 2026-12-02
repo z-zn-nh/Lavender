@@ -364,7 +364,7 @@ test("ThreadView backfills settings, calls PATCH /settings and overwrites UI, ha
 	assert.equal(usageEl.getAttribute("title"), null);
 
 	// 3. Opening thread called GET /threads/thr-1/history with mark_read=true and GET /threads/thr-1/usage
-	assert.ok(requests.some((r) => /\/threads\/thr-1\/history\?limit=20&mark_read=true$/.test(r.url)));
+	assert.ok(requests.some((r) => /\/threads\/thr-1\/history\?limit=200&mark_read=true$/.test(r.url)));
 	assert.ok(requests.some((r) => /\/threads\/thr-1\/usage$/.test(r.url)));
 
 	// 4. Open model dropdown and select "o3" -> PATCH /settings -> UI overwritten by response (both model and reasoning_effort!)
@@ -527,4 +527,118 @@ test("ThreadStatusBall and v5WorkspaceModel read ThreadView.state (working/needs
 	const threadViewSrc = fs.readFileSync(path.join(clientRoot, "src/ThreadView.tsx"), "utf8");
 	assert.doesNotMatch(composerSrc, /localStorage|loadThreadComposerPreference|saveThreadComposerPreference/);
 	assert.doesNotMatch(threadViewSrc, /localStorage|loadThreadComposerPreference|saveThreadComposerPreference|aggregateThreadUsage/);
+});
+
+test("F4: ThreadView renders needs_you adapter question after step summary without raw event kinds and allows direct reply", async (t) => {
+	const dom = setupDom(t);
+	const promptCalls = [];
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async (url) => {
+		const urlStr = String(url);
+		if (urlStr.includes("/events")) {
+			return jsonResponse({
+				events: [
+					{ id: 1, conversation_id: "thread:thr-q", kind: "threads.created", trust: "core", created_at: "2026-12-02T10:00:01Z", payload: { thread_id: "thr-q" } },
+					{ id: 2, conversation_id: "thread:thr-q", kind: "thread.message", trust: "core", created_at: "2026-12-02T10:00:02Z", payload: { speaker: "user", text: "帮我检查 notes.md" } },
+					{ id: 3, conversation_id: "thread:thr-q", kind: "worker.progress", trust: "core", created_at: "2026-12-02T10:00:03Z", payload: { run_id: "run-1", message: 'Pi tool read started: {"path": "notes.md"}' } },
+					{ id: 4, conversation_id: "thread:thr-q", kind: "card.inserted", trust: "core", created_at: "2026-12-02T10:00:04Z", payload: { kind: "info" } },
+				],
+				last_event_id: 4,
+			});
+		}
+		if (urlStr.includes("/history")) {
+			return jsonResponse({
+				entries: [
+					{
+						event_id: 5,
+						run_id: "run-1",
+						kind: "question",
+						speaker: "adapter",
+						text: "你要覆盖原文件还是新建副本？",
+						created_at: "2026-12-02T10:00:05Z",
+					},
+				],
+				state: "needs_you",
+			});
+		}
+		if (urlStr.includes("/usage")) {
+			return jsonResponse({
+				input_tokens: 1000,
+				cached_tokens: 0,
+				output_tokens: 200,
+				cost_usd: 0.01,
+				observed_runs: 1,
+				unobserved_runs: 0,
+				unpriced_runs: 0,
+			});
+		}
+		return jsonResponse({});
+	};
+	t.after(() => {
+		globalThis.fetch = origFetch;
+	});
+
+	const detail = makeThreadDetail({
+		id: "thr-q",
+		goal: "帮我检查 notes.md",
+		status: "waiting_user",
+		state: "needs_you",
+		active: false,
+	});
+	await dom.render(
+		createElement(ThreadView, {
+			threadId: "thr-q",
+			threadSummary: detail,
+			detail,
+			folders: [{ id: "fld-1", root_path: "D:\\Lavender" }],
+			events: [],
+			decisions: {},
+			busyApprovalIds: {},
+			approvalReceipts: {},
+			onLoadDetail: async () => detail,
+			onDecide: async () => {},
+			onPromptThread: async (id, text, mode) => {
+				promptCalls.push({ id, text, mode });
+				return { mode: "queued_run", run_id: "run-2" };
+			},
+			onCancelThread: async () => ({ cancelled: false, cancel_thread: false }),
+			onAskRouter: () => {},
+			onAskAboutApproval: () => {},
+		}),
+	);
+	await dom.flush();
+
+	const bodyText = dom.container.textContent ?? "";
+	// Step summary shows only "已完成 1 步" without raw event kinds
+	const workTrigger = dom.container.querySelector('[data-slot="thread-work-collapsible"] button');
+	assert.ok(workTrigger, "Finished work_group collapsible trigger must render");
+	assert.equal(workTrigger.textContent.trim(), "已完成 1 步");
+	assert.doesNotMatch(bodyText, /card\.inserted|thread\.message/);
+
+	// Adapter question renders inside shared ghost Bubble after work_group
+	const ghostBubble = dom.container.querySelector('[data-slot="bubble"][data-variant="ghost"]');
+	assert.ok(ghostBubble, "Assistant question must render in ghost Bubble");
+	assert.match(ghostBubble.textContent, /你要覆盖原文件还是新建副本？/);
+	const workEl = dom.container.querySelector('[data-slot="thread-work-collapsible"]');
+	assert.ok(
+		workEl.compareDocumentPosition(ghostBubble) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+		"Assistant question must appear after the turn work_group",
+	);
+
+	// Directly reply via composer
+	const textarea = dom.container.querySelector('textarea[aria-label="向线程发送指令"]');
+	assert.ok(textarea);
+	assert.match(textarea.getAttribute("placeholder") ?? "", /回复线程继续执行/);
+	await act(async () => {
+		const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+		setter.call(textarea, "新建副本即可");
+		textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+	});
+	await dom.flush();
+	const form = dom.container.querySelector('form[data-slot="thread-composer-card"]');
+	await act(async () => {
+		form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+	});
+	await dom.flush();
+	assert.deepEqual(promptCalls, [{ id: "thr-q", text: "新建副本即可", mode: "auto" }]);
 });

@@ -253,8 +253,8 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   const pkgJson = JSON.parse(readFileSync(path.join(clientRoot, "package.json"), "utf8"));
   const cssSource = readFileSync(path.join(clientRoot, "src/index.css"), "utf8");
 
-  // 1. Thread work_group: running shows latest step only; finished uses collapsed single-line Collapsible + Item
-  assert.match(threadViewSource, /const latestStep = item\.steps\[item\.steps\.length - 1\];/);
+  // 1. Thread work_group: running shows latest human-readable step only; finished uses collapsed single-line Collapsible + Item
+  assert.match(threadViewSource, /const latestStep = \[\.\.\.item\.steps\]\.reverse\(\)\.find\(/);
   assert.match(threadViewSource, /if \(item\.isRunning\)/);
   assert.match(threadViewSource, /data-slot="thread-work-running"/);
   assert.match(threadViewSource, /data-slot="thread-work-collapsible"/);
@@ -278,12 +278,14 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   assert.equal(pkgJson.dependencies["@fontsource/inter"], undefined);
   assert.equal(pkgJson.dependencies["@fontsource-variable/inter"], undefined);
 
-  // 3. Global scrollbar hiding & decorative veils removed; .thread-scroll and color-mix tokens present
+  // 3. Global scrollbar hiding removed; global thin scrollbar unified with .thread-scroll & color-mix tokens present
   assert.doesNotMatch(cssSource, /\*\s*\{\s*scrollbar-width:\s*none;/);
-  assert.doesNotMatch(cssSource, /\*::-webkit-scrollbar\b/);
+  assert.doesNotMatch(cssSource, /\*::-webkit-scrollbar\s*\{\s*display:\s*none;/);
   assert.doesNotMatch(cssSource, /\[data-slot="scroll-area-scrollbar"\]/);
+  assert.match(cssSource, /\*\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*color-mix\(/);
+  assert.match(cssSource, /\*::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/);
+  assert.match(cssSource, /\*::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;/);
   assert.match(cssSource, /\.thread-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;/);
-  assert.match(cssSource, /\.thread-scroll::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/);
   assert.match(cssSource, /@keyframes lav-pulse-steps\b/);
   assert.match(cssSource, /--inline-code:\s*color-mix\(in srgb, var\(--foreground\) 4%, var\(--background\)\);/);
   assert.match(cssSource, /--composer-border:\s*color-mix\(in srgb, var\(--foreground\) 11%, var\(--background\)\);/);

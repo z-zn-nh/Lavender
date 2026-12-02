@@ -21,6 +21,7 @@ import type {
   ThreadApprovalView,
   ThreadCancelResponse,
   ThreadDetail,
+  ThreadHistoryEntry,
   ThreadPromptMode,
   ThreadPromptResponse,
   ThreadSettings,
@@ -176,6 +177,7 @@ export default function ThreadView({
   const folderName = rootPath ? folderDisplayName(rootPath) || rootPath : null;
 
   const [threadEvents, setThreadEvents] = useState<LavenderEvent[]>([]);
+  const [threadHistory, setThreadHistory] = useState<ThreadHistoryEntry[]>([]);
   const [settingsOverride, setSettingsOverride] = useState<ThreadSettings | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [threadUsage, setThreadUsage] = useState<ThreadUsageView | null>(null);
@@ -259,15 +261,15 @@ export default function ThreadView({
     }
   }, [threadId]);
 
-  const readHistoryForMarkRead = useCallback(async () => {
+  const fetchHistory = useCallback(async (markRead = false) => {
     const requestThreadId = threadId;
     historyAbortRef.current?.abort();
     const controller = new AbortController();
     historyAbortRef.current = controller;
     try {
       const res = await getThreadHistory(requestThreadId, {
-        limit: 20,
-        mark_read: true,
+        limit: 200,
+        mark_read: markRead,
         signal: controller.signal,
       });
       if (
@@ -277,11 +279,12 @@ export default function ThreadView({
       ) {
         return;
       }
+      setThreadHistory(res.entries);
       if (res.state !== currentThreadStateRef.current) {
         void onLoadDetail(requestThreadId).catch(() => {});
       }
     } catch {
-      // Ignore transient history/mark_read errors; WS or next open will reconcile.
+      // Ignore transient history errors; event stream or next sync will reconcile.
     }
   }, [onLoadDetail, threadId]);
 
@@ -305,6 +308,7 @@ export default function ThreadView({
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     setThreadEvents([]);
+    setThreadHistory([]);
     setThreadUsage(null);
     setSettingsOverride(null);
     setSettingsBusy(false);
@@ -348,7 +352,7 @@ export default function ThreadView({
     void onLoadDetail(requestThreadId).catch(() => {});
     void runner.trigger("full");
     void fetchUsage();
-    void readHistoryForMarkRead();
+    void fetchHistory(true);
 
     return () => {
       runner.dispose();
@@ -364,7 +368,7 @@ export default function ThreadView({
         wsSyncTimerRef.current = null;
       }
     };
-  }, [fetchUsage, onLoadDetail, readHistoryForMarkRead, threadId]);
+  }, [fetchHistory, fetchUsage, onLoadDetail, threadId]);
 
   // If a run finishes while this thread is open, read history with mark_read=true so backend clears done_unread.
   useEffect(() => {
@@ -372,8 +376,8 @@ export default function ThreadView({
     const runKey = `${threadId}:${thread.latest_run?.id ?? ""}`;
     if (markedReadRunKeyRef.current === runKey) return;
     markedReadRunKeyRef.current = runKey;
-    void readHistoryForMarkRead();
-  }, [readHistoryForMarkRead, thread?.latest_run?.id, thread?.state, threadId]);
+    void fetchHistory(true);
+  }, [fetchHistory, thread?.latest_run?.id, thread?.state, threadId]);
 
   // Refresh /usage whenever run or thread state transitions.
   useEffect(() => {
@@ -389,8 +393,9 @@ export default function ThreadView({
       void fetchEvents("incremental");
       void onLoadDetail(threadId).catch(() => {});
       void fetchUsage();
+      void fetchHistory(currentThreadStateRef.current === "done_unread");
     }
-  }, [connected, fetchEvents, fetchUsage, onLoadDetail, threadId]);
+  }, [connected, fetchEvents, fetchHistory, fetchUsage, onLoadDetail, threadId]);
 
   // React strictly to live WS events belonging to THIS thread (never trigger from unrelated threads).
   const latestRelevantWsId = useMemo(() => {
@@ -478,8 +483,9 @@ export default function ThreadView({
       void fetchEvents("incremental");
       void onLoadDetail(threadId).catch(() => {});
       void fetchUsage();
+      void fetchHistory(currentThreadStateRef.current === "done_unread");
     }, 150);
-  }, [fetchEvents, fetchUsage, latestRelevantWsId, onLoadDetail, threadId]);
+  }, [fetchEvents, fetchHistory, fetchUsage, latestRelevantWsId, onLoadDetail, threadId]);
 
   // Merge all known approvals for this thread (unified approvalState, detail, timeline events, receipt cache).
   const threadApprovals = useMemo(() => {
@@ -712,9 +718,10 @@ export default function ThreadView({
         goal: thread?.goal ?? null,
         isRunning: isBusyRun,
         events: threadEvents,
+        history: threadHistory,
         approvals: historicalInStream,
       }),
-    [historicalInStream, isBusyRun, thread?.goal, threadEvents, threadId],
+    [historicalInStream, isBusyRun, thread?.goal, threadEvents, threadHistory, threadId],
   );
 
   const updateScrollFollow = useCallback((reason: "send" | "content" | "resize" | "scroll" | "jump") => {
@@ -820,6 +827,7 @@ export default function ThreadView({
           : "已排队下一轮执行（queued_run）。",
       );
       void fetchEvents("incremental");
+      void fetchHistory(false);
     } catch (exc) {
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptError(errorText(exc));
@@ -934,6 +942,7 @@ export default function ThreadView({
                   onSelect={() => {
                     void onLoadDetail(threadId).catch(() => {});
                     void fetchEvents(threadEvents.length > 0 ? "incremental" : "full");
+                    void fetchHistory(currentThreadStateRef.current === "done_unread");
                     void fetchUsage();
                   }}
                 >
@@ -1103,36 +1112,45 @@ export default function ThreadView({
                   if (item.kind === "assistant") {
                     if (item.isError) {
                       return (
-                        <Alert key={item.id} variant="destructive">
-                          <AlertDescription className="whitespace-pre-wrap break-words text-sm">
-                            {item.text}
-                          </AlertDescription>
-                        </Alert>
+                        <Message key={item.id} align="start">
+                          <MessageContent>
+                            <Alert variant="destructive">
+                              <AlertDescription className="whitespace-pre-wrap break-words text-sm">
+                                {item.text}
+                              </AlertDescription>
+                            </Alert>
+                          </MessageContent>
+                        </Message>
                       );
                     }
                     return (
-                      <div key={item.id} className="flex min-w-0 flex-col gap-2">
-                        <div className="min-w-0 text-sm leading-relaxed text-foreground">
-                          <Markdown text={item.text} />
-                        </div>
-                        {item.artifacts.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {item.artifacts.map((artifact) => (
-                              <Badge key={artifact} variant="outline" className="font-mono">
-                                {artifact}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      <Message key={item.id} align="start">
+                        <MessageContent className="gap-2">
+                          <Bubble variant="ghost" align="start" className="w-full">
+                            <BubbleContent className="w-full text-foreground">
+                              <Markdown text={item.text} />
+                            </BubbleContent>
+                          </Bubble>
+                          {item.artifacts.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {item.artifacts.map((artifact) => (
+                                <Badge key={artifact} variant="outline" className="font-mono">
+                                  {artifact}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        </MessageContent>
+                      </Message>
                     );
                   }
 
                   if (item.kind === "work_group") {
-                    const latestStep = item.steps[item.steps.length - 1];
-                    if (!latestStep) return null;
+                    if (item.steps.length === 0) return null;
 
                     if (item.isRunning) {
+                      const latestStep = [...item.steps].reverse().find((step) => step.title.trim().length > 0) ?? null;
+                      if (!latestStep) return null;
                       const latestIsError = latestStep.tone === "error";
                       return (
                         <Item
@@ -1199,9 +1217,6 @@ export default function ThreadView({
                               className={`font-semibold ${item.hasError ? "text-destructive" : "text-foreground"}`}
                             >
                               已完成 {item.steps.length} 步{item.hasError ? "（含异常）" : ""}
-                            </span>
-                            <span className="ml-2 text-muted-foreground">
-                              {latestStep.title}
                             </span>
                           </span>
                           <span
@@ -1343,6 +1358,8 @@ export default function ThreadView({
             >
               <InputGroup>
                 <InputGroupTextarea
+                  rows={1}
+                  className="min-h-10 max-h-40"
                   value={promptDraft}
                   disabled={promptBusy || isCancelled}
                   onChange={(event) => setPromptDraft(event.currentTarget.value)}
@@ -1358,7 +1375,9 @@ export default function ThreadView({
                       ? "线程已取消"
                       : isBusyRun
                         ? "运行中，新消息会排到下一轮"
-                        : "继续向线程发送指令…（Enter 发送，Shift+Enter 换行）"
+                        : thread?.state === "needs_you"
+                          ? "回复线程继续执行…（Enter 发送，Shift+Enter 换行）"
+                          : "继续向线程发送指令…（Enter 发送，Shift+Enter 换行）"
                   }
                   aria-label="向线程发送指令"
                 />
@@ -1429,22 +1448,22 @@ export default function ThreadView({
                     <InputGroupButton
                       type="button"
                       variant="default"
-                      size="icon-sm"
+                      size="icon-xs"
                       disabled={cancelBusy !== null}
                       aria-label={cancelBusy === "run" ? "停止中…" : "停止当前轮次"}
                       onClick={() => void handleStopRun()}
                     >
-                      <Square className="size-3.5" strokeWidth={2} />
+                      <Square className="size-3" strokeWidth={2} />
                     </InputGroupButton>
                   ) : (
                     <InputGroupButton
                       type="submit"
                       variant="default"
-                      size="icon-sm"
+                      size="icon-xs"
                       disabled={promptBusy || isCancelled || !promptDraft.trim()}
                       aria-label={promptBusy ? "发送中…" : steerHint.submitLabel}
                     >
-                      <ArrowUp className="size-4" strokeWidth={2} />
+                      <ArrowUp className="size-3.5" strokeWidth={2} />
                     </InputGroupButton>
                   )}
                 </InputGroupAddon>

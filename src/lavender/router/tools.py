@@ -43,6 +43,8 @@ class Tool:
     # Multiplexed tools can declare outbound actions without tagging every result as fetched content.
     network_actions: frozenset[str] = frozenset()
     approval_preview: Callable[["ToolContext"], Awaitable[dict]] | None = None
+    # Opaque code execution cannot prove a bounded set of effects from argv.
+    opaque_execution: bool = False
 
     def describe(self) -> ToolDescription:
         return ToolDescription(name=self.name, description=self.description,

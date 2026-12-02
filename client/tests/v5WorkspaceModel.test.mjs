@@ -2381,3 +2381,39 @@ test("Review-6 Blocker 1: stale /threads omitting a thread preserves fresher in-
 	assert.match(hookSource, /syncThreadRowFromDetail\(detail, fetchVersion\)/);
 	assert.match(hookSource, /syncThreadRowFromDetail\(fresh, detailFetchVersion\)/);
 });
+
+test("F4: formatThreadEventSummary formats Pi tool progress into human-readable Chinese and hides raw event kinds", () => {
+	const mk = (kind, payload = {}) => ({
+		id: 1,
+		conversation_id: "thread:t1",
+		kind,
+		trust: "core",
+		created_at: "2026-12-02T10:00:00Z",
+		payload,
+	});
+
+	assert.equal(
+		formatThreadEventSummary(mk("worker.progress", { message: 'Pi tool read started: {"path": "docs/notes.md"}' })).title,
+		"读取 docs/notes.md",
+	);
+	assert.equal(
+		formatThreadEventSummary(mk("worker.progress", { message: 'Pi tool edit finished: {"file_path": "src/App.tsx", "old": "very long truncated...' })).title,
+		"编辑 src/App.tsx",
+	);
+	assert.equal(
+		formatThreadEventSummary(mk("worker.progress", { message: 'Pi tool bash started: {"command": "npm test"}' })).title,
+		"执行命令 npm test",
+	);
+	const failedTool = formatThreadEventSummary(
+		mk("worker.progress", { message: 'Pi tool write failed: {"path": "out.txt"}' }),
+	);
+	assert.equal(failedTool.title, "写入失败 out.txt");
+	assert.equal(failedTool.tone, "error");
+
+	// Internal heartbeats and unmapped/raw event kinds produce empty title (no raw kind leakage)
+	assert.equal(formatThreadEventSummary(mk("worker.progress", { message: "Pi RPC still running (15s)" })).title, "");
+	assert.equal(formatThreadEventSummary(mk("worker.progress", { message: "starting Pi RPC" })).title, "");
+	assert.equal(formatThreadEventSummary(mk("card.inserted", { kind: "task_stuck" })).title, "");
+	assert.equal(formatThreadEventSummary(mk("task.updated", { status: "running" })).title, "");
+	assert.equal(formatThreadEventSummary(mk("custom.raw_event", {})).title, "");
+});

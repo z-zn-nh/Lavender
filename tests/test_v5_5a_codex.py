@@ -69,6 +69,11 @@ for line in sys.stdin:
             sys.exit(17)
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": turn,
                                                       "itemId": "item-1", "delta": "Streamed text"})
+        if mode in {"ok", "command"}:
+            send(method="thread/tokenUsage/updated", params={"threadId": "unrelated", "turnId": turn,
+                 "tokenUsage": {"last": {"inputTokens": 999, "cachedInputTokens": 0, "outputTokens": 99}}})
+            send(method="thread/tokenUsage/updated", params={"threadId": thread, "turnId": turn,
+                 "tokenUsage": {"last": {"inputTokens": 12, "cachedInputTokens": 2, "outputTokens": 3}}})
         if mode in {"command", "resolved"}:
             send(id="ask", method="item/commandExecution/requestApproval", params={
                 "threadId": thread, "turnId": turn, "itemId": "cmd-1", "cwd": str(cwd), "startedAtMs": 0,
@@ -90,6 +95,13 @@ for line in sys.stdin:
                 "threadId": thread, "turnId": turn, "itemId": "perm-1", "cwd": str(cwd), "startedAtMs": 0,
                 "permissions": {"fileSystem": {"read": [str(Path(cwd) / "README.md")]}}})
         elif mode == "ok":
+            done()
+    elif method == "turn/steer":
+        assert p["expectedTurnId"] == turn and p["threadId"] == thread
+        if mode == "steer-rejected":
+            send(id=key, error={"code": -32601, "message": "unknown method"})
+        else:
+            send(id=key, result={"turnId": turn})
             done()
     elif method == "turn/interrupt":
         assert p == {"threadId": thread, "turnId": turn}
@@ -152,12 +164,76 @@ def test_codex_normal_turn(api, monkeypatch):
     detail = client.get(path).json()
     assert detail["adapter"] == "codex_app_server" and detail["generation"] == 1, events(client, path, "run.failed")
     assert detail["latest_run"]["status"] == "delivered" and not detail["active"]
+    assert detail["capabilities"]["supports_steer"] == "live" and detail["state"] == "done_unread"
+    assert client.get(path + "/usage").json() == {"input_tokens": 12, "cached_tokens": 2, "output_tokens": 3,
+                                                   "cost_usd": None, "observed_runs": 1,
+                                                   "unobserved_runs": 0, "unpriced_runs": 1}
+    assert client.get(path + "/history?final_only=true").json()["state"] == "idle"
     assert [r.get("method") for r in records()] == ["initialize", "initialized", "thread/start", "turn/start"]
     assert records()[-1]["params"]["model"] == "gpt-fixture"
     assert records()[-1]["params"]["effort"] == "medium"
     assert events(client, path, "worker.progress")[0]["message"] == "Streamed text"
     summary, = events(client, path, "thread.turn_summary")
     assert summary["summary"] == "Final Codex summary"
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_codex_live_steer_is_bound_to_turn_and_never_retried(api, monkeypatch, rejected):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "steer-rejected" if rejected else "steer")
+    thread = create(client, folder, adapter="codex_app_server")
+    path = f"/threads/{thread['id']}"
+    runner, scheduler = app.state.scheduler.worker_runner, app.state.scheduler
+    client.portal.call(scheduler.tick)
+    wait_until(client, lambda: (control := runner._thread_controls.get(thread["task_id"])) is not None
+               and control.accepting_steers)
+    assert client.get(path).json()["state"] == "working"
+    response = client.post(path + "/prompt", json={"text": "Current turn only", "mode": "steer"})
+    assert response.json() == {"mode": "queued_steer", "run_id": thread["latest_run"]["id"]}
+    wait_until(client, lambda: any(e.kind == "thread.steer_result" for e in app.state.repo.events()))
+    if rejected:
+        assert client.post(path + "/cancel").json()["cancelled"]
+    drain(client, scheduler)
+    [steer] = [f["params"] for f in records() if f.get("method") == "turn/steer"]
+    assert steer == {"threadId": "session-1", "expectedTurnId": "turn-1",
+                     "input": [{"type": "text", "text": "Current turn only"}]}
+    [result] = events(client, path, "thread.steer_result")
+    assert result["accepted"] is not rejected
+    assert run_ids(app, client, thread["task_id"]) == [thread["latest_run"]["id"]]
+    assert any(item["text"] == "Current turn only" and item["speaker"] == "user"
+               for item in client.get(path + "/history").json()["entries"])
+
+
+def test_codex_queued_turn_reads_updated_settings_after_user_approval(api, monkeypatch):
+    app, client, core, folder = api
+    records = configure(core, monkeypatch, "command")
+    thread = create(client, folder, adapter="codex_app_server", model="first", reasoning_effort="low")
+    path = f"/threads/{thread['id']}"
+    scheduler = app.state.scheduler
+    client.portal.call(scheduler.tick)
+    wait_until(client, lambda: app.state.repo.thread_statuses(thread["id"])[0]["pending_approvals"])
+    first, = approvals(client, thread)
+    assert first["user_only"] and client.get(path).json()["state"] == "needs_you"
+    queued = client.post(path + "/prompt", json={"text": "Queue this", "mode": "queue"}).json()
+    assert queued["mode"] == "queued_run" and queued["run_id"] != thread["latest_run"]["id"]
+    assert client.patch(path + "/settings", json={"model": "second", "reasoning_effort": "high"}).status_code == 200
+    assert [frame["params"]["model"] for frame in records() if frame.get("method") == "turn/start"] == ["first"]
+    assert submit(app, client, first)["refused"]
+    assert client.post(paths(thread, first)[0], json={"action": "approve"}).status_code == 200
+    async def next_started():
+        async with asyncio.timeout(20):
+            while sum(approval.status == "pending" for approval in app.state.repo.list(Approval, task_id=thread["task_id"])) == 0:
+                scheduler.tick()
+                await asyncio.sleep(0.05)
+    client.portal.call(next_started)
+    second, = [a for a in approvals(client, thread) if a["status"] == "pending"]
+    assert client.post(paths(thread, second)[0], json={"action": "approve"}).status_code == 200
+    drain(client, scheduler)
+    starts = [frame["params"] for frame in records() if frame.get("method") == "turn/start"]
+    assert [(start["model"], start["effort"]) for start in starts] == [("first", "low"), ("second", "high")]
+    assert "Queue this" not in starts[0]["input"][0]["text"] and "Queue this" in starts[1]["input"][0]["text"]
+    assert client.get(path).json()["state"] == "done_unread"
+    assert [e["state"] for e in events(client, path, "thread.state_changed")] == ["needs_you", "needs_you", "done_unread"]
 
 
 @pytest.mark.parametrize("action, decision", [("approve", "accept"), ("reject", "decline"), ("proxy", None)])

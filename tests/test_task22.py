@@ -164,8 +164,13 @@ async def test_ws_delete_moves_to_trash_and_restores(repo, tmp_path):
     (home / "notes" / "a.txt").write_text("alpha", encoding="utf-8")
     (home / "notes" / "b.txt").write_text("beta", encoding="utf-8")
 
-    result = await router.execute_fast(context(
-        router, "ws_delete", {"paths": ["notes/a.txt"], "reason": "清理草稿"}))
+    with pytest.raises(ApprovalRequired):
+        await router.execute_fast(context(router, "ws_delete", {"paths": ["notes/a.txt"], "reason": "清理草稿"}))
+    pending, = repo.list(Approval)
+    assert pending.action_tiers == ["delete"] and (home / "notes" / "a.txt").exists()
+    assert await router.apply_approval(repo.decide_approval(pending.id, "approved"))
+    event = [item for item in repo.events() if item.kind == "security.action"][-1]
+    result, = list_trash(home)
     assert not (home / "notes" / "a.txt").exists()
     assert result["files"] == [{"path": "notes/a.txt", "type": "file",
                                 "size": 5, "files": 1}]
@@ -175,9 +180,8 @@ async def test_ws_delete_moves_to_trash_and_restores(repo, tmp_path):
     assert (entry / "notes" / "a.txt").read_text(encoding="utf-8") == "alpha"
     assert list_trash(home)[0]["id"] == result["id"]
 
-    event = [item for item in repo.events() if item.kind == "security.action"][-1]
     assert event.payload["category"] == "delete"
-    assert event.payload["decision"] == "log"
+    assert event.payload["decision"] == "approve"
     assert event.payload["paths"] == ["notes/a.txt"]
     assert event.payload["undo"] == {"kind": "trash", "id": result["id"]}
 
@@ -193,8 +197,11 @@ async def test_restore_suffixes_a_colliding_target(repo, tmp_path):
     home = router.router_workspace
     home.mkdir(parents=True)
     (home / "a.txt").write_text("old", encoding="utf-8")
-    result = await router.execute_fast(context(
-        router, "ws_delete", {"paths": ["a.txt"], "reason": "换掉"}))
+    with pytest.raises(ApprovalRequired):
+        await router.execute_fast(context(router, "ws_delete", {"paths": ["a.txt"], "reason": "换掉"}))
+    pending, = repo.list(Approval)
+    assert await router.apply_approval(repo.decide_approval(pending.id, "approved"))
+    result, = list_trash(home)
     (home / "a.txt").write_text("new", encoding="utf-8")
 
     restored = restore_trash(home, result["id"])
@@ -217,10 +224,10 @@ def test_trash_delete_rolls_back_when_one_path_is_missing(tmp_path):
 
 async def test_ws_delete_rejects_an_empty_list_and_a_missing_reason(repo, tmp_path):
     router = build(repo, tmp_path)
-    with pytest.raises(ValueError, match="non-empty list"):
-        await router.execute_fast(context(router, "ws_delete", {"paths": [], "reason": "x"}))
-    with pytest.raises(ValueError, match="reason"):
-        await router.execute_fast(context(router, "ws_delete", {"paths": ["a.txt"]}))
+    for arguments, error in [({"paths": [], "reason": "x"}, "non-empty list"), ({"paths": ["a.txt"]}, "reason")]:
+        ctx = context(router, "ws_delete", arguments)
+        with pytest.raises(ValueError, match=error):
+            await ctx.tool.execute(ctx, arguments)
 
 
 # --- bulk delete approval ----------------------------------------------------
@@ -565,9 +572,13 @@ def test_security_api_roundtrip(tmp_path):
                               {"paths": ["a.txt"], "reason": "测试"}, [], TurnState())
             return await router.execute_fast(ctx)
 
-        result = client.portal.call(delete)
+        with pytest.raises(ApprovalRequired):
+            client.portal.call(delete)
+        pending, = client.portal.call(repo.list, Approval)
+        response = client.post(f"/conversations/chat/approvals/{pending.id}/actions", json={"action": "approve"})
+        assert response.status_code == 200 and response.json()["status"] == "approved"
         trash = client.get("/trash").json()["entries"]
-        assert [item["id"] for item in trash] == [result["id"]]
+        assert len(trash) == 1 and trash[0]["files"][0]["path"] == "a.txt"
 
         event = client.portal.call(
             lambda: [item for item in repo.events() if item.kind == "security.action"][-1])

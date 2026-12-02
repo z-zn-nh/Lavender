@@ -1,4 +1,4 @@
-import type { Approval, LavenderEvent } from "./api";
+import type { Approval, LavenderEvent, ThreadHistoryEntry } from "./api";
 import { formatThreadEventSummary } from "./v5WorkspaceModel.ts";
 
 export interface ThreadStreamWorkStep {
@@ -58,8 +58,29 @@ export interface ProjectThreadStreamInput {
   goal?: string | null;
   isRunning?: boolean;
   events: readonly LavenderEvent[];
+  history?: readonly ThreadHistoryEntry[];
   approvals: readonly Approval[];
 }
+
+const NON_STEP_EVENT_KINDS = new Set([
+  "card.inserted",
+  "worker.usage",
+  "thread.state_changed",
+  "thread.read",
+  "thread.settings_changed",
+  "thread.archived",
+  "threads.updated",
+  "task.updated",
+  "pi.session_checkpoint",
+]);
+
+const SETUP_STEP_KINDS = new Set([
+  "runs.created",
+  "task.created",
+  "tasks.created",
+  "brief.created",
+  "briefs.created",
+]);
 
 function readString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -77,38 +98,138 @@ function eventApprovalId(ev: LavenderEvent): string {
   return "";
 }
 
+function eventRunKey(ev: LavenderEvent): string {
+  const p = ev.payload ?? {};
+  return typeof p.run_id === "string" && p.run_id ? p.run_id : `ev:${ev.id}`;
+}
+
+function historyEntryToSyntheticEvent(entry: ThreadHistoryEntry): LavenderEvent | null {
+  const text = readString(entry.text);
+  if (!text) return null;
+  const runPayload = entry.run_id ? { run_id: entry.run_id } : {};
+  if (entry.kind === "question") {
+    return {
+      id: entry.event_id,
+      conversation_id: "default",
+      kind: "thread.state_changed",
+      trust: "core",
+      payload: {
+        ...runPayload,
+        reason: "question",
+        summary: text,
+      },
+      created_at: entry.created_at,
+    };
+  }
+  if (entry.kind === "result" || entry.kind === "error") {
+    return {
+      id: entry.event_id,
+      conversation_id: "default",
+      kind: "thread.turn_summary",
+      trust: "untrusted",
+      payload: {
+        ...runPayload,
+        status: entry.kind === "error" ? "failed" : "delivered",
+        summary: text,
+      },
+      created_at: entry.created_at,
+    };
+  }
+  if (entry.kind === "message") {
+    return {
+      id: entry.event_id,
+      conversation_id: "default",
+      kind: "thread.message",
+      trust: "core",
+      payload: {
+        ...runPayload,
+        speaker: entry.speaker || "user",
+        text,
+      },
+      created_at: entry.created_at,
+    };
+  }
+  return null;
+}
+
 function extractAssistantCandidate(
   ev: LavenderEvent,
+  historyEntry?: ThreadHistoryEntry,
 ): { priority: number; text: string; isError: boolean; artifacts: string[] } | null {
   const p = ev.payload ?? {};
+  const historyText = historyEntry && historyEntry.speaker === "adapter"
+    ? readString(historyEntry.text)
+    : "";
+
   if (ev.kind === "result.created") {
     const resultObj = p.result && typeof p.result === "object" ? (p.result as Record<string, unknown>) : p;
-    const text = readString(resultObj.summary ?? resultObj.text ?? p.summary ?? p.text);
+    const text = historyText || readString(resultObj.summary ?? resultObj.text ?? p.summary ?? p.text);
     if (!text) return null;
     return {
-      priority: 4,
+      priority: 5,
       text,
       isError: false,
       artifacts: readArtifacts(resultObj.artifacts ?? p.artifacts),
     };
   }
-  if (ev.kind === "worker.report") {
-    const text = readString(p.summary ?? p.detail ?? p.message);
+  if (ev.kind === "thread.state_changed" && p.reason === "question") {
+    const text = historyText || readString(p.summary ?? p.question ?? p.text);
     if (!text) return null;
     return {
-      priority: 3,
+      priority: 5,
       text,
+      isError: false,
+      artifacts: [],
+    };
+  }
+  if (ev.kind === "card.inserted" && p.kind === "task_stuck") {
+    const text = readString(p.question ?? p.summary);
+    if (!text) return null;
+    return {
+      priority: 4,
+      text,
+      isError: false,
+      artifacts: [],
+    };
+  }
+  if (ev.kind === "worker.report") {
+    const reportType = readString(p.type);
+    const question = readString(p.question);
+    const summary = readString(p.summary ?? p.detail ?? p.message);
+    const reason = readString(p.reason ?? p.error);
+    if (reportType === "stuck" || (question && !summary)) {
+      if (!question) return null;
+      return {
+        priority: 3,
+        text: question,
+        isError: false,
+        artifacts: [],
+      };
+    }
+    if (reportType === "failed" || (reason && !summary)) {
+      if (!reason) return null;
+      return {
+        priority: 3,
+        text: reason,
+        isError: true,
+        artifacts: [],
+      };
+    }
+    if (!summary) return null;
+    return {
+      priority: 3,
+      text: summary,
       isError: false,
       artifacts: readArtifacts(p.artifacts),
     };
   }
   if (ev.kind === "thread.turn_summary") {
-    const text = readString(p.summary ?? p.text);
+    const text = historyText || readString(p.summary ?? p.text);
     if (!text) return null;
     return {
       priority: 2,
       text,
-      isError: p.status === "failed",
+      isError: historyEntry ? historyEntry.kind === "error" : p.status === "failed",
       artifacts: [],
     };
   }
@@ -129,31 +250,53 @@ export function projectThreadStream({
   goal = null,
   isRunning = false,
   events,
+  history = [],
   approvals,
 }: ProjectThreadStreamInput): ThreadStreamProjection {
-  if (events.length === 0 && approvals.length === 0) {
+  if (events.length === 0 && history.length === 0 && approvals.length === 0) {
     return { items: [], isEmpty: true };
   }
 
-  const sortedEvents = [...events].sort((a, b) => a.id - b.id);
+  const historyByEventId = new Map<number, ThreadHistoryEntry>();
+  for (const entry of history) {
+    historyByEventId.set(entry.event_id, entry);
+  }
+
+  const mergedById = new Map<number, LavenderEvent>();
+  for (const ev of events) {
+    mergedById.set(ev.id, ev);
+  }
+  for (const entry of history) {
+    if (mergedById.has(entry.event_id)) continue;
+    const synthetic = historyEntryToSyntheticEvent(entry);
+    if (synthetic) {
+      mergedById.set(synthetic.id, synthetic);
+    }
+  }
+
+  const sortedEvents = [...mergedById.values()].sort((a, b) => a.id - b.id);
   const approvalById = new Map<string, Approval>();
   for (const apr of approvals) {
     approvalById.set(apr.id, apr);
   }
 
-  // Pass 1: choose the canonical assistant reply event per run_id and locate chronological
-  // anchor points for inline approvals.
+  // Pass 1: choose the canonical assistant reply/question/error event per run_id and locate
+  // chronological anchor points for inline approvals.
   const bestAssistantByRun = new Map<
     string,
     { evId: number; priority: number; text: string; isError: boolean; artifacts: string[] }
   >();
   const approvalAnchorEventByApprovalId = new Map<string, number>();
   let hasThreadCreatedEvent = false;
+  let hasInitialThreadMessage = false;
 
   for (const ev of sortedEvents) {
     const p = ev.payload ?? {};
     if (ev.kind === "threads.created") {
       hasThreadCreatedEvent = true;
+    }
+    if (ev.kind === "thread.message" && p.speaker !== "adapter" && readString(p.text)) {
+      hasInitialThreadMessage = true;
     }
     if (ev.kind === "approvals.created" || ev.kind === "approval.reassigned") {
       const aprId = eventApprovalId(ev);
@@ -161,9 +304,9 @@ export function projectThreadStream({
         approvalAnchorEventByApprovalId.set(aprId, ev.id);
       }
     }
-    const candidate = extractAssistantCandidate(ev);
+    const candidate = extractAssistantCandidate(ev, historyByEventId.get(ev.id));
     if (candidate) {
-      const runKey = typeof p.run_id === "string" && p.run_id ? p.run_id : `ev:${ev.id}`;
+      const runKey = eventRunKey(ev);
       const existing = bestAssistantByRun.get(runKey);
       if (!existing || candidate.priority >= existing.priority) {
         bestAssistantByRun.set(runKey, {
@@ -200,6 +343,7 @@ export function projectThreadStream({
   let pendingSteps: ThreadStreamWorkStep[] = [];
   const placedApprovalIds = new Set<string>();
   let hasEmittedUserItem = false;
+  let lastUserMessage: { text: string; hadSubstantiveActivity: boolean } | null = null;
 
   const flushWorkGroup = () => {
     if (pendingSteps.length === 0) return;
@@ -214,7 +358,7 @@ export function projectThreadStream({
     pendingSteps = [];
   };
 
-  if (sortedEvents.length > 0 && !hasThreadCreatedEvent) {
+  if (sortedEvents.length > 0 && !hasThreadCreatedEvent && !hasInitialThreadMessage) {
     const trimmedGoal = readString(goal);
     if (trimmedGoal) {
       items.push({
@@ -224,6 +368,7 @@ export function projectThreadStream({
         createdAt: sortedEvents[0].created_at,
       });
       hasEmittedUserItem = true;
+      lastUserMessage = { text: trimmedGoal, hadSubstantiveActivity: false };
     }
   }
 
@@ -242,6 +387,7 @@ export function projectThreadStream({
           approval: apr,
           createdAt: apr.created_at || ev.created_at,
         });
+        if (lastUserMessage) lastUserMessage.hadSubstantiveActivity = true;
       }
     }
 
@@ -258,13 +404,48 @@ export function projectThreadStream({
           createdAt: ev.created_at,
         });
         hasEmittedUserItem = true;
+        lastUserMessage = { text, hadSubstantiveActivity: false };
         continue;
       }
+      continue;
     }
 
-    if (ev.kind === "feedback.created" || ev.kind === "thread.prompt_queued" || ev.kind === "pi.steer") {
+    if (
+      ev.kind === "feedback.created"
+      || ev.kind === "thread.prompt_queued"
+      || ev.kind === "pi.steer"
+      || ev.kind === "thread.steer"
+      || ev.kind === "thread.message"
+    ) {
       const text = readString(p.text);
       if (text) {
+        if (ev.kind === "thread.message" && p.speaker === "adapter") {
+          const prevItem = pendingSteps.length === 0 ? items[items.length - 1] : null;
+          if (prevItem && prevItem.kind === "assistant" && prevItem.text === text) {
+            continue;
+          }
+          flushWorkGroup();
+          items.push({
+            id: `assistant:${ev.id}`,
+            kind: "assistant",
+            text,
+            createdAt: ev.created_at,
+            isError: false,
+            artifacts: [],
+          });
+          if (lastUserMessage) lastUserMessage.hadSubstantiveActivity = true;
+          continue;
+        }
+        // Deduplicate back-to-back paired events (threads.created + thread.message,
+        // or feedback.created + thread.message) emitted for the same user submission.
+        if (
+          (ev.kind === "thread.message" || ev.kind === "feedback.created")
+          && lastUserMessage
+          && !lastUserMessage.hadSubstantiveActivity
+          && lastUserMessage.text === text
+        ) {
+          continue;
+        }
         flushWorkGroup();
         items.push({
           id: `user:${ev.id}`,
@@ -273,12 +454,21 @@ export function projectThreadStream({
           createdAt: ev.created_at,
         });
         hasEmittedUserItem = true;
+        lastUserMessage = { text, hadSubstantiveActivity: false };
         continue;
       }
+      continue;
     }
 
     const winner = winnerByEventId.get(ev.id);
     if (winner) {
+      const prevItem = pendingSteps.length === 0 ? items[items.length - 1] : null;
+      if (prevItem && prevItem.kind === "assistant" && prevItem.text === winner.text) {
+        if (winner.artifacts.length > 0 && prevItem.artifacts.length === 0) {
+          prevItem.artifacts = winner.artifacts;
+        }
+        continue;
+      }
       flushWorkGroup();
       items.push({
         id: `assistant:${ev.id}`,
@@ -288,7 +478,29 @@ export function projectThreadStream({
         isError: winner.isError,
         artifacts: winner.artifacts,
       });
+      if (lastUserMessage) lastUserMessage.hadSubstantiveActivity = true;
       continue;
+    }
+
+    // Suppress duplicate/post-winner assistant candidates for a run so they never create a
+    // trailing work_group after the turn's final reply, question, or error.
+    const runWinner = bestAssistantByRun.get(eventRunKey(ev));
+    if (runWinner) {
+      if (
+        ev.id > runWinner.evId
+        && (ev.kind === "result.created"
+          || ev.kind === "thread.turn_summary"
+          || ev.kind === "worker.report"
+          || ev.kind === "run.failed")
+      ) {
+        continue;
+      }
+      if (
+        ev.kind === "worker.report"
+        && (p.type === "stuck" || p.type === "failed")
+      ) {
+        continue;
+      }
     }
 
     if (ev.kind === "approvals.created" || ev.kind === "approval.reassigned") {
@@ -298,7 +510,15 @@ export function projectThreadStream({
       }
     }
 
+    if (NON_STEP_EVENT_KINDS.has(ev.kind)) {
+      continue;
+    }
+
     const display = formatThreadEventSummary(ev);
+    if (!display.title.trim()) {
+      continue;
+    }
+
     pendingSteps.push({
       id: ev.id,
       kind: ev.kind,
@@ -307,6 +527,9 @@ export function projectThreadStream({
       tone: display.tone,
       createdAt: ev.created_at,
     });
+    if (lastUserMessage && !SETUP_STEP_KINDS.has(ev.kind)) {
+      lastUserMessage.hadSubstantiveActivity = true;
+    }
   }
 
   flushWorkGroup();

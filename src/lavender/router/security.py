@@ -949,6 +949,14 @@ class SecurityGuard:
                 decision = _max_decision(decision, "approve")
                 reason = "breaker"
 
+        declared = operation_tiers(tool_name, context.arguments)
+        if tool_name in {"ws_write", "ws_edit"} and (target := self._resolve(context.arguments.get("path"))):
+            if _running_binary_candidate(target[0]):
+                declared.add("replace_running_binary")
+        if decision != "deny" and (declared or context.tool.opaque_execution):
+            decision = _max_decision(decision, "approve")
+            reason = reason or "user_only"
+
         if dangerous and not matches:
             matches = list(dangerous)
 
@@ -959,7 +967,10 @@ class SecurityGuard:
         result.categories = tuple(categories)
         result.decision = decision
         result.reason = reason
-        result.tiers = (("send",) if reason == "browser_action" else ("delete",)) if decision == "approve" else ()
+        if decision == "approve":
+            # Retain the historical destructive/taint label for generic policy checks.
+            result.tiers = tuple(sorted(declared)) or (("send",) if "send" in categories else
+                            () if reason == "user_only" and context.tool.opaque_execution else ("delete",))
         result.paths = tuple(paths)
         result.matches = tuple(state["matches"])
         result.details = {"batch": batch}
@@ -1076,6 +1087,41 @@ _EXECUTABLE_SUFFIXES = frozenset({
 })
 
 
+_OPERATION_TIERS = {**{tier: tier for tier in USER_ONLY_TIERS},
+                    "ws_delete": "delete", "git_push": "push",
+                    "replace_running_program": "replace_running_binary",
+                    "replace_running_executable": "replace_running_binary"}
+
+
+def operation_tiers(name: str, arguments: dict) -> set[str]:
+    """Recognize structured operation labels, not executable command text."""
+    tiers = set()
+    for value in (name, arguments.get("action"), arguments.get("operation")):
+        if not isinstance(value, str):
+            continue
+        operation = re.sub(r"[ .:/-]+", "_", value.strip().casefold())
+        if operation in _OPERATION_TIERS:
+            tiers.add(_OPERATION_TIERS[operation])
+        elif OUTBOUND_TOOL_RE.match(operation):
+            tiers.add("send")
+    return tiers
+
+
+def _running_binary_candidate(target: Path) -> bool:
+    try:
+        info = target.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if target.suffix.casefold() in _EXECUTABLE_SUFFIXES or (os.name != "nt" and info.st_mode & 0o111):
+            return True
+        with target.open("rb") as stream:
+            return stream.read(4).startswith((b"MZ", b"\x7fELF", b"#!"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _user_only_write(args: dict, workspace: Path | None, policy: dict | None) -> bool:
     value = args.get("path")
     try:
@@ -1116,11 +1162,7 @@ def user_only(approval, *, workspace: Path | None = None, policy: dict | None = 
         args = {}
     if not isinstance(args, dict):
         return True
-    operations = {re.sub(r"[ .:/-]+", "_", value.lower())
-                  for value in (name, args.get("action"), args.get("operation")) if isinstance(value, str)}
-    if (tiers & USER_ONLY_TIERS or operations & USER_ONLY_OPERATIONS
-            or any(OUTBOUND_TOOL_RE.match(operation) for operation in operations)
-            or name == "ws_delete"):
+    if tiers & USER_ONLY_TIERS or operation_tiers(name, args):
         return True
     # Historical empty-argument stubs cannot execute an operation. Keep their
     # legacy classification; forwarded thread requests always have Core args.

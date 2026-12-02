@@ -2109,6 +2109,206 @@ export interface ThreadEventDisplay {
   tone: "neutral" | "running" | "attention" | "error" | "success";
 }
 
+const TOOL_ACTION_LABELS: Readonly<Record<string, string>> = {
+  read: "读取",
+  read_file: "读取",
+  view_file: "读取",
+  open_file: "读取",
+  cat: "读取",
+  edit: "编辑",
+  edit_file: "编辑",
+  replace_file_content: "编辑",
+  multi_replace_file_content: "编辑",
+  patch: "编辑",
+  apply_patch: "编辑",
+  write: "写入",
+  write_file: "写入",
+  write_to_file: "写入",
+  create_file: "创建",
+  delete_file: "删除",
+  remove_file: "删除",
+  bash: "执行命令",
+  shell: "执行命令",
+  run_command: "执行命令",
+  exec: "执行命令",
+  terminal: "执行命令",
+  grep: "搜索",
+  grep_search: "搜索",
+  ripgrep: "搜索",
+  rg: "搜索",
+  search: "搜索",
+  find: "查找",
+  find_by_name: "查找",
+  glob: "查找",
+  ls: "查看目录",
+  list_dir: "查看目录",
+  web_search: "联网搜索",
+  search_web: "联网搜索",
+  web_fetch: "读取网页",
+  read_url: "读取网页",
+  read_url_content: "读取网页",
+  fetch: "读取网页",
+};
+
+const PATH_LIKE_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "open_file",
+  "cat",
+  "edit",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "patch",
+  "apply_patch",
+  "write",
+  "write_file",
+  "write_to_file",
+  "create_file",
+  "delete_file",
+  "remove_file",
+  "ls",
+  "list_dir",
+]);
+
+const INTERNAL_PROGRESS_MESSAGES = new Set([
+  "starting pi rpc",
+  "pi rpc still running",
+  "external cli still running",
+  "pi rpc is running without the windows low-integrity sandbox",
+]);
+
+function formatCompactTarget(raw: string, preferBasename: boolean): string {
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (!trimmed) return "";
+  if (preferBasename) {
+    const normalized = trimmed.replace(/\\/g, "/").replace(/^\.\//, "");
+    const isAbsolute = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized);
+    if (isAbsolute || normalized.length > 40) {
+      const parts = normalized.split("/").filter(Boolean);
+      const base = parts[parts.length - 1];
+      if (base) return base.slice(0, 60);
+    }
+    return normalized.slice(0, 60);
+  }
+  return trimmed.length > 60 ? `${trimmed.slice(0, 59)}…` : trimmed;
+}
+
+function extractToolPreviewTarget(preview: string, toolKey: string): string {
+  const trimmed = preview.trim();
+  if (!trimmed) return "";
+  const preferBasename = PATH_LIKE_TOOLS.has(toolKey);
+  const candidateKeys = [
+    "path",
+    "file_path",
+    "filePath",
+    "target_file",
+    "filename",
+    "file",
+    "command",
+    "cmd",
+    "pattern",
+    "query",
+    "url",
+    "directory",
+    "dir",
+  ];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "string") {
+      return formatCompactTarget(parsed, preferBasename);
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      for (const key of candidateKeys) {
+        const val = obj[key];
+        if (typeof val === "string" && val.trim()) {
+          return formatCompactTarget(val, preferBasename);
+        }
+      }
+      if (Array.isArray(obj.argv)) {
+        const joined = obj.argv
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .join(" ");
+        if (joined) return formatCompactTarget(joined, false);
+      }
+      return "";
+    }
+  } catch {
+    // Preview may be truncated JSON ([:160]); extract primary field value safely.
+    const fieldRegex = /"(?:path|file_path|filePath|target_file|filename|file|command|cmd|pattern|query|url|directory|dir)"\s*:\s*"((?:\\.|[^"\\])+)/;
+    const matched = fieldRegex.exec(trimmed);
+    if (matched?.[1]) {
+      const unescaped = matched[1].replace(/\\\\/g, "\\").replace(/\\"/g, "\"");
+      return formatCompactTarget(unescaped, preferBasename);
+    }
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      return "";
+    }
+  }
+  return formatCompactTarget(trimmed, preferBasename);
+}
+
+function formatWorkerProgressMessage(rawMessage: unknown): ThreadEventDisplay {
+  const msg = conciseArgText(rawMessage);
+  if (!msg) {
+    return { title: "", detail: null, tone: "neutral" };
+  }
+  const lower = msg.toLowerCase();
+  if (
+    INTERNAL_PROGRESS_MESSAGES.has(lower)
+    || lower.startsWith("pi rpc still running")
+    || lower.startsWith("pi rpc will use pi's global default")
+  ) {
+    return { title: "", detail: null, tone: "neutral" };
+  }
+
+  const piToolMatch = /^Pi tool\s+([^\s:]+)\s+(started|running|finished|failed)(?::\s*(.*))?$/i.exec(msg);
+  if (piToolMatch) {
+    const rawTool = piToolMatch[1];
+    const phase = piToolMatch[2].toLowerCase();
+    const preview = piToolMatch[3] ?? "";
+    const toolKey = rawTool.toLowerCase();
+    const verb = TOOL_ACTION_LABELS[toolKey] ?? `调用 ${rawTool}`;
+    const target = extractToolPreviewTarget(preview, toolKey);
+    if (phase === "failed") {
+      return {
+        title: target ? `${verb}失败 ${target}` : `${verb}失败`,
+        detail: null,
+        tone: "error",
+      };
+    }
+    return {
+      title: target ? `${verb} ${target}` : verb,
+      detail: null,
+      tone: phase === "finished" ? "success" : "running",
+    };
+  }
+
+  const turnMatch = /^turn\s+(\d+)$/i.exec(msg);
+  if (turnMatch) {
+    return { title: `第 ${turnMatch[1]} 轮执行`, detail: null, tone: "running" };
+  }
+
+  if (lower === "pi turn was aborted") {
+    return { title: "已中止当前轮次", detail: null, tone: "neutral" };
+  }
+  if (lower.startsWith("pi steer queued")) {
+    return { title: "已排队插话指令", detail: null, tone: "neutral" };
+  }
+  if (/^starting\s+/i.test(msg)) {
+    return { title: "", detail: null, tone: "neutral" };
+  }
+
+  // Avoid leaking raw dot-separated event identifiers.
+  if (/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_.-]*$/i.test(msg)) {
+    return { title: "", detail: null, tone: "neutral" };
+  }
+
+  return { title: msg, detail: null, tone: "running" };
+}
+
 export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDisplay {
   const p = event.payload ?? {};
   switch (event.kind) {
@@ -2118,9 +2318,32 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
         detail: conciseArgText(p.goal) || null,
         tone: "neutral",
       };
+    case "task.created":
+    case "tasks.created":
+      return {
+        title: "已创建任务",
+        detail: conciseArgText(p.goal) || null,
+        tone: "neutral",
+      };
+    case "brief.created":
+    case "briefs.created":
+      return {
+        title: "已准备执行说明",
+        detail: conciseArgText(p.title) || null,
+        tone: "neutral",
+      };
     case "feedback.created":
       return {
         title: p.mode === "immediate" ? "用户追加指令" : "用户排队指令",
+        detail: conciseArgText(p.text) || null,
+        tone: "neutral",
+      };
+    case "thread.message":
+    case "thread.prompt_queued":
+    case "thread.steer":
+    case "pi.steer":
+      return {
+        title: "用户发送消息",
         detail: conciseArgText(p.text) || null,
         tone: "neutral",
       };
@@ -2136,6 +2359,18 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
         detail: typeof p.run_id === "string" ? `Run ${p.run_id.slice(0, 8)}` : null,
         tone: "running",
       };
+    case "worker.progress":
+      return formatWorkerProgressMessage(p.message ?? p.text ?? p.summary);
+    case "worker.side_effect": {
+      const action = conciseArgText(p.action);
+      const resource = conciseArgText(p.resource_key);
+      const label = action && resource ? `${action} ${resource}` : action || resource;
+      return {
+        title: label ? `记录操作 ${label}` : "",
+        detail: null,
+        tone: "neutral",
+      };
+    }
     case "worker.report":
       return {
         title: conciseArgText(p.step ?? p.summary) || "执行汇报",
@@ -2219,16 +2454,32 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
         detail: null,
         tone: "neutral",
       };
-    case "task.updated":
+    case "thread.cancelled":
       return {
-        title: `线程状态更新 · ${conciseArgText(p.status) || ""}`.trim(),
+        title: "线程已取消",
         detail: null,
-        tone: p.status === "failed" ? "error" : p.status === "waiting_user" ? "attention" : "neutral",
+        tone: "neutral",
       };
+    case "thread.state_changed":
+      if (p.reason === "question") {
+        return {
+          title: "等待你的回复",
+          detail: conciseArgText(p.summary) || null,
+          tone: "attention",
+        };
+      }
+      return { title: "", detail: null, tone: "neutral" };
+    case "task.updated":
+    case "card.inserted":
+    case "worker.usage":
+    case "thread.read":
+    case "thread.settings_changed":
+    case "thread.archived":
+    case "threads.updated":
     default:
       return {
-        title: event.kind,
-        detail: conciseArgText(p.summary ?? p.message ?? p.reason) || null,
+        title: "",
+        detail: null,
         tone: "neutral",
       };
   }

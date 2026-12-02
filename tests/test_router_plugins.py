@@ -230,7 +230,7 @@ async def test_loaded_browser_still_uses_network_gate(setup, repo, tmp_path, unt
     repo.receive_message("chat", "Read and open a fixture")
     assert await router.run_turn("chat")
     approval, = repo.list(Approval)
-    assert set(approval.action_tiers) == ({"delete"} if untrusted else {"send"})
+    assert approval.action_tiers == ["send"]
     assert not invoked
     assert await router.apply_approval(repo.decide_approval(approval.id, "approved"))
     assert invoked == [(BROWSER, None, ARGS)]

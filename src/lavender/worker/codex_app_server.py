@@ -10,6 +10,7 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+from types import MappingProxyType
 import platform
 import shutil
 import stat
@@ -33,6 +34,8 @@ PERMISSION_APPROVAL = "item/permissions/requestApproval"
 POLL_S = 0.1
 MAX_FRAME = 4 * 1024 * 1024
 MAX_TEXT = 16_000
+CAPABILITIES = MappingProxyType({"supports_resume": True, "supports_steer": "live",
+                                 "supports_usage": True, "supports_pre_tool_hook": True})
 
 
 def emit(value):
@@ -135,6 +138,7 @@ class Bridge:
         self.text = {}
         self.final = {}
         self.last_poll = 0.0
+        self.steers = {}
 
     async def send(self, **frame):
         self.process.stdin.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
@@ -161,14 +165,24 @@ class Bridge:
         return frame
 
     async def controls(self):
-        for cmd in self.control.commands():
-            if cmd["cmd"] == "stop" and not self.stopping:
-                self.stopping = True
-                if self.turn_id is not None:
-                    await self.interrupt()
-            elif cmd["cmd"] == "submitted":
+        commands = list(self.control.commands())
+        if any(cmd.get("cmd") == "stop" for cmd in commands) and not self.stopping:
+            self.stopping = True
+            if self.turn_id is not None:
+                await self.interrupt()
+        for cmd in commands:
+            if cmd.get("cmd") == "submitted":
                 self.submitted = True
-            elif cmd["cmd"] == "approval" and not self.stopping:
+            elif cmd.get("cmd") == "steer" and not self.stopping:
+                steer_id, text = cmd.get("steer_id"), cmd.get("text")
+                if self.turn_id is None or not isinstance(steer_id, str) or not isinstance(text, str):
+                    raise ValueError("Invalid Codex steer control")
+                request_id = await self.request("turn/steer", {
+                    "threadId": self.thread_id, "expectedTurnId": self.turn_id,
+                    "input": [{"type": "text", "text": text}],
+                })
+                self.steers[request_id] = steer_id
+            elif cmd.get("cmd") == "approval" and not self.stopping:
                 pending = self.approvals.pop(cmd.get("token"), None)
                 if pending is not None:
                     request_id, method, approve, deny, params = pending
@@ -290,6 +304,8 @@ class Bridge:
             raise ValueError("Invalid Codex turn identity")
         if self.stopping:
             await self.interrupt()
+        else:
+            emit({"type": "codex_steer_ready"})
         usage = None
         while True:
             deferred = bool(self.deferred)
@@ -310,6 +326,12 @@ class Bridge:
             if not deferred:
                 await self.controls()
             method, params = frame.get("method"), frame.get("params") or {}
+            if method is None and type(frame.get("id")) is int and frame["id"] in self.steers:
+                steer_id = self.steers.pop(frame["id"])
+                result = frame.get("result")
+                accepted = "error" not in frame and isinstance(result, dict) and result.get("turnId") == self.turn_id
+                emit({"type": "codex_steer_result", "steer_id": steer_id, "accepted": accepted})
+                continue
             if method is not None and "id" in frame:
                 await self.approval(frame["id"], method, params)
                 continue
@@ -319,6 +341,9 @@ class Bridge:
                 turn = params["turn"]
                 if turn["id"] != self.turn_id:
                     continue
+                for steer_id in self.steers.values():
+                    emit({"type": "codex_steer_result", "steer_id": steer_id, "accepted": False})
+                self.steers.clear()
                 if usage is not None:
                     emit(UsageEvent(usage=usage))
                 if turn["status"] != "completed" or self.stopping:

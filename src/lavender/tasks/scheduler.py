@@ -610,8 +610,9 @@ class Scheduler:
             raise ValueError("This thread already has a pending Run")
         running = self.repo.list(Run, task_id=task_id, status="running")
         if running:
-            active = self.active_pi_run_id(task_id)
-            if (mode != "queue" and thread["adapter"] == "pi_rpc" and active == running[-1].id
+            pi = thread["adapter"] == "pi_rpc"
+            active = self.active_pi_run_id(task_id) if pi else self.worker_runner.active_thread_run_id(task_id)
+            if ((mode == "steer" or (mode == "auto" and pi)) and active == running[-1].id
                     and self.worker_runner.steer(task_id, text, speaker=speaker)):
                 return "queued_steer", active
             if mode == "steer" or (mode == "auto" and thread["adapter"] == "pi_rpc"):

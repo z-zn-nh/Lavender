@@ -198,3 +198,130 @@ test("places inline approvals at matching event anchor without duplicate steps a
   assert.equal(result.items[4].approval.id, "apr-3");
   assert.equal(result.items[5].approval.id, "apr-2");
 });
+
+test("F4: needs_you thread renders adapter question as final assistant message after work_group without raw event kinds", () => {
+  const events = [
+    makeEvent(1, "threads.created", { thread_id: "thread-1", task_id: "task-1" }),
+    makeEvent(2, "runs.created", { run_id: "run-1" }),
+    makeEvent(3, "thread.message", { speaker: "user", text: "帮我整理 notes.md 的待办" }),
+    makeEvent(4, "run.started", { run_id: "run-1" }),
+    makeEvent(5, "worker.progress", { run_id: "run-1", message: 'Pi tool read started: {"path": "notes.md"}' }),
+    makeEvent(6, "worker.progress", { run_id: "run-1", message: "Pi RPC still running (12s)" }),
+    makeEvent(7, "worker.usage", { run_id: "run-1", total_tokens: 1200 }),
+    makeEvent(8, "worker.report", { run_id: "run-1", type: "stuck", question: "请问你要按截止日期还是按项目分组？" }),
+    makeEvent(9, "thread.state_changed", {
+      run_id: "run-1",
+      from: "working",
+      to: "needs_you",
+      reason: "question",
+      question: "请问你要按截止日期还是按项目分组？",
+    }),
+    makeEvent(10, "task.updated", { status: "waiting_user" }),
+    makeEvent(11, "card.inserted", { kind: "task_stuck", question: "请问你要按截止日期还是按项目分组？" }),
+  ];
+
+  const result = projectThreadStream({
+    threadId: "thread-1",
+    goal: "帮我整理 notes.md 的待办",
+    isRunning: false,
+    events,
+    approvals: [],
+  });
+
+  assert.deepEqual(
+    result.items.map(item => item.kind),
+    ["user", "work_group", "assistant"],
+  );
+  assert.equal(result.items[0].text, "帮我整理 notes.md 的待办");
+  assert.deepEqual(
+    result.items[1].steps.map(step => step.title),
+    ["已创建执行轮次", "开始执行轮次", "读取 notes.md"],
+  );
+  // Raw kinds like card.inserted / task.updated / worker.usage must never leak into steps
+  for (const step of result.items[1].steps) {
+    assert.ok(!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_.-]*$/i.test(step.title), `unexpected raw event kind in step title: ${step.title}`);
+  }
+  const last = result.items[result.items.length - 1];
+  assert.equal(last.kind, "assistant");
+  assert.equal(last.isError, false);
+  assert.equal(last.text, "请问你要按截止日期还是按项目分组？");
+});
+
+test("F4: merges B2 history entries (question & enriched text) when event stream omits or truncates text", () => {
+  const events = [
+    makeEvent(1, "threads.created", { goal: "分析日志" }),
+    makeEvent(2, "run.started", { run_id: "run-1" }),
+    makeEvent(3, "thread.turn_summary", { run_id: "run-1", summary: "简短摘要" }),
+  ];
+  const history = [
+    {
+      event_id: 3,
+      created_at: "2026-12-02T10:00:03Z",
+      speaker: "adapter",
+      kind: "result",
+      text: "完整的 8000 字最终回复内容",
+      run_id: "run-1",
+    },
+    {
+      event_id: 20,
+      created_at: "2026-12-02T10:00:20Z",
+      speaker: "adapter",
+      kind: "question",
+      text: "需要继续检查生产日志吗？",
+      run_id: "run-2",
+    },
+  ];
+
+  const result = projectThreadStream({
+    threadId: "thread-1",
+    goal: "分析日志",
+    isRunning: false,
+    events,
+    history,
+    approvals: [],
+  });
+
+  assert.deepEqual(
+    result.items.map(item => item.kind),
+    ["user", "work_group", "assistant", "assistant"],
+  );
+  assert.equal(result.items[2].text, "完整的 8000 字最终回复内容");
+  assert.equal(result.items[3].text, "需要继续检查生产日志吗？");
+});
+
+test("F4: suppresses post-winner turn_summary after result.created and deduplicates paired feedback + thread.message", () => {
+  const events = [
+    makeEvent(1, "threads.created", { goal: "排查构建失败" }),
+    makeEvent(2, "thread.message", { speaker: "user", text: "排查构建失败" }),
+    makeEvent(3, "run.started", { run_id: "run-1" }),
+    makeEvent(4, "result.created", { run_id: "run-1", summary: "构建已修复" }),
+    makeEvent(5, "thread.turn_summary", { run_id: "run-1", summary: "构建已修复" }),
+    makeEvent(6, "feedback.created", { text: "再跑一次测试" }),
+    makeEvent(7, "task.updated", { status: "running" }),
+    makeEvent(8, "runs.created", { run_id: "run-2" }),
+    makeEvent(9, "thread.message", { speaker: "user", text: "再跑一次测试" }),
+    makeEvent(10, "unknown.internal_event", { note: "raw" }),
+    makeEvent(11, "result.created", { run_id: "run-2", summary: "测试全部通过" }),
+    // Repeating the same prompt in a later turn after assistant reply must still appear
+    makeEvent(12, "feedback.created", { text: "再跑一次测试" }),
+  ];
+
+  const result = projectThreadStream({
+    threadId: "thread-1",
+    goal: "排查构建失败",
+    isRunning: false,
+    events,
+    approvals: [],
+  });
+
+  assert.deepEqual(
+    result.items.map(item => item.kind),
+    ["user", "work_group", "assistant", "user", "work_group", "assistant", "user"],
+  );
+  assert.equal(result.items[0].text, "排查构建失败");
+  assert.equal(result.items[2].text, "构建已修复");
+  assert.equal(result.items[3].text, "再跑一次测试");
+  assert.deepEqual(result.items[4].steps.map(step => step.title), ["已创建执行轮次"]);
+  assert.equal(result.items[5].text, "测试全部通过");
+  assert.equal(result.items[6].text, "再跑一次测试");
+});

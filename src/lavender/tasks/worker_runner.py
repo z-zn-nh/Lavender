@@ -617,6 +617,8 @@ class _ExternalSubscription:
 
 def worker_capabilities(kind: str):
     """Return immutable advertised capabilities, or None if unadvertised."""
+    if kind == CODEX:
+        return codex_app_server.CAPABILITIES
     if kind == CLAUDE:
         return claude_cli.CAPABILITIES
     if kind == GEMINI:
@@ -712,6 +714,19 @@ class LiveThreadDispatch:
                 arguments=frame["arguments"],
             ))
             self.pending[token] = approval.id
+        elif self.adapter == CODEX and kind == "steer_ready":
+            if self.submitted and control.stop_deadline is None:
+                control.accepting_steers = True
+        elif self.adapter == CODEX and kind == "steer_result":
+            steer_id = frame.get("steer_id")
+            if not isinstance(steer_id, str) or steer_id not in control.steers:
+                raise ValueError("Unexpected Codex steer result")
+            del control.steers[steer_id]
+            task = self.repo.get(Task, self.run.task_id)
+            self.repo.append_event(task.conversation_id, "thread.steer_result", {
+                "task_id": task.id, "run_id": self.run.id, "steer_id": steer_id,
+                "accepted": frame.get("accepted") is True,
+            })
         elif kind == "approval_resolved":
             token = frame.get("token")
             if isinstance(token, str) and (approval_id := self.pending.pop(token, None)) is not None:
@@ -1024,7 +1039,13 @@ class WorkerRunner(ScriptRunner):
 
     def steer(self, task_id: str, text: str, *, speaker: str = "user") -> bool:
         control = self._pi_controls.get(task_id)
-        if control is None or not control.accepting_steers or control.stop_deadline is not None:
+        codex = False
+        if control is None:
+            thread = self.repo.thread_for_task(task_id)
+            codex = thread is not None and thread["adapter"] == CODEX
+            control = self._thread_controls.get(task_id) if codex else None
+        if (control is None or not control.accepting_steers or control.stop_deadline is not None
+                or (codex and len(control.steers) >= 16)):
             return False
         if not isinstance(text, str) or not text.strip():
             raise ValueError("steer text must not be empty")
@@ -1033,7 +1054,7 @@ class WorkerRunner(ScriptRunner):
             return False
         control.steers[steer_id] = text
         task = self.repo.get(Task, task_id)
-        self.repo.append_event(task.conversation_id, "pi.steer", {
+        self.repo.append_event(task.conversation_id, "thread.steer" if codex else "pi.steer", {
             "task_id": task.id, "run_id": control.run_id, "steer_id": steer_id, "text": redact(text),
             "speaker": speaker,
         }, "core")
@@ -1827,6 +1848,7 @@ class WorkerRunner(ScriptRunner):
                 if thread is None or thread["adapter"] != kind:
                     raise ValueError(f"{kind} is reserved for registered threads")
                 control = self._thread_controls[task.id] = _PiControl(run_dir, run_id=run.id)
+                control.accepting_steers = False
             elif kind == "pi_rpc":
                 control = self._pi_controls[task.id] = _PiControl(pi_state, run_id=run.id)
                 if thread is not None:

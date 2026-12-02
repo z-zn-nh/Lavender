@@ -392,8 +392,15 @@ async def test_task_creation_failure_does_not_strand_resource(core, repo, monkey
     assert repo.get(Handle, second.id).status == "completed"
 
 
+@pytest.fixture
+def mocked_command_tool():
+    # These tests replace spawn_process; exercise process ownership without the approval UI.
+    return replace(next(tool for tool in ws.workspace_tools() if tool.name == "run_command"),
+                   opaque_execution=False)
+
+
 @pytest.mark.parametrize("half_started", [False, True])
-async def test_command_tree_is_joined_before_lock_release(core, repo, monkeypatch, half_started):
+async def test_command_tree_is_joined_before_lock_release(core, repo, monkeypatch, half_started, mocked_command_tool):
     starting = asyncio.Event()
     spawn_return = asyncio.Event()
     reading = asyncio.Event()
@@ -444,7 +451,7 @@ async def test_command_tree_is_joined_before_lock_release(core, repo, monkeypatc
     monkeypatch.setattr(ws, "sandbox_enabled", lambda: False)
     monkeypatch.setattr(ws.ScriptRunner, "_kill_tree", kill)
     router, clock = clocked(core, Tool("work", command, slow=True, handle_policy=HandlePolicy(runtime_s=5)),
-                           Tool("next", next_work, slow=True), *ws.workspace_tools())
+                           Tool("next", next_work, slow=True), mocked_command_tool)
     first = submit(router)
     second = submit(router, "next", label="second")
     await starting.wait()
@@ -473,7 +480,8 @@ async def test_command_tree_is_joined_before_lock_release(core, repo, monkeypatc
 
 
 @pytest.mark.parametrize("mode", ["inline", "handle", "unmonitored"])
-async def test_command_timeout_uses_inline_result_or_nonretryable_handle_stop(core, repo, monkeypatch, mode):
+async def test_command_timeout_uses_inline_result_or_nonretryable_handle_stop(core, repo, monkeypatch, mode,
+                                                                            mocked_command_tool):
     cleanup = []
 
     class Pipe:
@@ -504,7 +512,7 @@ async def test_command_timeout_uses_inline_result_or_nonretryable_handle_stop(co
     monkeypatch.setattr(ws, "sandbox_enabled", lambda: False)
     monkeypatch.setattr(ws.ScriptRunner, "_kill_tree", kill)
     monkeypatch.setattr(ws.asyncio, "wait", timeout)
-    router = core([], [Tool("work", work, slow=True), *ws.workspace_tools()])
+    router = core([], [Tool("work", work, slow=True), mocked_command_tool])
     tool = router.tools["run_command"]
     args = {"argv": ["python", "-V"]}
     if mode == "inline":

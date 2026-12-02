@@ -57,8 +57,8 @@ def pause(app, client, thread, report=None):
     return client.portal.call(stuck)
 
 
-def fake_pi_approval(tmp_path, monkeypatch, need):
-    report = {"status": "stuck", "question": "Confirm the proposed operation?", "need": need,
+def fake_pi_approval(tmp_path, monkeypatch, need, report=None):
+    report = report or {"status": "stuck", "question": "Confirm the proposed operation?", "need": need,
               "tool_name": "replace_running_binary", "action_tiers": ["replace_running_binary"],
               "arguments": {"path": "app.exe", "token": "fake-secret", "thread_id": "forged", "generation": 99}}
     source = FAKE_PI.replace("session.parent.parent.parent == Path.cwd()", "session.parent == session_dir")
@@ -201,6 +201,42 @@ def test_local_sources_and_legacy_router_isolation(api):
     reply = client.portal.call(_approve_on_behalf, SimpleNamespace(router=app.state.router),
                                {"approval_id": legacy.id, "reason": "approved in chat"})
     assert reply["approved"]
+
+
+@pytest.mark.parametrize(("operation", "tier"), [
+    ("spend", "spend"), ("ws_delete", "delete"), ("send_mail", "send"),
+    ("write_outside_workspace", "write_outside_workspace"), ("git.push", "push"),
+    ("replace_running_program", "replace_running_binary"),
+])
+def test_pi_report_to_user_only_receipt_and_bound_resume(api, monkeypatch, operation, tier):
+    app, client, core, folder = api
+    # The RPC fixture only describes a proposed operation. It never executes it.
+    fake_pi_approval(core.parent, monkeypatch, "permission", {
+        "status": "stuck", "need": "permission", "question": "Confirm this operation?",
+        "tool_name": operation, "arguments": {"user_only": False, "thread_id": "forged"},
+    })
+    thread = create(client, folder)
+    run_next(client, app)
+    pending, = approvals(client, thread)
+    assert pending["action_tiers"] == [tier] and pending["user_only"]
+    assert pending["thread_id"] == thread["id"] and pending["generation"] == 1
+    assert "user_only" not in pending["arguments"]
+    context = SimpleNamespace(router=app.state.router, conversation_id="default", message_ids=[])
+    args = {"approval_id": pending["id"], "decision": "approved"}
+    for name, extra in (("propose_approval_on_behalf", {"summary": "Confirm"}), ("approve_on_behalf", {}),
+                        ("thread_approve", {"thread_id": thread["id"]})):
+        execute = app.state.router.tools[name].execute
+        assert client.portal.call(execute, context, {**args, **extra})["refused"]
+    assert pending == approvals(client, thread)[0]
+    receipt = client.post(paths(thread, pending)[0], json={"action": "approve"})
+    assert receipt.status_code == 200, receipt.text
+    decided = receipt.json()
+    assert decided["status"] == "approved" and decided["decided_by"] == "user"
+    run_next(client, app)
+    applied, = ledger(client, "pi.approval_applied", pending["id"])
+    assert applied["payload"]["run_id"] == decided["resume_run_id"]
+    assert applied["payload"]["decided_by"] == "user"
+    assert pending["id"] in [cmd["message"] for cmd in records(folder) if cmd["type"] == "prompt"][-1]
 
 
 @pytest.mark.parametrize("tier", ["spend", "delete", "outbound", "write_outside_workspace", "push",

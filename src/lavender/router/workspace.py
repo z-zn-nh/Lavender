@@ -603,17 +603,16 @@ def workspace_tools(env=None) -> list[Tool]:
         Tool("ws_delete", _ws_delete,
              "Move files or directories inside the Router workspace to the recoverable trash. "
              "This is the only way to delete: never delete with run_command, os.remove/unlink, "
-             "Remove-Item, del, rd or rmdir. A directory, more than a few files, or a large total "
-             "needs the user's approval. Supply a short reason.",
+             "Remove-Item, del, rd or rmdir. The user must approve the deletion. Supply a short reason.",
              {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}},
                                                "reason": {"type": "string"}},
               "required": ["paths", "reason"]}, ledger=False),
         Tool("run_command", _run_command,
              "Run a whitelisted program (default python, powershell) with cwd in the Router workspace. "
-             "Pass an argv list, never a shell string.",
+             "Pass an argv list, never a shell string. The user must approve the command.",
              {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}},
                                                "timeout_s": {"type": "number"}},
-              "required": ["argv"]}, ledger=False),
+              "required": ["argv"]}, ledger=False, opaque_execution=True),
         WebTool("web_fetch", _web_fetch, "Fetch one public http(s) URL and return [untrusted] plain text.",
                 {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
                 network=True, ledger=False, transport=_fetch_transport),

@@ -8,10 +8,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 from lavender.model import FakeModelClient
-from lavender.models import Message, Task
+from lavender.models import Approval, Message, Task
 from lavender.router import Router
 from lavender.router.activity import ActivityStream, short_result, summarize
-from lavender.router.tools import ToolContext, TurnState
+from lavender.router.tools import ApprovalRequired, ToolContext, TurnState
 from lavender.router.workspace import workspace_tools
 from lavender.server import create_app
 
@@ -153,9 +153,11 @@ async def test_run_command_streams_stdout_and_stderr_into_the_activity(repo, tmp
               "time.sleep(0.35)\n"
               "print('tail', flush=True)\n")
     ctx = context(router, "run_command", {"argv": ["python", "-c", source]})
-    result = await router.execute_fast(ctx)
-    assert result["exit_code"] == 0
-    assert "tail" in result["stdout"]
+    with pytest.raises(ApprovalRequired):
+        await router.execute_fast(ctx)
+    pending, = repo.list(Approval)
+    assert not any(frame["kind"] == "activity.output" for frame in router.activity.bus.snapshot())
+    assert await router.apply_approval(repo.decide_approval(pending.id, "approved"))
     await asyncio.sleep(0.4)  # let the throttled flush timer fire
     frames = router.activity.bus.snapshot()
     kinds = [frame["kind"] for frame in frames]

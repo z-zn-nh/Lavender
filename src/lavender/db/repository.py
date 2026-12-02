@@ -2176,7 +2176,7 @@ class Repository:
                 ) END AS final_text
             FROM events WHERE conversation_id = :conversation AND json_extract(payload, '$.task_id') = :task
             AND ((kind = 'thread.turn_summary' AND trust = 'untrusted')
-                 OR (:final = 0 AND ((kind IN ('thread.message', 'thread.prompt_queued', 'pi.steer')
+                 OR (:final = 0 AND ((kind IN ('thread.message', 'thread.prompt_queued', 'pi.steer', 'thread.steer')
                                      AND trust IN ('core', 'user_typed'))
                                     OR (kind = 'thread.state_changed' AND trust = 'core'
                                         AND json_extract(payload, '$.reason') = 'question'))))
@@ -3358,7 +3358,7 @@ class Repository:
     def _forward_thread_approval(self, run: Run, task: Task, report: StuckReport, *,
                                  live_adapter: str | None = None) -> Approval:
         from lavender.redaction import redact, redact_line
-        from lavender.router.security import user_only
+        from lavender.router.security import operation_tiers, user_only
 
         thread = self.thread_for_task(task.id)
         if thread is None or report.need not in {"approval", "permission"}:
@@ -3372,9 +3372,10 @@ class Repository:
         arguments.update(thread_id=thread["id"], folder_id=thread["folder_id"], role=thread["role"],
                          generation=thread["generation"], run_id=run.id, need=report.need,
                          question=redact(report.question))
-        approval = Approval(conversation_id=task.conversation_id, task_id=task.id,
-                            tool_name=report.tool_name or f"thread_{report.need}",
-                            action_tiers=report.action_tiers, arguments=arguments)
+        name = report.tool_name or f"thread_{report.need}"
+        approval = Approval(conversation_id=task.conversation_id, task_id=task.id, tool_name=name,
+                            action_tiers=sorted(set(report.action_tiers) | operation_tiers(name, arguments)),
+                            arguments=arguments)
         self._insert(approval)
         self._event(task.conversation_id, "approvals.created", {
             **approval.model_dump(mode="json"), "approval_id": approval.id,

@@ -147,7 +147,7 @@ class ThreadCancelResponse(Model):
 
 class ThreadCapabilities(Model):
     supports_resume: bool
-    supports_steer: Literal["queue_only"]
+    supports_steer: Literal["queue_only", "live"]
     supports_usage: bool
     supports_pre_tool_hook: bool
 
