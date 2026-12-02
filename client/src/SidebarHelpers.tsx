@@ -74,7 +74,7 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 			<Loader2
 				aria-hidden="true"
 				strokeWidth={2}
-				className="size-[13px] animate-spin text-[var(--status-running)]"
+				className="size-3.5 animate-spin text-status-running"
 			/>
 		);
 	}
@@ -82,7 +82,7 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 		return (
 			<span
 				aria-hidden="true"
-				className="size-[6px] rounded-full bg-[var(--status-attention)] shadow-[0_0_0_2.5px_var(--status-attention-soft)]"
+				className="size-1.5 rounded-full bg-status-attention ring-2 ring-status-attention-soft"
 			/>
 		);
 	}
@@ -90,14 +90,14 @@ export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
 		return (
 			<span
 				aria-hidden="true"
-				className="size-[6px] rounded-full bg-[var(--status-error)]"
+				className="size-1.5 rounded-full bg-status-error"
 			/>
 		);
 	}
 	return (
 		<span
 			aria-hidden="true"
-			className="size-[4.5px] rounded-full bg-[var(--status-idle)]"
+			className="size-1.5 rounded-full bg-status-idle"
 		/>
 	);
 }

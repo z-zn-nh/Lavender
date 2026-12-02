@@ -49,16 +49,12 @@ import { useWorkspace } from "./useWorkspace";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-
-// Chat-top veil. Opaque window background across `--chat-header-h`,
-// then fades to transparent over `--chat-fade-h`.
-const chatVeil = "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--chat-header-h), var(--veil-transparent) var(--chat-content-top))";
+import { Item, ItemContent } from "@/components/ui/item";
 
 const ACTIVE = new Set(["open", "running", "waiting_user"]);
 type SidebarView = "chat" | NavTarget | "task" | "thread" | "panel";
@@ -546,12 +542,19 @@ export default function App() {
 			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
 		</Button>
 		<WindowControls />
-		{(coreFailure || coreInfo) && <div role={coreFailure ? "alert" : "status"}
-			className="fixed left-1/2 top-12 z-[100] max-h-[50vh] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto rounded-xl border border-border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-xl">
-			{coreFailure && <div className="whitespace-pre-wrap break-all">{coreFailure}</div>}
-			{coreInfo && <div className="break-all">{coreInfo}</div>}
-			<button type="button" className="text-dim underline" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</button>
-		</div>}
+		{(coreFailure || coreInfo) && (
+			<div className="fixed left-1/2 top-12 z-[100] max-h-[50vh] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto">
+				<Alert variant={coreFailure ? "destructive" : "default"} role={coreFailure ? "alert" : "status"}>
+					<AlertDescription>
+						<div className="flex flex-col items-start gap-2">
+							{coreFailure && <div className="whitespace-pre-wrap break-all">{coreFailure}</div>}
+							{coreInfo && <div className="break-all">{coreInfo}</div>}
+							<Button type="button" variant="ghost" size="xs" onClick={() => { setCoreFailure(null); setCoreInfo(null); }}>关闭</Button>
+						</div>
+					</AlertDescription>
+				</Alert>
+			</div>
+		)}
 		<Sidebar view={view} collapsed={collapsed}
 			onToggleCollapsed={setCollapsed}
 			width={sidebarWidth} resizing={resizingSidebar}
@@ -577,79 +580,77 @@ export default function App() {
 			onCreateThread={data.createThread}
 			onResizeStart={handleSidebarResizeStart} onResizeReset={handleSidebarResizeReset} />
 
-		{/* Persistent bottom-left Settings badge: circular badge that stays
-		    mounted in place across sidebar expand/collapse so it never flickers;
-		    collapsed mode shows only Settings at bottom-left. */}
+		{/* Persistent bottom-left Settings badge: stays mounted in place across sidebar
+		    expand/collapse so it never flickers; collapsed mode shows only Settings at bottom-left. */}
 		<Button type="button" variant="outline" size="icon-sm" onClick={() => setSettings("settings")} aria-label="设置"
-			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50 rounded-full"
+			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50"
 			hidden={!collapsed}>
-			<Icon name="settings" size={15} />
+			<Icon name="settings" size={16} />
 		</Button>
 
-		{!collapsed && <button type="button" className="sidebar-scrim" aria-label="收起侧边栏" onClick={() => setCollapsed(true)} />}
 		<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">
 			{/* Single unified top bar row (TASK-34 / TASK-35): z-[60] beats chat headers/veils;
 			    when collapsed, pl-12 clears the persistent left-3 collapse toggle (or
 			    clears the open left search rail cleanly). Only the middle flex-1 spacer drags. */}
-			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}
-				style={{ paddingRight: topBarRightReserve }}>
+			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 pr-[var(--titlebar-right-reserve)] transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}
+				style={{ "--titlebar-right-reserve": topBarRightReserve } as CSSProperties}>
 				<div className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
-					{collapsed && <button type="button" aria-label="搜索" onClick={() => setSearchOpen(true)}
-						className="mr-1.5 flex size-8 shrink-0 items-center justify-center rounded-[10px] text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink sidebar-top-search">
+					{collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick={() => setSearchOpen(true)}
+						className="sidebar-top-search mr-1.5 text-muted-foreground hover:text-foreground">
 						<Icon name="search" size={16} />
-					</button>}
-					<button type="button" aria-label="收件箱" onClick={() => { setInboxOpen(true); void data.refresh(); }}
-						className="flex size-8 shrink-0 items-center justify-center rounded-[10px] text-dim transition-colors hover:bg-foreground/[0.07] hover:text-ink">
-						<Inbox size={16} aria-hidden="true" />
-					</button>
+					</Button>}
+					<Button type="button" variant="ghost" size="icon-sm" aria-label="收件箱" onClick={() => { setInboxOpen(true); void data.refresh(); }}
+						className="text-muted-foreground hover:text-foreground">
+						<Inbox className="size-4" aria-hidden="true" />
+					</Button>
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
 						className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-2">
-						<button type="button" onClick={() => switchView("chat")}
-							className="shrink-0 text-[13px] text-dim transition-colors hover:text-ink">
+						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
+							className="text-muted-foreground hover:text-foreground">
 							Lavender
-						</button>
-						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={18} />
-						<h1 className="pageview-title truncate text-[15px] font-semibold leading-none text-ink">{selectedTask.goal}</h1>
+						</Button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+						<TaskBall working={selectedTask.status === "running" && !usagePauses.has(selectedTask.id)} color={taskBallColor(selectedTask.id)} size={16} />
+						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-warning">用量暂停</span>}
 					</div>}
 					{view === "thread" && <div className="task-title-enter flex min-w-0 max-w-[460px] shrink items-center gap-1.5">
-						<button type="button" onClick={() => switchView("chat")}
-							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
+							className="text-muted-foreground hover:text-foreground">
 							Lavender
-						</button>
+						</Button>
 						{selectedThreadFolderName && <>
-							<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-							<span className="max-w-[140px] shrink truncate text-[13px] text-dim">{selectedThreadFolderName}</span>
+							<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+							<span className="max-w-[140px] shrink truncate text-sm text-muted-foreground">{selectedThreadFolderName}</span>
 						</>}
-						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
+						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">
 							{selectedThread?.goal ?? "线程"}
 						</h1>
 						<Button ref={threadContextOpener} type="button" variant="ghost" size="icon-sm" aria-label="查看线程状态" onClick={event => openThreadContext(selectedThreadId!, event.currentTarget)}
-							className="text-dim hover:text-ink">
-							<PanelRight className="size-[15px]" aria-hidden="true" />
+							className="text-muted-foreground hover:text-foreground">
+							<PanelRight className="size-4" aria-hidden="true" />
 						</Button>
 					</div>}
 					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
-						<button type="button" onClick={() => switchView("chat")}
-							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
+							className="text-muted-foreground hover:text-foreground">
 							Lavender
-						</button>
-						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-						<span className="shrink-0 text-[13px] text-dim">产出</span>
-						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-						<h1 className="pageview-title truncate text-[14px] font-semibold leading-none text-ink">
+						</Button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+						<span className="shrink-0 text-sm text-muted-foreground">产出</span>
+						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">
 							{selectedPanel ? `RSS · ${selectedPanel.id}` : selectedPanelId ?? "面板"}
 						</h1>
 					</div>}
 					{view !== "chat" && view !== "task" && view !== "thread" && view !== "panel" && <div className="flex min-w-0 shrink items-center gap-1.5">
-						<button type="button" onClick={() => switchView("chat")}
-							className="shrink-0 text-[13px] font-medium text-dim transition-colors hover:text-ink">
+						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
+							className="text-muted-foreground hover:text-foreground">
 							Lavender
-						</button>
-						<span aria-hidden="true" className="shrink-0 text-xs text-dim/60">/</span>
-						<h1 className="pageview-title shrink-0 text-[15px] font-semibold leading-none text-ink">
+						</Button>
+						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
+						<h1 className="pageview-title shrink-0 text-base font-semibold leading-none text-foreground">
 							{PAGE_TITLES[view]}
 						</h1>
 					</div>}
@@ -673,171 +674,180 @@ export default function App() {
 								<span>待确认 ({data.pendingApprovalGap.totalCount})</span>
 							</Button>
 						</DropdownMenuTrigger>
-						<DropdownMenuContent align="end" className="w-[360px] max-w-[calc(100%-24px)] p-2.5">
-							<div className="mb-2 flex items-center justify-between px-1">
-								<span className="text-xs font-semibold text-foreground">
-									待确认审批 ({data.pendingApprovalGap.totalCount})
-								</span>
-								<span className="text-[11px] text-muted-foreground">点击直接处理或问 R</span>
-							</div>
-							{(data.resourceErrors.threads || data.pendingApprovalGap.unresolvedThreads.length > 0) && (
-								<Alert role="status" className="mb-2 px-2.5 py-2 text-[11.5px]">
-									<AlertDescription className="col-start-1 flex w-full flex-col gap-1.5 text-[11.5px] text-foreground">
-										<div className="flex w-full items-center justify-between gap-2">
-											<span className="min-w-0 flex-1 font-medium">
-												{data.resourceErrors.threads
-													? `线程列表同步失败：${data.resourceErrors.threads.message}`
-													: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
-											</span>
-											<Button type="button" variant="link" size="xs" onClick={() => void data.refresh()} className="h-auto shrink-0 p-0">
-												重试
-											</Button>
-										</div>
-										{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
-											<div className="flex flex-wrap gap-1.5">
-												{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
-													<Button
-														key={thread.id}
-														type="button"
-														variant="secondary"
-														size="xs"
-														onClick={() => {
-															setApprovalsOpen(false);
-															openThread(thread.id);
-														}}
-														className="max-w-full"
-													>
-														<span className="truncate">{thread.goal}</span>
-														<span className="shrink-0 text-muted-foreground">
-															({missingCount} · {reason === "error" ? "失败" : "同步中"})
-														</span>
+						<DropdownMenuContent align="end" className="w-96 max-w-[calc(100%-24px)]">
+							<div className="flex flex-col gap-2 p-2">
+								<div className="flex items-center justify-between px-1">
+									<span className="text-xs font-semibold text-foreground">
+										待确认审批 ({data.pendingApprovalGap.totalCount})
+									</span>
+									<span className="text-xs text-muted-foreground">点击直接处理或问 R</span>
+								</div>
+								{(data.resourceErrors.threads || data.pendingApprovalGap.unresolvedThreads.length > 0) && (
+									<Alert role="status">
+										<AlertDescription className="text-xs text-foreground">
+											<div className="flex w-full flex-col gap-1.5">
+												<div className="flex w-full items-center justify-between gap-2">
+													<span className="min-w-0 flex-1 font-medium">
+														{data.resourceErrors.threads
+															? `线程列表同步失败：${data.resourceErrors.threads.message}`
+															: `有 ${data.pendingApprovalGap.unresolvedCount} 项线程审批详情${data.pendingApprovalGap.hasError ? "加载失败" : "同步中"}`}
+													</span>
+													<Button type="button" variant="outline" size="xs" onClick={() => void data.refresh()}>
+														重试
 													</Button>
-												))}
-											</div>
-										)}
-									</AlertDescription>
-								</Alert>
-							)}
-							{hiddenReconcileApprovals.length > 0 && (
-								<Alert variant="destructive" className="mb-2 flex items-center justify-between gap-2 px-2.5 py-2 text-[11.5px]">
-									<AlertDescription className="col-start-1 min-w-0 flex-1 text-[11.5px]">
-										有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
-									</AlertDescription>
-									<Button type="button" variant="link" size="xs" onClick={() => void handleReconcileHiddenApprovals()} className="h-auto shrink-0 p-0">
-										刷新状态
-									</Button>
-								</Alert>
-							)}
-							{data.pendingApprovals.length === 0 ? (
-								data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads && hiddenReconcileApprovals.length === 0 ? (
-									<div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
-										暂无待确认事项
-									</div>
-								) : null
-							) : (
-								<div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-0.5">
-									{data.pendingApprovals.map((item) => {
-										const preview = approvalPreview(item.approval);
-										const summary = preview.subject || preview.recipient || preview.draft || preview.description || item.approval.tool_name;
-										const sourceLabel = item.folderName && item.threadGoal
-											? `${item.folderName} · ${item.threadGoal}`
-											: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
-										const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
-										const isReconcileFailed = data.reconcileFailedApprovalIds.has(item.approval.id);
-										return (
-											<Card key={item.approval.id} className="gap-2 py-2.5 text-xs">
-												<CardContent className="px-2.5">
-													<div className="flex items-center justify-between gap-2">
-														<span className="min-w-0 truncate font-medium text-foreground">
-															{sourceLabel}
-														</span>
-														<div className="flex shrink-0 items-center gap-1">
-															{item.approval.user_only && (
-																<Badge variant="secondary" aria-label="仅限本人亲手确认" className="text-[10px]">
-																	<Lock className="size-2.5" strokeWidth={1.75} />
-																	<span>本人</span>
-																</Badge>
-															)}
-															<Badge variant="outline" className="font-mono text-[10.5px]">
-																{item.approval.tool_name}
-															</Badge>
-														</div>
+												</div>
+												{data.pendingApprovalGap.unresolvedThreads.length > 0 && (
+													<div className="flex flex-wrap gap-1.5">
+														{data.pendingApprovalGap.unresolvedThreads.map(({ thread, missingCount, reason }) => (
+															<Button
+																key={thread.id}
+																type="button"
+																variant="secondary"
+																size="xs"
+																onClick={() => {
+																	setApprovalsOpen(false);
+																	openThread(thread.id);
+																}}
+																className="max-w-full"
+															>
+																<span className="truncate">{thread.goal}</span>
+																<span className="shrink-0 text-muted-foreground">
+																	({missingCount} · {reason === "error" ? "失败" : "同步中"})
+																</span>
+															</Button>
+														))}
 													</div>
-													<p className="mt-1 line-clamp-2 break-words text-[11.5px] text-muted-foreground">
-														{summary}
-													</p>
-													<div className="mt-2 flex flex-wrap items-center gap-1.5">
-														<Button
-															type="button"
-															size="xs"
-															disabled={isBusy || isReconcileFailed}
-															onClick={() => void handleQuickApproval(item, "approve")}
-														>
-															<Check className="size-3" strokeWidth={2} />
-															<span>{isBusy ? "提交中…" : "批准"}</span>
-														</Button>
-														<Button
-															type="button"
-															variant="outline"
-															size="xs"
-															disabled={isBusy || isReconcileFailed}
-															onClick={() => void handleQuickApproval(item, "reject")}
-														>
-															<X className="size-3" strokeWidth={2} />
-															<span>拒绝</span>
-														</Button>
-														<Button
-															type="button"
-															variant="ghost"
-															size="xs"
-															onClick={() => {
-																setApprovalsOpen(false);
-																handleAskAboutApproval(item.approval, {
-																	folderName: item.folderName,
-																	threadGoal: item.threadGoal,
-																});
-															}}
-															className="text-muted-foreground hover:text-foreground"
-														>
-															问 R
-														</Button>
-														{item.threadId && (
+												)}
+											</div>
+										</AlertDescription>
+									</Alert>
+								)}
+								{hiddenReconcileApprovals.length > 0 && (
+									<Alert variant="destructive">
+										<AlertDescription className="text-xs">
+											<div className="flex w-full items-center justify-between gap-2">
+												<span className="min-w-0 flex-1">
+													有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+												</span>
+												<Button type="button" variant="outline" size="xs" onClick={() => void handleReconcileHiddenApprovals()}>
+													刷新状态
+												</Button>
+											</div>
+										</AlertDescription>
+									</Alert>
+								)}
+								{data.pendingApprovals.length === 0 ? (
+									data.pendingApprovalGap.unresolvedThreads.length === 0 && !data.resourceErrors.threads && hiddenReconcileApprovals.length === 0 ? (
+										<div className="flex flex-col items-center justify-center gap-1 py-8 text-center text-xs text-muted-foreground">
+											暂无待确认事项
+										</div>
+									) : null
+								) : (
+									<div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-0.5">
+										{data.pendingApprovals.map((item) => {
+											const preview = approvalPreview(item.approval);
+											const summary = preview.subject || preview.recipient || preview.draft || preview.description || item.approval.tool_name;
+											const sourceLabel = item.folderName && item.threadGoal
+												? `${item.folderName} · ${item.threadGoal}`
+												: item.threadGoal ?? (item.sourceKind === "task" ? "后台任务" : "主聊天");
+											const isBusy = Boolean(data.busyApprovalIds[item.approval.id]);
+											const isReconcileFailed = data.reconcileFailedApprovalIds.has(item.approval.id);
+											return (
+												<Item key={item.approval.id} variant="outline" size="sm">
+													<ItemContent>
+														<div className="flex items-center justify-between gap-2">
+															<span className="min-w-0 truncate text-xs font-medium text-foreground">
+																{sourceLabel}
+															</span>
+															<div className="flex shrink-0 items-center gap-1">
+																{item.approval.user_only && (
+																	<Badge variant="secondary" aria-label="仅限本人亲手确认">
+																		<Lock strokeWidth={1.75} />
+																		<span>本人</span>
+																	</Badge>
+																)}
+																<Badge variant="outline" className="font-mono">
+																	{item.approval.tool_name}
+																</Badge>
+															</div>
+														</div>
+														<p className="line-clamp-2 break-words text-xs text-muted-foreground">
+															{summary}
+														</p>
+														<div className="mt-1 flex flex-wrap items-center gap-1.5">
+															<Button
+																type="button"
+																size="xs"
+																disabled={isBusy || isReconcileFailed}
+																onClick={() => void handleQuickApproval(item, "approve")}
+															>
+																<Check strokeWidth={2} />
+																<span>{isBusy ? "提交中…" : "批准"}</span>
+															</Button>
+															<Button
+																type="button"
+																variant="outline"
+																size="xs"
+																disabled={isBusy || isReconcileFailed}
+																onClick={() => void handleQuickApproval(item, "reject")}
+															>
+																<X strokeWidth={2} />
+																<span>拒绝</span>
+															</Button>
 															<Button
 																type="button"
 																variant="ghost"
 																size="xs"
 																onClick={() => {
 																	setApprovalsOpen(false);
-																	openThread(item.threadId!);
+																	handleAskAboutApproval(item.approval, {
+																		folderName: item.folderName,
+																		threadGoal: item.threadGoal,
+																	});
 																}}
 																className="text-muted-foreground hover:text-foreground"
 															>
-																打开线程
+																问 R
 															</Button>
+															{item.threadId && (
+																<Button
+																	type="button"
+																	variant="ghost"
+																	size="xs"
+																	onClick={() => {
+																		setApprovalsOpen(false);
+																		openThread(item.threadId!);
+																	}}
+																	className="text-muted-foreground hover:text-foreground"
+																>
+																	打开线程
+																</Button>
+															)}
+														</div>
+														{isReconcileFailed && (
+															<Alert variant="destructive" className="mt-1.5">
+																<AlertDescription className="text-xs">
+																	<div className="flex w-full items-center justify-between gap-2">
+																		<span>状态同步失败，请刷新确认</span>
+																		<Button
+																			type="button"
+																			variant="outline"
+																			size="xs"
+																			onClick={() => void handleReconcileApproval(item.approval)}
+																		>
+																			刷新状态
+																		</Button>
+																	</div>
+																</AlertDescription>
+															</Alert>
 														)}
-													</div>
-													{isReconcileFailed && (
-														<Alert variant="destructive" className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
-															<AlertDescription className="col-start-1 text-[11px]">
-																状态同步失败，请刷新确认
-															</AlertDescription>
-															<Button
-																type="button"
-																variant="link"
-																size="xs"
-																onClick={() => void handleReconcileApproval(item.approval)}
-																className="h-auto shrink-0 p-0 text-[11px]"
-															>
-																刷新状态
-															</Button>
-														</Alert>
-													)}
-												</CardContent>
-											</Card>
-										);
-									})}
-								</div>
-							)}
+													</ItemContent>
+												</Item>
+											);
+										})}
+									</div>
+								)}
+							</div>
 						</DropdownMenuContent>
 					</DropdownMenu>
 
@@ -880,22 +890,22 @@ export default function App() {
 				className={`router-avatar-slot absolute z-50 flex items-center justify-center ${view === "chat" ? "pointer-events-none" : "pointer-events-auto"}`}>
 				{view === "chat"
 					? <Avatar state={state} size={44} badge={approvalCount} />
-					: <button type="button" className="router-avatar flex size-7 items-center justify-center rounded-full outline-none transition-opacity duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+					: <Button type="button" variant="ghost" size="icon-sm" className="router-avatar"
 						aria-label={approvalCount ? `回到聊天，${approvalCount} 项逾期待审批` : approvalDot ? "回到聊天，有待审批" : "回到聊天"}
 						onClick={() => switchView("chat")}>
 						<Avatar state={approvalDot ? "waiting" : state} size={26} badge={approvalCount} dot={approvalDot} />
-					</button>}
+					</Button>}
 			</div>
 
 			{/* Top-bar "+" create action (TASK-31): placed in the window top bar
 			    on pages that support creation; inserts a prompt template into Chat. */}
-			{topCreateVisible && <div style={{ right: `calc(${cornerRight} + 36px)` }}
-				className="bar-fade-enter absolute top-2 z-50 flex h-8 items-center">
-				<button type="button" aria-label="新建自动化"
+			{topCreateVisible && <div style={{ "--top-create-right": `calc(${cornerRight} + 36px)` } as CSSProperties}
+				className="bar-fade-enter absolute top-2 right-[var(--top-create-right)] z-50 flex h-8 items-center">
+				<Button type="button" variant="ghost" size="icon-sm" aria-label="新建自动化"
 					onClick={handleCreateFromTopBar}
-					className="flex size-8 items-center justify-center rounded-full text-dim transition-colors duration-150 hover:bg-foreground/[0.07] hover:text-ink">
+					className="text-muted-foreground hover:text-foreground">
 					<Icon name="plus" size={16} />
-				</button>
+				</Button>
 			</div>}
 
 			{view === "chat" && showChatConnectionStatus && (
@@ -904,10 +914,14 @@ export default function App() {
 						data.coreUnresponsive ? "top-[calc(var(--chat-header-h)+2rem)]" : "top-[var(--chat-header-h)]"
 					}`}
 				>
-					<span className="pointer-events-auto flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">
-						<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-						{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-					</span>
+					<Alert role="status" className="pointer-events-auto w-auto max-w-full shadow-md">
+						<AlertDescription className="text-xs">
+							<div className="flex items-center gap-3">
+								<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+								{data.error && <Button type="button" variant="link" size="xs" onClick={() => void data.refresh()}>重试</Button>}
+							</div>
+						</AlertDescription>
+					</Alert>
 				</div>
 			)}
 
@@ -917,19 +931,14 @@ export default function App() {
 						data.coreUnresponsive || showChatConnectionStatus ? "top-[calc(var(--chat-header-h)+2.25rem)]" : "top-[calc(var(--chat-header-h)+0.25rem)]"
 					}`}
 				>
-					<div
-						role="alert"
-						className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-md"
-					>
-						<span className="min-w-0 truncate">{actionError}</span>
-						<button
-							type="button"
-							onClick={() => setActionError(null)}
-							className="shrink-0 text-dim underline underline-offset-2 hover:text-ink"
-						>
-							关闭
-						</button>
-					</div>
+					<Alert variant="destructive" className="pointer-events-auto w-auto max-w-full shadow-md">
+						<AlertDescription className="text-xs">
+							<div className="flex items-center gap-2">
+								<span className="min-w-0 truncate">{actionError}</span>
+								<Button type="button" variant="link" size="xs" onClick={() => setActionError(null)}>关闭</Button>
+							</div>
+						</AlertDescription>
+					</Alert>
 				</div>
 			)}
 
@@ -937,31 +946,30 @@ export default function App() {
 			{hasNonChatBanner && (
 				<div
 					data-slot="non-chat-banners"
-					className="shrink-0 flex flex-col items-center gap-1.5 border-b border-border/60 bg-background/95 px-4 pb-2 pt-[calc(var(--titlebar-h)+6px)]"
+					className="shrink-0 flex flex-col items-center gap-1.5 border-b border-border/60 bg-background px-4 pb-2 pt-[calc(var(--titlebar-h)+6px)]"
 				>
 					{data.coreUnresponsive && (
 						<div aria-hidden="true" className="h-7 shrink-0" />
 					)}
 					{showChatConnectionStatus && (
-						<span className="flex items-center gap-3 rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-sm" role="status">
-							<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
-							{data.error && <button type="button" className="text-dim underline underline-offset-2 hover:text-ink" onClick={() => void data.refresh()}>重试</button>}
-						</span>
+						<Alert role="status" className="w-auto max-w-full shadow-sm">
+							<AlertDescription className="text-xs">
+								<div className="flex items-center gap-3">
+									<span>{data.error ? "暂时无法同步，请检查服务连接。" : data.loading ? "正在连接…" : "连接已断开，正在重连…"}</span>
+									{data.error && <Button type="button" variant="link" size="xs" onClick={() => void data.refresh()}>重试</Button>}
+								</div>
+							</AlertDescription>
+						</Alert>
 					)}
 					{actionError && (
-						<div
-							role="alert"
-							className="flex max-w-full items-center gap-2 rounded-full border border-border bg-popover px-3 py-1 text-xs text-ink shadow-sm"
-						>
-							<span className="min-w-0 truncate">{actionError}</span>
-							<button
-								type="button"
-								onClick={() => setActionError(null)}
-								className="shrink-0 text-dim underline underline-offset-2 hover:text-ink"
-							>
-								关闭
-							</button>
-						</div>
+						<Alert variant="destructive" className="w-auto max-w-full shadow-sm">
+							<AlertDescription className="text-xs">
+								<div className="flex items-center gap-2">
+									<span className="min-w-0 truncate">{actionError}</span>
+									<Button type="button" variant="link" size="xs" onClick={() => setActionError(null)}>关闭</Button>
+								</div>
+							</AlertDescription>
+						</Alert>
 					)}
 				</div>
 			)}
@@ -1023,14 +1031,13 @@ export default function App() {
 					/>
 				)}
 				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
-					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
+					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center gap-1 py-8 text-center">
 						<p className="text-sm font-medium text-foreground">插件</p>
-						<p className="mt-1 text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
+						<p className="text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
 					</div>
 				</section>}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
-					{!hasNonChatBanner && <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]"
-						style={{ background: "linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%)" }} />}
+					{!hasNonChatBanner && <div aria-hidden="true" className="titlebar-veil pointer-events-none absolute inset-x-0 top-0 z-30 h-[calc(var(--titlebar-h)+16px)]" />}
 					<TaskDetail taskId={selectedTaskId} detail={selectedTaskDetail} taskView={selectedTaskView}
 						liveEvents={data.events} decisions={data.decisions}
 						onDecide={data.decide} onOpenArtifact={openArtifact}
@@ -1040,38 +1047,36 @@ export default function App() {
 					className="conversation view-enter bg-background relative isolate flex min-h-0 min-w-0 flex-col"
 					hidden={view !== "chat"}
 					aria-hidden={view !== "chat" || undefined}
-					style={view === "chat" ? undefined : { display: "none" }}
 					aria-label="聊天"
 				>
-					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]"
-						style={{ background: chatVeil }} />
+					<div data-chat-veil="" aria-hidden="true" className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-[var(--chat-content-top)]" />
 					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] flex-col items-center pt-[14px]">
 						{/* Spacer reserving exact vertical height for the floating persistent Router avatar. */}
 						<div className="h-[44px] w-[44px] shrink-0" aria-hidden="true" />
-					<div className="chat-status-capsule pointer-events-auto mt-1.5 inline-flex min-h-[30px] max-w-[min(460px,calc(100%-32px))] items-center justify-center gap-2 rounded-full border border-[var(--capsule-border)] bg-[var(--capsule-bg)] px-3.5 py-1 text-[12.5px] shadow-[var(--capsule-shadow)] transition-all duration-150">
+					<Badge variant="outline" className="chat-status-capsule pointer-events-auto mt-1.5 max-w-[min(460px,calc(100%-32px))] gap-2 bg-card shadow-xs">
 						{!hasWorkContent ? <>
-							<span className="font-medium leading-tight tracking-[-0.01em] text-ink">Lavender</span>
-							<span className="text-dim/55" aria-hidden="true">·</span>
-							<span className="text-dim" role="status">{stateLabels[state]}</span>
+							<span className="font-medium text-foreground">Lavender</span>
+							<span className="text-muted-foreground" aria-hidden="true">·</span>
+							<span className="text-muted-foreground" role="status">{stateLabels[state]}</span>
 						</> : <>
-							<span className="breathe size-1.5 shrink-0 rounded-full bg-bot" aria-hidden="true" />
-							{foregroundTask ? <button type="button" onClick={() => openTask(foregroundTask.task.id)}
-								className="min-w-0 max-w-[240px] truncate font-medium leading-tight text-ink transition-colors hover:text-bot">
-								{foregroundTask.task.goal}
-							</button> : running ? <button type="button" onClick={() => openTask(running.task.id)}
-								className="min-w-0 max-w-[200px] truncate font-medium leading-tight text-ink/90 transition-colors hover:text-bot">
-								{running.task.goal}
-							</button> : null}
-							<span className="shrink-0 text-dim" role="status">
+							<span className="breathe size-1.5 shrink-0 rounded-full bg-status-running" aria-hidden="true" />
+							{foregroundTask ? <Button type="button" variant="ghost" size="xs" onClick={() => openTask(foregroundTask.task.id)}
+								className="min-w-0 max-w-60 shrink">
+								<span className="truncate">{foregroundTask.task.goal}</span>
+							</Button> : running ? <Button type="button" variant="ghost" size="xs" onClick={() => openTask(running.task.id)}
+								className="min-w-0 max-w-52 shrink">
+								<span className="truncate">{running.task.goal}</span>
+							</Button> : null}
+							<span className="shrink-0 text-muted-foreground" role="status">
 								{running ? (foregroundTask ? `· ${stateLabels[state]}` : "· 后台中") : stateLabels[state]}
 							</span>
 							{running && <>
-								<span aria-hidden="true" className="shrink-0 text-dim/35">|</span>
-								{foregroundTask && <button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" onClick={() => setBackground(running.task.id)}>转后台</button>}
-								<button type="button" className="shrink-0 text-dim transition-colors hover:text-ink" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</button>
+								<span aria-hidden="true" className="shrink-0 text-muted-foreground/40">|</span>
+								{foregroundTask && <Button type="button" variant="ghost" size="xs" onClick={() => setBackground(running.task.id)}>转后台</Button>}
+								<Button type="button" variant="ghost" size="xs" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止"}</Button>
 							</>}
 						</>}
-					</div>
+					</Badge>
 				</header>
 					<Chat
 						visible={view === "chat"}
@@ -1125,7 +1130,9 @@ export default function App() {
 			</div>
 		</main>
 		{data.coreUnresponsive && <div className={`pointer-events-none absolute inset-x-0 z-[80] col-start-2 row-start-1 flex justify-center px-3 ${view === "chat" ? "top-[var(--chat-header-h)]" : "top-[var(--titlebar-h)]"}`}>
-			<span className="rounded-full border border-border bg-popover px-3 py-1 text-xs text-dim shadow-md" role="status">核心无响应，请重启</span>
+			<Alert role="status" className="w-auto shadow-md">
+				<AlertDescription className="text-xs">核心无响应，请重启</AlertDescription>
+			</Alert>
 		</div>}
 		{inboxOpen && <InboxDialog inbox={data.inbox} error={data.error} onRefresh={async () => { await data.refresh(); }}
 			onTask={taskId => { setInboxOpen(false); openTask(taskId); }} onClose={() => setInboxOpen(false)} />}

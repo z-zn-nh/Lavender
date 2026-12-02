@@ -24,8 +24,9 @@ test("no backdrop-filter is left on any full-width surface", () => {
   // re-run every frame while the window is dragged or resized.
   assert.doesNotMatch(app, /backdropFilter|WebkitBackdropFilter/, "App must not set a backdrop-filter");
   assert.doesNotMatch(dialog, /backdrop-blur/, "the modal overlay must not blur the whole window");
-  // The veil itself stays a plain black gradient.
-  assert.match(app, /style=\{\{ background: chatVeil \}\}/, "the veil must stay a plain gradient");
+  // The veil itself stays a plain gradient without inline style.
+  assert.match(app, /className="chat-veil pointer-events-none absolute inset-x-0 top-0 z-40 h-\[var\(--chat-content-top\)\]"/, "the veil must use .chat-veil");
+  assert.match(css, /\.chat-veil\s*\{[^}]*background:\s*linear-gradient\(/, "the veil must stay a plain gradient");
 });
 
 test("the resting avatar carries no infinite animation or blurred halo", () => {

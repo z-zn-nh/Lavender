@@ -196,7 +196,7 @@ test("the core notice is text-only and mounted once above all views and settings
     return null;
   }
 
-  const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<span[^>]*role="status">核心无响应，请重启<\/span>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/.exec(app);
+  const bannerMatch = /<\/main>\s*\{data\.coreUnresponsive && <div className=\{`(pointer-events-none [^`]*z-\[80\][^`]*)`\}>\s*<Alert role="status"[^>]*>\s*<AlertDescription[^>]*>核心无响应，请重启<\/AlertDescription>\s*<\/Alert>\s*<\/div>\}\s*(?:\{inboxOpen && <InboxDialog[\s\S]*?\/>\s*\}\s*)?\{settings && <SettingsDialog/.exec(app);
   assert.ok(bannerMatch, "App.tsx must mount the coreUnresponsive banner above dialogs");
   const bannerZValues = extractZIndices(bannerMatch[1]);
   assert.deepEqual(bannerZValues, [80]);

@@ -21,7 +21,7 @@ test("expanded sidebar renders v5 folder-grouped single-line threads and wires f
 	assert.match(threadsTree, /group\.threads\.map\(\(thread\) =>/);
 	assert.match(threadsTree, /onSelectThread\(thread\.id\)/);
 	assert.match(threadsTree, /const isActive = view === "thread" && selectedThreadId === thread\.id;/);
-	assert.match(threadsTree, /<span className="min-w-0 flex-1 truncate text-\[13px\] leading-5">\s*\{thread\.goal\}\s*<\/span>/);
+	assert.match(threadsTree, /<span className="min-w-0 flex-1 truncate text-sm">\s*\{thread\.goal\}\s*<\/span>/);
 	assert.match(threadsTree, /\{meta\}/);
 
 	// App passes folders, threads, panels, selectedThreadId and onSelectThread={openThread} onto <Sidebar />.

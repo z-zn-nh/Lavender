@@ -31,7 +31,7 @@ test("Task progress card floats below titlebar without top-edge collision or 任
 
 test("Sidebar v5 folder-thread tree uses quiet header/rows and keeps Settings + Workers in SidebarFooter (TASK-39 #3 & #5 / V5-4b)", () => {
 	assert.match(sidebar, /aria-label="文件夹与线程"/);
-	assert.match(sidebar, /h-\[30px\] w-full min-w-0 items-center gap-2/);
+	assert.match(sidebar, /size="sm"[^\n]*className="[^"]*w-full min-w-0 items-center justify-start gap-2/);
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
 });
 
@@ -51,7 +51,7 @@ test("Sidebar places thread time in tooltip, top-bar aligns ball gap with search
 	assert.match(sidebar, /onClick=\{\(\) => onOpenSearch\?\.\(\)\}/);
 
 	// Collapsed Search adds mr-1.5 so first TaskBall matches 20px icon-to-icon spacing with toggle <-> search
-	assert.match(app, /collapsed && <button type="button" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="mr-1\.5 flex size-8/);
+	assert.match(app, /collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="sidebar-top-search mr-1\.5/);
 	assert.match(taskBallMenu, /<div className="flex items-center gap-1">/);
 	assert.match(taskBallMenu, /className="task-ball-trigger"/);
 
@@ -73,7 +73,7 @@ test("Sidebar places thread time in tooltip, top-bar aligns ball gap with search
 
 	// Single unified Muse-style chat header capsule & higher avatar: shows Lavender name only when there is no work content
 	assert.match(app, /const hasWorkContent = Boolean\(running \|\| state !== "idle"\);/);
-	assert.match(app, /chat-status-capsule[\s\S]*?min-h-\[30px\][\s\S]*?px-3\.5 py-1/);
+	assert.match(app, /<Badge variant="outline" className="chat-status-capsule[\s\S]*?bg-card shadow-xs">/);
 	assert.match(app, /\{!hasWorkContent \? <>\s*<span[^>]*>Lavender<\/span>/);
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
@@ -101,7 +101,7 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.equal(readTheme({ getItem: () => "invalid" }), "dark");
 });
 
-test("Solid theme chat background (fix37), circular Settings badge, and seamless flat Search rail work cleanly (Round 5 / fix37)", () => {
+test("Solid theme chat background (fix37), default Settings button, and seamless flat Search rail work cleanly (Round 5 / fix37)", () => {
 	// Solid theme background replaced wallpaper presets in fix37; legacy stored keys fall back to "none".
 	assert.deepEqual(CHAT_BG_OPTIONS.map(o => o.id), ["none"]);
 	assert.equal(readChatBg({ getItem: () => null }), "none");
@@ -111,8 +111,9 @@ test("Solid theme chat background (fix37), circular Settings badge, and seamless
 	assert.match(chat, /USER_BUBBLE_SURFACE/);
 	assert.match(chat, /ASSISTANT_BUBBLE_SURFACE/);
 
-	// Circular bottom-left Settings badge when collapsed + SidebarFooter Workers trigger
-	assert.match(app, /sidebar-settings-toggle[^"]*rounded-full/);
+	// Bottom-left Settings badge when collapsed uses default Button size="icon-sm" + SidebarFooter Workers trigger
+	assert.match(app, /<Button type="button" variant="outline" size="icon-sm"[\s\S]*?className="sidebar-settings-toggle/);
+	assert.doesNotMatch(app, /sidebar-settings-toggle[^"]*rounded-full/);
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenWorkers\?\.\(\)/);
 
 	// Seamless full-height Search rail without floating card box-shadow or nested card shadows

@@ -34,9 +34,8 @@ test("chat view uses solid theme background with zero background images while pr
 	assert.doesNotMatch(app, /PhotoBackground|AsciiBackdrop|ChatBackdrop/);
 	assert.doesNotMatch(app, /切换聊天背景|data-chat-bg/);
 	assert.match(app, /className="conversation[^"]*\bbg-background\b/);
-	assert.match(app, /const chatVeil = "linear-gradient\(/);
-	assert.match(app, /data-chat-veil=""/);
-	assert.match(app, /var\(--veil-solid\)/);
+	assert.match(app, /data-chat-veil=""[^\n]*className="chat-veil/);
+	assert.match(css, /\.chat-veil\s*\{[^}]*background:\s*linear-gradient\([^;]*var\(--veil-solid\)/);
 
 	assert.doesNotMatch(settings, /聊天背景图片|聊天背景预设|CHAT_WALLPAPERS|BG_SWATCH/);
 	assert.match(settings, /aria-label="外观模式"/);

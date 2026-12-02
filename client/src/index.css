@@ -1096,7 +1096,15 @@
 		animation-delay: 0.36s;
 	}
 
-	/* Chat header veil. */
+	/* Chat & task header veils. */
+	.titlebar-veil {
+		background: linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--titlebar-h), var(--veil-transparent) 100%);
+	}
+
+	.chat-veil {
+		background: linear-gradient(to bottom, var(--veil-solid) 0px, var(--veil-solid) var(--chat-header-h), var(--veil-transparent) var(--chat-content-top));
+	}
+
 	[data-chat-veil] {
 		transition: opacity 220ms ease-out;
 	}

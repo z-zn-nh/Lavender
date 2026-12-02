@@ -29,7 +29,7 @@ test("Task balls appear in shared top bar only when collapsed; clicking a ball t
 	const topBarMatch = /<div className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\] flex h-10[\s\S]*?<TaskBallMenu[\s\S]*?<\/div>\s*<\/div>/.exec(app);
 	assert.ok(topBarMatch, "App renders top bar with TaskBallMenu");
 	assert.match(topBarMatch[0], /\{renderTopBalls &&[\s\S]*?<TaskBallMenu/, "TaskBallMenu renders inside topBallsVisible/renderTopBalls fade container");
-	assert.match(topBarMatch[0], /collapsed && <button type="button" aria-label="搜索"[\s\S]*?<TaskBallMenu/);
+	assert.match(topBarMatch[0], /collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索"[\s\S]*?<TaskBallMenu/);
 
 	// Clicking ball buttons or +N only toggles menu, never calls onSelectTask directly.
 	const triggers = [...taskBallMenu.matchAll(/className="task-ball-(?:trigger|overflow)[^"]*"/g)];
