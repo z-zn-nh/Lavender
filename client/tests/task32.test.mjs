@@ -20,8 +20,8 @@ test("compact outer spacing and shadcn sidebar nav rows (TASK-32 #1 / TASK-35 / 
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(controls, /right-3 top-2 z-\[70\] flex h-8 items-center/);
 	assert.match(sidebar, /bg-sidebar/);
-	assert.match(sidebar, /<SidebarHeader[\s\S]*?flex h-11 shrink-0 items-center justify-between/);
-	assert.match(sidebar, /<SidebarContent[\s\S]*?aria-label="文件夹与线程"/);
+	assert.match(sidebar, /<SidebarHeader[\s\S]*?flex h-8 shrink-0 items-center justify-between gap-1 px-1/);
+	assert.match(sidebar, /<SidebarContent[\s\S]*?aria-label="Threads"/);
 	assert.match(chat, /<div className="(?=[^"]*\bshrink-0\b)(?=[^"]*\bmin-w-0\b)(?=[^"]*\bpb-5\b)(?=[^"]*\bpt-2\b)[^"]*">/);
 });
 
@@ -32,16 +32,16 @@ test("page title sits inside top bar row both expanded and collapsed (TASK-32 #2
 	assert.match(pageView, /pt-\[calc\(var\(--titlebar-h\)\+8px\)\]/);
 });
 
-test("v5 outputs nav entries and bottom Settings + Workers row render cleanly (TASK-33 #1 / TASK-34 #3 / V5-4b)", () => {
-	const outputsMatch = /aria-label="R 的产出"([\s\S]*?)<\/SidebarContent>/.exec(sidebar);
-	assert.ok(outputsMatch, "Sidebar renders R 的产出 tab content");
-	assert.match(outputsMatch[1], /onNavigate\("library"\)[\s\S]*?成果与历史任务/);
-	assert.match(outputsMatch[1], /onNavigate\("automation"\)[\s\S]*?自动化/);
-	assert.match(outputsMatch[1], /onNavigate\("connectors"\)[\s\S]*?连接器/);
+test("fix39 top nav entries, Threads menu Workers action, and bottom Settings + Connectors row render cleanly (fix39 + V5)", () => {
+	assert.match(sidebar, /onNavigate\("plugins"\)[\s\S]*?<span>插件<\/span>/);
+	assert.match(sidebar, /onNavigate\("library"\)[\s\S]*?<span>空间<\/span>/);
+	assert.match(sidebar, /onNavigate\("automation"\)[\s\S]*?<span>自动化<\/span>/);
+	assert.match(sidebar, /onOpenWorkers\(\)[\s\S]*?后台 Worker · \$\{workersCount\}/);
 	const footerMatch = /<SidebarFooter[^>]*>([\s\S]*?)<\/SidebarFooter>/.exec(sidebar);
 	assert.ok(footerMatch, "Sidebar renders SidebarFooter");
 	assert.match(footerMatch[1], /<span>设置<\/span>/);
-	assert.match(footerMatch[1], /<Badge[^>]*>后台 · \{workersCount\}<\/Badge>/);
+	assert.match(footerMatch[1], /aria-label="连接器"/);
+	assert.doesNotMatch(footerMatch[1], /后台 · \{workersCount\}/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/, "collapsed bottom-left shows Settings only without Connectors");
 });

@@ -84,19 +84,21 @@ const taskBallMenu = read("../src/TaskBallMenu.tsx");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
 
-test("v5 sidebar keeps workspace entries in Outputs tab and Settings + Workers in footer (TASK-33 #1 / V5-4b)", () => {
+test("fix39 sidebar keeps top nav + Connectors footer + Settings + Threads menu Workers (TASK-33 #1 / fix39 + V5)", () => {
+	assert.match(sidebar, /onNavigate\("plugins"\)/);
 	assert.match(sidebar, /onNavigate\("library"\)/);
 	assert.match(sidebar, /onNavigate\("automation"\)/);
 	assert.match(sidebar, /onNavigate\("connectors"\)/);
-	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /onOpenWorkers\(\)/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onNavigate\("connectors"\)[\s\S]*?<span className="sr-only">连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 });
 
 const workspaceModel = read("../src/workspaceModel.ts");
 
-test("sidebar shows v5 folder-thread tree while collapsed state moves balls to TaskBallMenu", () => {
-	assert.match(sidebar, /aria-label="文件夹与线程"/);
-	assert.match(sidebar, /aria-label="R 的产出"/);
+test("sidebar shows fix39 Threads section with V5 folders while collapsed state moves balls to TaskBallMenu", () => {
+	assert.match(sidebar, /aria-label="Threads"/);
+	assert.match(sidebar, /<span>All projects<\/span>[\s\S]*?<span>No project<\/span>/);
 	assert.match(app, /const topBallsVisible = collapsed && activeTasks\.length > 0;/);
 	assert.match(app, /<TaskBallMenu/);
 });

@@ -67,8 +67,7 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 		["activityView.tsx", activityView],
 	]) {
 		if (name === "Sidebar.tsx") {
-			assert.match(src, /aria-label="新建"[\s\S]*?<TooltipContent[^>]*>新建线程 \/ 登记文件夹<\/TooltipContent>/);
-			assert.match(src, /<TooltipContent side="right">回到主聊天 · Ctrl\+0<\/TooltipContent>/);
+			assert.match(src, /aria-label="新建线程"[\s\S]*?<TooltipContent>\{folders\.length === 0 \? "先登记文件夹" : "新建线程"\}<\/TooltipContent>/);
 		} else {
 			assert.doesNotMatch(src, /TooltipProvider|TooltipContent|TooltipTrigger|<Tooltip\b/, `${name} must not render Radix Tooltip`);
 		}
@@ -85,7 +84,7 @@ test("chat header stacks big avatar above Lavender pill, Router avatar uses FLIP
 	assert.match(app, /Lavender<\/span>/);
 	assert.match(app, /useLayoutEffect\(/);
 	assert.match(app, /prevAvatarRect\.current/);
-	assert.match(sidebar, /<SidebarFooter[\s\S]*?<span>设置<\/span>[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?aria-label="连接器"[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(pageView, /export type PageKind = "library" \| "automation" \| "connectors";/);
 	assert.match(pageView, /className="[^"]*\bjustify-center\b[^"]*pt-\[calc\(var\(--titlebar-h\)\+8px\)\]"/);

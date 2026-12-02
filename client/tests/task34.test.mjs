@@ -11,15 +11,15 @@ const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 const taskBallMenu = read("../src/TaskBallMenu.tsx");
 
-test("Sidebar renders v5 folder-thread tree, Outputs view, and bottom Settings + Workers pill (V5-4b)", () => {
-	assert.match(sidebar, /aria-label="文件夹与线程"/);
-	assert.match(sidebar, /aria-label="R 的产出"/);
+test("Sidebar renders fix39 top nav, Threads list with project scope & Workers menu, and bottom Settings + Connectors footer (fix39 + V5)", () => {
+	assert.match(sidebar, /aria-label="Threads"/);
 	assert.doesNotMatch(sidebar, /还没有 Task/);
 	assert.match(sidebar, /aria-label="搜索"/);
-	assert.match(sidebar, /aria-label="新建"/);
-	assert.match(sidebar, /成果与历史任务/);
-	assert.match(sidebar, /<span[^>]*>连接器<\/span>/);
-	assert.match(sidebar, /<Badge[^>]*>后台 · \{workersCount\}<\/Badge>/);
+	assert.match(sidebar, /aria-label="登记文件夹"/);
+	assert.match(sidebar, /aria-label="新建线程"/);
+	assert.match(sidebar, /<span>空间<\/span>/);
+	assert.match(sidebar, /<span className="sr-only">连接器<\/span>/);
+	assert.match(sidebar, /后台 Worker · \$\{workersCount\}/);
 	assert.match(app, /aria-label="设置"/);
 });
 

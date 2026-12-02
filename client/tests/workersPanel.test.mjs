@@ -36,8 +36,8 @@ test("Worker retry, pause and resume use existing endpoints, busy lock and stabl
   assert.match(api, /export function resumeWorker\(workerId: string\): Promise<WorkerStatusView>/);
 });
 
-test("Sidebar Worker badge opens the same read/pause/resume dialog without exposing custom controls", () => {
-  assert.match(sidebar, /<Button[\s\S]*?aria-label=\{workersError \? `后台 · \$\{workersCount\}，同步失败` : `后台 · \$\{workersCount\}`\}[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/Button>/);
+test("Sidebar Workers menu item opens the same read/pause/resume dialog without exposing custom controls", () => {
+  assert.match(sidebar, /<DropdownMenuItem[\s\S]*?onOpenWorkers\(\)[\s\S]*?workersError \? `后台 Worker · \$\{workersCount\}（同步失败）` : `后台 Worker · \$\{workersCount\}`[\s\S]*?<\/DropdownMenuItem>/);
   assert.match(app, /<WorkersDialog open=\{workersOpen\}/);
   assert.match(app, /workers=\{data\.workers\} activeCount=\{data\.activeWorkerCount\}/);
   assert.match(app, /onPauseWorker=\{data\.pauseWorker\} onResumeWorker=\{data\.resumeWorker\}/);

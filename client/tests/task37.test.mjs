@@ -9,20 +9,20 @@ const css = read("../src/index.css");
 const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 
-test("expanded sidebar renders v5 folder-grouped single-line threads and wires folders/threads in App (V5-4b)", () => {
+test("expanded sidebar renders v5 folder-grouped 2-line fix39 threads and wires folders/threads in App (fix39 + V5)", () => {
 	assert.match(sidebar, /groupThreadsByFolder\(folders,\s*threads\)/);
 	assert.doesNotMatch(sidebar, /sortedTasks[\s\S]*?(?:MAX_SIDEBAR_TASKS|\.slice\()/);
 
-	const threadsTreeMatch = /aria-label="文件夹与线程"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
-	assert.ok(threadsTreeMatch, "Sidebar renders 文件夹与线程 view");
+	const threadsTreeMatch = /aria-label="Threads"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
+	assert.ok(threadsTreeMatch, "Sidebar renders Threads view");
 	const threadsTree = threadsTreeMatch[0];
 	assert.doesNotMatch(threadsTree, /还没有 Task/);
 	assert.match(threadsTree, /groups\.map\(\(group\) =>/);
-	assert.match(threadsTree, /group\.threads\.map\(\(thread\) =>/);
-	assert.match(threadsTree, /onSelectThread\(thread\.id\)/);
-	assert.match(threadsTree, /const isActive = view === "thread" && selectedThreadId === thread\.id;/);
-	assert.match(threadsTree, /<span className="min-w-0 flex-1 truncate text-sm">\s*\{thread\.goal\}\s*<\/span>/);
-	assert.match(threadsTree, /\{meta\}/);
+	assert.match(threadsTree, /group\.threads\.map\(renderThreadItem\)/);
+	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
+	assert.match(sidebar, /const isActive = view === "thread" && selectedThreadId === thread\.id;/);
+	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
+	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 
 	// App passes folders, threads, panels, selectedThreadId and onSelectThread={openThread} onto <Sidebar />.
 	const sidebarMount = /<Sidebar\b[\s\S]*?\/>/.exec(app);

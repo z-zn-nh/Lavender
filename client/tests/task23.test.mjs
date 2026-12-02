@@ -23,13 +23,13 @@ test("the collapse toggle persists in App without remounting (TASK-31)", () => {
   assert.match(app, /onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
 });
 
-test("the sidebar shows clean v5 folder-thread tree and outputs tab without legacy Inbox or 订阅 (TASK-37 / V5-4b)", () => {
-  assert.match(sidebar, /aria-label="文件夹与线程"/, "v5 sidebar renders folder-grouped thread tree");
-  assert.match(sidebar, /aria-label="R 的产出"/, "v5 sidebar renders R outputs view");
-  assert.match(sidebar, /onNavigate\("library"\)/, "outputs tab binds legacy results/tasks view");
-  assert.match(sidebar, /onNavigate\("automation"\)/, "outputs tab binds automation view");
-  assert.match(sidebar, /onNavigate\("connectors"\)/, "outputs tab binds connectors view");
-  assert.match(sidebar, /aria-label="侧栏视图切换"/, "v5 sidebar includes segmented view switcher");
+test("the sidebar shows fix39 nav and Threads section without legacy Inbox, 订阅, or bottom switcher (TASK-37 / fix39 + V5)", () => {
+  assert.match(sidebar, /aria-label="Threads"/, "fix39 sidebar renders Threads section");
+  assert.match(sidebar, /onNavigate\("plugins"\)/, "top nav binds plugins view");
+  assert.match(sidebar, /onNavigate\("library"\)/, "top nav binds space/library view");
+  assert.match(sidebar, /onNavigate\("automation"\)/, "top nav binds automation view");
+  assert.match(sidebar, /onNavigate\("connectors"\)/, "footer action binds connectors view");
+  assert.doesNotMatch(sidebar, /aria-label="侧栏视图切换"/, "fix39 sidebar omits the bottom segmented view switcher");
   assert.doesNotMatch(sidebar, /还没有 Task/, "empty Task state still omits placeholder copy");
   assert.doesNotMatch(sidebar, /<span>订阅<\/span>/, "the legacy 订阅 nav section is gone");
   assert.doesNotMatch(sidebar, /InboxButton/, "the Inbox button is gone");

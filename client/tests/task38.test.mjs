@@ -13,21 +13,22 @@ test("expanded SidebarFooter shows Settings + Workers pill while collapsed shows
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3/);
 	assert.doesNotMatch(sidebar, /aria-label="设置"/, "Sidebar avoids rendering a duplicate collapsed Settings button");
 
-	// Expanded SidebarFooter renders Settings button alongside Workers pill.
-	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onOpenWorkers\?\.\(\)[\s\S]*?<Badge[^>]*>后台 · \{workersCount\}<\/Badge>[\s\S]*?<\/SidebarFooter>/);
+	// Expanded SidebarFooter renders Settings button alongside Connectors action, while Workers stays in Threads menu.
+	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?onOpenSettings\?\.\("settings"\)[\s\S]*?<span>设置<\/span>[\s\S]*?onNavigate\("connectors"\)[\s\S]*?<span className="sr-only">连接器<\/span>[\s\S]*?<\/SidebarFooter>/);
+	assert.match(sidebar, /onOpenWorkers\(\)/);
 });
 
-test("sidebar v5 thread items keep 32px single-line truncation guards, hover meta, and real map calls", () => {
-	const threadsTreeMatch = /aria-label="文件夹与线程"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
-	assert.ok(threadsTreeMatch, "Sidebar renders v5 folder-thread tree");
+test("sidebar v5 thread items keep 2-line truncation guards, runtime metadata, and real map calls (fix39 + V5)", () => {
+	const threadsTreeMatch = /aria-label="Threads"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
+	assert.ok(threadsTreeMatch, "Sidebar renders Threads section");
 	const threadsTree = threadsTreeMatch[0];
 	assert.match(threadsTree, /groups\.map\(\(group\) =>/);
-	assert.match(threadsTree, /group\.threads\.map\(\(thread\) =>/);
-	assert.match(threadsTree, /size="sm"[^\n]*className="[^"]*w-full min-w-0 items-center justify-start gap-2/);
-	assert.match(threadsTree, /<ThreadStatusBall thread=\{thread\} \/>/);
-	assert.match(threadsTree, /<span className="min-w-0 flex-1 truncate text-sm">\s*\{thread\.goal\}\s*<\/span>/);
-	assert.match(threadsTree, /\{meta\}/);
-	assert.match(threadsTree, /onSelectThread\(thread\.id\)/);
+	assert.match(threadsTree, /group\.threads\.map\(renderThreadItem\)/);
+	assert.match(sidebar, /size="lg"/);
+	assert.match(sidebar, /<ThreadStatusBall thread=\{thread\} \/>/);
+	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
+	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
+	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
 
 	const sidebarMount = /<Sidebar\b[\s\S]*?\/>/.exec(app);
 	assert.ok(sidebarMount, "App.tsx must mount <Sidebar />");

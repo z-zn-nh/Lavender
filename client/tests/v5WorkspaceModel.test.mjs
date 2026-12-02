@@ -1657,11 +1657,11 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(hook, /threadDetailVersionRef/);
 
 	assert.match(sidebar, /export const SIDEBAR_DEFAULT_WIDTH = 256;/);
-	assert.match(sidebar, /role="tablist"[\s\S]*?<span>线程<\/span>[\s\S]*?<span>产出<\/span>/);
-	assert.match(sidebar, /后台 · \{workersCount\}/);
+	assert.match(sidebar, /"--sidebar-width": "var\(--left-w\)"/);
+	assert.match(sidebar, /后台 Worker · \$\{workersCount\}/);
 	assert.match(sidebar, /foldersOrThreadsError/);
-	assert.match(sidebar, /panelsError/);
-	assert.doesNotMatch(sidebar, /All projects|No project/);
+	assert.match(sidebar, /All projects[\s\S]*?No project/);
+	assert.doesNotMatch(sidebar, /aria-label="侧栏视图切换"/);
 	assert.match(workers, /暂停|恢复/);
 	assert.match(workers, /loadError/);
 	assert.match(panelView, /让 R 整理此面板/);

@@ -8,7 +8,7 @@ import type { ResourceErrors } from "./useWorkspace";
 
 export type SettingsPage = "rename" | "persona" | "settings";
 export type NavTarget = "library" | "automation" | "connectors" | "plugins";
-export type SidebarTab = "threads" | "outputs";
+export type ProjectScope = "all" | "none" | (string & {});
 
 export interface SidebarProps {
 	view: string;
