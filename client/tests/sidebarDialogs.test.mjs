@@ -68,13 +68,15 @@ let createRoot;
 let CreateThreadDialog;
 let RegisterFolderDialog;
 let RssRebindDialog;
+let ThreadApprovalPlaceholder;
 try {
-	const [reactMod, reactDomClientMod, createThreadMod, registerFolderMod, rssRebindMod] = await Promise.all([
+	const [reactMod, reactDomClientMod, createThreadMod, registerFolderMod, rssRebindMod, approvalPlaceholderMod] = await Promise.all([
 		import("react"),
 		import("react-dom/client"),
 		import("../src/CreateThreadDialog.tsx"),
 		import("../src/RegisterFolderDialog.tsx"),
 		import("../src/RssRebindDialog.tsx"),
+		import("../src/ThreadApprovalPlaceholder.tsx"),
 	]);
 	act = reactMod.act;
 	createElement = reactMod.createElement;
@@ -82,6 +84,7 @@ try {
 	CreateThreadDialog = createThreadMod.CreateThreadDialog;
 	RegisterFolderDialog = registerFolderMod.RegisterFolderDialog;
 	RssRebindDialog = rssRebindMod.RssRebindDialog;
+	ThreadApprovalPlaceholder = approvalPlaceholderMod.ThreadApprovalPlaceholder;
 } finally {
 	hooks.deregister();
 	bootstrapDom.window.close();
@@ -439,4 +442,46 @@ test("RSS rebind requires explicit choices, keeps the draft on error and retries
 	assert.equal(doc.querySelector('input[type="url"]').value, "");
 	assert.equal(doc.querySelector('[role="radio"][aria-checked="true"]'), null);
 	assert.equal(button("确认并保存重绑").disabled, true);
+});
+
+test("thread approval placeholder defaults off, persists per thread, and makes no requests", async (t) => {
+	const env = setupDom(t);
+	const doc = env.window.document;
+	const requests = t.mock.fn(async () => { throw new Error("Switch must stay local"); });
+	t.after(env.setGlobal("fetch", requests));
+	const view = id => createElement(ThreadApprovalPlaceholder, { key: id, threadId: id });
+	const control = () => doc.querySelector('[role="switch"]');
+	const isChecked = () => control().getAttribute("aria-checked") === "true";
+	const toggle = () => act(async () => { control().click(); });
+	await env.render(view("thread-a"));
+	assert.equal(isChecked(), false);
+	assert.match(control().labels[0].textContent, /免审批（占位）/);
+	assert.match(doc.getElementById(control().getAttribute("aria-describedby")).textContent, /不会改变任何审批要求/);
+	await toggle();
+	assert.equal(isChecked(), true);
+	await env.render(view("thread-b"));
+	assert.equal(isChecked(), false);
+	await env.render(null);
+	await env.render(view("thread-a"));
+	assert.equal(isChecked(), true);
+	await toggle();
+	await env.render(null);
+	await env.render(view("thread-a"));
+	assert.equal(isChecked(), false);
+	assert.equal(requests.mock.callCount(), 0);
+});
+
+test("thread approval placeholder retains its value if storage fails and allows retry", async (t) => {
+	const env = setupDom(t);
+	const doc = env.window.document;
+	await env.render(createElement(ThreadApprovalPlaceholder, { threadId: "thread-a" }));
+	const control = doc.querySelector('[role="switch"]');
+	const write = t.mock.method(env.window.Storage.prototype, "setItem", () => { throw new Error("Storage unavailable"); });
+	await act(async () => { control.click(); });
+	assert.equal(control.getAttribute("aria-checked"), "false");
+	assert.match(doc.querySelector('[role="alert"]').textContent, /无法保存本机偏好/);
+	write.mock.restore();
+	await act(async () => { control.click(); });
+	assert.equal(control.getAttribute("aria-checked"), "true");
+	assert.equal(doc.querySelector('[role="alert"]'), null);
 });

@@ -25,6 +25,7 @@ import { getThreadDiff } from "./api";
 import { parseDiff } from "./panel";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import ThreadApprovalCard from "./ThreadApprovalCard";
+import { ThreadApprovalPlaceholder } from "./ThreadApprovalPlaceholder";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
@@ -792,6 +793,8 @@ export default function ThreadView({
               )}
             </CardContent>
           </Card>
+
+          {thread?.id === threadId && <ThreadApprovalPlaceholder key={threadId} threadId={threadId} />}
 
           {stickyApprovals.length > 0 && (
             <div
