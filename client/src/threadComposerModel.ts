@@ -129,7 +129,7 @@ export function resolveThreadModelLabel(
 export function resolveReasoningLabel(effort: string | null | undefined): string {
   const normalized = cleanSettingValue(effort);
   if (!normalized) return "默认";
-  return REASONING_EFFORT_LABELS[normalized] ?? normalized;
+  return REASONING_EFFORT_LABELS[normalized.toLowerCase()] ?? "默认";
 }
 
 export function threadReasoningOptions(

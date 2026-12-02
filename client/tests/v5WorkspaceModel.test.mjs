@@ -2417,3 +2417,53 @@ test("F4: formatThreadEventSummary formats Pi tool progress into human-readable 
 	assert.equal(formatThreadEventSummary(mk("task.updated", { status: "running" })).title, "");
 	assert.equal(formatThreadEventSummary(mk("custom.raw_event", {})).title, "");
 });
+
+test("F5: thread labels, steer hints, and event summaries avoid raw backend enums and internal ids", () => {
+	assert.equal(threadMetaLabel({ adapter: "codex_app_server", role: "writer" }), "Codex · 写");
+	assert.equal(threadMetaLabel({ adapter: "claude_agent_sdk", role: "reviewer" }), "Claude · 审");
+	assert.equal(threadMetaLabel({ adapter: "gemini_acp", role: "writer" }), "Gemini · 写");
+
+	assert.equal(
+		resolveThreadStatus({ active: false, pending_approvals: 0, status: "unknown_backend_status" }).label,
+		"空闲",
+	);
+
+	const busyQueueOnly = threadSteerCapabilityHint({
+		status: "running",
+		active: true,
+		latest_run: { id: "r1", status: "running", created_at: "2026-12-03T00:00:00Z" },
+		capabilities: { supports_steer: "queue_only" },
+	});
+	assert.doesNotMatch(busyQueueOnly.hintText ?? "", /supports_steer|queue_only|steer/i);
+
+	const idleQueueOnly = threadSteerCapabilityHint({
+		status: "completed",
+		active: false,
+		latest_run: null,
+		capabilities: { supports_steer: "queue_only" },
+	});
+	assert.doesNotMatch(idleQueueOnly.hintText ?? "", /supports_steer|queue_only|steer/i);
+
+	const mk = (kind, payload = {}) => ({
+		id: 1,
+		conversation_id: "thread:t1",
+		kind,
+		trust: "core",
+		created_at: "2026-12-03T00:00:00Z",
+		payload,
+	});
+	assert.equal(formatThreadEventSummary(mk("runs.created", { id: "run-abcdef1234" })).detail, null);
+	assert.equal(formatThreadEventSummary(mk("run.started", { run_id: "run-abcdef1234" })).detail, null);
+	assert.equal(
+		formatThreadEventSummary(mk("approval.authorization_consumed", { decision: "approved" })).detail,
+		"已批准",
+	);
+	assert.equal(
+		formatThreadEventSummary(mk("approval.authorization_consumed", { decision: "denied" })).detail,
+		"已拒绝",
+	);
+	assert.equal(
+		formatThreadEventSummary(mk("pi.approval_applied", { status: "applied" })).detail,
+		"已投递",
+	);
+});

@@ -139,6 +139,8 @@ test("resolveThreadComposerSettings backfills server settings, gates capabilitie
   assert.equal(resolveReasoningLabel("minimal"), "极低");
   assert.equal(resolveReasoningLabel("xhigh"), "极高");
   assert.equal(resolveReasoningLabel("max"), "最高");
+  assert.equal(resolveReasoningLabel("HIGH"), "高");
+  assert.equal(resolveReasoningLabel("unknown_effort"), "默认");
 
   const claudeView = resolveThreadComposerSettings({
     adapter: "claude_agent_sdk",

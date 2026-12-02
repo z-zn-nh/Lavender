@@ -92,6 +92,16 @@ const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
 const EMPTY_APPROVAL_MAP: ReadonlyMap<string, Approval> = new Map();
 const EMPTY_DECISIONS: Record<string, string> = {};
+const PROMPT_FEEDBACK_AUTO_DISMISS_MS = 4000;
+const PROMPT_ECHO_EVENT_KINDS: ReadonlySet<string> = new Set([
+  "feedback.created",
+  "thread.message",
+  "thread.prompt_queued",
+  "thread.steer",
+  "pi.steer",
+  "runs.created",
+  "task.updated",
+]);
 
 export default function ThreadView({
   threadId,
@@ -200,6 +210,8 @@ export default function ThreadView({
   const [promptDraft, setPromptDraft] = useState("");
   const [promptBusy, setPromptBusy] = useState(false);
   const [promptFeedback, setPromptFeedback] = useState<string | null>(null);
+  const promptFeedbackTimerRef = useRef<number | null>(null);
+  const promptFeedbackActiveRef = useRef(false);
   const [promptError, setPromptError] = useState<string | null>(null);
 
   const [cancelBusy, setCancelBusy] = useState<"run" | "thread" | null>(null);
@@ -218,6 +230,31 @@ export default function ThreadView({
   });
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
+  const clearPromptFeedback = useCallback(() => {
+    if (promptFeedbackTimerRef.current !== null) {
+      window.clearTimeout(promptFeedbackTimerRef.current);
+      promptFeedbackTimerRef.current = null;
+    }
+    promptFeedbackActiveRef.current = false;
+    setPromptFeedback(null);
+  }, []);
+
+  const showPromptFeedback = useCallback((message: string) => {
+    if (promptFeedbackTimerRef.current !== null) {
+      window.clearTimeout(promptFeedbackTimerRef.current);
+      promptFeedbackTimerRef.current = null;
+    }
+    promptFeedbackActiveRef.current = true;
+    setPromptFeedback(message);
+    promptFeedbackTimerRef.current = window.setTimeout(() => {
+      promptFeedbackTimerRef.current = null;
+      promptFeedbackActiveRef.current = false;
+      if (aliveRef.current) {
+        setPromptFeedback(null);
+      }
+    }, PROMPT_FEEDBACK_AUTO_DISMISS_MS);
+  }, []);
+
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -232,6 +269,11 @@ export default function ThreadView({
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
       }
+      if (promptFeedbackTimerRef.current !== null) {
+        window.clearTimeout(promptFeedbackTimerRef.current);
+        promptFeedbackTimerRef.current = null;
+      }
+      promptFeedbackActiveRef.current = false;
     };
   }, []);
 
@@ -316,7 +358,7 @@ export default function ThreadView({
     setEventsError(null);
     setPromptBusy(false);
     setCancelBusy(null);
-    setPromptFeedback(null);
+    clearPromptFeedback();
     setPromptError(null);
     setActionError(null);
 
@@ -333,6 +375,12 @@ export default function ThreadView({
       },
       onAppendEvents: (pageEvents) => {
         if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
+        if (
+          promptFeedbackActiveRef.current
+          && pageEvents.some(ev => !PROMPT_ECHO_EVENT_KINDS.has(ev.kind))
+        ) {
+          clearPromptFeedback();
+        }
         setThreadEvents(current => mergeThreadEvents(current, pageEvents));
       },
       onHasMoreChange: (nextHasMore) => {
@@ -367,8 +415,13 @@ export default function ThreadView({
         window.clearTimeout(wsSyncTimerRef.current);
         wsSyncTimerRef.current = null;
       }
+      if (promptFeedbackTimerRef.current !== null) {
+        window.clearTimeout(promptFeedbackTimerRef.current);
+        promptFeedbackTimerRef.current = null;
+      }
+      promptFeedbackActiveRef.current = false;
     };
-  }, [fetchHistory, fetchUsage, onLoadDetail, threadId]);
+  }, [clearPromptFeedback, fetchHistory, fetchUsage, onLoadDetail, threadId]);
 
   // If a run finishes while this thread is open, read history with mark_read=true so backend clears done_unread.
   useEffect(() => {
@@ -398,7 +451,7 @@ export default function ThreadView({
   }, [connected, fetchEvents, fetchHistory, fetchUsage, onLoadDetail, threadId]);
 
   // React strictly to live WS events belonging to THIS thread (never trigger from unrelated threads).
-  const latestRelevantWsId = useMemo(() => {
+  const latestRelevantWs = useMemo(() => {
     const knownRunIds = new Set<string>();
     const knownApprovalIds = new Set<string>();
     if (thread?.latest_run?.id) knownRunIds.add(thread.latest_run.id);
@@ -427,6 +480,7 @@ export default function ThreadView({
       }
     }
     let maxId = 0;
+    let maxNonEchoId = 0;
     for (const ev of events) {
       const p = ev.payload;
       if (typeof p.thread_id === "string" && p.thread_id !== threadId) {
@@ -460,21 +514,34 @@ export default function ThreadView({
         || (typeof p.run_id === "string" && knownRunIds.has(p.run_id))
         || (typeof p.id === "string" && knownApprovalIds.has(p.id))
         || (typeof p.approval_id === "string" && knownApprovalIds.has(p.approval_id));
-      if (matchesThread && ev.id > maxId) {
-        maxId = ev.id;
+      if (matchesThread) {
+        if (ev.id > maxId) {
+          maxId = ev.id;
+        }
+        if (!PROMPT_ECHO_EVENT_KINDS.has(ev.kind) && ev.id > maxNonEchoId) {
+          maxNonEchoId = ev.id;
+        }
       }
     }
-    return maxId;
+    return { maxId, maxNonEchoId };
   }, [approvalStateById, detail, events, thread?.latest_run?.id, thread?.task_id, threadEvents, threadId]);
 
   const lastHandledWsIdRef = useRef(0);
+  const lastHandledNonEchoWsIdRef = useRef(0);
   useEffect(() => {
     lastHandledWsIdRef.current = 0;
+    lastHandledNonEchoWsIdRef.current = 0;
   }, [threadId]);
 
   useEffect(() => {
-    if (latestRelevantWsId <= lastHandledWsIdRef.current) return;
-    lastHandledWsIdRef.current = latestRelevantWsId;
+    if (latestRelevantWs.maxNonEchoId > lastHandledNonEchoWsIdRef.current) {
+      lastHandledNonEchoWsIdRef.current = latestRelevantWs.maxNonEchoId;
+      if (promptFeedbackActiveRef.current) {
+        clearPromptFeedback();
+      }
+    }
+    if (latestRelevantWs.maxId <= lastHandledWsIdRef.current) return;
+    lastHandledWsIdRef.current = latestRelevantWs.maxId;
     if (wsSyncTimerRef.current !== null) {
       window.clearTimeout(wsSyncTimerRef.current);
     }
@@ -485,7 +552,7 @@ export default function ThreadView({
       void fetchUsage();
       void fetchHistory(currentThreadStateRef.current === "done_unread");
     }, 150);
-  }, [fetchEvents, fetchHistory, fetchUsage, latestRelevantWsId, onLoadDetail, threadId]);
+  }, [clearPromptFeedback, fetchEvents, fetchHistory, fetchUsage, latestRelevantWs.maxId, latestRelevantWs.maxNonEchoId, onLoadDetail, threadId]);
 
   // Merge all known approvals for this thread (unified approvalState, detail, timeline events, receipt cache).
   const threadApprovals = useMemo(() => {
@@ -814,17 +881,17 @@ export default function ThreadView({
     if (!trimmed || promptBusy || isCancelled) return;
     setPromptBusy(true);
     setPromptError(null);
-    setPromptFeedback(null);
+    clearPromptFeedback();
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     try {
       const res = await onPromptThread(requestThreadId, trimmed, "auto");
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
       setPromptDraft("");
-      setPromptFeedback(
+      showPromptFeedback(
         res.mode === "queued_steer"
-          ? "已提交追问（queued_steer），将在当前轮次合适时机衔接。"
-          : "已排队下一轮执行（queued_run）。",
+          ? "已发送给当前轮"
+          : "已排到下一轮",
       );
       void fetchEvents("incremental");
       void fetchHistory(false);
@@ -856,7 +923,7 @@ export default function ThreadView({
     try {
       const res = await onCancelThread(requestThreadId, false);
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
-      setPromptFeedback(res.cancelled ? "已请求停止本轮执行。" : "当前没有正在运行的轮次。");
+      showPromptFeedback(res.cancelled ? "已请求停止本轮执行。" : "当前没有正在运行的轮次。");
       void fetchEvents("incremental");
     } catch (exc) {
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
@@ -879,7 +946,7 @@ export default function ThreadView({
     try {
       await onCancelThread(requestThreadId, true);
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
-      setPromptFeedback("线程已取消。");
+      showPromptFeedback("线程已取消。");
       void fetchEvents("incremental");
     } catch (exc) {
       if (!aliveRef.current || activeThreadIdRef.current !== requestThreadId) return;
@@ -902,7 +969,7 @@ export default function ThreadView({
         >
           <div className="flex min-w-0 shrink items-center gap-2">
             <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
-              {thread?.goal ?? threadId}
+              {thread?.goal || "未命名线程"}
             </h1>
           </div>
 

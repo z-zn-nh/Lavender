@@ -103,8 +103,11 @@ const TERMINAL_THREAD_STATUSES = new Set(["completed", "cancelled", "failed"]);
 const ADAPTER_LABELS: Record<string, string> = {
   pi_rpc: "Pi",
   pi: "Pi",
+  codex_app_server: "Codex",
   codex: "Codex",
+  claude_agent_sdk: "Claude",
   claude: "Claude",
+  gemini_acp: "Gemini",
   gemini: "Gemini",
 };
 
@@ -199,7 +202,7 @@ export function resolveThreadStatus(
   }
   return {
     kind: "idle",
-    label: THREAD_STATUS_LABELS[thread.status] ?? thread.status,
+    label: THREAD_STATUS_LABELS[thread.status] ?? "空闲",
   };
 }
 
@@ -2073,7 +2076,7 @@ export function threadSteerCapabilityHint(
       queueOnly: true,
       busy: true,
       submitLabel: "排队下一轮",
-      hintText: "当前适配器不支持打断运行中的轮次（supports_steer: queue_only），新消息将排队下一轮。",
+      hintText: "当前运行时不支持打断运行中的轮次，新消息将排队下一轮。",
     };
   }
   if (queueOnly) {
@@ -2082,7 +2085,7 @@ export function threadSteerCapabilityHint(
       queueOnly: true,
       busy: false,
       submitLabel: "发送给线程",
-      hintText: "当前适配器不支持运行中实时 steer（运行中再发消息会排队下一轮）。",
+      hintText: "当前运行时不支持运行中插话，运行中再发消息会排队下一轮。",
     };
   }
   if (!capabilitiesKnown && busy) {
@@ -2350,13 +2353,13 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
     case "runs.created":
       return {
         title: "已创建执行轮次",
-        detail: typeof p.id === "string" ? `Run ${p.id.slice(0, 8)}` : null,
+        detail: null,
         tone: "neutral",
       };
     case "run.started":
       return {
         title: "开始执行轮次",
-        detail: typeof p.run_id === "string" ? `Run ${p.run_id.slice(0, 8)}` : null,
+        detail: null,
         tone: "running",
       };
     case "worker.progress":
@@ -2389,12 +2392,20 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
         detail: conciseArgText(p.authorizing_quote) || null,
         tone: "attention",
       };
-    case "approval.authorization_consumed":
+    case "approval.authorization_consumed": {
+      const decision = typeof p.decision === "string" ? p.decision.trim().toLowerCase() : "";
+      const decisionLabel =
+        decision === "approved" || decision === "approve"
+          ? "已批准"
+          : decision === "denied" || decision === "deny" || decision === "rejected" || decision === "reject"
+            ? "已拒绝"
+            : null;
       return {
         title: "已使用代批授权",
-        detail: conciseArgText(p.decision) || null,
+        detail: decisionLabel,
         tone: "success",
       };
+    }
     case "approval.decided": {
       const approved = p.status === "approved";
       const byRouter = p.decided_by === "router_on_behalf";
@@ -2404,12 +2415,25 @@ export function formatThreadEventSummary(event: LavenderEvent): ThreadEventDispl
         tone: approved ? "success" : "neutral",
       };
     }
-    case "pi.approval_applied":
+    case "pi.approval_applied": {
+      const toolLabel = conciseArgText(p.tool_name);
+      const status = typeof p.status === "string" ? p.status.trim().toLowerCase() : "";
+      const statusLabel =
+        status === "approved"
+          ? "已批准"
+          : status === "applied"
+            ? "已投递"
+            : status === "denied" || status === "rejected"
+              ? "已拒绝"
+              : status === "pending"
+                ? "待处理"
+                : null;
       return {
         title: "已绑定审批续跑投递",
-        detail: conciseArgText(p.tool_name ?? p.status) || null,
+        detail: toolLabel || statusLabel,
         tone: "success",
       };
+    }
     case "pi.turn_completed":
       return {
         title: "Pi 完成轮次",

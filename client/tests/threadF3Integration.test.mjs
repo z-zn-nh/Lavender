@@ -642,3 +642,130 @@ test("F4: ThreadView renders needs_you adapter question after step summary witho
 	await dom.flush();
 	assert.deepEqual(promptCalls, [{ id: "thr-q", text: "新建副本即可", mode: "auto" }]);
 });
+
+test("F5: ThreadView shows human-readable prompt feedback without internal ids and dismisses on next event or timeout", async (t) => {
+	const dom = setupDom(t);
+	let modeToReturn = "queued_run";
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async (url) => {
+		const urlStr = String(url);
+		if (urlStr.includes("/events")) {
+			return jsonResponse({ events: [], next_after: 0, has_more: false });
+		}
+		if (urlStr.includes("/history")) {
+			return jsonResponse({ thread_id: "thr-f5", entries: [], state: "working" });
+		}
+		if (urlStr.includes("/usage")) {
+			return jsonResponse({
+				input_tokens: null,
+				cached_tokens: null,
+				output_tokens: null,
+				cost_usd: null,
+				observed_runs: 0,
+				unobserved_runs: 0,
+				unpriced_runs: 0,
+			});
+		}
+		return jsonResponse({});
+	};
+	t.after(() => {
+		globalThis.fetch = origFetch;
+	});
+
+	const detail = makeThreadDetail({
+		id: "thr-f5",
+		goal: "",
+		status: "running",
+		state: "working",
+		active: true,
+	});
+	const baseProps = {
+		threadId: "thr-f5",
+		threadSummary: detail,
+		detail,
+		folders: [{ id: "fld-1", root_path: "D:\\Lavender" }],
+		events: [],
+		decisions: {},
+		busyApprovalIds: {},
+		approvalReceipts: {},
+		onLoadDetail: async () => detail,
+		onDecide: async () => {},
+		onPromptThread: async () => ({ mode: modeToReturn, run_id: "run-f5" }),
+		onCancelThread: async () => ({ cancelled: false, cancel_thread: false }),
+		onAskRouter: () => {},
+		onAskAboutApproval: () => {},
+	};
+
+	await dom.render(createElement(ThreadView, baseProps));
+	await dom.flush();
+
+	// Empty goal falls back to human-readable Chinese title instead of raw threadId
+	const heading = dom.container.querySelector("header h1");
+	assert.equal(heading?.textContent?.trim(), "未命名线程");
+	assert.doesNotMatch(dom.container.textContent ?? "", /thr-f5/);
+
+	const submitMessage = async (text) => {
+		const textarea = dom.container.querySelector('textarea[aria-label="向线程发送指令"]');
+		assert.ok(textarea);
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+			setter.call(textarea, text);
+			textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+		});
+		await dom.flush();
+		const form = dom.container.querySelector('form[data-slot="thread-composer-card"]');
+		await act(async () => {
+			form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+		});
+		await dom.flush();
+	};
+
+	// 1. queued_run shows "已排到下一轮" (never "queued_run") and clears on next non-echo event
+	modeToReturn = "queued_run";
+	await submitMessage("下一轮再跑");
+	assert.equal(dom.container.querySelector('p[role="status"]')?.textContent?.trim(), "已排到下一轮");
+	assert.doesNotMatch(dom.container.textContent ?? "", /queued_run|queued_steer/);
+
+	await dom.render(
+		createElement(ThreadView, {
+			...baseProps,
+			events: [
+				{
+					id: 501,
+					conversation_id: "thread:thr-f5",
+					kind: "worker.progress",
+					trust: "core",
+					created_at: "2026-12-03T01:00:00Z",
+					payload: { thread_id: "thr-f5", message: 'Pi tool read started: {"path": "README.md"}' },
+				},
+			],
+		}),
+	);
+	await dom.flush();
+	assert.equal(dom.container.querySelector('p[role="status"]'), null);
+
+	// 2. queued_steer shows "已发送给当前轮" (never "queued_steer") and auto-dismisses after timeout
+	const origSetTimeout = dom.window.setTimeout;
+	const scheduledDismiss = [];
+	dom.window.setTimeout = (cb, ms, ...args) => {
+		if (ms >= 3000) {
+			scheduledDismiss.push(cb);
+			return 9999;
+		}
+		return origSetTimeout.call(dom.window, cb, ms, ...args);
+	};
+	t.after(() => {
+		dom.window.setTimeout = origSetTimeout;
+	});
+
+	modeToReturn = "queued_steer";
+	await submitMessage("顺便检查单测");
+	assert.equal(dom.container.querySelector('p[role="status"]')?.textContent?.trim(), "已发送给当前轮");
+	assert.doesNotMatch(dom.container.textContent ?? "", /queued_run|queued_steer/);
+	assert.ok(scheduledDismiss.length >= 1, "Prompt feedback must schedule auto-dismiss timer");
+
+	await act(async () => {
+		scheduledDismiss.at(-1)();
+	});
+	assert.equal(dom.container.querySelector('p[role="status"]'), null);
+});

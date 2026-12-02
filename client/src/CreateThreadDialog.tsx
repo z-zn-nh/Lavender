@@ -11,7 +11,7 @@ import type {
 	ThreadRuntime,
 } from "./api";
 import { errorText } from "./workspaceModel";
-import { threadRuntimeOptionText, visibleThreadRuntimes } from "./threadRuntimeModel";
+import { threadRuntimeLabel, threadRuntimeOptionText, visibleThreadRuntimes } from "./threadRuntimeModel";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -206,7 +206,7 @@ export function CreateThreadDialog({
 												? "正在检查本地运行时…"
 												: selectedRuntime
 													? threadRuntimeOptionText(selectedRuntime)
-													: adapter}
+													: threadRuntimeLabel(adapter)}
 										</span>
 										<ChevronDown className="size-4 shrink-0 opacity-60" />
 									</Button>

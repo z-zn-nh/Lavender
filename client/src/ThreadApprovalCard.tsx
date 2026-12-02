@@ -59,6 +59,10 @@ const TIER_LABELS: Record<string, string> = {
   write_outside_workspace: "工作区外写入",
   push: "推送代码",
   replace_running_binary: "替换运行程序",
+  exec: "执行命令",
+  write: "写入文件",
+  read: "读取文件",
+  network: "网络访问",
 };
 
 function formatDecisionTime(iso: string | null): string | null {
@@ -107,7 +111,7 @@ export default function ThreadApprovalCard({
   const sourceLabel =
     folderName && threadGoal
       ? `${folderName} · ${threadGoal}`
-      : threadGoal ?? (effective.thread_id ? `线程 ${effective.thread_id.slice(0, 8)}` : "主聊天");
+      : threadGoal ?? (effective.thread_id ? (surface === "thread" ? "当前线程" : "关联线程") : "主聊天");
   const diff = parseDiff(String(effective.arguments?.diff ?? ""));
 
   async function handleAction(action: "approve" | "reject") {
@@ -139,7 +143,7 @@ export default function ThreadApprovalCard({
       <CardHeader>
         <CardTitle>{summary?.headline ?? (threadCancelled ? "线程审批已失效" : "需要你的确认")}</CardTitle>
         <CardDescription>{effective.tool_name}</CardDescription>
-        {!isTerminal && effective.action_tiers.map(tier => <Badge key={tier} variant="outline">{TIER_LABELS[tier] ?? tier}</Badge>)}
+        {!isTerminal && effective.action_tiers.map(tier => <Badge key={tier} variant="outline">{TIER_LABELS[tier] ?? "需确认操作"}</Badge>)}
         {effective.user_only && <Badge variant="secondary">仅限本人亲手确认</Badge>}
       </CardHeader>
       {summary ? <CardContent role="status">
@@ -257,7 +261,7 @@ export default function ThreadApprovalCard({
           {effective.action_tiers.map((tier) => (
             <Badge key={tier} variant="outline">
               <ShieldAlert className="size-3" strokeWidth={1.75} />
-              <span>{TIER_LABELS[tier] ?? tier}</span>
+              <span>{TIER_LABELS[tier] ?? "需确认操作"}</span>
             </Badge>
           ))}
           {effective.user_only && (
