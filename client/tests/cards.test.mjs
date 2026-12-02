@@ -344,26 +344,23 @@ test("CardTray centralizes soft-tray card surface tokens across light, dark, and
   assert.match(cardTray, /rounded-\[20px\]/);
   assert.match(cardTray, /--card-tray-surface-bg/);
   assert.match(cardTray, /--card-tray-surface-border/);
-  assert.match(cardTray, /--card-tray-shadow/);
+  assert.doesNotMatch(cardTray, /box-shadow:|--card-tray-shadow/);
   assert.doesNotMatch(cardTray, /framer-motion/);
   assert.doesNotMatch(cardTray, /#[0-9a-fA-F]{3,8}|rgba?\(|oklch\(/);
   assert.match(uiCard, /CARD_VARIANT_CLASSES/);
   assert.match(uiCard, /tray:/);
   assert.match(uiCard, /data-variant=\{variant\}/);
 
-  // Light and dark CSS tokens derive from theme variables via color-mix so Monochrome & all 46 Lotion themes stay harmonious.
+  // Light and dark CSS tokens derive from theme variables via color-mix without decorative box-shadows.
   assert.match(indexCss, /--card-tray-bg:\s*color-mix\(/);
   assert.match(indexCss, /--card-tray-border:\s*color-mix\(/);
-  assert.match(indexCss, /--card-tray-outer-shadow:\s*none;/);
   assert.match(indexCss, /--card-tray-surface-bg:\s*var\(--card\);/);
   assert.match(indexCss, /--card-tray-surface-border:\s*color-mix\(/);
-  assert.match(indexCss, /--card-tray-shadow:/);
   assert.match(indexCss, /\.dark[\s\S]*?--card-tray-bg:\s*color-mix\(in srgb, var\(--background\)/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-outer-shadow:\s*0 4px 18px rgb\(0 0 0 \/ 48%\);/);
   assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-bg:\s*color-mix\(in srgb, var\(--card\)/);
   assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-border:\s*color-mix\(in srgb, var\(--foreground\)/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-shadow:[\s\S]*?inset 0 1px 0 color-mix\(in srgb, var\(--foreground\)[\s\S]*?rgb\(0 0 0 \//);
-  assert.match(indexCss, /\.card-tray\s*\{[\s\S]*?padding:\s*7px;[\s\S]*?border-radius:\s*27px;[\s\S]*?background:\s*var\(--card-tray-bg\);[\s\S]*?box-shadow:\s*var\(--card-tray-outer-shadow\);/);
+  assert.doesNotMatch(indexCss, /--card-tray-(?:outer-)?shadow/);
+  assert.match(indexCss, /\.card-tray\s*\{[\s\S]*?padding:\s*7px;[\s\S]*?border-radius:\s*27px;[\s\S]*?background:\s*var\(--card-tray-bg\);[\s\S]*?border:\s*1px solid var\(--card-tray-border\);/);
 
   // CardRenderer wraps every card in CardTray, uses hairline dividers and capsule pills, and omits framer-motion.
   assert.doesNotMatch(cardRenderer, /framer-motion/);

@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
+	Check,
 	Clock,
 	FileText,
 	Globe,
@@ -17,8 +18,8 @@ import { artifactName } from "./panel";
 import { Avatar, Icon } from "./ui";
 import type { IconName } from "./ui";
 
-// The collapsed output block follows the palette: monospace on a near-black
-// panel, purple accents, no white buttons (TASK-20).
+// The collapsed output block follows the theme palette: monospace on a muted
+// surface with neutral border, no unstyled buttons (TASK-20).
 function StreamOutput({ item }: { item: ActivityItem }) {
 	const ref = useRef<HTMLPreElement>(null);
 	useEffect(() => {
@@ -75,7 +76,9 @@ function FinishedRow({ item }: { item: ActivityItem }) {
 	return <div className="flex flex-col">
 		<button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
 			className="flex max-w-full items-center gap-1.5 self-start rounded-md px-1 py-0.5 text-left transition-colors hover:bg-foreground/[0.05]">
-			<span aria-hidden="true" className={ok ? "text-muted-foreground" : "text-destructive"}>{ok ? "✓" : "✕"}</span>
+			{ok
+				? <Check className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden="true" />
+				: <X className="size-3 shrink-0 text-destructive" strokeWidth={2} aria-hidden="true" />}
 			<span className="truncate text-xs text-muted-foreground">{item.summary || item.shortResult || "已完成"}</span>
 			{item.durationMs !== null && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">· {formatDuration(item.durationMs)}</span>}
 		</button>
@@ -134,8 +137,11 @@ export function toolLucideIcon(tool?: string): LucideIcon {
 
 function StatusMark({ item }: { item: ActivityItem }) {
 	if (item.status === "running") return <i className="breathe size-1.5 shrink-0 rounded-full bg-foreground" aria-label="进行中" />;
-	return <span aria-label={item.status === "ok" ? "已完成" : "失败"}
-		className={`shrink-0 text-xs ${item.status === "ok" ? "text-muted-foreground" : "text-destructive"}`}>{item.status === "ok" ? "✓" : "✕"}</span>;
+	return <span aria-label={item.status === "ok" ? "已完成" : "失败"} className="inline-flex shrink-0 items-center">
+		{item.status === "ok"
+			? <Check className="size-3 text-muted-foreground" strokeWidth={2} aria-hidden="true" />
+			: <X className="size-3 text-destructive" strokeWidth={2} aria-hidden="true" />}
+	</span>;
 }
 
 /**
@@ -219,7 +225,7 @@ export function LiveActivityCard({ items, thinking, onOpenArtifact }: {
 							<span className="min-w-0 flex-1 truncate text-xs text-foreground">{latest?.summary ? `正在${latest.summary}…` : "工作中…"}</span>
 						</>
 						: <>
-							<span className="shrink-0 text-xs text-muted-foreground" aria-hidden="true">✓</span>
+							<Check className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden="true" />
 							<span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">已完成 {ordered.length} 步 · {chain}</span>
 						</>}
 					<Icon name="chevron" size={12} className={`shrink-0 text-muted-foreground transition-transform ${show ? "rotate-180" : ""}`} />

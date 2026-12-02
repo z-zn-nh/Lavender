@@ -134,16 +134,11 @@ export function Avatar({ state, size = 32, badge = 0, dot = false, color, classN
 	} = avatarEyeMetrics(size);
 	const eyeColor = color ? pickContrastEyeColor(color) : undefined;
 
-	return <span className={`avatar avatar-${state} ${size >= 40 ? "avatar-glow" : ""}${className ? ` ${className}` : ""}`} style={{
+	return <span className={`avatar avatar-${state} ${size >= 40 ? "avatar-large" : ""}${className ? ` ${className}` : ""}`} style={{
 		"--avatar-size": `${size}px`, "--ring-width": `${Math.max(1, size * .016)}px`,
 		"--ring-gap": `${Math.max(2.5, size * .07)}px`, "--badge-size": `${Math.max(16, size * .22)}px`,
 		...(color ? { "--avatar-color": color, "--avatar-eyes": eyeColor } : {}),
 	} as CSSProperties} aria-hidden="true">
-		{size >= 40 && (
-			<svg className="avatar-glow-svg" viewBox="0 0 100 100" aria-hidden="true">
-				<path className="avatar-glow-halo" d={HEXAGON_FACE_PATH} vectorEffect="non-scaling-stroke" />
-			</svg>
-		)}
 		<AvatarRing working={state === "working"} />
 		{state === "thinking" && <>
 			<AvatarRing className="avatar-ripple-two" />

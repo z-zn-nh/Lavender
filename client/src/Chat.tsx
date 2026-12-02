@@ -384,9 +384,9 @@ function ActionStepItemView({
 				{isActive ? (
 					<Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
 				) : isError ? (
-					<span className="text-destructive">✕</span>
+					<X className="size-3.5 text-destructive" aria-hidden="true" />
 				) : (
-					<span className="text-muted-foreground">✓</span>
+					<CheckIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
 				)}
 			</span>
 		</div>

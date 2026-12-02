@@ -33,10 +33,9 @@ test("the resting avatar carries no infinite animation or blurred halo", () => {
   assert.doesNotMatch(css, /lav-blink/, "the idle/waiting blink keyframes are gone");
   assert.doesNotMatch(css, /avatar-(?:idle|waiting) \.avatar-eyes/,
     "the blinking eye rule is removed from the resting states");
-  // The halo is a static radial gradient, not a 24px box-shadow blur.
-  assert.match(css, /\.avatar-glow\s*\{[^}]*box-shadow:\s*0 0 0 1px/, "only the 1px ring remains on .avatar-glow");
-  assert.doesNotMatch(css, /\.avatar-glow\s*\{[^}]*24px/, "the 24px blurred halo is gone");
-  assert.match(css, /\.avatar-glow::before\s*\{[^}]*radial-gradient/, "the halo is a radial gradient");
+  assert.doesNotMatch(css, /\.avatar-glow(?:\b|::before)/, "decorative avatar glow and radial-gradient halo are removed");
+  assert.doesNotMatch(css, /\.avatar-glow-halo/, "blurred stroke halo is removed");
+  assert.doesNotMatch(css, /filter:\s*blur\(|box-shadow:[^;]*24px/, "blurred avatar halo shadow is gone");
 });
 
 test("window resizes only re-query the maximized state once per frame", () => {

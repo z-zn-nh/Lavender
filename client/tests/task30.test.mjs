@@ -33,9 +33,9 @@ test("Composer is a single-line full-radius pill without bottom shortcut line (T
 	assert.doesNotMatch(chat, /Shift\+Enter 换行<\/span>/);
 });
 
-test("PageView merges archived tasks and runs a sliding filter tab pill (TASK-30)", () => {
+test("PageView merges archived tasks and uses ToggleGroup filter tabs (TASK-30)", () => {
 	assert.match(pageView, /archivedTasks/);
-	assert.match(pageView, /pageview-chip-indicator/);
+	assert.match(pageView, /<ToggleGroup[\s\S]*?type="single"/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 });
 

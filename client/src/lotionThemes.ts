@@ -174,17 +174,13 @@ export const THEME_CSS_VAR_KEYS = [
 	"--bubble-user",
 	"--inline-code",
 	"--marker",
-	"--ink",
-	"--dim",
 	"--composer-bg",
 	"--composer-border",
 	"--composer-focus-border",
-	"--composer-focus-ring",
 	"--veil-solid",
 	"--veil-transparent",
 	"--selection-bg",
 	"--avatar-eyes",
-	"--avatar-halo-rgb",
 ] as const;
 
 export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME_CSS_VAR_KEYS)[number], string> {
@@ -240,16 +236,12 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--bubble-user": bubbleUser,
 		"--inline-code": palette.inlineCode,
 		"--marker": palette.marker,
-		"--ink": palette.text,
-		"--dim": palette.secondary,
 		"--composer-bg": surface,
 		"--composer-border": palette.rule,
 		"--composer-focus-border": palette.accent ?? palette.secondary,
-		"--composer-focus-ring": `rgb(${priR} ${priG} ${priB} / 16%)`,
 		"--veil-solid": palette.background,
 		"--veil-transparent": `rgb(${bgR} ${bgG} ${bgB} / 0%)`,
 		"--selection-bg": `rgb(${priR} ${priG} ${priB} / ${palette.isDark ? "24%" : "16%"})`,
 		"--avatar-eyes": palette.background,
-		"--avatar-halo-rgb": `${priR} ${priG} ${priB}`,
 	};
 }

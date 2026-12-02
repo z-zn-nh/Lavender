@@ -34,9 +34,6 @@
 	--color-accent: var(--accent);
 	--color-accent-foreground: var(--accent-foreground);
 	--color-destructive: var(--destructive);
-	--color-warning: var(--warning);
-	--color-warning-foreground: var(--warning-foreground);
-	--color-success: var(--success);
 	--color-border: var(--border);
 	--color-input: var(--input);
 	--color-ring: var(--ring);
@@ -54,10 +51,6 @@
 	--color-bubble-user: var(--bubble-user);
 	--color-inline-code: var(--inline-code);
 	--color-marker: var(--marker);
-
-	/* Neutral semantic aliases kept solely for PageView WIP & task39 test compatibility. */
-	--color-ink: var(--ink);
-	--color-dim: var(--dim);
 	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
 	--color-sidebar-primary: var(--sidebar-primary);
 	--color-sidebar-divider: var(--sidebar-divider);
@@ -98,9 +91,6 @@
 	--accent: #f4f4f5;
 	--accent-foreground: #18181b;
 	--destructive: oklch(0.577 0.245 27.325);
-	--warning: var(--destructive);
-	--warning-foreground: #ffffff;
-	--success: var(--foreground);
 	--border: #e4e4e7;
 	--input: #d4d4d8;
 	--ring: #18181b;
@@ -138,9 +128,6 @@
 	--inline-code: #f4f4f5;
 	--marker: #71717a;
 
-	--ink: #09090b;
-	--dim: #71717a;
-
 	--diff-add-bg: color-mix(in srgb, var(--foreground) 7%, transparent);
 	--diff-add-fg: var(--foreground);
 	--diff-del-bg: color-mix(in srgb, var(--destructive) 10%, transparent);
@@ -148,23 +135,17 @@
 	--composer-bg: #ffffff;
 	--composer-border: #e4e4e7;
 	--composer-focus-border: #a1a1aa;
-	--composer-focus-ring: rgb(24 24 27 / 8%);
 	--veil-solid: #ffffff;
 	--veil-transparent: rgb(255 255 255 / 0%);
 	--scrim: rgb(9 9 11 / 22%);
 	--selection-bg: rgb(24 24 27 / 14%);
 	--avatar-eyes: #ffffff;
-	--avatar-halo-rgb: 24 24 27;
 
 	/* Soft-tray card surface tokens (derived from active Monochrome/Lotion palette). */
 	--card-tray-bg: color-mix(in srgb, var(--muted) 72%, color-mix(in srgb, var(--foreground) 5%, var(--background)));
 	--card-tray-border: color-mix(in srgb, var(--border) 65%, transparent);
-	--card-tray-outer-shadow: none;
 	--card-tray-surface-bg: var(--card);
 	--card-tray-surface-border: color-mix(in srgb, var(--border) 82%, transparent);
-	--card-tray-shadow:
-		0 1px 2px color-mix(in srgb, var(--foreground) 4%, transparent),
-		0 8px 24px color-mix(in srgb, var(--foreground) 6%, transparent);
 
 	/* Shared layout geometry tokens */
 	--left-w: 256px;
@@ -209,9 +190,6 @@
 	--accent: rgba(255, 255, 255, 0.1);
 	--accent-foreground: #fafafa;
 	--destructive: oklch(0.704 0.191 22.216);
-	--warning: var(--destructive);
-	--warning-foreground: #fafafa;
-	--success: var(--foreground);
 	--border: rgba(255, 255, 255, 0.09);
 	--input: rgba(255, 255, 255, 0.15);
 	--ring: #d4d4d8;
@@ -249,9 +227,6 @@
 	--inline-code: rgba(255, 255, 255, 0.08);
 	--marker: #b4b4bc;
 
-	--ink: #fafafa;
-	--dim: #b4b4bc;
-
 	--diff-add-bg: color-mix(in srgb, var(--foreground) 9%, transparent);
 	--diff-add-fg: var(--foreground);
 	--diff-del-bg: color-mix(in srgb, var(--destructive) 12%, transparent);
@@ -259,24 +234,17 @@
 	--composer-bg: rgba(24, 24, 28, 0.84);
 	--composer-border: rgba(255, 255, 255, 0.12);
 	--composer-focus-border: rgba(255, 255, 255, 0.24);
-	--composer-focus-ring: rgba(255, 255, 255, 0.08);
 	--veil-solid: #151517;
 	--veil-transparent: rgb(21 21 23 / 0%);
 	--scrim: rgb(0 0 0 / 50%);
 	--selection-bg: rgb(255 255 255 / 22%);
 	--avatar-eyes: #09090b;
-	--avatar-halo-rgb: 212 212 216;
 
-	/* Dark mode separates outer soft tray from elevated inner card with crisp border, 1px top highlight, and depth shadow. */
+	/* Dark mode separates outer soft tray from elevated inner card via flat theme-derived surface & border. */
 	--card-tray-bg: color-mix(in srgb, var(--background) 94%, var(--foreground));
 	--card-tray-border: color-mix(in srgb, var(--foreground) 8%, var(--border));
-	--card-tray-outer-shadow: 0 4px 18px rgb(0 0 0 / 48%);
 	--card-tray-surface-bg: color-mix(in srgb, var(--card) 89%, var(--foreground));
 	--card-tray-surface-border: color-mix(in srgb, var(--foreground) 18%, var(--border));
-	--card-tray-shadow:
-		inset 0 1px 0 color-mix(in srgb, var(--foreground) 20%, transparent),
-		0 1px 2px rgb(0 0 0 / 62%),
-		0 10px 26px -4px rgb(0 0 0 / 72%);
 }
 
 /* Preserve Lotion color theme sidebar hierarchy cleanly */
@@ -887,42 +855,11 @@
 		isolation: isolate;
 	}
 
-	/* The large avatar (sidebar + chat top) gets a 1px hexagonal contour ring
-	   plus a soft blurred stroke halo reusing HEXAGON_FACE_PATH (no 24px blur shadow). */
-	.avatar-glow {
-		box-shadow: 0 0 0 1px transparent;
-	}
-
-	.avatar-glow::before {
-		content: "";
-		position: absolute;
-		inset: 0;
-		z-index: -2;
-		pointer-events: none;
-		background: radial-gradient(circle closest-side, rgb(var(--avatar-halo-rgb) / 0%) 0%, rgb(var(--avatar-halo-rgb) / 0%) 100%);
-	}
-
 	.avatar > svg {
 		position: relative;
 		display: block;
 		width: 100%;
 		height: 100%;
-	}
-
-	.avatar > svg.avatar-glow-svg {
-		position: absolute;
-		inset: 0;
-		z-index: -1;
-		overflow: visible;
-		pointer-events: none;
-	}
-
-	.avatar-glow-halo {
-		fill: none;
-		stroke: rgb(var(--avatar-halo-rgb) / 16%);
-		stroke-width: 7px;
-		stroke-linejoin: round;
-		filter: blur(4px);
 	}
 
 	.avatar-face {
@@ -969,8 +906,8 @@
 		stroke: transparent;
 	}
 
-	.avatar-glow .avatar-ring-track {
-		stroke: rgb(var(--avatar-halo-rgb) / 22%);
+	.avatar-large .avatar-ring-track {
+		stroke: color-mix(in srgb, var(--foreground) 22%, transparent);
 		stroke-width: 1px;
 	}
 
@@ -1090,6 +1027,5 @@
 		border-radius: 27px;
 		background: var(--card-tray-bg);
 		border: 1px solid var(--card-tray-border);
-		box-shadow: var(--card-tray-outer-shadow);
 	}
 }

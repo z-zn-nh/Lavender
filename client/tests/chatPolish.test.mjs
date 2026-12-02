@@ -141,7 +141,7 @@ test("Block math delegates scrolling to outer container while inner .katex-displ
 	assert.match(markdown, /"data-slot": "markdown-math-block"[\s\S]*?overflow-x-auto/);
 });
 
-test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thickened small eyes, and hexagonal halo stroke", () => {
+test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thickened small eyes, and hexagonal ring track", () => {
 	const ui = read("../src/ui.tsx");
 
 	assert.match(ui, /const HEXAGON_FACE_PATH =/);
@@ -149,7 +149,7 @@ test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thick
 	assert.doesNotMatch(ui, /<circle className="avatar-face"/);
 	assert.doesNotMatch(ui, /<ellipse\b/);
 	assert.match(ui, /function AvatarRing[\s\S]*?d=\{HEXAGON_FACE_PATH\}[\s\S]*?pathLength=\{100\}/);
-	assert.match(ui, /className="avatar-glow-halo" d=\{HEXAGON_FACE_PATH\}/);
+	assert.doesNotMatch(ui, /avatar-glow-halo/);
 	assert.match(ui, /avatarEyeMetrics\(size\)/);
 	assert.match(ui, /"--avatar-eyes": eyeColor/);
 	assert.match(ui, /function TaskBall[\s\S]*?task-ball-bounce[\s\S]*?<Avatar state=\{working \? "working" : "waiting"\} size=\{size\} color=\{color\} \/>/);
@@ -176,7 +176,8 @@ test("Avatar and TaskBall render rounded hexagons with contrast-safe eyes, thick
 	assert.ok(avatarSection.length > 0);
 	assert.doesNotMatch(avatarSection, /border-radius:\s*50%/);
 	assert.doesNotMatch(avatarSection, /clip-path:\s*polygon\(/);
-	assert.match(avatarSection, /\.avatar-glow-halo\s*\{[\s\S]*?stroke:[\s\S]*?filter:\s*blur\(/);
+	assert.doesNotMatch(avatarSection, /avatar-glow-halo|filter:\s*blur\(/);
+	assert.match(avatarSection, /\.avatar-large \.avatar-ring-track\s*\{[\s\S]*?stroke:/);
 	assert.match(avatarSection, /\.avatar-face\s*\{\s*fill:\s*var\(--avatar-color,\s*var\(--foreground\)\);/);
 	assert.match(avatarSection, /\.avatar-working \.avatar-ring-orbit\s*\{[\s\S]*?animation:\s*lav-orbit/);
 	assert.match(css, /@keyframes lav-orbit\s*\{[\s\S]*?stroke-dashoffset:\s*-100;/);

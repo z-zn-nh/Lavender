@@ -87,8 +87,9 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 
 	// Light mode palette CSS variables + pre-paint init + Settings toggle
 	assert.match(css, /:root\[data-theme="light"\]/);
-	assert.match(css, /--color-ink:\s*var\(--ink\)/);
-	assert.match(css, /--color-dim:\s*var\(--dim\)/);
+	assert.match(css, /--color-foreground:\s*var\(--foreground\)/);
+	assert.match(css, /--color-muted-foreground:\s*var\(--muted-foreground\)/);
+	assert.doesNotMatch(css, /--color-(?:ink|dim)\b/);
 	assert.match(css, /--bubble-user:/);
 	assert.match(main, /applyTheme\(readTheme\(\), false\)/);
 	assert.match(settingsDialog, /role="radiogroup" aria-label="外观模式"/);
