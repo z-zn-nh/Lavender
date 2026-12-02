@@ -40,11 +40,13 @@ fn validate_authorization_url(value: &str) -> Result<String, String> {
         .map_err(|_| "核心返回了无效的 Google 授权地址，已拒绝打开。".to_string())?;
     if url.scheme() != "https"
         || url.host_str() != Some("accounts.google.com")
+        || url.path() != "/o/oauth2/v2/auth"
+        || url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
     {
-        return Err("核心返回的授权地址不符合 Google 安全要求，已拒绝打开。".to_string());
+        return Err("核心返回的授权地址不符合 Gmail OAuth 安全要求，已拒绝打开。".to_string());
     }
     Ok(url.into())
 }
@@ -863,6 +865,14 @@ fn supervisor_loop(app: tauri::AppHandle, state: Shared) {
 }
 
 #[tauri::command]
+fn open_gmail_authorization(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let url = validate_authorization_url(&url)?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|_| "无法打开系统默认浏览器，请检查浏览器设置后重试。".to_string())
+}
+
+#[tauri::command]
 fn core_failure_status(state: tauri::State<'_, Shared>) -> Option<String> {
     state.lock().unwrap().failure_message.clone()
 }
@@ -873,7 +883,7 @@ pub fn run() {
     let setup_state = state.clone();
     tauri::Builder::default()
         .manage(state.clone())
-        .invoke_handler(tauri::generate_handler![core_failure_status])
+        .invoke_handler(tauri::generate_handler![core_failure_status, open_gmail_authorization])
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_window(app)
         }))
@@ -958,16 +968,17 @@ mod tests {
 
     #[test]
     fn gmail_authorize_response_yields_url_and_errors_are_actionable() {
-        let response = mail_response_message("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"authorization_url\":\"https://accounts.google.com/o/oauth2/auth?abc\"}").unwrap();
+        let response = mail_response_message("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"authorization_url\":\"https://accounts.google.com/o/oauth2/v2/auth?abc\"}").unwrap();
         assert_eq!(
             response.authorization_url.as_deref(),
-            Some("https://accounts.google.com/o/oauth2/auth?abc")
+            Some("https://accounts.google.com/o/oauth2/v2/auth?abc")
         );
         assert_eq!(
             validate_authorization_url(response.authorization_url.as_deref().unwrap()).unwrap(),
-            "https://accounts.google.com/o/oauth2/auth?abc"
+            "https://accounts.google.com/o/oauth2/v2/auth?abc"
         );
         for hostile in [
+            "https://accounts.google.com/o/oauth2/auth?bad-path",
             "https://accounts.google.com.evil.com/o/oauth2/auth",
             "https://accounts.google.com@evil.com/o/oauth2/auth",
             "http://accounts.google.com/o/oauth2/auth",

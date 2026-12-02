@@ -50,6 +50,7 @@ class GmailOAuth:
         self._access: str | None = None
         self._expires_at = 0.0
         self._consent: _Consent | None = None
+        self._exchanging = False
         self._connections: set[asyncio.StreamWriter] = set()
         self._lock = asyncio.Lock()
         self._closed = False
@@ -71,7 +72,7 @@ class GmailOAuth:
 
     @property
     def status(self) -> str:
-        if self._consent is not None:
+        if self._consent is not None or self._exchanging:
             return "authorizing"
         return "authorized" if self._credential is not None else self._state
 
@@ -129,7 +130,12 @@ class GmailOAuth:
                             self._end_consent(consent)  # One valid state, one exchange, even on failure.
                             code = params.get("code", [None])[0]
                             if "error" not in params and valid_secret(code):
-                                if await self._exchange(code, consent):
+                                self._exchanging = True
+                                try:
+                                    exchanged = await self._exchange(code, consent)
+                                finally:
+                                    self._exchanging = False
+                                if exchanged:
                                     status, text = "200 OK", "Mail authorized. You can close this tab."
                                 else:
                                     status, text = "502 Bad Gateway", "Mail authorization failed. Start again in Lavender."

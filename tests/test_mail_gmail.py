@@ -437,3 +437,56 @@ foreach ($path in @($env:P5_ACL_DIR, $env:P5_ACL_FILE)) {
     else:
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
         assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+
+
+async def test_local_cancel_closes_pending_oauth_and_refreshes_status(directory, repo, fake_http):
+    oauth = GmailOAuth(directory, CLIENT_ID, CLIENT_SECRET)
+    app = create_app()
+    scheduler = Scheduler(repo)
+    scheduler.mail_source = MailboxSource(GmailProvider(oauth))
+    app.state.repo, app.state.scheduler, app.state.mail_oauth = repo, scheduler, oauth
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 8899))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            issued = await client.post("/sources/mail/authorize")
+            query = parse_qs(urlsplit(issued.json()["authorization_url"]).query)
+            assert (await client.get("/sources/mail/status")).json()["authorization"] == "authorizing"
+            assert (await client.post("/sources/mail/revoke")).json() == {"revoked": True}
+            assert (await client.get("/sources/mail/status")).json()["authorization"] == "unauthorized"
+            with pytest.raises(OSError):
+                await callback(query["redirect_uri"][0], state=query["state"][0], code=CODE)
+            assert not fake_http.sent and not directory.exists()
+    finally:
+        await scheduler.close()
+        await oauth.close()
+
+
+async def test_revoke_while_screening_prevents_pending_mail_delivery(authorized, repo, fake_http):
+    from test_task28_d import _screening_rule
+
+    oauth, source = authorized
+    _screening_rule(repo, source="email", include=["Subject"])
+    fake_http.responses.extend([token(), wire(), profile("10"), history("11", "new_mail"), message("new_mail")])
+    await source.poll(repo, now=NOW)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Judge:
+        async def screen(self, event, candidates):
+            assert event.external_id == "new_mail" and len(candidates) == 1
+            entered.set()
+            await release.wait()
+            return frozenset({1})
+
+    polling = asyncio.create_task(source.poll(repo, now=at(120), judge=Judge()))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await oauth.revoke()
+    finally:
+        release.set()
+        delivered = await asyncio.wait_for(polling, 5)
+    assert not delivered and source.status(repo, oauth.status)["enabled"] is False
+    assert repo.mail_poll_state().history_id == "10"
+    receipt, = repo.source_events()
+    assert receipt.stage == "ignored" and receipt.verdict == "source authorization ended before delivery"
+    assert not repo.external_inbox(receipt.id)
+    assert not any(event.kind == "automation.fired" for event in repo.events())

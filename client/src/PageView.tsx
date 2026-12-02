@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getLegacyBindings, getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
 import type { AutomationItem, LegacyBinding, RssBinding, TaskView } from "./api";
 import { GitHubConnector } from "./GitHubConnector";
+import { MailConnector } from "./MailConnector";
 
 export type PageKind = "library" | "automation" | "connectors";
 
@@ -301,6 +302,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 		}
 		body = <div className="px-4 py-3 sm:px-6">
 			<GitHubConnector filter={showSetup ? (showBindings ? "all" : "unconfigured") : "configured"} targets={rssTargets} />
+			<MailConnector filter={showSetup ? (showBindings ? "all" : "disconnected") : "connected"} />
 			{showSetup && <>
 			<h2 className="mb-3 text-sm font-medium text-ink">RSS 订阅绑定</h2>
 			<label className="mb-2 block text-xs text-dim">Feed URL<input aria-label="RSS Feed URL" type="url" value={rssUrl} onChange={event => setRssUrl(event.target.value)} placeholder="https://example.com/feed.xml" className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-ink" /></label>

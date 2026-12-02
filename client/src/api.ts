@@ -497,6 +497,25 @@ export interface CreateAutomationRequest {
   action_kind?: "remind" | "router_work";
 }
 
+export interface MailSourceStatus {
+  enabled: boolean;
+  authorization: string;
+  status: string;
+}
+
+export function getMailSourceStatus(signal?: AbortSignal): Promise<MailSourceStatus> {
+  return request<MailSourceStatus>("/sources/mail/status", { cache: "no-store", signal });
+}
+
+export function authorizeMail(): Promise<{ authorization_url: string }> {
+  return request<{ authorization_url: string }>("/sources/mail/authorize", { method: "POST", cache: "no-store" });
+}
+
+export async function revokeMail(): Promise<void> {
+  const result = await request<{ revoked: boolean }>("/sources/mail/revoke", { method: "POST", cache: "no-store" });
+  if (result.revoked !== true) throw new Error("Mail revocation was not confirmed");
+}
+
 export interface GitHubSourceStatus {
   enabled: boolean;
   status: string;

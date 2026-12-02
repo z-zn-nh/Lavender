@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 
 from lavender.models.common import utcnow
 
@@ -21,6 +21,7 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                  now: datetime | None = None,
                  _rss_feed: str | None = None, _rss_owner_only: bool = False,
                  _github_thread: str | None = None,
+                 _delivery_allowed: Callable[[], bool] | None = None,
                  _retry_screening: bool = False) -> SourceEventRecord:
     from lavender.automations import deterministic_rule
     from lavender.model.budget import BudgetBlocked
@@ -106,6 +107,8 @@ async def ingest(repo: Repository, event: SourceEvent, *,
                 selected = result
                 reason = "judge did not select all candidates"
             except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused) as exc:
+                if _delivery_allowed is not None and not _delivery_allowed():
+                    return repo.finish_source_event(key, phase, verdict="source authorization ended before delivery")
                 # Even if an earlier transport attempt failed, never auto-replay after refusal.
                 repo.defer_source_event_screening(key, exc.code, inbox_ids + [rule.id for rule, _, _ in ordinary])
                 raise
@@ -114,6 +117,8 @@ async def ingest(repo: Repository, event: SourceEvent, *,
             except asyncio.CancelledError:
                 repo.finish_source_event(key, phase, verdict="uncertain judge outcome; not replayed", inbox=True)
                 raise
+            if _delivery_allowed is not None and not _delivery_allowed():
+                return repo.finish_source_event(key, phase, verdict="source authorization ended before delivery")
 
         for index, (rule, snapshot, setting_id) in enumerate(ordinary, 1):
             if index in selected:

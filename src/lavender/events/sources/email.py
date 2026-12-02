@@ -164,9 +164,12 @@ class MailboxSource:
                         url=metadata.url if not any(secret in metadata.url for secret in secrets) else "",
                     )
                     try:
-                        record = await ingest(repo, event, judge=judge, main_judge=main_judge, now=started)
+                        record = await ingest(repo, event, judge=judge, main_judge=main_judge, now=started,
+                                              _delivery_allowed=lambda: self.provider.credential_id == credential_id)
                     except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
                         continue  # The pipeline already recorded an explicit retry in the inbox.
+                    if not active():
+                        return results
                     if record.stage != "dropped":
                         results.append(record)
                 status = "processed" if results else "unchanged"
