@@ -106,17 +106,20 @@ export default function ThreadContextPanel({ context, drawer, approvals, receipt
   </ScrollArea>;
 
   if (drawer) return <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-    <SheetContent side="right" className="w-[320px] max-w-[100vw]" showCloseButton={false} onOpenAutoFocus={focusClose} onCloseAutoFocus={restoreFocus}>
+    <SheetContent side="right" showCloseButton={false} onOpenAutoFocus={focusClose} onCloseAutoFocus={restoreFocus}>
       <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>运行、审批与产物</SheetDescription><SheetClose asChild>{close}</SheetClose></SheetHeader>
-      {content}
+      <div className="flex min-h-0 flex-1 flex-col px-3 pb-3">{content}</div>
     </SheetContent>
   </Sheet>;
-  return <Card className="right-panel-enter flex h-full min-h-0 min-w-0 flex-col gap-0 rounded-none border-0 bg-background p-0 pt-[var(--titlebar-h)] shadow-none">
-    <CardHeader>
-      <CardTitle>{title}</CardTitle>
-      <CardAction><Button ref={closeRef} type="button" variant="ghost" size="sm" aria-label="关闭线程状态"
-        onClick={() => { onClose(); onRestoreFocus(); }}>关闭</Button></CardAction>
-    </CardHeader>
+  return <aside aria-label={title} className="right-panel-enter flex h-full min-h-0 min-w-0 flex-col gap-3 border-l border-border bg-background/95 p-3 pt-[var(--titlebar-h)]">
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+        <CardDescription>运行、审批与产物</CardDescription>
+        <CardAction><Button ref={closeRef} type="button" variant="ghost" size="sm" aria-label="关闭线程状态"
+          onClick={() => { onClose(); onRestoreFocus(); }}>关闭</Button></CardAction>
+      </CardHeader>
+    </Card>
     {content}
-  </Card>;
+  </aside>;
 }

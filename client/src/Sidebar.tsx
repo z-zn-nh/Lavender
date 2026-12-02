@@ -631,7 +631,7 @@ function SidebarInner({
 																		<span className="min-w-0 flex-1 truncate text-[13px] leading-5">
 																			{thread.goal}
 																		</span>
-																		<span className="shrink-0 rounded bg-muted/70 px-1 text-[9px] leading-4 text-sidebar-muted" title={threadRuntimeLabel(thread.adapter)}>
+																		<span className="shrink-0 rounded bg-muted/70 px-1 text-[9px] leading-4 text-sidebar-muted">
 																			{threadRuntimeLabel(thread.adapter)}
 																		</span>
 																		<span className="shrink-0 text-[11.5px] leading-4 text-sidebar-muted tabular-nums opacity-0 transition-opacity duration-120 group-hover/thread:opacity-100">
@@ -940,8 +940,7 @@ function SidebarInner({
 								className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground outline-none focus:border-ring"
 							>
 								{threadRuntimes === null ? <option value="pi_rpc" disabled>正在检查本地运行时…</option> : visibleThreadRuntimes(threadRuntimes).map((runtime) => (
-									<option key={runtime.adapter} value={runtime.adapter} disabled={!runtime.available}
-										title={runtime.reason ?? runtime.version ?? runtime.label}>
+									<option key={runtime.adapter} value={runtime.adapter} disabled={!runtime.available}>
 										{threadRuntimeOptionText(runtime)}
 									</option>
 								))}
