@@ -753,6 +753,14 @@ SELECT task_id, 'subscribe', 'rss_panel',
        watch_id, '{}', 'panel:' || watch_id, task_id FROM rss_panel_seed;
 DROP TABLE rss_panel_seed;
 """,
+    """
+-- V5-7a: pin thread directory mode and original Git base for managed worktrees.
+ALTER TABLE threads ADD COLUMN directory_mode TEXT NOT NULL DEFAULT 'auto'
+    CHECK (directory_mode IN ('auto', 'shared', 'worktree'));
+ALTER TABLE threads ADD COLUMN worktree_repo TEXT;
+ALTER TABLE threads ADD COLUMN worktree_base TEXT
+    CHECK (worktree_base IS NULL OR (length(worktree_base) IN (40, 64) AND worktree_base NOT GLOB '*[^0-9a-f]*'));
+""",
 ]
 
 

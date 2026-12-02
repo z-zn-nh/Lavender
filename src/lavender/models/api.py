@@ -65,6 +65,7 @@ class ThreadCreateRequest(Model):
     adapter: str = "pi_rpc"
     role: Literal["writer", "reviewer"] = "writer"
     conversation_id: str = Field(default="default", min_length=1, max_length=200)
+    directory_mode: Literal["shared", "worktree", "auto"] = "auto"
 
     @field_validator("adapter")
     @classmethod
@@ -151,6 +152,7 @@ class ThreadDetail(ThreadView):
     root_path: str
     has_session: bool
     capabilities: ThreadCapabilities | None
+    directory_mode: Literal["shared", "worktree", "auto"] = "auto"
     approvals: list[ThreadApprovalView]
 
 

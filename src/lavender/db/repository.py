@@ -1910,12 +1910,19 @@ class Repository:
             self.connection.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
 
     def create_thread(self, folder_id: str, *, goal: str, role: str, conversation_id: str,
-                      adapter: str = "pi_rpc") -> str:
+                      adapter: str = "pi_rpc", directory_mode: str = "auto",
+                      worktree_repo: str | None = None, worktree_base: str | None = None) -> str:
         from lavender.tasks.pi_lifecycle import thread_permissions
         from lavender.tasks.thread_backends import LIVE_THREAD_BACKENDS, THREAD_BACKENDS
 
         if adapter not in THREAD_BACKENDS:
             raise ValueError("Unsupported thread adapter")
+        if directory_mode not in {"auto", "shared", "worktree"}:
+            raise ValueError("Unsupported thread directory mode")
+        if directory_mode == "worktree" and (adapter == "claude_agent_sdk" or not worktree_repo or not worktree_base):
+            raise ValueError("A supported Git runtime and pinned repository are required for a worktree")
+        if directory_mode != "worktree" and (worktree_repo is not None or worktree_base is not None):
+            raise ValueError("Only worktree threads may store a repository base")
         permissions = thread_permissions(role)
         if adapter in LIVE_THREAD_BACKENDS:
             permissions = thread_permissions("reviewer")
@@ -1930,12 +1937,15 @@ class Repository:
             self._add_in_transaction(task)
             self._add_in_transaction(brief)
             self.connection.execute(
-                "INSERT INTO threads(id, folder_id, task_id, adapter, role) VALUES (?, ?, ?, ?, ?)",
-                (thread_id, folder_id, task.id, adapter, role),
+                "INSERT INTO threads(id, folder_id, task_id, adapter, role, directory_mode, worktree_repo, worktree_base)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (thread_id, folder_id, task.id, adapter, role, directory_mode, worktree_repo, worktree_base),
             )
             self._event(conversation_id, "threads.created", {
                 "id": thread_id, "folder_id": folder_id, "task_id": task.id,
                 "adapter": adapter, "role": role, "generation": 0,
+                "directory_mode": directory_mode,
+                "worktree_base": worktree_base,
             }, "user_typed")
             self._add_in_transaction(Run(task_id=task.id, brief_id=brief.id))
         return thread_id

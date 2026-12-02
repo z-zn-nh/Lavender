@@ -248,6 +248,7 @@ export interface ThreadCreateRequest {
   adapter?: "pi_rpc" | "codex_app_server" | "claude_agent_sdk";
   role?: ThreadRole;
   conversation_id?: string;
+  directory_mode?: "shared" | "worktree" | "auto";
 }
 
 export interface ThreadPromptResponse {
@@ -298,6 +299,7 @@ export interface ThreadDetail extends ThreadView {
   root_path: string;
   has_session: boolean;
   capabilities: ThreadCapabilities | null;
+  directory_mode: "shared" | "worktree" | "auto";
   approvals: ThreadApprovalView[];
 }
 

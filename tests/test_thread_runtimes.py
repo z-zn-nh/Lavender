@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 from lavender.model import FakeModelClient
+from pathlib import Path
+from lavender.models import Run
 from lavender.server import create_app
 from lavender.tasks import Scheduler
 from lavender.tasks import runtime_probe
@@ -114,3 +116,63 @@ def test_runtime_probe_caches_result(monkeypatch):
     assert runtime_probe.probe_runtime("pi_rpc")["available"]
     assert runtime_probe.probe_runtime("pi_rpc")["available"]
     assert calls == ["pi_rpc"]
+
+def test_explicit_worktree_pins_git_base_and_rejects_unsupported_sources(local_api, monkeypatch):
+    import subprocess
+
+    app, client, folder = local_api
+    subprocess.run(["git", "init", "-b", "main", str(folder)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(folder), "-c", "user.email=test@example.com", "-c", "user.name=Test",
+                    "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
+    folder_id = register_folder(client, folder)
+    monkeypatch.setattr(runtime_probe, "runtime_available", lambda _adapter: True)
+    response = client.post("/threads", json={"folder_id": folder_id, "goal": "isolated", "directory_mode": "worktree"})
+    assert response.status_code == 201, response.text
+    detail = response.json()
+    assert detail["directory_mode"] == "worktree"
+    thread = client.portal.call(app.state.repo.registered_thread, detail["id"])
+    assert len(thread["worktree_base"]) in {40, 64}
+    assert thread["worktree_repo"] == str(folder.resolve())
+
+    subprocess.run(["git", "-C", str(folder), "-c", "user.email=test@example.com", "-c", "user.name=Test",
+                    "commit", "--allow-empty", "-m", "later"], check=True, capture_output=True)
+    from lavender.tasks.worktree import prepare
+    run = client.portal.call(lambda: app.state.repo.list(Run, task_id=detail["task_id"])[0])
+    workspace = Path(app.state.repo.db_path).parent
+    prepared = prepare(folder, run.task_id, workspace=workspace,
+                      worktree_dir=workspace / "tasks" / run.task_id / "worktree",
+                      base_commit=thread["worktree_base"])
+    assert subprocess.check_output(["git", "-C", str(prepared.path), "rev-parse", "HEAD"], text=True).strip() == thread["worktree_base"]
+
+    plain = workspace.parent / "plain"
+    plain.mkdir()
+    plain_response = client.post("/folders", json={"root_path": str(plain)})
+    assert plain_response.status_code == 200
+    non_git = client.post("/threads", json={"folder_id": plain_response.json()["id"], "goal": "not git",
+                                            "directory_mode": "worktree"})
+    assert non_git.status_code == 422
+
+    second = client.post("/threads", json={"folder_id": folder_id, "goal": "second", "directory_mode": "worktree"})
+    assert second.status_code == 201
+    second_run = client.portal.call(lambda: app.state.repo.list(Run, task_id=second.json()["task_id"])[0])
+    other = prepare(folder, second_run.task_id, workspace=workspace,
+                    worktree_dir=workspace / "tasks" / second_run.task_id / "worktree",
+                    base_commit=client.portal.call(app.state.repo.registered_thread, second.json()["id"])["worktree_base"])
+    assert other.path != prepared.path
+    assert prepare(folder, run.task_id, workspace=workspace,
+                   worktree_dir=workspace / "tasks" / run.task_id / "worktree",
+                   base_commit=thread["worktree_base"]).path == prepared.path
+    assert non_git.status_code == 422
+    claude = client.post("/threads", json={"folder_id": folder_id, "goal": "unsupported", "adapter": "claude_agent_sdk",
+                                           "directory_mode": "worktree"})
+    assert claude.status_code == 422
+
+
+def test_shared_directory_mode_is_explicit_and_old_threads_keep_auto(local_api):
+    _, client, folder = local_api
+    folder_id = register_folder(client, folder)
+    shared = client.post("/threads", json={"folder_id": folder_id, "goal": "shared", "directory_mode": "shared"})
+    legacy = client.post("/threads", json={"folder_id": folder_id, "goal": "legacy"})
+    assert shared.status_code == legacy.status_code == 201
+    assert shared.json()["directory_mode"] == "shared"
+    assert legacy.json()["directory_mode"] == "auto"

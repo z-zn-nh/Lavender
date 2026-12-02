@@ -528,7 +528,7 @@ export default function ThreadView({
   const metaLabel = effectiveThreadForStatus ? threadMetaLabel(effectiveThreadForStatus) : "Pi · 写";
   const statusLabel = effectiveThreadForStatus ? (THREAD_STATUS_LABELS[effectiveThreadForStatus.status] ?? effectiveThreadForStatus.status) : "读取中";
   const steerHint = threadSteerCapabilityHint(
-    detail ?? (effectiveThreadForStatus ? { ...effectiveThreadForStatus, root_path: rootPath ?? "", has_session: false, capabilities: null, approvals: [] } : null),
+    detail ?? (effectiveThreadForStatus ? { ...effectiveThreadForStatus, capabilities: null } : null),
   );
   const isBusyRun = Boolean(
     !isCancelled

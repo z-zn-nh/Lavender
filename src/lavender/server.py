@@ -1589,6 +1589,7 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         return ThreadDetail.model_validate({
             **repo.thread_statuses(thread_id)[0],
             "root_path": entry["root_path"], "has_session": entry["session_id"] is not None,
+            "directory_mode": entry["directory_mode"],
             "capabilities": dict(caps) if caps is not None else None,
             "approvals": thread_approvals(entry, task),
         })
@@ -1611,8 +1612,28 @@ def create_app(db_path: str | Path = "core.db", model: ModelClient | None = None
         try:
             folder = repo.registered_folder(body.folder_id)
             checked_folder_root(folder["root_path"])
+            directory_mode = body.directory_mode
+            worktree_repo = worktree_base = None
+            if directory_mode == "worktree":
+                if body.adapter not in {"pi_rpc", "codex_app_server"}:
+                    raise HTTPException(status_code=422, detail="This runtime does not support managed thread worktrees")
+                from lavender.tasks.worktree import capture_base_commit
+                try:
+                    worktree_repo = str(Path(folder["root_path"]).resolve())
+                    worktree_base = capture_base_commit(worktree_repo, workspace=workspace)
+                except (OSError, ValueError, RuntimeError):
+                    raise HTTPException(status_code=422, detail="A valid Git repository with a commit is required") from None
+                if os.name == "nt":
+                    from lavender.worker.external import sandbox_enabled
+                    env = os.environ
+                    if body.adapter == "pi_rpc" and not sandbox_enabled(env) and env.get("LAVENDER_PI_RPC_ALLOW_UNSANDBOXED") != "1":
+                        raise HTTPException(status_code=422, detail="Windows sandbox policy does not allow this worktree")
+                    if body.adapter == "codex_app_server" and not sandbox_enabled(env):
+                        raise HTTPException(status_code=422, detail="Windows sandbox policy does not allow this worktree")
             thread_id = repo.create_thread(body.folder_id, goal=body.goal, role=body.role,
-                                           conversation_id=body.conversation_id, adapter=body.adapter)
+                                           conversation_id=body.conversation_id, adapter=body.adapter,
+                                           directory_mode=directory_mode, worktree_repo=worktree_repo,
+                                           worktree_base=worktree_base)
         except KeyError:
             raise HTTPException(status_code=404, detail="Folder not found") from None
         return thread_detail(thread_id)

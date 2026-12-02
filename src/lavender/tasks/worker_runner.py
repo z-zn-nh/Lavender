@@ -76,9 +76,9 @@ from .subscriptions import SubscriptionLedger
 from .workspace_delivery import run_paths
 from .worker_registry import worker_budget, worker_for_task
 from .worktree import (
-    coding_base_branch, coding_config, coding_repo_path, coding_worktree_dir,
+    capture_base_commit, coding_base_branch, coding_config, coding_repo_path, coding_worktree_dir,
     merge as merge_coding_worktree, prepare as prepare_coding_worktree,
-    resolve_worktree_path, validate_existing_worktree,
+    require_base_commit, resolve_worktree_path, validate_existing_worktree,
 )
 
 if TYPE_CHECKING:
@@ -1587,10 +1587,19 @@ class WorkerRunner(ScriptRunner):
             brief = brief.model_copy(update={"budget": execution_budget})
         planning = planning or (outline_error is not None and approval is None)
         approved = approval is not None
-        if thread_root is None:
+        if thread is None:
             coding_repo = coding_repo_path(brief) if not is_bg else None
+        elif thread["directory_mode"] == "worktree":
+            try:
+                require_base_commit(thread["worktree_repo"], thread["worktree_base"], workspace=self.workspace)
+                if Path(thread["worktree_repo"]).resolve() != thread_root.resolve():
+                    raise ValueError("Pinned worktree repository no longer matches its registered folder")
+            except (ValueError, OSError, RuntimeError) as exc:
+                return _Outcome(error=f"Pinned thread worktree base is unavailable: {exc}", retryable=False)
+            coding_repo = Path(thread["worktree_repo"])
+        elif thread["directory_mode"] == "shared":
+            coding_repo = None
         else:
-            # Claude's read-only Run uses the registered folder itself, never a writable worktree.
             coding_repo = (thread_root if thread["adapter"] != CLAUDE
                            and _lstat_if_present(thread_root / ".git") is not None else None)
         is_coding = coding_repo is not None
@@ -1605,12 +1614,11 @@ class WorkerRunner(ScriptRunner):
             return _Outcome(error="This external adapter requires the Windows sandbox", retryable=False)
         worktree_info = None
         if is_coding:
+            worktree_dir = (self._task_dir(task) / "worktree") if thread is not None else coding_worktree_dir(brief)
             worktree_info = prepare_coding_worktree(
-                coding_repo,
-                task,
-                workspace=self.workspace,
-                worktree_dir=(self._task_dir(task) / "worktree") if thread is not None else coding_worktree_dir(brief),
+                coding_repo, task, workspace=self.workspace, worktree_dir=worktree_dir,
                 base_branch=None if thread is not None else coding_base_branch(brief),
+                base_commit=thread["worktree_base"] if thread is not None and thread["directory_mode"] == "worktree" else None,
             )
             workdir = worktree_info.path
         elif thread_root is not None:

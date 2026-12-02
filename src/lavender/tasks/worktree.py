@@ -134,6 +134,28 @@ def branch_name(task: Task | str) -> str:
     return f"{BRANCH_PREFIX}{validate_task_id(task)}"
 
 
+def capture_base_commit(repo_path: str | Path, *, workspace: str | Path | None = None) -> str:
+    """Capture a full immutable Git commit OID from a validated repository root."""
+    repo_root = validate_repo_path(repo_path, workspace=workspace)
+    oid = _run_git_sync(repo_root, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+        raise WorktreeError("git repository has no valid commit")
+    return oid
+
+
+def require_base_commit(repo_path: str | Path, base_commit: str, *, workspace: str | Path | None = None) -> str:
+    """Require the registered repository to retain the immutable thread base."""
+    if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", base_commit):
+        raise WorktreeError("invalid pinned thread base commit")
+    repo_root = validate_repo_path(repo_path, workspace=workspace)
+    try:
+        resolved = _run_git_sync(repo_root, "rev-parse", "--verify", f"{base_commit}^{{commit}}").stdout.strip().lower()
+    except WorktreeError:
+        raise WorktreeError("pinned thread base commit is unavailable") from None
+    if resolved != base_commit:
+        raise WorktreeError("pinned thread base commit changed")
+    return base_commit
+
 def _validate_branch_ref(branch: str) -> str:
     if (
         not isinstance(branch, str)
@@ -512,60 +534,46 @@ def prepare(
     workspace: str | Path | None = None,
     worktree_dir: str | Path | None = None,
     base_branch: str | None = None,
+    base_commit: str | None = None,
 ) -> WorktreeInfo:
-    """Create (or validate existing) branch ``lavender/<task_id>`` and git worktree."""
+    """Create or validate a task worktree from its pinned branch or commit."""
     task_id = validate_task_id(task)
     ws_root = Path(workspace).resolve() if workspace is not None else None
     repo_root = validate_repo_path(repo_path, workspace=ws_root)
     branch = branch_name(task_id)
-
+    if base_commit is not None:
+        base_commit = require_base_commit(repo_root, base_commit, workspace=ws_root)
     head_proc = _run_git_sync(repo_root, "rev-parse", "--verify", "HEAD", check=False)
     if head_proc.returncode != 0:
         raise WorktreeError(f"git repository has no commits: {repo_root}")
     head_sha = head_proc.stdout.strip()
-
     resolved_base = _validate_branch_ref(base_branch) if base_branch is not None else _current_branch(repo_root)
     if base_branch is not None:
         _run_git_sync(repo_root, "rev-parse", "--verify", resolved_base)
-    start_point = resolved_base or head_sha
+    start_point = base_commit or resolved_base or head_sha
 
     existing = find_worktree(repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir)
     if existing is not None:
-        return WorktreeInfo(
-            task_id=task_id,
-            repo_path=repo_root,
-            path=existing,
-            branch=branch,
-            base_branch=resolved_base,
-            resource_key=repo_resource_key(repo_root, workspace=ws_root),
-        )
+        if base_commit is not None:
+            existing_head = _run_git_sync(existing, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip().lower()
+            if existing_head != base_commit:
+                raise WorktreeError("thread worktree no longer matches its pinned base")
+        return WorktreeInfo(task_id=task_id, repo_path=repo_root, path=existing, branch=branch,
+                            base_branch=resolved_base, resource_key=repo_resource_key(repo_root, workspace=ws_root))
 
-    wt_root, wt_path = _resolve_target_worktree(
-        repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir,
-    )
+    wt_root, wt_path = _resolve_target_worktree(repo_root, task_id, workspace=ws_root, worktree_dir=worktree_dir)
     if _lstat_if_present(wt_path) is not None:
         raise WorktreeError(f"refusing to overwrite non-worktree path at {wt_path}")
-
     wt_path.parent.mkdir(parents=True, exist_ok=True)
     base_check = repo_root.parent if (workspace is None and worktree_dir is None) else wt_root
     _check_chain_no_links(base_check, wt_path, allow_missing=True)
-
     if _branch_exists(repo_root, branch):
         _run_git_sync(repo_root, "worktree", "add", str(wt_path), branch)
     else:
         _run_git_sync(repo_root, "worktree", "add", "-b", branch, str(wt_path), start_point)
-
-    validated = _validate_existing_worktree_entry(
-        repo_root, wt_path, workspace=ws_root, worktree_root=base_check,
-    )
-    return WorktreeInfo(
-        task_id=task_id,
-        repo_path=repo_root,
-        path=validated,
-        branch=branch,
-        base_branch=resolved_base,
-        resource_key=repo_resource_key(repo_root, workspace=ws_root),
-    )
+    validated = _validate_existing_worktree_entry(repo_root, wt_path, workspace=ws_root, worktree_root=base_check)
+    return WorktreeInfo(task_id=task_id, repo_path=repo_root, path=validated, branch=branch,
+                        base_branch=resolved_base, resource_key=repo_resource_key(repo_root, workspace=ws_root))
 
 
 _CLEARABLE_MERGE_BLOCKS = frozenset({

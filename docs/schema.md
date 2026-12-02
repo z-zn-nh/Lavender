@@ -1,7 +1,7 @@
 # core.db schema
 
 Generated with `uv run python -m lavender.db.schema`. Edit the migration source,
-then regenerate this document. Schema version: 33.
+then regenerate this document. Schema version: 34.
 
 Only the single core process writes. SQLite uses WAL, foreign keys, and atomic
 row/event transactions. IDs are UUID hex strings except globally increasing event
@@ -1081,4 +1081,15 @@ SELECT task_id, 'subscribe', 'rss_panel',
        CASE WHEN enabled = 1 AND archived_at IS NULL THEN 'open' ELSE 'paused' END,
        watch_id, '{}', 'panel:' || watch_id, task_id FROM rss_panel_seed;
 DROP TABLE rss_panel_seed;
+```
+
+## Migration 34
+
+```sql
+-- V5-7a: pin thread directory mode and original Git base for managed worktrees.
+ALTER TABLE threads ADD COLUMN directory_mode TEXT NOT NULL DEFAULT 'auto'
+    CHECK (directory_mode IN ('auto', 'shared', 'worktree'));
+ALTER TABLE threads ADD COLUMN worktree_repo TEXT;
+ALTER TABLE threads ADD COLUMN worktree_base TEXT
+    CHECK (worktree_base IS NULL OR (length(worktree_base) IN (40, 64) AND worktree_base NOT GLOB '*[^0-9a-f]*'));
 ```
