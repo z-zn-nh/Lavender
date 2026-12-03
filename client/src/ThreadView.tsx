@@ -29,7 +29,12 @@ import type {
   ThreadView as ThreadViewType,
 } from "./api";
 import { getThreadEvents, getThreadHistory, getThreadUsage, patchThreadSettings } from "./api";
-import { chatDistanceFromBottom, reduceChatAutoFollow } from "./chatScroll";
+import {
+  THREAD_NEAR_BOTTOM_PX,
+  chatDistanceFromBottom,
+  reduceThreadAutoFollow,
+  shouldThreadAutoScroll,
+} from "./chatScroll";
 import type { ChatAutoFollowState } from "./chatScroll";
 import { Markdown } from "./markdown";
 import type { ResourceErrorInfo } from "./useWorkspace";
@@ -228,6 +233,9 @@ export default function ThreadView({
     autoFollow: true,
     showScrollToBottom: false,
   });
+  const lastUserScrollInputAtRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
+  const smoothJumpingRef = useRef(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   const clearPromptFeedback = useCallback(() => {
@@ -348,6 +356,9 @@ export default function ThreadView({
     stickySeenIdsRef.current = new Set();
     requestedApprovalDetailIdsRef.current = new Set();
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
+    lastUserScrollInputAtRef.current = 0;
+    programmaticScrollRef.current = false;
+    smoothJumpingRef.current = false;
     setShowScrollToBottom(false);
     setThreadEvents([]);
     setThreadHistory([]);
@@ -791,10 +802,19 @@ export default function ThreadView({
     [historicalInStream, isBusyRun, thread?.goal, threadEvents, threadHistory, threadId],
   );
 
+  const markUserScrollInput = useCallback(() => {
+    lastUserScrollInputAtRef.current = performance.now();
+    smoothJumpingRef.current = false;
+    autoFollowRef.current = {
+      ...autoFollowRef.current,
+      autoFollow: false,
+    };
+  }, []);
+
   const updateScrollFollow = useCallback((reason: "send" | "content" | "resize" | "scroll" | "jump") => {
     const el = scrollRef.current;
     if (!el) return;
-    const next = reduceChatAutoFollow(
+    const next = reduceThreadAutoFollow(
       autoFollowRef.current,
       {
         scrollTop: el.scrollTop,
@@ -802,19 +822,49 @@ export default function ThreadView({
         clientHeight: el.clientHeight,
       },
       reason,
+      {
+        lastUserInputAt: lastUserScrollInputAtRef.current,
+        now: performance.now(),
+      },
     );
     autoFollowRef.current = next;
     setShowScrollToBottom(next.showScrollToBottom);
   }, []);
 
+  const handleThreadScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (programmaticScrollRef.current) {
+      programmaticScrollRef.current = false;
+      return;
+    }
+    if (smoothJumpingRef.current) {
+      const dist = chatDistanceFromBottom({
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+      if (dist > THREAD_NEAR_BOTTOM_PX) {
+        return;
+      }
+      smoothJumpingRef.current = false;
+    }
+    updateScrollFollow("scroll");
+  }, [updateScrollFollow]);
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    if (autoFollowRef.current.autoFollow && chatDistanceFromBottom({
+    const metrics = {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
-    }) > 0) {
+    };
+    if (
+      shouldThreadAutoScroll(autoFollowRef.current.autoFollow, lastUserScrollInputAtRef.current, performance.now())
+      && chatDistanceFromBottom(metrics) > 0
+    ) {
+      programmaticScrollRef.current = true;
       el.scrollTop = el.scrollHeight;
     }
     updateScrollFollow("content");
@@ -826,7 +876,8 @@ export default function ThreadView({
     const observer = new ResizeObserver(() => {
       const el = scrollRef.current;
       if (!el) return;
-      if (autoFollowRef.current.autoFollow) {
+      if (shouldThreadAutoScroll(autoFollowRef.current.autoFollow, lastUserScrollInputAtRef.current, performance.now())) {
+        programmaticScrollRef.current = true;
         el.scrollTop = el.scrollHeight;
       }
       updateScrollFollow("resize");
@@ -838,6 +889,9 @@ export default function ThreadView({
   const snapToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    lastUserScrollInputAtRef.current = 0;
+    smoothJumpingRef.current = true;
+    programmaticScrollRef.current = true;
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -882,6 +936,8 @@ export default function ThreadView({
     setPromptBusy(true);
     setPromptError(null);
     clearPromptFeedback();
+    lastUserScrollInputAtRef.current = 0;
+    smoothJumpingRef.current = false;
     autoFollowRef.current = { autoFollow: true, showScrollToBottom: false };
     setShowScrollToBottom(false);
     try {
@@ -960,8 +1016,9 @@ export default function ThreadView({
 
   return (
     <section
+      data-thread-view
       aria-label="线程视图"
-      className="view-enter flex min-h-0 min-w-0 flex-1 flex-col"
+      className="view-enter flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground"
     >
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-background h-10">
         <div
@@ -983,7 +1040,7 @@ export default function ThreadView({
             {isBusyRun && !isCancelled && (
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 size="xs"
                 disabled={cancelBusy !== null}
                 onClick={() => void handleStopRun()}
@@ -1004,7 +1061,7 @@ export default function ThreadView({
                   <MoreHorizontal className="size-4" strokeWidth={1.75} />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent data-thread-view align="end">
                 <DropdownMenuItem
                   onSelect={() => {
                     void onLoadDetail(threadId).catch(() => {});
@@ -1066,7 +1123,7 @@ export default function ThreadView({
                   <span className="min-w-0 truncate">{detailError.message}</span>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="xs"
                     onClick={() => void onLoadDetail(threadId).catch(() => {})}
                     className="shrink-0"
@@ -1085,7 +1142,7 @@ export default function ThreadView({
                   </span>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="xs"
                     onClick={() => void handleRefreshHiddenReconcileApprovals()}
                     className="shrink-0"
@@ -1110,7 +1167,7 @@ export default function ThreadView({
                   <span className="min-w-0 truncate">{eventsError}</span>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="xs"
                     onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")}
                     className="shrink-0"
@@ -1125,7 +1182,10 @@ export default function ThreadView({
 
         <div
           ref={scrollRef}
-          onScroll={() => updateScrollFollow("scroll")}
+          onScroll={handleThreadScroll}
+          onWheel={markUserScrollInput}
+          onTouchMove={markUserScrollInput}
+          onPointerDown={markUserScrollInput}
           className="thread-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4"
         >
           <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-4">
@@ -1135,7 +1195,7 @@ export default function ThreadView({
                   <span>已加载 {threadEvents.length} 条记录，还有后续记录未加载。</span>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="xs"
                     disabled={eventsLoading}
                     onClick={() => void fetchEvents("incremental")}
@@ -1161,11 +1221,11 @@ export default function ThreadView({
                       <Message key={item.id} align="end">
                         <MessageContent>
                           <Bubble
-                            variant="muted"
+                            variant="tinted"
                             align="end"
-                            className="max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user"
+                            className="max-w-[72%] min-w-0"
                           >
-                            <BubbleContent>
+                            <BubbleContent className="px-4 py-3">
                               <p className="whitespace-pre-wrap break-words text-sm text-foreground">
                                 {item.text}
                               </p>
@@ -1240,9 +1300,7 @@ export default function ThreadView({
                           <ItemContent className="min-w-0">
                             <ItemTitle
                               className={`w-full text-xs font-semibold leading-snug ${
-                                latestIsError
-                                  ? "text-destructive"
-                                  : "text-foreground animate-pulse-steps motion-reduce:animate-none"
+                                latestIsError ? "text-destructive" : "text-foreground"
                               }`}
                             >
                               {latestStep.title}
@@ -1462,7 +1520,7 @@ export default function ThreadView({
                         <ChevronDown className="size-3.5" strokeWidth={1.75} />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent side="top" align="start">
+                    <DropdownMenuContent data-thread-view side="top" align="start">
                       <DropdownMenuRadioGroup
                         value={composerSettings.modelRadioValue}
                         onValueChange={(value) => void handleSelectSetting("model", value)}
@@ -1489,7 +1547,7 @@ export default function ThreadView({
                         <ChevronDown className="size-3.5" strokeWidth={1.75} />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent side="top" align="start">
+                    <DropdownMenuContent data-thread-view side="top" align="start">
                       <DropdownMenuRadioGroup
                         value={composerSettings.reasoningRadioValue}
                         onValueChange={(value) => void handleSelectSetting("reasoning_effort", value)}
@@ -1516,6 +1574,7 @@ export default function ThreadView({
                       type="button"
                       variant="default"
                       size="icon-xs"
+                      data-thread-accent="primary"
                       disabled={cancelBusy !== null}
                       aria-label={cancelBusy === "run" ? "停止中…" : "停止当前轮次"}
                       onClick={() => void handleStopRun()}
@@ -1527,6 +1586,7 @@ export default function ThreadView({
                       type="submit"
                       variant="default"
                       size="icon-xs"
+                      data-thread-accent="primary"
                       disabled={promptBusy || isCancelled || !promptDraft.trim()}
                       aria-label={promptBusy ? "发送中…" : steerHint.submitLabel}
                     >

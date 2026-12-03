@@ -100,18 +100,18 @@ export default function ThreadContextPanel({ context, drawer, approvals, receipt
         {hasMore && <Button type="button" variant="ghost" disabled={loading} onClick={onMore}>加载更多</Button>}
       </CardContent></Card>
       {loading && <Skeleton role="status" aria-label="正在同步线程详情" />}
-      {loadFailed && <Alert variant="destructive"><AlertDescription>线程详情同步失败。<Button type="button" variant="outline" onClick={onRetry}>重试</Button></AlertDescription></Alert>}
+      {loadFailed && <Alert variant="destructive"><AlertDescription>线程详情同步失败。<Button type="button" variant="secondary" onClick={onRetry}>重试</Button></AlertDescription></Alert>}
       <Button type="button" variant="ghost" onClick={onOpenWorkers}>查看后台</Button>
     </>}
   </ScrollArea>;
 
   if (drawer) return <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-    <SheetContent side="right" showCloseButton={false} onOpenAutoFocus={focusClose} onCloseAutoFocus={restoreFocus}>
+    <SheetContent data-thread-view side="right" showCloseButton={false} onOpenAutoFocus={focusClose} onCloseAutoFocus={restoreFocus}>
       <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>运行、审批与产物</SheetDescription><SheetClose asChild>{close}</SheetClose></SheetHeader>
       <div className="flex min-h-0 flex-1 flex-col px-3 pb-3">{content}</div>
     </SheetContent>
   </Sheet>;
-  return <aside aria-label={title} className="right-panel-enter flex h-full min-h-0 min-w-0 flex-col gap-3 border-l border-border bg-background/95 p-3 pt-[var(--titlebar-h)]">
+  return <aside data-thread-view aria-label={title} className="right-panel-enter flex h-full min-h-0 min-w-0 flex-col gap-3 border-l border-border bg-background/95 p-3 pt-[var(--titlebar-h)]">
     <Card>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
