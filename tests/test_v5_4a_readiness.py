@@ -282,9 +282,11 @@ def test_pending_summary_is_reviewed_once_and_conflict_never_replays(roots):
     with open_app(roots) as (app, client):
         router = app.state.router
 
+        transition, = ledger(client, "thread.state_changed")
+
         def review(request):
-            assert request.phase == "review_threads" and not request.tools
-            assert {event.id for event in request.events} == {instruction["event_id"], summary["id"]}
+            assert request.phase == "accept_threads" and request.tools
+            assert {event.id for event in request.events} == {instruction["event_id"], summary["id"], transition["id"]}
             return ChatResponse(text=f"CONFLICT #{summary['id']} #{instruction['event_id']}: limits.toml was edited.")
 
         router.model.script.append(review)

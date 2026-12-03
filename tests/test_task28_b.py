@@ -158,8 +158,11 @@ def test_attention_lists_only_overdue_pending(tmp_path, monkeypatch):
 
 def test_router_prompt_and_tool_default_to_relay():
     from lavender.model.openai_compat import SYSTEM
-    assert "approve_on_behalf" in SYSTEM
+    assert "propose_approval_on_behalf" in SYSTEM and "thread_approve" in SYSTEM
     assert "default to relaying" in SYSTEM
+    for action in ("spending", "deletion", "outbound messages", "writes outside the workspace", "push",
+                   "replacement of a running program"):
+        assert action in SYSTEM
     tool = approval_tools()[0]
     assert "explicitly delegates" in tool.description
     assert "write_outside_workspace" in tool.description

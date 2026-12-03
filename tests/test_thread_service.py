@@ -243,12 +243,12 @@ async def test_router_service_wakes_on_question_then_completion(core, repo, tmp_
     task_id = repo.registered_thread(thread_id)['task_id']
     first = repo.list(Run, task_id=task_id)[0]
     def question(request):
-        assert not request.tools and not request.messages
+        assert request.phase == 'accept_threads' and not request.tools and not request.messages
         event, = [e for e in request.events if e.kind == 'thread.state_changed']
         assert event.payload['summary'] == '[untrusted] Which file?'
         return ChatResponse(text='SILENT')
     def done(request):
-        assert request.phase == 'review_threads' and not request.tools
+        assert request.phase == 'accept_threads' and not request.tools
         assert any(e.kind == 'thread.turn_summary' for e in request.events)
         return ChatResponse(text='SILENT')
     router = core([question, done])
@@ -266,5 +266,6 @@ async def test_router_service_wakes_on_question_then_completion(core, repo, tmp_
         repo.finish_run(next_run.id, 'delivered')
         await wait_until(lambda: not repo.pending_thread_summaries('chat'))
         assert len(router.model.requests) == 2
+        assert [e.payload['reason'] for e in repo.events() if e.kind == 'reply.suppressed'] == ['silent', 'silent']
     finally:
         repo.unsubscribe(listener)

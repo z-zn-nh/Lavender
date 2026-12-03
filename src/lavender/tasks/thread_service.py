@@ -13,6 +13,7 @@ from lavender.models.api import (
     ThreadApprovalView, ThreadCancelResponse, ThreadCreateRequest, ThreadDetail, ThreadHistoryResponse,
     ThreadPromptRequest, ThreadPromptResponse, ThreadSettings, ThreadUsageView, ThreadView, ThreadsResponse,
 )
+from lavender.redaction import redact_output
 from lavender.router.security import load_policy, user_only
 
 from .thread_backends import CLAUDE, CODEX
@@ -254,9 +255,7 @@ class ThreadService:
             observed_runs=len(observed), unobserved_runs=len(rows) - len(observed), unpriced_runs=unpriced,
         )
 
-    async def files(self, thread_id: str, *, conversation_id=None) -> dict:
-        from .thread_diff import read_thread_diff
-
+    async def _inspect(self, thread_id: str, inspect, *args, conversation_id=None):
         thread, _ = self.get(thread_id, conversation_id=conversation_id)
         root = self.folder_root(thread["root_path"])
         if Path(root) != Path(thread["root_path"]):
@@ -265,12 +264,53 @@ class ThreadService:
             raise ThreadError(429, "Thread file reader is busy")
         async with self._file_slots:
             try:
-                diff = await asyncio.to_thread(read_thread_diff, thread, Path(root), self.workspace.resolve(),
-                                               load_policy(self.workspace, create=False))
+                return await asyncio.to_thread(inspect, thread, Path(root), self.workspace.resolve(), *args)
             except (ValueError, OSError, RuntimeError):
                 raise ThreadError(409, "Thread checkout could not be verified") from None
+
+    async def _diff(self, thread_id: str, *, conversation_id=None):
+        from .thread_diff import read_thread_diff
+
+        return await self._inspect(thread_id, read_thread_diff, load_policy(self.workspace, create=False),
+                                   conversation_id=conversation_id)
+
+    async def diff(self, thread_id: str, *, conversation_id=None, patches=True) -> dict:
+        diff = await self._diff(thread_id, conversation_id=conversation_id)
+        result = diff.model_dump(mode="json", exclude={"base_commit", "thread_id", "files"})
+        remaining = 4000
+        files = []
+        for index, item in enumerate(diff.files):
+            if index >= 12:
+                result["truncated"] = True
+                break
+            row = {"path": redact_output(item.path), "change": item.change}
+            if patches:
+                row["content"] = item.content
+                if item.patch is not None:
+                    patch = redact_output(item.patch)
+                    row["patch"] = patch[:remaining]
+                    result["truncated"] |= len(patch) > remaining
+                    remaining -= len(row["patch"])
+            files.append(row)
+        return {**result, "files": files, "trust": "untrusted"}
+
+    async def files(self, thread_id: str, *, conversation_id=None) -> dict:
+        diff = await self._diff(thread_id, conversation_id=conversation_id)
         if diff.scope != "worktree":
             return {"state": "unavailable", "reason": "shared_directory_cannot_attribute_changes",
                     "files": [], "truncated": False}
         return {"state": diff.state, "reason": diff.reason, "truncated": diff.truncated,
-                "files": [{"path": item.path, "change": item.change} for item in diff.files], "trust": "untrusted"}
+                "files": [{"path": redact_output(item.path), "change": item.change} for item in diff.files],
+                "trust": "untrusted"}
+
+    async def git(self, thread_id: str, command: str, limit: int, *, conversation_id=None) -> dict:
+        if command in {"status", "diff"}:
+            return await self.diff(thread_id, conversation_id=conversation_id, patches=command == "diff")
+        from .thread_diff import read_thread_log
+
+        if command != "log" or type(limit) is not int or not 1 <= limit <= 20:
+            raise ThreadError(422, "Unsupported read-only Git inspection")
+        result = await self._inspect(thread_id, read_thread_log, limit, conversation_id=conversation_id)
+        for commit in result["commits"]:
+            commit["subject"] = redact_output(commit["subject"])
+        return {**result, "trust": "untrusted"}

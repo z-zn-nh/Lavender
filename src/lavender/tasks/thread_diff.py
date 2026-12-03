@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 from threading import Timer
@@ -45,8 +46,18 @@ def _git(root: Path, deadline: float, *args: str, limit: int = 4096, missing_ok:
     # pager, filter, diff driver, submodule process, or partial-clone fetch.
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1",
-               GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    argv = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *args]
+               GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               NoDefaultCurrentDirectoryInExePath="1")
+    # Never let Windows resolve a repository-local git.exe through the working directory.
+    name = "git.exe" if os.name == "nt" else "git"
+    program = next((found for entry in env.get("PATH", "").split(os.pathsep)
+                    if Path(entry).is_absolute() and not Path(entry).resolve().is_relative_to(root)
+                    and (found := shutil.which(str(Path(entry) / name)))
+                    and not Path(found).resolve().is_relative_to(root)), None)
+    if not program:
+        raise DiffUnavailable("Git executable is unavailable on the host PATH")
+    argv = [str(Path(program).resolve()), "--no-pager", "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false", "-c", "protocol.allow=never", *args]
     with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
@@ -202,12 +213,36 @@ def _patch(rel: str, before: bytes, after: bytes, *, added: bool, deleted: bool)
     return "text", patch
 
 
-def read_thread_diff(thread: dict, registered: Path, core: Path, policy: dict) -> ThreadDiffResponse:
-    """Compare the on-disk checkout (including tracked edits) with HEAD or a pinned base."""
+def _projection(thread: dict, registered: Path) -> ThreadDiffResponse:
     mode = thread["directory_mode"]
     isolated = mode == "worktree" or (mode == "auto" and thread["adapter"] != "claude_agent_sdk"
                                        and _lstat_if_present(registered / ".git") is not None)
-    response = ThreadDiffResponse(thread_id=thread["id"], scope="worktree" if isolated else "shared")
+    return ThreadDiffResponse(thread_id=thread["id"], scope="worktree" if isolated else "shared")
+
+
+def read_thread_log(thread: dict, registered: Path, core: Path, limit: int) -> dict:
+    response = _projection(thread, registered)
+    deadline = monotonic() + 8
+    try:
+        checkout = _checkout(thread, registered, core, deadline, response)
+        if checkout is None:
+            return {"scope": response.scope, "state": response.state, "reason": response.reason, "commits": []}
+        root, _ = checkout
+        raw = _git(root, deadline, "log", f"--max-count={limit}", "--format=%H%x00%ct%x00%s",
+                   "-z", "--no-notes", "--no-decorate", "--no-show-signature", "--no-patch",
+                   "HEAD", "--", limit=32 * 1024) or b""
+        fields = raw.split(b"\0")[:-1]
+        commits = [{"commit": oid.decode("ascii"), "timestamp": int(timestamp),
+                    "subject": subject.decode("utf-8", errors="replace")[:300]}
+                   for oid, timestamp, subject in zip(fields[::3], fields[1::3], fields[2::3], strict=True)]
+        return {"scope": response.scope, "state": response.state, "commits": commits}
+    except _Limit:
+        return {"scope": response.scope, "state": "unavailable", "reason": "inspection_limit", "commits": []}
+
+
+def read_thread_diff(thread: dict, registered: Path, core: Path, policy: dict) -> ThreadDiffResponse:
+    """Compare the on-disk checkout (including tracked edits) with HEAD or a pinned base."""
+    response = _projection(thread, registered)
     deadline = monotonic() + 8
     try:
         checkout = _checkout(thread, registered, core, deadline, response)

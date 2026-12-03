@@ -71,6 +71,10 @@ ROUTER_CHAT_QUIET_S = 0.35
 ROUTER_CHAT_MAX_WAIT_S = 1.0
 ROUTER_RESULT_QUIET_S = 0.65
 ROUTER_RESULT_MAX_WAIT_S = 2.0
+THREAD_ACCEPTANCE_TOOLS = frozenset({
+    "thread_detail", "thread_history", "thread_usage", "thread_files", "thread_diff", "thread_git",
+})
+THREAD_ACCEPTANCE_MAX_CALLS = 12
 ROUTER_SEARCH_LIMIT = 10
 
 # Router live activity (TASK-20). Transient, in-memory only: never in core.db.

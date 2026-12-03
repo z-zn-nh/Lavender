@@ -184,7 +184,9 @@ def test_summary_atomic_redacted_and_idempotent(repo, tmp_path, monkeypatch):
     line = summary.payload["summary"]
     assert line.startswith("completed api_key=[REDACTED] ")
     assert line.splitlines() == [line] and KEY not in line and len(line) == 200
-    assert len(repo.list(Result, task_id=task.id)) == 1 and not repo.pending_completions(CHAT)
+    assert len(repo.list(Result, task_id=task.id)) == 1
+    state, = repo.pending_completions(CHAT)
+    assert state.kind == "thread.state_changed" and state.payload["state"] == "done_unread"
 
     paused = repo.queue_thread_prompt(task.id, "Ask before reading")
     task = start(repo, paused)
@@ -201,9 +203,9 @@ def test_summary_atomic_redacted_and_idempotent(repo, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("decision", "outcome"), [
     (None, "silent"), ("  no_conflict\n", "silent"), ("SILENT", "silent"),
-    ("Routine update", "invalid_response"), ("conflict", "conflict"),
+    ("Routine update", "notified"), ("conflict", "conflict"),
 ])
-async def test_review_is_quiet_unless_explicit_conflict_and_does_not_replay(core, repo, tmp_path, decision, outcome):
+async def test_thread_review_can_notify_and_does_not_replay(core, repo, tmp_path, decision, outcome):
     prior = instruction(repo)
     _, run = thread_run(repo, tmp_path)
     start(repo, run)
@@ -216,19 +218,22 @@ async def test_review_is_quiet_unless_explicit_conflict_and_does_not_replay(core
     router = core([ChatResponse(text=text)])
     assert router.has_work(CHAT) and await router.run_turn(CHAT)
     request, = router.model.requests
-    assert request.phase == "review_threads" and request.background
+    assert request.phase == "accept_threads" and request.background
     assert not request.messages and not request.tools and build_tools(request) == ([], None)
-    assert {event.id for event in request.events} == {prior.id, summary.id}
+    state, = [event for event in request.events if event.kind == "thread.state_changed"]
+    assert {event.id for event in request.events} == {prior.id, summary.id, state.id}
     system, user = [msg["content"] for msg in build_messages(request)]
-    assert "return SILENT" in system and "thread.turn_summary [untrusted]" in user
+    assert "Routine completion is worth reporting" in system and "thread.turn_summary [untrusted]" in user
     review, = ledger(repo, "thread.summary_reviewed")
     assert review.trust == "core" and review.payload["summary_event_ids"] == [summary.id]
-    assert review.payload["outcome"] == outcome and review.payload["spoke"] == (outcome == "conflict")
+    spoke = outcome in {"notified", "conflict"}
+    assert review.payload["outcome"] == outcome and review.payload["spoke"] is spoke
     replies = ledger(repo, "reply.created")
-    if outcome == "conflict":
+    if spoke:
         assert len(replies) == 2 and replies[-1].id == review.payload["reply_event_id"]
-        assert replies[-1].payload == {"text": note, "message_ids": [], "waiting_user": False,
-                                       "source_event_ids": [summary.id]}
+        assert replies[-1].payload == {"text": note if outcome == "conflict" else decision,
+                                       "message_ids": [], "waiting_user": False,
+                                       "source_event_ids": [summary.id, state.id]}
     else:
         assert len(replies) == 1 and "reply_event_id" not in review.payload
     assert not router.has_work(CHAT) and not await router.run_turn(CHAT)
@@ -252,7 +257,7 @@ async def test_new_chat_combines_review_without_second_review_turn(core, repo, t
     new_text = "Tell me what happened in the thread."
 
     def review_in_flight(request):
-        assert request.phase == "review_threads"
+        assert request.phase == "accept_threads"
         repo.receive_message(CHAT, new_text)
         return ChatResponse(text=f"CONFLICT #{summary.id} #{prior.id}: Stale standalone alert")
 

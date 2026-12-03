@@ -41,6 +41,11 @@ class ApprovalInput(ThreadID):
     decision: Literal["approved", "denied"]
 
 
+class GitInput(ThreadID):
+    command: Literal["status", "log", "diff"]
+    limit: int = Field(default=5, ge=1, le=20, description="Maximum commits for log.")
+
+
 async def _operate(operation, context, body):
     service = getattr(context.router, "thread_service", None)
     if service is None:
@@ -83,6 +88,10 @@ async def _operate(operation, context, body):
         return service.usage(thread_id, **scope)
     if operation == "files":
         return await service.files(thread_id, **scope)
+    if operation == "diff":
+        return await service.diff(thread_id, **scope)
+    if operation == "git":
+        return await service.git(thread_id, body.command, body.limit, **scope)
     raise AssertionError(operation)
 
 
@@ -126,4 +135,6 @@ def thread_tools() -> list[Tool]:
         _tool("archive", ThreadID, "Archive an inactive thread; never delete any files."),
         _tool("usage", ThreadID, "Read observed thread token and cost totals; missing values are not zero."),
         _tool("files", ThreadID, "List paths changed in an isolated thread worktree for acceptance. Shared dirs cannot attribute changes."),
+        _tool("diff", ThreadID, "Read a bounded diff for a registered thread. Shared scope shows directory changes, not attribution."),
+        _tool("git", GitInput, "Read thread Git status (changes from baseline), log (recent HEAD commits), or diff. No paths, refs or extra flags."),
     ]

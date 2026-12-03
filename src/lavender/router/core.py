@@ -155,10 +155,11 @@ class Router:
                     fields["parameter_summary"] = self._approval_args_summary(payload.get("arguments"))
                 event = event.model_copy(update={"payload": fields})
             elif event.kind == "thread.state_changed":
-                if event.trust != "core" or payload.get("reason") != "question":
+                if event.trust != "core" or payload.get("state") not in {"done_unread", "needs_you"}:
                     continue
                 event = event.model_copy(update={"payload": {
-                    "thread_id": payload.get("thread_id"), "state": "needs_you",
+                    "thread_id": payload.get("thread_id"), "state": payload["state"],
+                    "reason": self._untrusted(payload.get("reason"), 80),
                     "summary": self._untrusted(payload.get("summary")),
                 }})
             elif event.kind != "thread.turn_summary" and (
@@ -1256,6 +1257,60 @@ class Router:
         if code is not None:
             finished["abort"] = {"code": code, "reply_event_id": reply.id}
 
+    async def _accept_thread_events(self, conversation_id, instructions, summaries, completions) -> tuple[str, str, int]:
+        events = self._epoch_events(conversation_id, selected=sorted([*summaries, *completions], key=lambda e: e.id))
+        thread_ids = {e.payload['thread_id'] for e in events if e.kind == 'thread.state_changed'
+                      and isinstance(e.payload.get('thread_id'), str)}
+        tools = {name: tool for name, tool in self.tools.items() if name in constants.THREAD_ACCEPTANCE_TOOLS}
+        results = []
+        attempts = 0
+        exposed = [tool.describe() for tool in tools.values()]
+        while True:
+            request = ChatRequest(phase='accept_threads', conversation_id=conversation_id, messages=[], background=True,
+                                  events=[*instructions, *events], tools=exposed, tool_results=results)
+            response = await self._read_only_chat(request)
+            if response.classifications or response.waiting_user or response.message_ids:
+                return '', 'invalid_response', attempts
+            if not response.tool_calls:
+                text = (response.text or '').strip()
+                break
+            if not exposed or attempts + len(response.tool_calls) > constants.THREAD_ACCEPTANCE_MAX_CALLS:
+                return '', 'invalid_response', attempts
+            if any(call.name not in tools or call.message_ids or not isinstance(call.arguments.get('thread_id'), str)
+                   or call.arguments['thread_id'] not in thread_ids for call in response.tool_calls):
+                return '', 'invalid_response', attempts
+            for call in response.tool_calls:
+                if self.repo.list(Message, conversation_id=conversation_id, state='open'):
+                    return '', 'deferred', attempts
+                args = dict(call.arguments)
+                if call.name == 'thread_history':
+                    args['mark_read'] = False  # A background review must not clear the user's unread indicator.
+                tool = tools[call.name]
+                context = ToolContext(self, conversation_id, tool, args, [], TurnState())
+                scopes = self.repo.revoked_scopes(conversation_id)
+                if "*" in scopes or tool.name in scopes:
+                    results.append(ToolResult(name=call.name, error="Read unavailable by policy"))
+                else:
+                    # Use the tool's own schema and scoped reader; no approval or output spill side effects.
+                    value = await tool.execute(context, args)
+                    results.append(ToolResult(name=call.name, value={
+                        "thread_id": args["thread_id"], "result": value,
+                    }))
+                attempts += 1
+            if attempts >= constants.THREAD_ACCEPTANCE_MAX_CALLS:
+                exposed = []
+        if text.upper() in {'', 'SILENT', 'NO_CONFLICT'}:
+            return '', 'silent', attempts
+        # Keep existing citation verification for an explicit conflict claim.
+        if text.upper().startswith('CONFLICT #'):
+            match = re.fullmatch(r'CONFLICT #([0-9]{1,19}) #([0-9]{1,19}):\s*(.+)', text, flags=re.S)
+            if (match and any(e.id == int(match[1]) for e in summaries)
+                    and any(e.id == int(match[2]) < int(match[1]) for e in instructions)):
+                return redact_summary(match[3], 500), 'conflict', attempts
+            return '', 'invalid_response', attempts
+        text = plain_reply(redact(text)[:1000], self._user_text(conversation_id))
+        return text, 'notified' if text else 'silent', attempts
+
     async def _review_thread_summaries(self, conversation_id: str, summaries: list[Event],
                                        completions: list[Event] = ()) -> None:
         instructions = self.repo.prior_chat_instructions(conversation_id)
@@ -1264,6 +1319,20 @@ class Router:
             (event.payload.get("message") or {}).get("content") or "", 1400,
         )}}}) for event in instructions]
         summary_ids = [event.id for event in summaries]
+        if any(e.kind == 'thread.state_changed' for e in completions):
+            text, attempts = '', 0
+            try:
+                text, outcome, attempts = await self._accept_thread_events(
+                    conversation_id, instructions, summaries, completions,
+                )
+            except (BudgetBlocked, ProviderWaitCancelled, TaskUsagePaused):
+                outcome = 'deferred'
+            except Exception:
+                outcome = 'model_error'
+            self.repo.review_thread_summaries(conversation_id, summary_ids, outcome=outcome, conflict=text,
+                                              standalone=True, tool_results=attempts,
+                                              completion_ids=[e.id for e in completions])
+            return
         if completions:
             request = ChatRequest(phase="act", conversation_id=conversation_id, messages=[], background=True,
                                   events=[*instructions, *self._epoch_events(conversation_id, selected=sorted(
@@ -1302,6 +1371,20 @@ class Router:
             messages = self.repo.list(Message, conversation_id=conversation_id, state="open")
             summaries = self.repo.pending_thread_summaries(conversation_id)
             completions = self.repo.pending_completions(conversation_id)
+            if not messages:
+                actionable = [e for e in completions if e.kind == 'thread.state_changed']
+                if actionable:
+                    if _served:
+                        actionable, _ = self._result_window(actionable)
+                    runs = {(e.payload.get('thread_id'), e.payload.get('run_id')) for e in actionable}
+
+                    def same_run(event):
+                        return (event.payload.get('thread_id'), event.payload.get('run_id')) in runs
+
+                    related = [e for e in completions if e.kind in APPROVAL_CONTEXT_EVENTS and same_run(e)]
+                    await self._review_thread_summaries(conversation_id, [e for e in summaries if same_run(e)],
+                                                        [*actionable, *related])
+                    return True
             if not messages and not any(e.kind.startswith("handle.") for e in completions):
                 if not summaries and not completions:
                     return False

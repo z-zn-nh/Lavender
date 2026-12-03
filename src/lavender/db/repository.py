@@ -3861,7 +3861,7 @@ class Repository:
             event.kind in TERMINAL_EVENTS
             or (event.kind == "result.created" and event.payload.get("task_id") not in thread_tasks)
             or (event.kind == "thread.state_changed" and event.trust == "core"
-                and event.payload.get("reason") == "question")
+                and event.payload.get("state") in {"done_unread", "needs_you"})
             or (event.kind in {"approvals.created", "approval.decided"} and event.payload.get("thread_id"))
         )]
 
@@ -3888,7 +3888,7 @@ class Repository:
 
     def review_thread_summaries(self, conversation_id: str, summary_ids: Sequence[int], *,
                                 outcome: str, conflict: str = "", standalone: bool = False,
-                                completion_ids: Sequence[int] = ()) -> None:
+                                completion_ids: Sequence[int] = (), tool_results: int = 0) -> None:
         """Settle the read-only notification batch and any reply in one Ledger transaction."""
         if not summary_ids and not completion_ids:
             return
@@ -3915,7 +3915,7 @@ class Repository:
             if completion_set:
                 self._event(conversation_id, "turn.finished", {
                     "message_ids": [], "completion_event_ids": sorted(completion_set),
-                    "summary_event_ids": ids, "tool_results": 0,
+                    "summary_event_ids": ids, "tool_results": tool_results,
                     "notification_outcome": outcome,
                 })
 
