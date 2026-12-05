@@ -91,7 +91,7 @@ test("【H】含附件、换行或块级 Markdown 元素时退回常规圆角", 
 	}
 });
 
-test("【H】高度测量区分单行胶囊与折行多行气泡", () => {
+test("【H】高度测量区分单行与折行多行气泡并采用 Pine rounded-xl 圆角", () => {
 	assert.equal(measureSingleLineHeight(23, 23.8), true);
 	assert.equal(measureSingleLineHeight(28, 22.75), true);
 	assert.equal(measureSingleLineHeight(46, 23.8), false);
@@ -99,22 +99,23 @@ test("【H】高度测量区分单行胶囊与折行多行气泡", () => {
 	assert.equal(measureSingleLineHeight(Number.NaN, 23.8), false);
 
 	assert.equal(resolveBubbleContentClass(true), BUBBLE_CONTENT_PILL_CLASS);
-	assert.match(resolveBubbleContentClass(true), /\brounded-full\b/);
+	assert.match(resolveBubbleContentClass(true), /\brounded-xl\b/);
 	assert.equal(resolveBubbleContentClass(false), BUBBLE_CONTENT_MULTILINE_CLASS);
-	assert.match(resolveBubbleContentClass(false), /(?:^|\s)rounded-\[24px\](?:\s|$)/);
+	assert.match(resolveBubbleContentClass(false), /\brounded-xl\b/);
 });
 
-test("【H】Chat.tsx 通过 useLayoutEffect + ResizeObserver 同步判定并兼容现有气泡不变量", () => {
+test("【H】Chat.tsx 通过 useLayoutEffect + ResizeObserver 同步判定并保持助手扁平化与用户气泡不变量", () => {
 	assert.match(chatSource, /function useSingleLineBubblePill\(/);
 	assert.match(chatSource, /useLayoutEffect\(\(\) => \{/);
 	assert.match(chatSource, /new ResizeObserver\(measure\)/);
 	assert.match(chatSource, /data-single-line=\{isSingleLinePill \? "true" : "false"\}/);
-	assert.match(chatSource, /className=\{resolveBubbleContentClass\(isSingleLinePill\)\}/);
+	assert.match(chatSource, /className=\{isUser \? resolveBubbleContentClass\(isSingleLinePill\) : undefined\}/);
 	assert.match(chatSource, /data-single-line=\{optimisticSingleLinePill \? "true" : "false"\}/);
 	assert.match(chatSource, /className=\{resolveBubbleContentClass\(optimisticSingleLinePill\)\}/);
+	assert.match(chatSource, /variant=\{isUser \? "muted" : "ghost"\}/);
 	assert.match(
 		chatSource,
-		/export const ASSISTANT_BUBBLE_SURFACE =\s*"max-w-\[72%\] min-w-0 \*:data-\[slot=bubble-content\]:bg-bubble-agent";/,
+		/export const ASSISTANT_BUBBLE_SURFACE =\s*"w-full max-w-full min-w-0";/,
 	);
 	assert.ok(chatSource.includes("export const USER_BUBBLE_SURFACE ="));
 });

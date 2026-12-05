@@ -10,6 +10,10 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/* Streamdown renders markdown elements with Tailwind utilities. */
+@source "../node_modules/streamdown/dist/*.js";
+@source "../node_modules/@streamdown/code/dist/*.js";
+
 @custom-variant dark (&:is(.dark *));
 @custom-variant data-open (&:where([data-state="open"], [data-open]:not([data-open="false"])));
 @custom-variant data-closed (&:where([data-state="closed"], [data-closed]:not([data-closed="false"])));
@@ -189,6 +193,34 @@
 	--diff-add-fg: var(--add);
 	--diff-del-bg: color-mix(in srgb, var(--del) 10%, transparent);
 	--diff-del-fg: var(--del);
+
+	/* Unified syntax highlight tokens (--code-*) read by Streamdown Shiki theme (light). */
+	--code-text: #27272a;
+	--code-comment: #71717a;
+	--code-meta: #52525b;
+	--code-keyword: #3f3f46;
+	--code-definition: #0369a1;
+	--code-control: #0f766e;
+	--code-modifier: #0f766e;
+	--code-string: #0f766e;
+	--code-regexp: #0d9488;
+	--code-literal: #b45309;
+	--code-null: var(--del);
+	--code-name: #18181b;
+	--code-attribute: #0369a1;
+	--code-call: #18181b;
+	--code-function: #0369a1;
+	--code-type: #3f3f46;
+	--code-namespace: #0369a1;
+	--code-tag: #0f766e;
+	--code-heading: #0f766e;
+	--code-emphasis: #52525b;
+	--code-link: #0369a1;
+	--code-inserted: var(--add);
+	--code-deleted: var(--del);
+	--code-punctuation: #71717a;
+	--code-operator: #0369a1;
+
 	--composer-bg: var(--bg);
 	--composer-border: color-mix(in srgb, var(--foreground) 11%, var(--background));
 	--composer-focus-border: var(--faint);
@@ -309,6 +341,34 @@
 	--diff-add-fg: var(--add);
 	--diff-del-bg: color-mix(in srgb, var(--del) 12%, transparent);
 	--diff-del-fg: var(--del);
+
+	/* Unified syntax highlight tokens (--code-*) adapted from Pine (dark; pink replaced with var(--del)). */
+	--code-text: #a6accd;
+	--code-comment: #767c9db3;
+	--code-meta: #a6accd;
+	--code-keyword: #a6accd;
+	--code-definition: #91b4d5;
+	--code-control: #5de4c7bf;
+	--code-modifier: #5de4c7;
+	--code-string: #5de4c7;
+	--code-regexp: #5fb3a1;
+	--code-literal: #5de4c7;
+	--code-null: var(--del);
+	--code-name: #e4f0fb;
+	--code-attribute: #91b4d5;
+	--code-call: #e4f0fbcc;
+	--code-function: #add7ff;
+	--code-type: #a6accdbf;
+	--code-namespace: #91b4d5;
+	--code-tag: #5de4c7;
+	--code-heading: #5de4c7;
+	--code-emphasis: #7390aa;
+	--code-link: #add7ff;
+	--code-inserted: #add7ff;
+	--code-deleted: var(--del);
+	--code-punctuation: #a6accd;
+	--code-operator: #91b4d5;
+
 	--composer-bg: var(--surface);
 	--composer-border: var(--line);
 	--composer-focus-border: var(--faint);
@@ -442,6 +502,49 @@
 	-ms-overflow-style: none;
 	&::-webkit-scrollbar {
 		display: none;
+	}
+}
+
+@property --fade-start {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --fade-end {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@keyframes scroll-fade-edges {
+	0% {
+		--fade-start: 0px;
+		--fade-end: 16px;
+	}
+	5%, 95% {
+		--fade-start: 16px;
+		--fade-end: 16px;
+	}
+	100% {
+		--fade-start: 16px;
+		--fade-end: 0px;
+	}
+}
+
+@utility scroll-fade-x {
+	@supports (animation-timeline: scroll(self inline)) {
+		animation: scroll-fade-edges linear both;
+		animation-timeline: scroll(self inline);
+		mask-image: linear-gradient(to right, transparent, black var(--fade-start), black calc(100% - var(--fade-end)), transparent);
+	}
+}
+
+@utility scroll-fade-y {
+	@supports (animation-timeline: scroll(self block)) {
+		animation: scroll-fade-edges linear both;
+		animation-timeline: scroll(self block);
+		mask-image: linear-gradient(to bottom, transparent, black var(--fade-start), black calc(100% - var(--fade-end)), transparent);
 	}
 }
 
@@ -848,21 +951,15 @@
 		}
 	}
 
-	/* Hark-inspired capsule composer: full pill (9999px) on single line,
-	   smoothly transitioning to 24px rounded box when growing up to 8 lines. */
+	/* Pine-aligned flat composer container (clean radius, hairline border). */
 	.composer {
-		padding: 7px 9px;
+		padding: 6px 8px;
 		border: 1px solid var(--composer-border);
-		border-radius: 9999px;
+		border-radius: var(--radius);
 		background: var(--composer-bg);
 		transition:
-			border-radius 180ms ease-out,
 			border-color 160ms ease-out,
 			background-color 160ms ease-out;
-	}
-
-	.composer[data-multiline="true"] {
-		border-radius: 24px;
 	}
 
 	.composer:focus-within {
@@ -871,6 +968,11 @@
 
 	.composer textarea {
 		transition: height 160ms ease-out;
+	}
+
+	.quote-clamp-fade {
+		mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);
+		-webkit-mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);
 	}
 
 	kbd {
@@ -1069,24 +1171,18 @@
 	}
 
 	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */
+	[data-slot="markdown"] .katex,
 	.markdown .katex {
 		font-size: 1.04em;
 		color: inherit;
 	}
 
+	[data-slot="markdown"] .katex-display,
 	.markdown .katex-display {
 		width: max-content;
 		min-width: 100%;
 		margin: 0;
 		padding-block: 0.15rem;
 		text-align: center;
-	}
-
-	/* Soft-tray outer container wrapping every preset card & forwarded card body. */
-	.card-tray {
-		padding: 7px;
-		border-radius: 27px;
-		background: var(--card-tray-bg);
-		border: 1px solid var(--card-tray-border);
 	}
 }

@@ -83,13 +83,13 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { cn } from "@/lib/utils"
 
-import { CodeBlockCopyButton } from "@/components/ai-elements/code-block"
 import {
   Source,
   Sources,
   SourcesContent,
   SourcesTrigger,
 } from "@/components/ai-elements/sources"
+import { Printed } from "@/components/printed"
 
 import { CARD_TRAY_SURFACE_CLASS, CardTray } from "./CardTray"
 import {
@@ -455,14 +455,14 @@ function RenderBlock({
 
       const itemLayoutClass = inGridOrCarousel
         ? cn(
-            "h-full w-full items-start rounded-2xl border p-3",
+            "h-full w-full items-start rounded-lg border p-3",
             isSelected
               ? "border-primary/45 bg-muted/60"
               : "border-border/80 bg-transparent hover:bg-accent/40"
           )
         : selectable
           ? cn(
-              "w-full rounded-2xl border px-3.5 py-2.5",
+              "w-full rounded-lg border px-3.5 py-2.5",
               isSelected
                 ? "border-primary/45 bg-muted/60"
                 : "border-border/80 hover:bg-accent/45"
@@ -709,21 +709,11 @@ function RenderBlock({
 
     case "snippet":
       return (
-        <Item variant="muted" size="sm" className="flex-col items-stretch">
-          {(block.title || block.language || block.copyable !== false) && (
-            <ItemHeader>
-              <ItemDescription>
-                {block.title ?? block.language ?? "文本片段"}
-              </ItemDescription>
-              {block.copyable !== false && (
-                <CodeBlockCopyButton value={block.content} />
-              )}
-            </ItemHeader>
-          )}
-          <pre className="w-full overflow-x-auto font-mono whitespace-pre-wrap">
-            <code>{block.content}</code>
-          </pre>
-        </Item>
+        <Printed
+          title={block.title ?? block.language ?? "文本片段"}
+          text={block.content}
+          copyable={block.copyable !== false}
+        />
       )
 
     case "diagram": {
@@ -765,11 +755,7 @@ function RenderBlock({
               ))}
             </div>
           ) : (
-            <Item variant="muted" size="sm" className="flex-col items-stretch">
-              <pre className="w-full overflow-x-auto font-mono whitespace-pre-wrap">
-                <code>{block.source}</code>
-              </pre>
-            </Item>
+            <Printed text={block.source} copyable={false} />
           )}
 
           {block.summary && (
@@ -900,7 +886,7 @@ function RenderBlock({
               <ToggleGroupItem
                 key={opt.value}
                 value={opt.value}
-                className="rounded-full border border-border/80 bg-muted/40 px-3.5 hover:bg-accent data-[state=on]:border-primary data-[state=on]:bg-primary data-[state=on]:text-primary-foreground"
+                className="border border-border/80 bg-muted/40 px-3 hover:bg-accent data-[state=on]:border-primary data-[state=on]:bg-primary data-[state=on]:text-primary-foreground"
               >
                 {opt.label}
               </ToggleGroupItem>
@@ -936,7 +922,7 @@ function RenderBlock({
                   size="sm"
                   variant={active ? "muted" : "default"}
                   className={cn(
-                    "w-full rounded-full border px-4",
+                    "w-full rounded-lg border px-3.5",
                     active
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border/80 hover:bg-accent/50"
@@ -1056,7 +1042,6 @@ function RenderBlock({
               type="button"
               variant="outline"
               size="icon-sm"
-              className="rounded-full"
               disabled={ctx.frozen || ctx.submitting || val <= block.min}
               onClick={() =>
                 void ctx.setField(block.field, Math.max(block.min, val - step))
@@ -1073,7 +1058,6 @@ function RenderBlock({
               type="button"
               variant="outline"
               size="icon-sm"
-              className="rounded-full"
               disabled={ctx.frozen || ctx.submitting || val >= block.max}
               onClick={() =>
                 void ctx.setField(block.field, Math.min(block.max, val + step))
@@ -1110,7 +1094,7 @@ function RenderBlock({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="rounded-full px-3.5 font-normal"
+                className="font-normal"
                 disabled={ctx.frozen || ctx.submitting}
               >
                 <CalendarDays />
@@ -1158,7 +1142,6 @@ function RenderBlock({
             <FieldDescription>{block.description}</FieldDescription>
           )}
           <Input
-            className="rounded-full px-4"
             value={val}
             disabled={ctx.frozen || ctx.submitting}
             maxLength={block.maxLength ?? 120}
@@ -1232,7 +1215,6 @@ function RenderBlock({
                 type="button"
                 size="sm"
                 variant={wantsPrimary ? "default" : "outline"}
-                className="rounded-full px-4"
                 disabled={ctx.frozen || ctx.submitting}
                 onClick={() => void ctx.triggerAction(block.field, btn.value)}
               >
@@ -1549,7 +1531,6 @@ export function CardRenderer({
                     type="button"
                     size="sm"
                     variant={showFooterSubmit ? "default" : "outline"}
-                    className="rounded-full px-4"
                     disabled={submitting}
                     onClick={() => void handleRetryFailed()}
                   >
@@ -1559,7 +1540,6 @@ export function CardRenderer({
                   <Button
                     type="button"
                     size="sm"
-                    className="rounded-full px-4"
                     disabled={submitting}
                     onClick={() => void handleConfirmSubmit()}
                   >

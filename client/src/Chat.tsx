@@ -1,5 +1,5 @@
 import { Component, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import type { ChangeEvent, ClipboardEvent, CSSProperties, KeyboardEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
 	ArrowDown,
@@ -14,11 +14,10 @@ import {
 	CornerUpLeft,
 	ExternalLink,
 	ImageIcon,
-	Loader2Icon,
 	Paperclip,
 	Quote,
+	TriangleAlert,
 	X,
-	XCircleIcon,
 } from "lucide-react";
 
 import type {
@@ -94,9 +93,9 @@ import {
 	type MentionTaskItem,
 } from "./chatMentions";
 import { chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "./chatScroll";
-import { artifactKind, artifactName, parseDiff } from "./panel";
-import { Avatar, Icon } from "./ui";
-import { Markdown, MENTION_CHIP_CLASS } from "./markdown";
+import { artifactKind, artifactName } from "./panel";
+import { Icon } from "./ui";
+import { MENTION_CHIP_CLASS } from "./markdown";
 import SoulEditCard from "./SoulEditCard";
 
 import { CardRenderer } from "@/cards/CardRenderer";
@@ -105,6 +104,9 @@ import { getCardQuoteLabel } from "@/cards/summary";
 import type { CardSubmission } from "@/cards/types";
 import { formatMalformedCardText, validateCardSpec } from "@/cards/validator";
 
+import { DiffView } from "@/components/printed";
+import { Pulse } from "@/components/pulse";
+import { StreamdownMarkdown as Markdown } from "@/components/StreamdownMarkdown";
 import {
 	DragDropOverlay,
 	DraftAttachmentStrip,
@@ -113,7 +115,6 @@ import {
 	ScatteredPhotoStack,
 } from "@/components/chat/ChatAttachmentCards";
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
-import { ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought";
 import {
 	Message,
 	MessageContent,
@@ -130,12 +131,15 @@ import {
 	TraceCollapsible,
 	TraceCollapsibleContent,
 	TraceCollapsibleTrigger,
+	TraceDescription,
+	TraceIcon,
 	TraceLine,
 	TraceTitle,
 } from "@/components/ai-elements/trace";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Avatar as UiAvatar, AvatarFallback as UiAvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
-import { CardDescription } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import {
 	ContextMenu,
 	ContextMenuContent,
@@ -149,6 +153,13 @@ import {
 	DropdownMenuItem,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import {
+	InputGroup,
+	InputGroupAddon,
+	InputGroupButton,
+	InputGroupTextarea,
+} from "@/components/ui/input-group";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
@@ -176,7 +187,7 @@ export const USER_BUBBLE_SURFACE =
 	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user";
 
 export const ASSISTANT_BUBBLE_SURFACE =
-	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-agent";
+	"w-full max-w-full min-w-0";
 
 async function copyTextToClipboard(value: string): Promise<boolean> {
 	if (!value) return false;
@@ -343,11 +354,9 @@ function ActionStepItemView({
 	const isError = step.status === "error";
 	const StepIcon = step.tool
 		? toolLucideIcon(step.tool)
-		: isActive
-			? Loader2Icon
-			: isError
-				? XCircleIcon
-				: CheckIcon;
+		: isError
+			? X
+			: CheckIcon;
 	const hasExpandableOutput = Boolean(
 		step.tool === "run_command" || step.output || step.shortResult,
 	);
@@ -364,8 +373,23 @@ function ActionStepItemView({
 		output: step.output ?? "",
 	};
 
-	const labelContent = (
-		<div className="flex min-w-0 items-center justify-between gap-2">
+	const rowStatus = isActive ? "running" : isError ? "error" : undefined;
+	const rowLine = (
+		<TraceLine status={rowStatus}>
+			<TraceIcon>
+				{isActive ? (
+					<Pulse label="进行中" />
+				) : (
+					<StepIcon className="size-3.5" aria-hidden="true" />
+				)}
+			</TraceIcon>
+			<TraceTitle>{step.label}</TraceTitle>
+			{step.detail && <TraceDescription>{step.detail}</TraceDescription>}
+		</TraceLine>
+	);
+
+	return (
+		<div className="flex min-w-0 flex-col gap-1.5" data-step-status={step.status}>
 			{hasExpandableOutput ? (
 				<Button
 					type="button"
@@ -373,40 +397,20 @@ function ActionStepItemView({
 					size="xs"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(prev => !prev)}
-					className="h-auto min-w-0 flex-1 justify-start gap-1.5 px-0 py-0 text-left font-normal hover:bg-transparent hover:text-foreground"
+					className="h-auto w-fit max-w-full justify-start px-0 py-0 text-left font-normal hover:bg-transparent hover:text-foreground"
 				>
-					<span className="truncate">{step.label}</span>
+					{rowLine}
 				</Button>
 			) : (
-				<span className="min-w-0 flex-1 truncate">{step.label}</span>
+				rowLine
 			)}
-			<span className="shrink-0 text-xs" aria-label={isActive ? "进行中" : isError ? "失败" : "已完成"}>
-				{isActive ? (
-					<Loader2Icon className="size-3.5 animate-spin text-muted-foreground" />
-				) : isError ? (
-					<X className="size-3.5 text-destructive" aria-hidden="true" />
-				) : (
-					<CheckIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-				)}
-			</span>
-		</div>
-	);
-
-	return (
-		<ChainOfThoughtStep
-			icon={StepIcon}
-			status={step.status}
-			label={labelContent}
-			description={step.detail}
-			className={isActive && !step.tool ? "[&>div:first-child>svg]:animate-spin" : undefined}
-		>
 			{expanded && hasExpandableOutput && <OutputBlock item={outputItem} />}
 			{step.artifact && onOpenArtifact && (
-				<div className="pt-0.5">
+				<div className="pl-6 pt-0.5">
 					<AttachmentPill path={step.artifact} onOpen={onOpenArtifact} />
 				</div>
 			)}
-		</ChainOfThoughtStep>
+		</div>
 	);
 }
 
@@ -561,9 +565,32 @@ function ActionChecklist({
 		return (
 			<Trace>
 				<TraceLine status="running">
+					<TraceIcon>
+						<Pulse label="思考中" />
+					</TraceIcon>
 					<TraceTitle>思考中 · {elapsedSec} 秒</TraceTitle>
 				</TraceLine>
 			</Trace>
+		);
+	}
+
+	if (stepCount === 1 && allStepsDone) {
+		return (
+			<div className="flex flex-col gap-1.5" data-trace-unwrapped="true">
+				<Trace>
+					<ActionStepItemView
+						step={rows[0].step}
+						onOpenArtifact={onOpenArtifact}
+					/>
+				</Trace>
+				{artifacts && artifacts.length > 0 && onOpenArtifact && (
+					<div className="flex flex-wrap gap-1.5 pl-1">
+						{artifacts.map(path => (
+							<AttachmentPill key={path} path={path} onOpen={onOpenArtifact} />
+						))}
+					</div>
+				)}
+			</div>
 		);
 	}
 
@@ -581,12 +608,21 @@ function ActionChecklist({
 				<TraceCollapsible open={open} onOpenChange={handleOpenChange}>
 					<TraceCollapsibleTrigger>
 						<TraceLine status={!allStepsDone ? "running" : failedCount > 0 ? "error" : undefined}>
+							<TraceIcon>
+								{!allStepsDone ? (
+									<Pulse label="进行中" />
+								) : failedCount > 0 ? (
+									<X className="size-3.5" aria-hidden="true" />
+								) : (
+									<CheckIcon className="size-3.5" aria-hidden="true" />
+								)}
+							</TraceIcon>
 							<TraceTitle>{triggerLabel}</TraceTitle>
 						</TraceLine>
 					</TraceCollapsibleTrigger>
 					<TraceCollapsibleContent>
 						<div ref={scrollRootRef} className="relative">
-							<ScrollArea className="w-full [&_[data-slot=scroll-area-viewport]]:max-h-[240px]">
+							<ScrollArea className="w-full [&_[data-slot=scroll-area-viewport]]:max-h-60">
 								<div className="flex flex-col gap-2 py-1 pr-3">
 									{rows.map(row => (
 										<ActionStepItemView
@@ -660,16 +696,14 @@ function HarkQuoteClone({
 			onClick={onClick}
 			onPointerUp={event => event.stopPropagation()}
 			aria-label={`引用 ${quote.author} 的消息：${quote.rawText}`}
-			className={`h-auto w-fit max-w-[72%] cursor-pointer justify-start text-left font-normal leading-[1.5] whitespace-normal opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 ${
+			className={`h-auto w-fit max-w-[72%] cursor-pointer justify-start text-left font-normal leading-normal whitespace-normal opacity-50 transition-opacity duration-150 hover:opacity-75 focus-visible:opacity-85 ${
 				align === "end" ? "self-end" : "self-start"
 			}`}
 		>
 			<span
 				ref={textRef}
 				className={`block max-h-[6lh] overflow-hidden break-words [overflow-wrap:anywhere] ${
-					isClamped
-						? "[mask-image:linear-gradient(to_bottom,black_0%,black_66%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_66%,transparent_100%)]"
-						: ""
+					isClamped ? "quote-clamp-fade" : ""
 				}`}
 			>
 				{quote.displayText}
@@ -756,8 +790,8 @@ function SentAttachmentsBlock({
 							variant="ghost"
 							onClick={() => onOpenImagePreview(gallery, idx)}
 							aria-label={`预览图片 ${img.filename}`}
-							className={`group relative block h-auto overflow-hidden rounded-xl bg-background/40 p-0 ${
-								images.length === 1 ? "max-w-[260px]" : "size-[112px]"
+							className={`group relative block h-auto overflow-hidden rounded-lg bg-muted p-0 ${
+								images.length === 1 ? "max-w-64" : "size-28"
 							}`}
 						>
 							<img
@@ -765,8 +799,8 @@ function SentAttachmentsBlock({
 								alt={img.filename}
 								className={
 									images.length === 1
-										? "max-h-[240px] w-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
-										: "size-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
+										? "max-h-60 w-full object-cover transition-opacity duration-150 group-hover:opacity-90"
+										: "size-full object-cover transition-opacity duration-150 group-hover:opacity-90"
 								}
 							/>
 						</Button>
@@ -1083,7 +1117,7 @@ function ChatBubbleRow({
 								<ContextMenu>
 									<ContextMenuTrigger asChild>
 										<Bubble
-											variant={isUser ? "muted" : "secondary"}
+											variant={isUser ? "muted" : "ghost"}
 											align={align}
 											className={isUser ? USER_BUBBLE_SURFACE : ASSISTANT_BUBBLE_SURFACE}
 											onContextMenu={captureContextSelection}
@@ -1107,7 +1141,7 @@ function ChatBubbleRow({
 										>
 											<BubbleContent
 												data-single-line={isSingleLinePill ? "true" : "false"}
-												className={resolveBubbleContentClass(isSingleLinePill)}
+												className={isUser ? resolveBubbleContentClass(isSingleLinePill) : undefined}
 											>
 												{hasBubbleAttachments && (
 													<div className={hasBody ? "mb-2" : undefined}>
@@ -1171,7 +1205,7 @@ export function ActionApprovalCard({
 	const [busy, setBusy] = useState(false);
 	const [refreshing, setRefreshing] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const diff = parseDiff(String(approval.arguments.diff ?? ""));
+	const rawDiff = String(approval.arguments.diff ?? "");
 	const effectiveBusy = busy || externalBusy || refreshing;
 
 	async function decide(action: "approve" | "reject") {
@@ -1198,41 +1232,81 @@ export function ActionApprovalCard({
 	if (decision === "approved" || decision === "denied" || decision === "router_approved") {
 		const cooldownSwitch = approval.tool_name === "external_outsource" && Boolean(text(approval.arguments.cooldown_episode));
 		const delivery = approval.tool_name === "workspace_delivery";
-		return <p className="mt-2 text-xs text-muted-foreground" role="status">
-			{decision === "router_approved" ? "已由 Lavender 代为确认"
-				: decision === "approved" ? (cooldownSwitch || delivery ? "已同意" : "已同意 · 继续执行")
-					: delivery ? "已拒绝 · 未落盘" : "已拒绝 · 已取消这一步"}
-		</p>;
+		const approved = decision === "approved" || decision === "router_approved";
+		const receiptText = decision === "router_approved"
+			? "已由 Lavender 代为确认"
+			: decision === "approved"
+				? (cooldownSwitch || delivery ? "已同意" : "已同意 · 继续执行")
+				: delivery ? "已拒绝 · 未落盘" : "已拒绝 · 已取消这一步";
+		return (
+			<Trace data-approval-card="action-receipt" data-state={decision} className="mt-2">
+				<TraceLine role="status">
+					<TraceIcon>
+						{approved ? <CheckIcon className="size-3.5" aria-hidden="true" /> : <X className="size-3.5" aria-hidden="true" />}
+					</TraceIcon>
+					<TraceTitle className="select-text">{receiptText}</TraceTitle>
+				</TraceLine>
+			</Trace>
+		);
 	}
 
 	if (cancelled) {
-		return <p className="mt-2 text-xs text-muted-foreground" role="status">已取消 · 审批已失效</p>;
+		return (
+			<Trace data-approval-card="action-receipt" data-state="cancelled" className="mt-2">
+				<TraceLine role="status">
+					<TraceIcon>
+						<X className="size-3.5" aria-hidden="true" />
+					</TraceIcon>
+					<TraceTitle className="select-text">已取消 · 审批已失效</TraceTitle>
+				</TraceLine>
+			</Trace>
+		);
 	}
 
-	return <div className="mt-2 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground" data-approval-card="action">
-		<div className="mb-1.5 flex items-center gap-2">
-			<Avatar state="idle" size={20} className="shrink-0" />
-			<h4 className="text-sm font-semibold text-foreground">需要你的确认</h4>
-			{approval.action_tiers.length > 0 && <span className="text-xs text-muted-foreground">{approval.action_tiers.join(" · ")}</span>}
-		</div>
-		<ApprovalBody approval={approval} />
-		{diff.length > 0 && <pre aria-label="改动" className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5">
-			{diff.map((line, index) => <div key={index} className="whitespace-pre px-2 text-muted-foreground">{line.text || " "}</div>)}
-		</pre>}
-		<div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-			<Button size="sm" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("approve")}>{effectiveBusy ? "处理中…" : "同意"}</Button>
-			<Button size="sm" variant="ghost" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("reject")}>拒绝</Button>
-			{reconcileFailed && onRefreshState && (
-				<Button size="sm" variant="outline" disabled={refreshing} onClick={() => void handleRefresh()}>
-					{refreshing ? "刷新中…" : "刷新状态"}
+	return (
+		<Card size="sm" className="mt-2" data-approval-card="action">
+			<CardHeader>
+				<CardTitle className="flex flex-wrap items-center gap-2 text-sm font-medium">
+					<TriangleAlert className="size-4 shrink-0 text-warn" aria-hidden="true" />
+					<span>需要你的确认</span>
+					{approval.action_tiers.length > 0 && (
+						<span className="text-xs font-normal text-muted-foreground">
+							{approval.action_tiers.join(" · ")}
+						</span>
+					)}
+				</CardTitle>
+			</CardHeader>
+			<CardContent className="flex flex-col gap-2">
+				<ApprovalBody approval={approval} omitDiff={Boolean(rawDiff.trim())} />
+				{rawDiff.trim() && (
+					<DiffView title="改动" unified={rawDiff} className="mt-1" />
+				)}
+				{reconcileFailed && (
+					<Alert variant="destructive" role="alert">
+						<AlertDescription>状态同步失败，请刷新确认</AlertDescription>
+					</Alert>
+				)}
+				{error && (
+					<Alert variant="destructive" role="alert">
+						<AlertDescription>{error}</AlertDescription>
+					</Alert>
+				)}
+			</CardContent>
+			<CardFooter className="flex flex-wrap items-center gap-1.5">
+				<Button size="sm" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("approve")}>
+					{effectiveBusy ? "处理中…" : "同意"}
 				</Button>
-			)}
-		</div>
-		{reconcileFailed && (
-			<p className="mt-2 text-xs text-foreground" role="alert">状态同步失败，请刷新确认</p>
-		)}
-		{error && <p className="mt-2 text-xs text-foreground" role="alert">{error}</p>}
-	</div>;
+				<Button size="sm" variant="outline" disabled={effectiveBusy || reconcileFailed} onClick={() => void decide("reject")}>
+					拒绝
+				</Button>
+				{reconcileFailed && onRefreshState && (
+					<Button size="sm" variant="outline" disabled={refreshing} onClick={() => void handleRefresh()}>
+						{refreshing ? "刷新中…" : "刷新状态"}
+					</Button>
+				)}
+			</CardFooter>
+		</Card>
+	);
 }
 
 export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
@@ -1255,31 +1329,77 @@ export function AdapterCooldownCard({ card }: { card: CooldownCard }) {
 	}
 	const feedback = cooldownFeedback(card, submission);
 	const disabled = busy || card.closed || feedback.pending || feedback.queued;
-	return <section data-adapter-cooldown className="min-w-0 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground">
-		<p className="text-sm font-semibold">订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</p>
-		{card.configFix ? <p className="text-xs text-muted-foreground">请先修正订阅配置</p> : card.resetAt &&
-			<p className="text-xs text-muted-foreground">重置时间：{new Date(card.resetAt).toLocaleString()}</p>}
-		<div className="mt-2 flex flex-wrap items-center gap-2">
-			<Button size="sm" variant="outline" disabled={disabled || !card.wait} onClick={() => void choose("cooldown_wait")}>等待重置</Button>
-			{card.adapters.length > 1 && <select aria-label="外部适配器" value={adapter} disabled={disabled}
-				onChange={event => setAdapter(event.target.value)} className="min-w-0 max-w-full rounded-md border border-border bg-background px-2 py-1 text-xs">
-				{card.adapters.map(value => <option key={value} value={value}>{value}</option>)}
-			</select>}
-			<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>切换适配器</Button>
-			<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}</Button>
-		</div>
-		{feedback.message && <p role="status" className="mt-1 text-xs text-muted-foreground">{feedback.message}</p>}
-		{error && <p role="alert" className="mt-1 break-words text-xs text-muted-foreground">{error}</p>}
-	</section>;
+	return (
+		<Card size="sm" data-adapter-cooldown className="min-w-0">
+			<CardHeader>
+				<CardTitle className="flex items-center gap-2 text-sm font-medium">
+					<TriangleAlert className="size-4 shrink-0 text-warn" aria-hidden="true" />
+					<span>订阅已暂停{card.reason ? ` · ${card.reason}` : ""}</span>
+				</CardTitle>
+				{card.configFix ? (
+					<CardDescription>请先修正订阅配置</CardDescription>
+				) : card.resetAt ? (
+					<CardDescription>重置时间：{new Date(card.resetAt).toLocaleString()}</CardDescription>
+				) : null}
+			</CardHeader>
+			{(feedback.message || error) && (
+				<CardContent className="flex flex-col gap-1.5">
+					{feedback.message && (
+						<p role="status" className="text-xs text-muted-foreground">{feedback.message}</p>
+					)}
+					{error && (
+						<Alert variant="destructive" role="alert">
+							<AlertDescription>{error}</AlertDescription>
+						</Alert>
+					)}
+				</CardContent>
+			)}
+			<CardFooter className="flex flex-wrap items-center gap-1.5">
+				<Button size="sm" variant="outline" disabled={disabled || !card.wait} onClick={() => void choose("cooldown_wait")}>
+					等待重置
+				</Button>
+				{card.adapters.length > 1 && (
+					<DropdownMenu>
+						<DropdownMenuTrigger asChild>
+							<Button size="sm" variant="outline" disabled={disabled} aria-label="外部适配器">
+								<span className="max-w-32 truncate">{adapter}</span>
+								<ChevronDownIcon className="size-3.5 opacity-60" aria-hidden="true" />
+							</Button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent align="start">
+							{card.adapters.map(value => (
+								<DropdownMenuItem key={value} onSelect={() => setAdapter(value)}>
+									{value}
+								</DropdownMenuItem>
+							))}
+						</DropdownMenuContent>
+					</DropdownMenu>
+				)}
+				<Button size="sm" variant="outline" disabled={disabled || !adapter} onClick={() => void choose("cooldown_switch")}>
+					切换适配器
+				</Button>
+				<Button size="sm" variant="outline" disabled={disabled || !card.api} onClick={() => void choose("cooldown_api")}>
+					改用按量 API{card.api && card.budget !== null ? ` ($${card.budget})` : ""}
+				</Button>
+			</CardFooter>
+		</Card>
+	);
 }
 
 export function AttachmentPill({ path, onOpen }: { path: string; onOpen: (path: string) => void }) {
 	const name = artifactName(path);
 	if (artifactKind(path) === "image") {
-		return <button type="button" onClick={() => onOpen(path)} aria-label={`查看图片 ${name}`}
-			className="block max-w-[260px] overflow-hidden rounded-xl border border-border bg-muted transition-opacity hover:opacity-90">
-			<img src={workspaceRawUrl(path)} alt={name} className="max-h-[180px] w-full object-cover" />
-		</button>;
+		return (
+			<Button
+				type="button"
+				variant="ghost"
+				onClick={() => onOpen(path)}
+				aria-label={`查看图片 ${name}`}
+				className="block h-auto max-w-64 overflow-hidden rounded-lg border border-border bg-muted p-0 transition-opacity hover:opacity-90"
+			>
+				<img src={workspaceRawUrl(path)} alt={name} className="max-h-44 w-full object-cover" />
+			</Button>
+		);
 	}
 	return <Button type="button" variant="outline" size="xs" onClick={() => onOpen(path)} className="max-w-full">
 		<Icon name="file" size={12} className="shrink-0" /><span className="truncate">{name}</span>
@@ -3106,6 +3226,9 @@ export default function Chat({
 			: sendBlockedHint;
 	const attachmentStatusIsError = composerSendCheck.reason === "error";
 	const pendingQuote = resolveQuote(pendingReply ?? undefined);
+	const selectionPopupStyle: CSSProperties | undefined = selectionPopup
+		? { left: selectionPopup.x, top: selectionPopup.y }
+		: undefined;
 
 	return (
 		<div className="relative z-0 min-w-0 flex min-h-0 flex-1 flex-col">
@@ -3114,7 +3237,7 @@ export default function Chat({
 				createPortal(
 					<div
 						className="fixed z-50 -translate-x-1/2 -translate-y-full"
-						style={{ left: selectionPopup.x, top: selectionPopup.y }}
+						style={selectionPopupStyle}
 					>
 						<Button
 							type="button"
@@ -3192,23 +3315,25 @@ export default function Chat({
 			>
 				<div ref={contentColumnRef} className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
 					{entries.length === 0 && leftovers.length === 0 && !optimistic && !busy ? (
-						<div className="flex flex-1 flex-col items-center justify-center pb-12 text-center">
-							<div className="flex w-full max-w-[440px] flex-col items-center px-6 py-6">
+						<Empty className="pb-12">
+							<EmptyHeader>
 								<span className="text-xs text-muted-foreground">留一点空间，给想做的事</span>
-								<h1 className="mt-2.5 text-xl font-semibold text-foreground">
+								<EmptyTitle className="text-lg font-medium text-foreground">
 									今天，想一起做点什么？
-								</h1>
-								<p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+								</EmptyTitle>
+								<EmptyDescription>
 									一个问题，或一件想交给我的事。
 									<br />
 									从这里开始就好。
-								</p>
-								<div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+								</EmptyDescription>
+							</EmptyHeader>
+							<EmptyContent>
+								<div className="flex flex-wrap items-center justify-center gap-2">
 									{QUICK_PROMPTS.map(item => (
 										<Button
 											key={item.label}
 											type="button"
-											variant="secondary"
+											variant="outline"
 											size="sm"
 											onClick={() => applyDraftTemplate(item.text)}
 										>
@@ -3216,8 +3341,8 @@ export default function Chat({
 										</Button>
 									))}
 								</div>
-							</div>
-						</div>
+							</EmptyContent>
+						</Empty>
 					) : (
 						<div className="mt-auto flex flex-col gap-5 pb-6">
 							<MessageList
@@ -3279,7 +3404,7 @@ export default function Chat({
 							size="sm"
 							aria-label="回到底部"
 							onClick={() => snapLogToBottom("smooth")}
-							className="pointer-events-auto h-8 rounded-full border border-border bg-card px-3.5 text-xs font-semibold text-foreground transition-colors hover:bg-accent"
+							className="pointer-events-auto border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent"
 						>
 							<ArrowDown className="size-3.5" aria-hidden="true" />
 							<span>{hasUnreadBelow ? "有新消息 · 回到底部" : "回到底部"}</span>
@@ -3288,8 +3413,8 @@ export default function Chat({
 				)}
 				<div className="chat-column flex flex-col gap-2">
 					{visibleHandles.length > 0 && (
-						<section className="rounded-xl border border-border bg-card px-3 py-2" aria-label="轻后台操作">
-							<h3 className="text-xs font-semibold text-foreground">正在执行的轻后台操作</h3>
+						<section className="rounded-lg border border-border bg-card px-3 py-2" aria-label="轻后台操作">
+							<h3 className="text-xs font-medium text-foreground">正在执行的轻后台操作</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{visibleHandles.map(handle => (
 									<HandlePromotionRow
@@ -3303,8 +3428,8 @@ export default function Chat({
 					)}
 
 					{providerWaits.length > 0 && (
-						<section className="rounded-xl border border-border bg-card px-3 py-2" aria-label="供应商排队">
-							<h3 className="text-xs font-semibold text-foreground">供应商排队中</h3>
+						<section className="rounded-lg border border-border bg-card px-3 py-2" aria-label="供应商排队">
+							<h3 className="text-xs font-medium text-foreground">供应商排队中</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{providerWaits.map(wait => <ProviderWaitRow key={wait.id} wait={wait} />)}
 							</ul>
@@ -3312,18 +3437,18 @@ export default function Chat({
 					)}
 
 					{error && (
-						<div className="rounded-xl border border-border bg-secondary px-3 py-2 text-xs text-foreground" role="alert">
-							{error}
-						</div>
+						<Alert variant="destructive" role="alert">
+							<AlertDescription>{error}</AlertDescription>
+						</Alert>
 					)}
 
 					{approvalQuote && (
 						<div
 							data-slot="approval-quote-preview"
-							className="flex w-full min-w-0 items-start gap-2 rounded-2xl border border-destructive/35 bg-secondary px-3.5 py-2"
+							className="flex w-full min-w-0 items-start gap-2 rounded-lg border border-destructive/35 bg-secondary px-3 py-2"
 						>
 							<div className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
-								<div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+								<div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-muted-foreground">
 									<span>引用待确认审批 · {approvalQuote.sourceLabel}</span>
 									<span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-xs text-foreground">
 										{approvalQuote.approval.tool_name}
@@ -3353,21 +3478,22 @@ export default function Chat({
 					{pendingReply && pendingQuote && (
 						<div
 							data-slot="quote-preview-bar"
-							className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-border/60 bg-secondary px-3.5 py-2 opacity-80 transition-opacity hover:opacity-95"
+							className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-border bg-secondary px-3 py-2 opacity-80 transition-opacity hover:opacity-95"
 						>
-							<button
+							<Button
 								type="button"
+								variant="ghost"
 								onClick={() => handleJumpToMessage(pendingReply.message_id)}
 								aria-label={`定位原消息：${pendingQuote.rawText}`}
-								className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none"
+								className="flex h-auto min-w-0 flex-1 flex-col items-start gap-0.5 px-0 py-0 text-left font-normal whitespace-normal hover:bg-transparent"
 							>
-								<span className="text-xs font-semibold text-muted-foreground">
+								<span className="text-xs font-medium text-muted-foreground">
 									回复 {pendingQuote.author}
 								</span>
 								<span className="line-clamp-2 text-xs leading-snug text-foreground/85">
 									{pendingQuote.displayText}
 								</span>
-							</button>
+							</Button>
 							<Button
 								type="button"
 								variant="ghost"
@@ -3410,89 +3536,94 @@ export default function Chat({
 								<form
 									ref={composerFormRef}
 									data-multiline={isMultiline ? "true" : "false"}
-									className={`composer flex min-h-[48px] gap-1.5 ${isMultiline ? "items-end" : "items-center"}`}
+									className="composer w-full min-w-0 border-0 bg-transparent p-0"
 									onSubmit={event => {
 										event.preventDefault();
 										void send();
 									}}
 								>
-									<DropdownMenu>
-										<DropdownMenuTrigger asChild>
-											<Button
-												type="button"
-												variant="ghost"
-												size="icon-sm"
-												aria-label="添加附件"
-												className="shrink-0 rounded-full"
-											>
-												<Icon name="plus" size={16} />
-											</Button>
-										</DropdownMenuTrigger>
-										<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
-											<DropdownMenuItem onSelect={() => imageInputRef.current?.click()}>
-												<ImageIcon className="size-4" aria-hidden="true" />
-												<span>上传图片</span>
-											</DropdownMenuItem>
-											<DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
-												<Paperclip className="size-4" aria-hidden="true" />
-												<span>上传文件</span>
-											</DropdownMenuItem>
-										</DropdownMenuContent>
-									</DropdownMenu>
-
-									<textarea
-										ref={inputRef}
-										value={draft}
-										aria-label="消息"
-										rows={1}
-										disabled={sending}
-										placeholder="给 Lavender 发消息，输入 @ 提及任务，支持拖放或 Ctrl+V 粘贴…"
-										className="min-h-[32px] max-h-[200px] flex-1 resize-none overflow-hidden bg-transparent py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
-										onChange={event => {
-											const nextVal = event.currentTarget.value;
-											const nextCaret =
-												event.currentTarget.selectionStart === event.currentTarget.selectionEnd
-													? event.currentTarget.selectionStart
-													: null;
-											setDraft(nextVal);
-											setCaretPos(nextCaret);
-											const nextMatch = detectAtMention(nextVal, nextCaret, availableMentionTasks);
-											if (!nextMatch || nextMatch.atIndex !== dismissedMentionAt) {
-												setDismissedMentionAt(null);
-											}
-										}}
-										onClick={event => syncCaretFromTextarea(event.currentTarget)}
-										onSelect={event => syncCaretFromTextarea(event.currentTarget)}
-										onKeyUp={event => {
-											if (
-												event.key === "ArrowLeft" ||
-												event.key === "ArrowRight" ||
-												event.key === "Home" ||
-												event.key === "End"
-											) {
+									<InputGroup data-slot="composer" className="bg-card">
+										<InputGroupTextarea
+											ref={inputRef}
+											value={draft}
+											aria-label="消息"
+											rows={1}
+											disabled={sending}
+											placeholder="给 Lavender 发消息，输入 @ 提及任务，支持拖放或 Ctrl+V 粘贴…"
+											className="min-h-10 max-h-52 w-full px-3 pt-2.5 pb-1 text-sm leading-6 text-foreground placeholder:text-muted-foreground disabled:opacity-60"
+											onChange={event => {
+												const nextVal = event.currentTarget.value;
+												const nextCaret =
+													event.currentTarget.selectionStart === event.currentTarget.selectionEnd
+														? event.currentTarget.selectionStart
+														: null;
+												setDraft(nextVal);
+												setCaretPos(nextCaret);
+												const nextMatch = detectAtMention(nextVal, nextCaret, availableMentionTasks);
+												if (!nextMatch || nextMatch.atIndex !== dismissedMentionAt) {
+													setDismissedMentionAt(null);
+												}
+											}}
+											onClick={event => syncCaretFromTextarea(event.currentTarget)}
+											onSelect={event => syncCaretFromTextarea(event.currentTarget)}
+											onKeyUp={event => {
+												if (
+													event.key === "ArrowLeft" ||
+													event.key === "ArrowRight" ||
+													event.key === "Home" ||
+													event.key === "End"
+												) {
+													syncCaretFromTextarea(event.currentTarget);
+												}
+											}}
+											onCompositionStart={() => {
+												isComposingRef.current = true;
+											}}
+											onCompositionEnd={event => {
+												isComposingRef.current = false;
 												syncCaretFromTextarea(event.currentTarget);
-											}
-										}}
-										onCompositionStart={() => {
-											isComposingRef.current = true;
-										}}
-										onCompositionEnd={event => {
-											isComposingRef.current = false;
-											syncCaretFromTextarea(event.currentTarget);
-										}}
-										onPaste={handleTextareaPaste}
-										onKeyDown={handleKey}
-									/>
+											}}
+											onPaste={handleTextareaPaste}
+											onKeyDown={handleKey}
+										/>
 
-									<Button
-										type="submit"
-										size="icon-sm"
-										disabled={!canSend}
-										aria-label="发送消息"
-										className="shrink-0 rounded-full"
-									>
-										<ArrowUp />
-									</Button>
+										<InputGroupAddon align="block-end" className="gap-1 px-2 pb-1.5 pt-0">
+											<DropdownMenu>
+												<DropdownMenuTrigger asChild>
+													<InputGroupButton
+														type="button"
+														variant="ghost"
+														size="icon-sm"
+														aria-label="添加附件"
+													>
+														<Icon name="plus" size={16} />
+													</InputGroupButton>
+												</DropdownMenuTrigger>
+												<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
+													<DropdownMenuItem onSelect={() => imageInputRef.current?.click()}>
+														<ImageIcon className="size-4" aria-hidden="true" />
+														<span>上传图片</span>
+													</DropdownMenuItem>
+													<DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
+														<Paperclip className="size-4" aria-hidden="true" />
+														<span>上传文件</span>
+													</DropdownMenuItem>
+												</DropdownMenuContent>
+											</DropdownMenu>
+
+											<span className="ml-auto" />
+
+											<InputGroupButton
+												type="submit"
+												variant="default"
+												size="icon-sm"
+												disabled={!canSend}
+												aria-label="发送消息"
+											>
+												<ArrowUp />
+											</InputGroupButton>
+										</InputGroupAddon>
+									</InputGroup>
 
 									<input
 										ref={imageInputRef}
@@ -3521,15 +3652,15 @@ export default function Chat({
 							sideOffset={8}
 							onOpenAutoFocus={event => event.preventDefault()}
 							onCloseAutoFocus={event => event.preventDefault()}
-							className="w-72 max-w-[var(--radix-popover-content-available-width,100%)] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground"
+							className="w-72 max-w-[var(--radix-popover-content-available-width,100%)] rounded-lg border border-border bg-popover p-1.5 text-popover-foreground"
 						>
-							<div className="flex items-center justify-between px-2 py-1 text-xs font-semibold text-muted-foreground">
+							<div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-muted-foreground">
 								<span className="flex items-center gap-1">
 									<span>@</span>
 									<span>提及任务</span>
 								</span>
 								{activeMention?.query ? (
-									<span className="max-w-[140px] truncate text-foreground/75">
+									<span className="max-w-36 truncate text-foreground/75">
 										@{activeMention.query}
 									</span>
 								) : (
@@ -3557,18 +3688,19 @@ export default function Chat({
 										const isSelected =
 											idx === Math.min(activeMentionIndex, filteredMentionTasks.length - 1);
 										return (
-											<button
+											<Button
 												key={task.id}
 												ref={el => {
 													mentionOptionRefs.current[idx] = el;
 												}}
 												type="button"
+												variant="ghost"
 												role="option"
 												aria-selected={isSelected}
 												onMouseDown={event => event.preventDefault()}
 												onMouseEnter={() => setActiveMentionIndex(idx)}
 												onClick={() => handleSelectMentionTask(task)}
-												className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors outline-none ${
+												className={`h-auto w-full justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm font-normal ${
 													isSelected
 														? "bg-accent text-accent-foreground"
 														: "text-popover-foreground hover:bg-accent/60"
@@ -3579,12 +3711,12 @@ export default function Chat({
 														className="size-2.5 shrink-0 fill-current text-muted-foreground/70"
 														aria-hidden="true"
 													/>
-													<span className="truncate font-semibold">{task.title}</span>
+													<span className="truncate font-medium">{task.title}</span>
 												</span>
 												<span className="shrink-0 text-xs text-muted-foreground">
 													{task.meta}
 												</span>
-											</button>
+											</Button>
 										);
 									})}
 								</div>

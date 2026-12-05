@@ -75,7 +75,7 @@ test("Chat wraps multi-image ScatteredPhotoStack branch with shared ContextMenu 
 });
 
 test("Chat assistant bubble and Markdown use Lotion theme tokens cleanly without title hints", () => {
-	assert.match(chat, /export const ASSISTANT_BUBBLE_SURFACE =\s*"max-w-\[72%\] min-w-0 \*:data-\[slot=bubble-content\]:bg-bubble-agent"/);
+	assert.match(chat, /export const ASSISTANT_BUBBLE_SURFACE =\s*"w-full max-w-full min-w-0"/);
 	assert.match(markdown, /var\(--inline-code\)/);
 	assert.match(markdown, /\bbg-muted\b/);
 	assert.match(markdown, /text-link/);

@@ -177,27 +177,28 @@ test("buildMessagePayloadWithAttachments separates clean UI displayText from wir
 	assert.equal(withText.wireContent, "请帮我看一下这两份材料\n\n[附件: 设计稿.png, 预算.xlsx]");
 });
 
-test("ChatAttachmentCards renders horizontal 204x64 file cards, single-line extension-preserving filename truncation with hover title, and 68px image cards", () => {
-	assert.match(cards, /h-\[64px\][\s\S]*?w-\[204px\][\s\S]*?w-\[208px\]/);
-	assert.match(cards, /rounded-2xl/);
-	assert.match(cards, /size-\[68px\]/);
+test("ChatAttachmentCards renders horizontal Pine file cards, single-line extension-preserving filename truncation with hover title, and thumbnail cards", () => {
+	assert.match(cards, /h-16[\s\S]*?w-52/);
+	assert.match(cards, /rounded-lg/);
+	assert.match(cards, /size-16/);
 	assert.doesNotMatch(cards, /line-clamp-2/);
 	assert.doesNotMatch(cards, /break-all/);
 	assert.match(cards, /splitFilenameForDisplay\(filename\)/);
 	assert.match(cards, /data-slot="file-attachment-name"[\s\S]*?title=\{filename\}/);
 	assert.match(cards, /<span className="min-w-0 truncate">\{stem\}<\/span>/);
 	assert.match(cards, /<span className="shrink-0 whitespace-nowrap">\{extension\}<\/span>/);
-	assert.match(cards, /UploadProgressRing/);
+	assert.match(cards, /<Progress\b/);
 	assert.match(cards, /ImagePreviewDialog/);
 });
 
-test("Composer uses capsule pill shape at single line, smooth 24px on multiline, strip above composer, paste/drop, and Backspace delete", () => {
-	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*9999px;/);
-	assert.match(css, /\.composer\[data-multiline="true"\]\s*\{[^}]*border-radius:\s*24px;/);
-	assert.match(css, /transition:[\s\S]*?border-radius\s+180ms\s+ease-out/);
+test("Composer uses Pine InputGroup with clean radius, strip above composer, paste/drop, and Backspace delete", () => {
+	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*var\(--radius\);/);
+	assert.match(chat, /<InputGroup data-slot="composer"/);
+	assert.match(chat, /<InputGroupTextarea/);
+	assert.match(chat, /<InputGroupAddon align="block-end"/);
 
 	assert.match(chat, /data-multiline=\{isMultiline \? "true" : "false"\}/);
-	assert.match(chat, /<DraftAttachmentStrip[\s\S]*?<form[\s\S]*?className=\{`composer /);
+	assert.match(chat, /<DraftAttachmentStrip[\s\S]*?<form[\s\S]*?className="composer /);
 	assert.match(chat, /onPaste=\{handleTextareaPaste\}/);
 	assert.match(chat, /document\.addEventListener\("paste", onDocumentPaste\)/);
 	assert.match(chat, /document\.addEventListener\("drop", onDrop\)/);

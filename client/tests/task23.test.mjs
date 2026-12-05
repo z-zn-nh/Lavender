@@ -62,7 +62,7 @@ test("chat attachments open the document panel", () => {
 
 test("the persona approval card renders reason, diff and decisions inline", () => {
   assert.match(soul, /修改人设/);
-  assert.match(soul, /parseDiff/);
+  assert.match(soul, /parseDiff|DiffView/);
   assert.match(soul, /已同意/);
   assert.match(soul, /已拒绝/);
   assert.match(chat, /<SoulEditCard/);

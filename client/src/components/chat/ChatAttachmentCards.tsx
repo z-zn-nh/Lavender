@@ -25,6 +25,7 @@ import {
 	type DraftAttachmentItem,
 	type FileCategory,
 } from "@/chatAttachments";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -33,6 +34,7 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "@/components/ui/dialog";
+import { Progress } from "@/components/ui/progress";
 
 function CategoryLucideIcon({ category }: { category: FileCategory }) {
 	switch (category) {
@@ -118,26 +120,24 @@ export function FileAttachmentCard({
 			data-slot="file-attachment-card"
 			data-mode={mode}
 			data-state={status}
-			className={`relative h-[64px] shrink-0 select-none ${
-				mode === "draft" ? "w-[204px]" : "w-[208px] max-w-full"
-			}`}
+			className="relative h-16 w-52 max-w-full shrink-0 select-none"
 		>
 			<div
-				className={`relative flex size-full items-center gap-2.5 overflow-hidden rounded-2xl border px-2.5 py-2 transition-colors ${
+				className={`relative flex size-full items-center gap-2.5 overflow-hidden rounded-lg px-2.5 py-2 ring-1 transition-colors ${
 					isError
-						? "border-destructive bg-destructive/10 ring-1 ring-destructive/70"
+						? "bg-destructive/10 ring-destructive/70"
 						: mode === "draft"
-							? "border-border bg-card/95 text-card-foreground"
-							: "border-border/70 bg-background/60 text-foreground"
+							? "bg-card text-card-foreground ring-border"
+							: "bg-muted/60 text-foreground ring-border"
 				}`}
 			>
 				<div
-					className={`flex size-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl ${visual.iconTileClass} ${
+					className={`flex size-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-md ${visual.iconTileClass} ${
 						isError ? "opacity-55" : ""
 					}`}
 				>
 					<CategoryLucideIcon category={visual.category} />
-					<span className="max-w-[36px] truncate text-xs font-semibold leading-none">
+					<span className="max-w-9 truncate text-xs font-medium leading-none">
 						{visual.extBadge}
 					</span>
 				</div>
@@ -146,7 +146,7 @@ export function FileAttachmentCard({
 					<p
 						data-slot="file-attachment-name"
 						title={filename}
-						className="flex min-w-0 items-baseline text-xs font-semibold leading-[1.3] text-foreground"
+						className="flex min-w-0 items-baseline text-xs font-medium leading-snug text-foreground"
 					>
 						<span className="min-w-0 truncate">{stem}</span>
 						{extension && <span className="shrink-0 whitespace-nowrap">{extension}</span>}
@@ -154,7 +154,7 @@ export function FileAttachmentCard({
 					{isError ? (
 						<p
 							title={errorMessage ?? "上传失败"}
-							className="truncate text-xs font-semibold leading-tight text-destructive"
+							className="truncate text-xs font-medium leading-tight text-destructive"
 						>
 							{errorMessage ?? "上传失败"}
 						</p>
@@ -174,42 +174,40 @@ export function FileAttachmentCard({
 						<div className="shrink-0 text-primary">
 							<UploadProgressRing progress={progress} />
 						</div>
-						<div
-							aria-hidden="true"
-							className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-border/50"
-						>
-							<div
-								className="h-full bg-primary transition-[width] duration-150"
-								style={{ width: `${Math.max(4, Math.min(100, progress))}%` }}
-							/>
+						<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0">
+							<Progress value={Math.max(4, Math.min(100, progress))} className="h-0.5 rounded-none" />
 						</div>
 					</>
 				)}
 
 				{isError && onRetry && (
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="icon-xs"
 						onClick={onRetry}
 						aria-label={`重试 ${filename}`}
-						className="flex size-7 shrink-0 items-center justify-center rounded-full bg-destructive/15 text-destructive transition-colors hover:bg-destructive/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive"
+						className="shrink-0 text-destructive hover:text-destructive"
 					>
-						<RotateCw className="size-3.5" />
-					</button>
+						<RotateCw />
+					</Button>
 				)}
 			</div>
 
 			{mode === "draft" && onRemove && (
-				<button
+				<Button
 					type="button"
-					onClick={event => {
+					variant="outline"
+					size="icon-xs"
+					onClick={(event) => {
 						event.stopPropagation();
 						onRemove();
 					}}
 					aria-label={`移除 ${filename}`}
-					className="absolute -top-1.5 -right-1.5 z-20 flex size-[18px] items-center justify-center rounded-full border border-border bg-background/95 text-foreground/80 transition-colors hover:border-destructive hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+					className="absolute -top-1.5 -right-1.5 z-20 size-5 bg-background text-muted-foreground hover:text-destructive"
 				>
-					<X className="size-2.5" strokeWidth={2.5} />
-				</button>
+					<X className="size-3" />
+				</Button>
 			)}
 		</div>
 	);
@@ -234,13 +232,11 @@ export function DraftImageCard({
 		<div
 			data-slot="composer-image-card"
 			data-state={attachment.status}
-			className="relative size-[68px] shrink-0 select-none"
+			className="relative size-16 shrink-0 select-none"
 		>
 			<div
-				className={`relative flex size-full items-center justify-center overflow-hidden rounded-2xl border transition-colors ${
-					isError
-						? "border-destructive bg-destructive/10 ring-1 ring-destructive/75"
-						: "border-border bg-card"
+				className={`relative flex size-full items-center justify-center overflow-hidden rounded-lg ring-1 transition-colors ${
+					isError ? "bg-destructive/10 ring-destructive/75" : "bg-card ring-border"
 				}`}
 			>
 				<img
@@ -250,68 +246,62 @@ export function DraftImageCard({
 				/>
 
 				{isDone && onPreviewImage && (
-					<button
+					<Button
 						type="button"
+						variant="ghost"
 						onClick={onPreviewImage}
 						aria-label={`放大预览 ${attachment.filename}`}
-						className="absolute inset-0 z-10 cursor-pointer rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+						className="absolute inset-0 z-10 h-full w-full p-0 opacity-0 hover:bg-transparent focus-visible:opacity-100"
 					/>
 				)}
 
 				{isUploading && (
 					<>
-						<div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-0.5 rounded-2xl bg-background/80 text-foreground">
+						<div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-0.5 rounded-lg bg-background/80 text-foreground">
 							<UploadProgressRing progress={attachment.progress} />
-							<span className="text-xs font-semibold tabular-nums">
+							<span className="text-xs font-medium tabular-nums">
 								{Math.round(attachment.progress)}%
 							</span>
 						</div>
-						<div
-							aria-hidden="true"
-							className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-[2.5px] bg-border"
-						>
-							<div
-								className="h-full bg-primary transition-[width] duration-150"
-								style={{ width: `${Math.max(4, Math.min(100, attachment.progress))}%` }}
-							/>
+						<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
+							<Progress value={Math.max(4, Math.min(100, attachment.progress))} className="h-0.5 rounded-none" />
 						</div>
 					</>
 				)}
 
 				{isError && onRetry && (
-					<button
+					<Button
 						type="button"
+						variant="ghost"
 						onClick={onRetry}
 						aria-label={`重试 ${attachment.filename}`}
-						title={attachment.errorMessage ? `${attachment.filename}：${attachment.errorMessage}` : attachment.filename}
-						className="absolute inset-0 z-10 flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-2xl bg-destructive/20 text-destructive transition-colors hover:bg-destructive/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive focus-visible:ring-inset"
+						className="absolute inset-0 z-10 flex h-full w-full flex-col items-center justify-center gap-0.5 rounded-lg bg-destructive/20 p-0 text-destructive hover:bg-destructive/30 hover:text-destructive"
 					>
 						<RotateCw className="size-4" />
-						<span className="text-xs font-semibold">重试</span>
-					</button>
+						<span className="text-xs font-medium">重试</span>
+					</Button>
 				)}
 
 				{isError && !onRetry && (
-					<div
-						title={attachment.errorMessage ? `${attachment.filename}：${attachment.errorMessage}` : attachment.filename}
-						className="absolute inset-0 z-10 flex flex-col items-center justify-center px-1 text-center rounded-2xl bg-destructive/20 text-destructive"
-					>
-						<span className="text-xs font-semibold leading-tight">不支持</span>
+					<div className="absolute inset-0 z-10 flex flex-col items-center justify-center rounded-lg bg-destructive/20 px-1 text-center text-destructive">
+						<span className="text-xs font-medium leading-tight">不支持</span>
 					</div>
 				)}
 			</div>
 
-			<button
+			<Button
 				type="button"
-				onClick={event => {
+				variant="outline"
+				size="icon-xs"
+				onClick={(event) => {
 					event.stopPropagation();
 					onRemove();
 				}}
 				aria-label={`移除 ${attachment.filename}`}
-				className="absolute -top-1.5 -right-1.5 z-20 flex size-[18px] items-center justify-center rounded-full border border-border bg-background/95 text-foreground/80 transition-colors hover:border-destructive hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+				className="absolute -top-1.5 -right-1.5 z-20 size-5 bg-background text-muted-foreground hover:text-destructive"
 			>
-				<X className="size-2.5" strokeWidth={2.5} />
-			</button>
+				<X className="size-3" />
+			</Button>
 		</div>
 	);
 }
@@ -347,7 +337,7 @@ export function DraftAttachmentStrip({
 			onWheel={handleWheel}
 			className="scrollbar-none flex w-full items-center gap-2 overflow-x-auto px-1 pt-2 pb-1"
 		>
-			{attachments.map(item => {
+			{attachments.map((item) => {
 				const retryHandler = item.retryable === false ? undefined : () => onRetry(item.id);
 				return isImageMediaType(item.mediaType, item.filename) ? (
 					<DraftImageCard
@@ -376,27 +366,9 @@ export function DraftAttachmentStrip({
 	);
 }
 
-const PHOTO_STACK_PRESETS: Record<
-	number,
-	Array<{ rotate: number; translateY: number; zIndex: number }>
-> = {
-	2: [
-		{ rotate: -6, translateY: 4, zIndex: 1 },
-		{ rotate: 5, translateY: -6, zIndex: 2 },
-	],
-	3: [
-		{ rotate: -7, translateY: 6, zIndex: 1 },
-		{ rotate: 3, translateY: -7, zIndex: 2 },
-		{ rotate: 8, translateY: 5, zIndex: 3 },
-	],
-	4: [
-		{ rotate: -7, translateY: 8, zIndex: 1 },
-		{ rotate: 3, translateY: -8, zIndex: 2 },
-		{ rotate: -3, translateY: 6, zIndex: 3 },
-		{ rotate: 8, translateY: -4, zIndex: 4 },
-	],
-};
-
+/**
+ * Clean Pine-style horizontal image thumbnail strip (replaces angled polaroid fan).
+ */
 export function ScatteredPhotoStack({
 	images,
 	onOpenImagePreview,
@@ -407,47 +379,30 @@ export function ScatteredPhotoStack({
 	if (images.length === 0) return null;
 	const visibleImages = images.slice(0, 4);
 	const extraCount = images.length > 4 ? images.length - 4 : 0;
-	const layout = PHOTO_STACK_PRESETS[visibleImages.length] ?? PHOTO_STACK_PRESETS[4];
-	const overlapClass =
-		visibleImages.length === 2
-			? "-ml-9 sm:-ml-10"
-			: visibleImages.length === 3
-				? "-ml-10 sm:-ml-12"
-				: "-ml-12 sm:-ml-14";
 
 	return (
 		<div
 			data-slot="scattered-photo-stack"
-			className="flex max-w-full items-center px-2 py-3.5 select-none"
+			className="flex max-w-full flex-wrap items-center gap-2 py-1 select-none"
 		>
 			{visibleImages.map((img, idx) => {
-				const pose = layout[idx] ?? { rotate: 0, translateY: 0, zIndex: idx + 1 };
 				const isTopmost = idx === visibleImages.length - 1;
 				return (
-					<button
+					<Button
 						key={img.id}
 						type="button"
+						variant="ghost"
 						onClick={() => onOpenImagePreview(images, idx)}
 						aria-label={`预览图片 ${img.filename}（第 ${idx + 1} / ${images.length} 张）`}
-						style={{
-							transform: `translateY(${pose.translateY}px) rotate(${pose.rotate}deg)`,
-							zIndex: pose.zIndex,
-						}}
-						className={`group relative h-[148px] w-[104px] shrink-0 cursor-pointer overflow-hidden rounded-[20px] bg-card ring-1 ring-border transition-transform duration-200 outline-none hover:z-20! hover:-translate-y-1.5 hover:scale-[1.03] focus-visible:z-20! focus-visible:ring-2 focus-visible:ring-ring sm:h-[170px] sm:w-[120px] ${
-							idx > 0 ? overlapClass : ""
-						}`}
+						className="relative h-28 w-24 shrink-0 overflow-hidden rounded-lg bg-card p-0 ring-1 ring-border hover:ring-foreground/30 sm:h-32 sm:w-28"
 					>
-						<img
-							src={img.url}
-							alt={img.filename}
-							className="size-full object-cover"
-						/>
+						<img src={img.url} alt={img.filename} className="size-full object-cover" />
 						{isTopmost && extraCount > 0 && (
-							<span className="absolute right-2.5 bottom-2.5 rounded-full bg-popover/90 px-2.5 py-0.5 text-xs font-semibold text-foreground ring-1 ring-border">
+							<Badge variant="secondary" className="absolute right-1.5 bottom-1.5">
 								+{extraCount}
-							</span>
+							</Badge>
 						)}
-					</button>
+					</Button>
 				);
 			})}
 		</div>
@@ -483,10 +438,10 @@ export function ImagePreviewDialog({
 	}, [gallery, images.length, currentIndex, onSelectIndex]);
 
 	return (
-		<Dialog open={Boolean(gallery)} onOpenChange={open => !open && onClose()}>
+		<Dialog open={Boolean(gallery)} onOpenChange={(open) => !open && onClose()}>
 			<DialogContent className="max-w-3xl border-border bg-popover p-4 sm:max-w-3xl">
 				<DialogHeader className="pr-8 text-left">
-					<DialogTitle className="truncate text-sm font-semibold">
+					<DialogTitle className="truncate text-sm font-medium">
 						{current?.filename ?? "图片预览"}
 					</DialogTitle>
 					<DialogDescription className="text-xs">
@@ -498,11 +453,11 @@ export function ImagePreviewDialog({
 
 				{current && (
 					<div className="flex flex-col gap-3">
-						<div className="relative flex items-center justify-center overflow-hidden rounded-xl bg-muted/40 p-2">
+						<div className="relative flex items-center justify-center overflow-hidden rounded-lg bg-muted/40 p-2">
 							<img
 								src={current.url}
 								alt={current.filename}
-								className="max-h-[70vh] w-auto max-w-full rounded-lg object-contain"
+								className="max-h-96 w-auto max-w-full rounded-md object-contain"
 							/>
 							{images.length > 1 && (
 								<>
@@ -536,20 +491,21 @@ export function ImagePreviewDialog({
 								className="scrollbar-none flex items-center gap-2 overflow-x-auto pb-0.5"
 							>
 								{images.map((img, idx) => (
-									<button
+									<Button
 										key={img.id}
 										type="button"
+										variant="ghost"
 										onClick={() => onSelectIndex(idx)}
 										aria-label={`切换到第 ${idx + 1} 张图片 ${img.filename}`}
 										aria-current={idx === currentIndex ? "true" : undefined}
-										className={`size-12 shrink-0 cursor-pointer overflow-hidden rounded-lg border transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+										className={`size-12 shrink-0 overflow-hidden rounded-md p-0 ring-1 ${
 											idx === currentIndex
-												? "border-primary ring-2 ring-primary/40"
-												: "border-border opacity-60 hover:opacity-100"
+												? "ring-primary opacity-100"
+												: "ring-border opacity-60 hover:opacity-100"
 										}`}
 									>
 										<img src={img.url} alt={img.filename} className="size-full object-cover" />
-									</button>
+									</Button>
 								))}
 							</div>
 						)}
@@ -567,9 +523,9 @@ export function DragDropOverlay({ active }: { active: boolean }) {
 			data-slot="prompt-input-drop-overlay"
 			className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-6"
 		>
-			<div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-card px-8 py-6 text-center">
+			<div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-8 py-6 text-center">
 				<UploadCloud className="size-7 text-primary" aria-hidden="true" />
-				<p className="text-sm font-semibold text-foreground">松开即可添加附件</p>
+				<p className="text-sm font-medium text-foreground">松开即可添加附件</p>
 				<p className="text-xs text-muted-foreground">支持图片与常用文档、表格、压缩包、代码文件</p>
 			</div>
 		</div>,

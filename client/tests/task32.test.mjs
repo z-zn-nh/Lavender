@@ -61,16 +61,17 @@ test("SettingsDialog omits removed v4 演示 Task 动画 toggle", () => {
 	assert.doesNotMatch(settings, /fetch\(|post/);
 });
 
-test("persona and ordinary chat approvals use the Lavender avatar without duplicate outer avatar (W5c)", () => {
-	const personaCard = /data-approval-card="soul"[\s\S]*?<h4[^>]*>修改人设/.exec(soulEdit)?.[0];
-	assert.ok(personaCard);
-	assert.match(soulEdit, /import \{[^}]*\bAvatar\b[^}]*\} from "\.\/ui"/);
-	assert.match(personaCard, /<Avatar state="idle"/);
+test("persona and ordinary chat approvals use Pine Card headers without duplicate outer avatar (W5c / Pine Slice 2)", () => {
+	const personaCard = /data-approval-card="soul"[\s\S]*?<span>修改人设<\/span>/.exec(soulEdit)?.[0];
+	assert.ok(personaCard, "SoulEditCard must include data-approval-card=\"soul\" header");
+	assert.match(personaCard, /<CardTitle/);
+	assert.match(personaCard, /<TriangleAlert/);
 	assert.doesNotMatch(personaCard, />\s*r\s*</);
 
-	const actionCard = /data-approval-card="action"[\s\S]*?<h4[^>]*>需要你的确认/.exec(chat)?.[0];
+	const actionCard = /data-approval-card="action"[\s\S]*?<span>需要你的确认<\/span>/.exec(chat)?.[0];
 	assert.ok(actionCard, "ActionApprovalCard must include data-approval-card=\"action\" header");
-	assert.match(actionCard, /<Avatar state="idle"/, "ActionApprovalCard itself must render the Lavender avatar");
+	assert.match(actionCard, /<CardTitle/);
+	assert.match(actionCard, /<TriangleAlert/);
 
 	const leftoversBlock = /\{leftovers\.map\(approval => \([\s\S]*?\)\)\}/.exec(chat)?.[0];
 	assert.ok(leftoversBlock, "Chat renders standalone leftovers approvals");

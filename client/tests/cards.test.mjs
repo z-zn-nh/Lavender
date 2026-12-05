@@ -332,43 +332,30 @@ test("CSP img-src contains only 'self' data: blob: http://127.0.0.1:8000 and car
   assert.equal(isDirectRenderableImageUrl("http://127.0.0.1:8000/workspace/raw?path=demo.png"), false);
 });
 
-test("CardTray centralizes soft-tray card surface tokens across light, dark, and Lotion themes", () => {
+test("CardTray retires 27px double-shell tray and CardRenderer uses Pine Card primitives cleanly", () => {
   const cardTray = read("../src/cards/CardTray.tsx");
   const uiCard = read("../src/components/ui/card.tsx");
   const indexCss = read("../src/index.css");
 
-  // Shared component & surface class live centrally in CardTray + ui/card + index.css (no framer-motion, no hardcoded colors).
+  // CardTray is a thin passthrough with zero 27px/20px double-shell chrome, framer-motion, or hardcoded colors.
   assert.match(cardTray, /export function CardTray\b/);
-  assert.match(cardTray, /export const CARD_TRAY_SURFACE_CLASS\b/);
+  assert.match(cardTray, /export const CARD_TRAY_SURFACE_CLASS = ""/);
   assert.match(cardTray, /data-slot="card-tray"/);
-  assert.match(cardTray, /rounded-\[20px\]/);
-  assert.match(cardTray, /--card-tray-surface-bg/);
-  assert.match(cardTray, /--card-tray-surface-border/);
   assert.doesNotMatch(cardTray, /box-shadow:|--card-tray-shadow/);
   assert.doesNotMatch(cardTray, /framer-motion/);
   assert.doesNotMatch(cardTray, /#[0-9a-fA-F]{3,8}|rgba?\(|oklch\(/);
   assert.match(uiCard, /CARD_VARIANT_CLASSES/);
   assert.match(uiCard, /tray:/);
   assert.match(uiCard, /data-variant=\{variant\}/);
+  assert.doesNotMatch(indexCss, /\.card-tray\s*\{/);
 
-  // Light and dark CSS tokens derive from theme variables via color-mix without decorative box-shadows.
-  assert.match(indexCss, /--card-tray-bg:\s*color-mix\(/);
-  assert.match(indexCss, /--card-tray-border:\s*color-mix\(/);
-  assert.match(indexCss, /--card-tray-surface-bg:\s*var\(--card\);/);
-  assert.match(indexCss, /--card-tray-surface-border:\s*color-mix\(/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-bg:\s*color-mix\(in srgb, var\(--background\)/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-bg:\s*color-mix\(in srgb, var\(--card\)/);
-  assert.match(indexCss, /\.dark[\s\S]*?--card-tray-surface-border:\s*color-mix\(in srgb, var\(--foreground\)/);
-  assert.doesNotMatch(indexCss, /--card-tray-(?:outer-)?shadow/);
-  assert.match(indexCss, /\.card-tray\s*\{[\s\S]*?padding:\s*7px;[\s\S]*?border-radius:\s*27px;[\s\S]*?background:\s*var\(--card-tray-bg\);[\s\S]*?border:\s*1px solid var\(--card-tray-border\);/);
-
-  // CardRenderer wraps every card in CardTray, uses hairline dividers and capsule pills, and omits framer-motion.
+  // CardRenderer wraps every card in CardTray + Card, uses hairline dividers and Printed code blocks, and omits framer-motion.
   assert.doesNotMatch(cardRenderer, /framer-motion/);
   assert.match(cardRenderer, /<CardTray>\s*<Card[\s\S]*?className=\{CARD_TRAY_SURFACE_CLASS\}/);
   assert.match(cardRenderer, /border-b border-border/);
   assert.match(cardRenderer, /border-t border-border/);
   assert.match(cardRenderer, /<ItemSeparator \/>/);
-  assert.match(cardRenderer, /rounded-full/);
+  assert.match(cardRenderer, /<Printed\b/);
   assert.match(cardRenderer, /data-\[state=on\]:bg-primary/);
 
   // Forwarded task header row sits outside renderSingleEntry -> CardRenderer -> CardTray.

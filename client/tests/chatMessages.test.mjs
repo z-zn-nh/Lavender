@@ -6,15 +6,12 @@ const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const chat = read("../src/Chat.tsx");
 const cards = read("../src/components/chat/ChatAttachmentCards.tsx");
 
-test("ScatteredPhotoStack renders 2-4 angled vertical cards, +N badge for >4, and zero title hints", () => {
+test("ScatteredPhotoStack renders 2-4 clean Pine thumbnails, +N badge for >4, and zero title hints", () => {
 	assert.match(cards, /export function ScatteredPhotoStack/);
 	assert.match(cards, /data-slot="scattered-photo-stack"/);
 	assert.match(cards, /const visibleImages = images\.slice\(0, 4\)/);
 	assert.match(cards, /const extraCount = images\.length > 4 \? images\.length - 4 : 0/);
-	assert.match(cards, /h-\[148px\] w-\[104px\][\s\S]*?rounded-\[20px\][\s\S]*?sm:h-\[170px\] sm:w-\[120px\]/);
-	assert.match(cards, /-ml-9 sm:-ml-10/);
-	assert.match(cards, /-ml-10 sm:-ml-12/);
-	assert.match(cards, /-ml-12 sm:-ml-14/);
+	assert.match(cards, /rounded-lg/);
 	assert.match(cards, /\+\{extraCount\}/);
 	const photoStackSection = /export function ScatteredPhotoStack[\s\S]*?(?=\nexport function |\nfunction |$)/.exec(cards)?.[0] ?? "";
 	assert.ok(photoStackSection.length > 0);
@@ -34,7 +31,7 @@ test("Chat.tsx renders HarkQuoteClone and higher-contrast thicker HarkQuoteHook 
 	assert.match(chat, /function HarkQuoteClone/);
 	assert.match(chat, /data-slot="hark-quote-clone"/);
 	assert.match(chat, /opacity-50 transition-opacity duration-150 hover:opacity-75/);
-	assert.match(chat, /leading-\[1\.5\][\s\S]*?max-h-\[6lh\][\s\S]*?\[mask-image:linear-gradient\(to_bottom,black_0%,black_66%,transparent_100%\)\]/);
+	assert.match(chat, /leading-normal[\s\S]*?max-h-\[6lh\][\s\S]*?quote-clamp-fade/);
 	assert.match(chat, /getAttachmentQuoteLabel/);
 	assert.match(chat, /quote\.targetRole === "user"\s*\?\s*"secondary"\s*:\s*"outline"/);
 	assert.match(chat, /function HarkQuoteHook/);

@@ -1,7 +1,7 @@
 import { parseMarkdown } from "./markdown.ts";
 
-export const BUBBLE_CONTENT_PILL_CLASS = "rounded-full px-4 py-2";
-export const BUBBLE_CONTENT_MULTILINE_CLASS = "rounded-[24px] px-4 py-2.5";
+export const BUBBLE_CONTENT_PILL_CLASS = "rounded-xl px-3.5 py-2";
+export const BUBBLE_CONTENT_MULTILINE_CLASS = "rounded-xl px-3.5 py-2";
 
 export function isBubbleTextPillCandidate(options: {
 	text?: string;
