@@ -397,7 +397,7 @@
 
 1. **字号最多 4 级**：仅用 `text-xs`、`text-sm`、`text-base`、`text-xl`；禁止 `text-[Npx]` 任意值。
 2. **字重只用 2 种**：仅用 `font-normal` 与 `font-semibold`（`components/ui` 内部默认不算）。
-3. **颜色只用主题变量**：只用 `client/src/index.css` 中性色主题变量，不再出现 `--ink`、`--dim`、`--bot`、`--capsule-*`、`--paper`、`--ember` 等命名；除 `destructive` 外不引入第二种彩色；任何紫色 / 薰衣草色禁止。**2026-12-03 修订（用户同意照抄 Claude 线程 UI，作用域仅 `[data-thread-view]`）**：仅在 `[data-thread-view]` 作用域内放开陶土这一个强调色（`#c6613f`，hover `#d97757`，CSS 中以等价 `hsl(...)`/`oklch(...)` 表达以通过 `lint:ui`），仅用于发送/停止键、批准主按钮、选中勾选态、焦点环、运行状态点，不用于大面积背景或正文文字；同时接受 `[data-thread-view]` 作用域内使用 Claude 暖暗灰表面层级（与侧栏冷灰的色温差可接受），作用域外（主聊天、侧栏、全局弹窗）维持原中性黑白规则不变。
+3. **颜色只用主题变量**：只用 `client/src/index.css` 中性色主题变量，不再出现 `--ink`、`--dim`、`--bot`、`--capsule-*`、`--paper`、`--ember` 等命名；除 `destructive` 外不引入第二种彩色；任何紫色 / 薰衣草色禁止。
 4. **不用渐变**：禁止装饰性渐变（`linear-gradient` / `radial-gradient` / `bg-gradient-*`）；滚动淡出遮罩（fade 遮罩）如必须保留，须在报告列出理由。
 5. **界面文字禁用 Emoji 与破折号**：界面可见文字不用 Emoji、不用破折号「`—`」（代码注释不算）。
 6. **等宽字体受限使用**：等宽字体（`font-mono` / `monospace`）只用于代码、命令、路径、ID。

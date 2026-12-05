@@ -149,19 +149,19 @@ export default function ThreadApprovalCard({
       {summary ? <CardContent role="status">
         {summary.continuationText && <CardDescription>{summary.continuationText}</CardDescription>}
         {summary.isProxy && summary.proxyQuote && <Collapsible>
-          <CollapsibleTrigger asChild><Button type="button" variant={surface === "thread" ? "secondary" : "outline"}>查看授权原话</Button></CollapsibleTrigger>
+          <CollapsibleTrigger asChild><Button type="button" variant="outline">查看授权原话</Button></CollapsibleTrigger>
           <CollapsibleContent><CardDescription>{summary.proxyQuote}</CardDescription></CollapsibleContent>
         </Collapsible>}
       </CardContent> : <>
         <CardContent><ApprovalBody approval={effective} />{renderDiff?.(diff)}</CardContent>
         {!threadCancelled && <CardFooter>
-          <Button type="button" size="sm" data-thread-accent="primary" disabled={busy || reconcileFailed} onClick={() => void handleAction("approve")}>{busy ? "处理中…" : "批准"}</Button>
-          <Button type="button" size="sm" variant={surface === "thread" ? "secondary" : "outline"} disabled={busy || reconcileFailed} onClick={() => void handleAction("reject")}>拒绝</Button>
+          <Button type="button" size="sm" disabled={busy || reconcileFailed} onClick={() => void handleAction("approve")}>{busy ? "处理中…" : "批准"}</Button>
+          <Button type="button" size="sm" variant="outline" disabled={busy || reconcileFailed} onClick={() => void handleAction("reject")}>拒绝</Button>
           {!effective.user_only && onAskRouter && <Button type="button" size="sm" variant="ghost" onClick={() => onAskRouter(effective, { folderName, threadGoal })}>问 R</Button>}
         </CardFooter>}
         {!threadCancelled && reconcileFailed && <Alert variant="destructive"><AlertDescription>
           状态同步失败，请刷新确认
-          {onRefreshState && <Button type="button" variant={surface === "thread" ? "secondary" : "outline"} disabled={refreshing} onClick={() => void handleRefreshState()}>刷新状态</Button>}
+          {onRefreshState && <Button type="button" variant="outline" disabled={refreshing} onClick={() => void handleRefreshState()}>刷新状态</Button>}
         </AlertDescription></Alert>}
         {localError && <Alert variant="destructive"><AlertDescription>{localError}</AlertDescription></Alert>}
       </>}
@@ -200,7 +200,7 @@ export default function ThreadApprovalCard({
             </Badge>
           </div>
           <CardAction className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="max-w-44 truncate">{sourceLabel}</span>
+            <span className="max-w-[180px] truncate">{sourceLabel}</span>
             {timeText && <span className="tabular-nums">{timeText}</span>}
             {surface === "chat" && effective.thread_id && onOpenThread && (
               <Button
@@ -250,7 +250,7 @@ export default function ThreadApprovalCard({
           <CardTitle className="text-sm font-semibold text-foreground">
             {threadCancelled ? "线程审批已失效" : "需要你的确认"}
           </CardTitle>
-          <Badge variant="secondary" className="max-w-60">
+          <Badge variant="secondary" className="max-w-[240px]">
             <span className="truncate">{sourceLabel}</span>
           </Badge>
           <Badge variant="outline" className="font-mono">
@@ -279,7 +279,7 @@ export default function ThreadApprovalCard({
         {diff.length > 0 && (
           <pre
             aria-label="改动"
-            className="mt-2 max-h-52 overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5"
+            className="mt-2 max-h-[200px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5"
           >
             {diff.map((line, index) => (
               <div key={index} className="whitespace-pre px-2 text-muted-foreground">
@@ -301,7 +301,6 @@ export default function ThreadApprovalCard({
           <Button
             type="button"
             size="xs"
-            data-thread-accent="primary"
             disabled={busy || reconcileFailed}
             onClick={() => void handleAction("approve")}
           >
@@ -310,7 +309,7 @@ export default function ThreadApprovalCard({
           </Button>
           <Button
             type="button"
-            variant={surface === "thread" ? "secondary" : "outline"}
+            variant="outline"
             size="xs"
             disabled={busy || reconcileFailed}
             onClick={() => void handleAction("reject")}
@@ -354,7 +353,7 @@ export default function ThreadApprovalCard({
             {onRefreshState && (
               <Button
                 type="button"
-                variant={surface === "thread" ? "secondary" : "outline"}
+                variant="outline"
                 size="xs"
                 disabled={refreshing}
                 onClick={() => void handleRefreshState()}
