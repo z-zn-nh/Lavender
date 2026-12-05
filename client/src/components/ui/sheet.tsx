@@ -1,9 +1,14 @@
-"use client"
-
+/**
+ * Adapted from Pine (https://github.com/pmndre/pine, commit 2f42823d), desktop/src/components/ui/sheet.tsx.
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * See client/THIRD_PARTY_NOTICES.md for the full license text.
+ */
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { XIcon } from "lucide-react"
 import { Dialog as SheetPrimitive } from "radix-ui"
+
+import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
@@ -36,7 +41,7 @@ function SheetOverlay({
     <SheetPrimitive.Overlay
       data-slot="sheet-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/70 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0",
+        "fixed inset-0 z-50 bg-black/60 duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}
@@ -45,14 +50,14 @@ function SheetOverlay({
 }
 
 const sheetContentVariants = cva(
-  "fixed z-50 flex flex-col bg-sidebar text-sidebar-foreground outline-none transition ease-in-out data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0",
+  "fixed z-50 flex flex-col bg-sidebar bg-clip-padding text-sm text-sidebar-foreground shadow-lg outline-none transition duration-200 ease-in-out data-closed:animate-out data-closed:fade-out-0 data-open:animate-in data-open:fade-in-0",
   {
     variants: {
       side: {
-        top: "inset-x-0 top-0 border-b border-sidebar-border",
-        bottom: "inset-x-0 bottom-0 border-t border-sidebar-border",
-        left: "inset-y-0 left-0 h-full w-[var(--left-w,240px)] border-r border-sidebar-border",
-        right: "inset-y-0 right-0 h-full w-[var(--left-w,240px)] border-l border-sidebar-border",
+        top: "inset-x-0 top-0 h-auto border-b border-sidebar-border",
+        bottom: "inset-x-0 bottom-0 h-auto border-t border-sidebar-border",
+        left: "inset-y-0 left-0 h-full w-[var(--left-w,256px)] border-r border-sidebar-border",
+        right: "inset-y-0 right-0 h-full w-[var(--left-w,256px)] border-l border-sidebar-border",
       },
     },
     defaultVariants: {
@@ -82,12 +87,16 @@ function SheetContent({
       >
         {children}
         {showCloseButton && (
-          <SheetPrimitive.Close
-            aria-label="关闭"
-            className="absolute top-3 right-3 rounded-[var(--radius-sm)] p-1 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden"
-          >
-            <XIcon className="size-4" />
-            <span className="sr-only">关闭</span>
+          <SheetPrimitive.Close data-slot="sheet-close" asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="关闭"
+              className="absolute top-3 right-3"
+            >
+              <XIcon />
+              <span className="sr-only">关闭</span>
+            </Button>
           </SheetPrimitive.Close>
         )}
       </SheetPrimitive.Content>
@@ -99,7 +108,7 @@ function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-header"
-      className={cn("flex flex-col gap-1.5 p-4", className)}
+      className={cn("flex flex-col gap-0.5 p-4", className)}
       {...props}
     />
   )
@@ -122,7 +131,10 @@ function SheetTitle({
   return (
     <SheetPrimitive.Title
       data-slot="sheet-title"
-      className={cn("text-sm font-semibold text-foreground", className)}
+      className={cn(
+        "font-heading text-base font-medium text-foreground",
+        className
+      )}
       {...props}
     />
   )
@@ -135,7 +147,7 @@ function SheetDescription({
   return (
     <SheetPrimitive.Description
       data-slot="sheet-description"
-      className={cn("text-xs text-muted-foreground", className)}
+      className={cn("text-sm text-muted-foreground", className)}
       {...props}
     />
   )

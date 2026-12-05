@@ -1,23 +1,45 @@
 /*
  * Lavender client styles.
  *
- * Design tokens follow the Paradev UI language: a dark-only palette, an
- * 8-10px radius scale and a small type ramp. Everything structural is expressed
- * with Tailwind utilities in the components; this file only carries the theme,
- * the base reset and the Lavender mascot animation.
+ * Design tokens, base-nova surface roles, skeleton delay, overlay scrollbar,
+ * and 1px focus-visible overrides adapted from Pine
+ * (https://github.com/pmndre/pine, commit 2f42823d, desktop/src/index.css).
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * See client/THIRD_PARTY_NOTICES.md for the full license text.
  */
 @import "tailwindcss";
+@import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant data-open (&:where([data-state="open"], [data-open]:not([data-open="false"])));
+@custom-variant data-closed (&:where([data-state="closed"], [data-closed]:not([data-closed="false"])));
+@custom-variant data-checked (&:where([data-state="checked"], [data-checked]:not([data-checked="false"])));
+@custom-variant data-unchecked (&:where([data-state="unchecked"], [data-unchecked]:not([data-unchecked="false"])));
+@custom-variant data-selected (&:where([data-selected="true"]));
+@custom-variant data-disabled (&:where([data-disabled]:not([data-disabled="false"])));
+@custom-variant data-active (&:where([data-state="active"], [data-active]:not([data-active="false"])));
+@custom-variant data-horizontal (&:where([data-orientation="horizontal"]));
+@custom-variant data-vertical (&:where([data-orientation="vertical"]));
+@custom-variant data-inset (&:where([data-inset="true"], [data-inset=""]));
+
+/* Reading size (`text-read`): 15px with 1.625 line-height for long-form conversation text. */
+@theme {
+	--text-read: 0.9375rem;
+	--text-read--line-height: 1.625;
+}
 
 @theme inline {
 	--font-sans: var(--font-sans);
 	--font-mono: var(--font-mono);
+	--font-heading: var(--font-sans);
 	--radius-xs: var(--radius-xs);
-	--radius-sm: calc(var(--radius) - 4px);
-	--radius-md: calc(var(--radius) - 2px);
+	--radius-sm: calc(var(--radius) * 0.6);
+	--radius-md: calc(var(--radius) * 0.8);
 	--radius-lg: var(--radius);
-	--radius-xl: calc(var(--radius) + 4px);
+	--radius-xl: calc(var(--radius) * 1.4);
+	--radius-2xl: calc(var(--radius) * 1.8);
+	--radius-3xl: calc(var(--radius) * 2.2);
+	--radius-4xl: calc(var(--radius) * 2.6);
 
 	--color-background: var(--background);
 	--color-foreground: var(--foreground);
@@ -38,6 +60,17 @@
 	--color-input: var(--input);
 	--color-ring: var(--ring);
 	--color-link: var(--link);
+
+	/* Pine semantic role utilities */
+	--color-warn: var(--warn);
+	--color-warn-soft: var(--warn-soft);
+	--color-info: var(--info);
+	--color-faint: var(--faint);
+	--color-select: var(--select);
+	--color-line-soft: var(--line-soft);
+	--color-add: var(--add);
+	--color-del: var(--del);
+
 	--color-sidebar: var(--sidebar);
 	--color-sidebar-foreground: var(--sidebar-foreground);
 	--color-sidebar-accent: var(--sidebar-accent);
@@ -65,7 +98,7 @@
 	--color-status-idle: var(--status-idle);
 }
 
-/* Monochrome White (light) default palette */
+/* Monochrome White (light) default palette — Pine 5-level neutral surface roles */
 :root,
 :root[data-theme="light"],
 :root[data-theme="white"] {
@@ -77,43 +110,66 @@
 	--radius: 0.625rem;
 	--radius-xs: 5px;
 
-	--background: #ffffff;
-	--foreground: #09090b;
-	--card: #ffffff;
-	--card-foreground: var(--foreground);
-	--popover: #ffffff;
-	--popover-foreground: var(--foreground);
-	--primary: #18181b;
-	--primary-foreground: var(--background);
-	--secondary: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
-	--secondary-foreground: color-mix(in srgb, var(--foreground) 94%, var(--background));
-	--muted: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
-	--muted-foreground: color-mix(in srgb, var(--foreground) 58%, var(--background));
-	--accent: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
-	--accent-foreground: color-mix(in srgb, var(--foreground) 94%, var(--background));
-	--destructive: oklch(0.577 0.245 27.325);
-	--border: color-mix(in srgb, var(--foreground) 11%, var(--background));
-	--input: color-mix(in srgb, var(--foreground) 17%, var(--background));
-	--ring: var(--primary);
+	--bg: #ffffff;
+	--surface: #fafafa;
+	--raised: #f4f4f5;
+	--sunk: #f4f4f5;
+	--side: #f7f7f5;
+	--hover: #18181b0c;
+	--press: #18181b14;
+	--line: #e4e4e7;
+	--line-soft: #f0f0f2;
+	--text: #09090b;
+	--text-muted: #71717a;
+	--faint: #a1a1aa;
+	--brand: #18181b;
+	--on-accent: #ffffff;
+	--warn: #b45309;
+	--warn-soft: #fef3c7;
+	--bad: oklch(0.577 0.245 27.325);
+	--info: #0369a1;
+	--add: #0f766e;
+	--del: oklch(0.577 0.245 27.325);
+	--select: #18181b24;
+
+	--background: var(--bg);
+	--foreground: var(--text);
+	--card: var(--surface);
+	--card-foreground: var(--text);
+	--popover: var(--bg);
+	--popover-foreground: var(--text);
+	--primary: var(--brand);
+	--primary-foreground: var(--on-accent);
+	--secondary: var(--raised);
+	--secondary-foreground: var(--text);
+	--muted: var(--sunk);
+	--muted-foreground: var(--text-muted);
+	--accent: var(--hover);
+	--accent-foreground: var(--text);
+	--destructive: var(--bad);
+	--border: var(--line);
+	--input: var(--line);
+	--ring: var(--faint);
 	--link: var(--primary);
-	--sidebar: #f7f7f5;
+
+	--sidebar: var(--side);
 	--sidebar-foreground: #18181b;
 	--sidebar-folder: #3f3f46;
 	--sidebar-item: #3f3f46;
-	--sidebar-primary: #18181b;
-	--sidebar-primary-foreground: #fafafa;
-	--sidebar-accent: rgba(24, 24, 27, 0.075);
+	--sidebar-primary: var(--brand);
+	--sidebar-primary-foreground: var(--on-accent);
+	--sidebar-accent: var(--press);
 	--sidebar-accent-foreground: #18181b;
-	--sidebar-active: rgba(24, 24, 27, 0.075);
+	--sidebar-active: var(--press);
 	--sidebar-active-border: rgba(24, 24, 27, 0.06);
-	--sidebar-hover: rgba(24, 24, 27, 0.045);
-	--sidebar-muted: #71717a;
-	--sidebar-icon: #71717a;
-	--sidebar-border: rgba(24, 24, 27, 0.08);
-	--sidebar-divider: rgba(24, 24, 27, 0.06);
+	--sidebar-hover: var(--hover);
+	--sidebar-muted: var(--text-muted);
+	--sidebar-icon: var(--text-muted);
+	--sidebar-border: var(--line);
+	--sidebar-divider: var(--line-soft);
 	--sidebar-tree-guide: rgba(24, 24, 27, 0.08);
 	--sidebar-tree-guide-hover: rgba(24, 24, 27, 0.16);
-	--sidebar-ring: #18181b;
+	--sidebar-ring: var(--faint);
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
 	--status-running: var(--foreground);
@@ -124,20 +180,20 @@
 	--status-error-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
 	--status-idle: color-mix(in srgb, var(--foreground) 22%, transparent);
 
-	--bubble-agent: #f1f1f2;
-	--bubble-user: color-mix(in srgb, var(--foreground) 7%, var(--background));
+	--bubble-agent: var(--surface);
+	--bubble-user: var(--raised);
 	--inline-code: color-mix(in srgb, var(--foreground) 4%, var(--background));
 	--marker: var(--muted-foreground);
 
-	--diff-add-bg: color-mix(in srgb, var(--foreground) 7%, transparent);
-	--diff-add-fg: var(--foreground);
-	--diff-del-bg: color-mix(in srgb, var(--destructive) 10%, transparent);
-	--diff-del-fg: var(--destructive);
-	--composer-bg: #ffffff;
+	--diff-add-bg: color-mix(in srgb, var(--add) 12%, transparent);
+	--diff-add-fg: var(--add);
+	--diff-del-bg: color-mix(in srgb, var(--del) 10%, transparent);
+	--diff-del-fg: var(--del);
+	--composer-bg: var(--bg);
 	--composer-border: color-mix(in srgb, var(--foreground) 11%, var(--background));
-	--composer-focus-border: #a1a1aa;
+	--composer-focus-border: var(--faint);
 	--scrim: rgb(9 9 11 / 22%);
-	--selection-bg: color-mix(in srgb, var(--foreground) 14%, transparent);
+	--selection-bg: var(--select);
 	--avatar-eyes: var(--background);
 
 	/* Soft-tray card surface tokens (derived from active Monochrome/Lotion palette). */
@@ -167,50 +223,73 @@
 	--sidebar-icon-xs: 12px;
 }
 
-/* Monochrome Black (dark) palette — Deep Recessed Sidebar */
+/* Monochrome Black (dark) palette — Pine 5-level cool-neutral dark surface roles */
 .dark,
 :root[data-theme="dark"],
 :root[data-theme="black"] {
 	color-scheme: dark;
 	--radius: 0.625rem;
 
-	--background: #151517;
-	--foreground: #fafafa;
-	--card: #1b1c20;
-	--card-foreground: var(--foreground);
-	--popover: #1c1d22;
-	--popover-foreground: var(--foreground);
-	--primary: #fafafa;
-	--primary-foreground: var(--background);
-	--secondary: color-mix(in srgb, var(--foreground) 8%, var(--background));
-	--secondary-foreground: var(--foreground);
-	--muted: color-mix(in srgb, var(--foreground) 8%, var(--background));
-	--muted-foreground: color-mix(in srgb, var(--foreground) 70%, var(--background));
-	--accent: color-mix(in srgb, var(--foreground) 10%, var(--background));
-	--accent-foreground: var(--foreground);
-	--destructive: oklch(0.704 0.191 22.216);
-	--border: color-mix(in srgb, var(--foreground) 9%, var(--background));
-	--input: color-mix(in srgb, var(--foreground) 15%, var(--background));
-	--ring: color-mix(in srgb, var(--foreground) 84%, var(--background));
-	--link: var(--foreground);
-	--sidebar: #0f0f11;
-	--sidebar-foreground: #f4f4f5;
-	--sidebar-folder: #a1a1aa;
-	--sidebar-item: #c4c4cc;
-	--sidebar-primary: #fafafa;
-	--sidebar-primary-foreground: #09090b;
-	--sidebar-accent: rgba(255, 255, 255, 0.09);
-	--sidebar-accent-foreground: #f4f4f5;
-	--sidebar-active: rgba(255, 255, 255, 0.09);
-	--sidebar-active-border: rgba(255, 255, 255, 0.08);
-	--sidebar-hover: rgba(255, 255, 255, 0.05);
-	--sidebar-muted: #71717a;
-	--sidebar-icon: #8a8a93;
-	--sidebar-border: rgba(255, 255, 255, 0.07);
-	--sidebar-divider: rgba(255, 255, 255, 0.06);
-	--sidebar-tree-guide: rgba(255, 255, 255, 0.07);
-	--sidebar-tree-guide-hover: rgba(255, 255, 255, 0.16);
-	--sidebar-ring: #d4d4d8;
+	--bg: #1b1e28;
+	--surface: #1e212c;
+	--raised: #232633;
+	--sunk: #171922;
+	--side: #13151d;
+	--hover: #a6accd12;
+	--press: #a6accd1f;
+	--line: #2b2e3c;
+	--line-soft: #242734;
+	--text: #e4f0fb;
+	--text-muted: #a6accd;
+	--faint: #767c9d;
+	--brand: #e4f0fb;
+	--on-accent: #171922;
+	--warn: #fffac2;
+	--warn-soft: #fffac21a;
+	--bad: oklch(0.704 0.191 22.216);
+	--info: #add7ff;
+	--add: #5de4c7;
+	--del: oklch(0.704 0.191 22.216);
+	--select: #717cb44d;
+
+	--background: var(--bg);
+	--foreground: var(--text);
+	--card: var(--surface);
+	--card-foreground: var(--text);
+	--popover: var(--surface);
+	--popover-foreground: var(--text);
+	--primary: var(--brand);
+	--primary-foreground: var(--on-accent);
+	--secondary: var(--raised);
+	--secondary-foreground: var(--text);
+	--muted: var(--sunk);
+	--muted-foreground: var(--text-muted);
+	--accent: var(--hover);
+	--accent-foreground: var(--text);
+	--destructive: var(--bad);
+	--border: var(--line);
+	--input: var(--line);
+	--ring: var(--faint);
+	--link: var(--text);
+
+	--sidebar: var(--side);
+	--sidebar-foreground: var(--text);
+	--sidebar-folder: var(--text-muted);
+	--sidebar-item: var(--text-muted);
+	--sidebar-primary: var(--brand);
+	--sidebar-primary-foreground: var(--on-accent);
+	--sidebar-accent: var(--press);
+	--sidebar-accent-foreground: var(--text);
+	--sidebar-active: var(--press);
+	--sidebar-active-border: var(--line);
+	--sidebar-hover: var(--hover);
+	--sidebar-muted: var(--faint);
+	--sidebar-icon: var(--text-muted);
+	--sidebar-border: var(--line);
+	--sidebar-divider: var(--line-soft);
+	--sidebar-tree-guide: var(--line-soft);
+	--sidebar-tree-guide-hover: var(--line);
+	--sidebar-ring: var(--faint);
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
 	--status-running: var(--foreground);
@@ -221,20 +300,20 @@
 	--status-error-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
 	--status-idle: color-mix(in srgb, var(--foreground) 20%, transparent);
 
-	--bubble-agent: rgba(30, 31, 36, 0.94);
-	--bubble-user: color-mix(in srgb, var(--foreground) 10%, var(--background));
-	--inline-code: color-mix(in srgb, var(--foreground) 6%, var(--background));
+	--bubble-agent: var(--surface);
+	--bubble-user: var(--raised);
+	--inline-code: var(--sunk);
 	--marker: var(--muted-foreground);
 
-	--diff-add-bg: color-mix(in srgb, var(--foreground) 9%, transparent);
-	--diff-add-fg: var(--foreground);
-	--diff-del-bg: color-mix(in srgb, var(--destructive) 12%, transparent);
-	--diff-del-fg: var(--destructive);
-	--composer-bg: rgba(24, 24, 28, 0.84);
-	--composer-border: color-mix(in srgb, var(--foreground) 9%, var(--background));
-	--composer-focus-border: rgba(255, 255, 255, 0.24);
+	--diff-add-bg: color-mix(in srgb, var(--add) 12%, transparent);
+	--diff-add-fg: var(--add);
+	--diff-del-bg: color-mix(in srgb, var(--del) 12%, transparent);
+	--diff-del-fg: var(--del);
+	--composer-bg: var(--surface);
+	--composer-border: var(--line);
+	--composer-focus-border: var(--faint);
 	--scrim: rgb(0 0 0 / 50%);
-	--selection-bg: color-mix(in srgb, var(--foreground) 22%, transparent);
+	--selection-bg: var(--select);
 	--avatar-eyes: var(--background);
 
 	/* Dark mode separates outer soft tray from elevated inner card via flat theme-derived surface & border. */
@@ -257,7 +336,7 @@
 
 @layer base {
 	* {
-		@apply border-border;
+		@apply border-border outline-ring/50;
 		scrollbar-width: thin;
 		scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
 	}
@@ -288,6 +367,10 @@
 	body,
 	#root {
 		height: 100%;
+	}
+
+	#root {
+		isolation: isolate;
 	}
 
 	body {
@@ -338,8 +421,104 @@
 	}
 }
 
-/* Unified animation keyframes & utilities for Radix / shadcn / AI Elements surfaces
-   (no tw-animate-css installed, so zero duplicate utility conflict). */
+/* Pine utility: Kbd inside Button inherits the button's text colour on a 16% wash. */
+@layer utilities {
+	[data-slot="button"] [data-slot="kbd"] {
+		color: inherit;
+		background-color: color-mix(in oklab, currentColor 16%, transparent);
+	}
+}
+
+@utility no-scrollbar {
+	-ms-overflow-style: none;
+	scrollbar-width: none;
+	&::-webkit-scrollbar {
+		display: none;
+	}
+}
+
+@utility scrollbar-none {
+	scrollbar-width: none;
+	-ms-overflow-style: none;
+	&::-webkit-scrollbar {
+		display: none;
+	}
+}
+
+/* Pine 300ms delayed skeleton fade-in: avoids flicker on fast loads. */
+[data-slot$="-skeleton"] {
+	animation: skeleton-wait 450ms ease-out both;
+}
+[data-slot="skeleton"] {
+	animation: skeleton-wait 450ms ease-out both, pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 450ms infinite;
+}
+@keyframes skeleton-wait {
+	0%, 66% { opacity: 0; }
+	100% { opacity: 1; }
+}
+
+/* Pine auto-hiding overlay ScrollArea scrollbar (Radix data-state="visible" + hover/active). */
+[data-slot="scroll-area-scrollbar"] {
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 200ms ease 250ms;
+}
+[data-slot="scroll-area-scrollbar"][data-state="visible"],
+[data-slot="scroll-area-scrollbar"][data-scrolling],
+[data-slot="scroll-area-scrollbar"]:hover,
+[data-slot="scroll-area-scrollbar"]:active {
+	opacity: 1;
+	pointer-events: auto;
+	transition: opacity 100ms ease 0ms;
+}
+
+/* Pine 1px focus-visible overrides: crisp 1px border-ring / ring line instead of 3px halos. */
+:is(
+	[data-slot="button"],
+	[data-slot="input"],
+	[data-slot="textarea"],
+	[data-slot="select-trigger"],
+	[data-slot="tabs-trigger"],
+	[data-slot="checkbox"],
+	[data-slot="switch"],
+	[data-slot="badge"],
+	[data-slot="item"],
+	[data-slot="toast"],
+	[data-slot="bubble-content"],
+	[data-slot="questionnaire-input"],
+	[data-slot="slider-thumb"]
+):focus-visible,
+[data-slot="slider-thumb"]:hover,
+[data-slot="slider-thumb"]:active,
+[data-slot="input-otp-slot"][data-active="true"],
+[data-slot="combobox-chips"]:focus-within,
+:is(
+	[data-slot="input-group"],
+	[data-slot="questionnaire-choice"],
+	[data-slot="code-block"],
+	[data-slot="field-label"]
+):has(:focus-visible) {
+	--tw-ring-shadow: 0 0 transparent;
+}
+[data-slot="tabs-trigger"]:focus-visible {
+	outline-style: none;
+}
+:is(
+	[data-slot="toggle"],
+	[data-slot="sidebar-menu-button"],
+	[data-slot="sidebar-menu-action"],
+	[data-slot="sidebar-group-label"],
+	[data-slot="sidebar-group-action"],
+	[data-slot="sidebar-menu-sub-button"],
+	[data-slot="scroll-area-viewport"],
+	[data-slot="trace-collapsible-trigger"],
+	[data-slot="trace"] > :has(> [data-slot="trace-line"])
+):focus-visible {
+	--tw-ring-shadow: var(--tw-ring-inset, ) 0 0 0 1px var(--ring);
+	outline-style: none;
+}
+
+/* Lavender-specific animation keyframes & utilities */
 @keyframes lav-pulse-steps {
 	0%,
 	100% {
@@ -373,112 +552,12 @@
 	}
 }
 
-@keyframes enter {
-	from {
-		opacity: var(--tw-enter-opacity, 1);
-		transform: translate3d(
-				var(--tw-enter-translate-x, 0),
-				var(--tw-enter-translate-y, 0),
-				0
-			)
-			scale3d(var(--tw-enter-scale, 1), var(--tw-enter-scale, 1), 1);
-	}
-}
-
-@keyframes exit {
-	to {
-		opacity: var(--tw-exit-opacity, 1);
-		transform: translate3d(
-				var(--tw-exit-translate-x, 0),
-				var(--tw-exit-translate-y, 0),
-				0
-			)
-			scale3d(var(--tw-exit-scale, 1), var(--tw-exit-scale, 1), 1);
-	}
-}
-
 @utility animate-accordion-down {
 	animation: accordion-down 180ms ease-out;
 }
 
 @utility animate-accordion-up {
 	animation: accordion-up 150ms ease-out;
-}
-
-@utility animate-in {
-	animation-name: enter;
-	animation-duration: 150ms;
-	animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
-	--tw-enter-opacity: initial;
-	--tw-enter-scale: initial;
-	--tw-enter-translate-x: initial;
-	--tw-enter-translate-y: initial;
-}
-
-@utility animate-out {
-	animation-name: exit;
-	animation-duration: 150ms;
-	animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
-	--tw-exit-opacity: initial;
-	--tw-exit-scale: initial;
-	--tw-exit-translate-x: initial;
-	--tw-exit-translate-y: initial;
-}
-
-@utility fade-in-0 {
-	--tw-enter-opacity: 0;
-}
-
-@utility fade-out-0 {
-	--tw-exit-opacity: 0;
-}
-
-@utility zoom-in-95 {
-	--tw-enter-scale: 0.95;
-}
-
-@utility zoom-out-95 {
-	--tw-exit-scale: 0.95;
-}
-
-@utility slide-in-from-top-2 {
-	--tw-enter-translate-y: -0.5rem;
-}
-
-@utility slide-in-from-bottom-2 {
-	--tw-enter-translate-y: 0.5rem;
-}
-
-@utility slide-in-from-left-2 {
-	--tw-enter-translate-x: -0.5rem;
-}
-
-@utility slide-in-from-right-2 {
-	--tw-enter-translate-x: 0.5rem;
-}
-
-@utility slide-out-to-top-2 {
-	--tw-exit-translate-y: -0.5rem;
-}
-
-@utility slide-out-to-bottom-2 {
-	--tw-exit-translate-y: 0.5rem;
-}
-
-@utility slide-out-to-left-2 {
-	--tw-exit-translate-x: -0.5rem;
-}
-
-@utility slide-out-to-right-2 {
-	--tw-exit-translate-x: 0.5rem;
-}
-
-@utility scrollbar-none {
-	scrollbar-width: none;
-	-ms-overflow-style: none;
-	&::-webkit-scrollbar {
-		display: none;
-	}
 }
 
 @keyframes lav-enter {

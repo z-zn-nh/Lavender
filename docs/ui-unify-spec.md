@@ -1,7 +1,7 @@
 # Lavender 客户端 UI 统一规范与只读设计审查
 
 > 审查范围：`D:\Lavender\client\src`（分支 `feat/ui-polish`），全量扫描 40 个非 `components/ui` 的 `.tsx` 文件 + `src/index.css` + `docs/v5-design-tokens.md`。  
-> 目标：**全客户端统一回到 `components/ui`（shadcn/Radix，Paradev `@superset/ui` 路线）默认外观 + 中性黑白主题变量**，消除各页面手写控件、任意像素值与组件默认样式覆写。
+> 目标：**全客户端统一采用 `components/ui`（Radix 原语 + Pine `base-nova` 样式）+ 语义主题变量**，消除各页面手写控件、任意像素值与组件默认样式覆写。
 
 ---
 
@@ -13,18 +13,18 @@
 
 | 界面元素 | 唯一允许组件 | 允许的 `variant` / `size` | 禁止事项 |
 | --- | --- | --- | --- |
-| **主按钮** | `Button` | `variant="default"`；表单/弹窗用 `size="default"`，行内/卡片用 `size="sm"`，紧凑操作用 `size="xs"` | 禁止 `rounded-full`、`h-7`/`h-8` 覆写 |
+| **主按钮** | `Button` | `variant="default"`；表单/弹窗用 `size="default"`（`h-8`，32px），行内/卡片用 `size="sm"`（`h-7`，28px），紧凑操作用 `size="xs"`（`h-6`，24px） | 禁止 `rounded-full`、`h-7`/`h-8` 手动覆写 |
 | **次按钮** | `Button` | 取消/次级动作统一 `variant="outline"`；低优先级辅助用 `variant="secondary"` 或 `variant="ghost"`；行内文字跳转用 `variant="link"`；`size` 同上 | 禁止同一弹窗内取消按钮混用 `ghost` 与 `outline` |
-| **图标按钮** | `Button` | `variant="ghost"`（工具栏/关闭）或 `variant="outline"`（独立操作）；`size="icon-sm"`（32px，顶栏/输入栏）或 `size="icon-xs"`（28px，行内/卡片角标） | 禁止 `size-5`/`size-6`/`rounded-full` 手写圆形按钮 |
+| **图标按钮** | `Button` | `variant="ghost"`（工具栏/关闭）或 `variant="outline"`（独立操作）；`size="icon"`（32px）、`size="icon-sm"`（28px，顶栏/输入栏）或 `size="icon-xs"`（24px，行内/卡片角标） | 禁止 `size-5`/`size-6`/`rounded-full` 手写圆形按钮 |
 | **列表行** | `ItemGroup` + `Item`（侧栏用 `SidebarMenuButton` / `SidebarMenuSubButton`） | `Item` 仅用 `variant="default" \| "outline" \| "muted"`，`size="sm"`（紧凑列表）或 `size="default"`（富内容行） | 禁止 `<button>` + `rounded-[10px] hover:bg-foreground/[0.05]` 手写行 |
-| **卡片** | `Card` + `CardHeader`/`CardTitle`/`CardDescription`/`CardAction`/`CardContent`/`CardFooter` | 仅用 `variant="default"`（废弃 `variant="tray"` 与双层 `.card-tray` 壳）；`CardFooter` 多按钮时仅补 `gap-2` | 禁止覆写 `Card` 的 `py-*`/`px-*`/`gap-*`/`rounded-[20px]`；禁止手写 `div.rounded-xl.border.bg-card` |
+| **卡片** | `Card` + `CardHeader`/`CardTitle`/`CardDescription`/`CardAction`/`CardContent`/`CardFooter` | 使用 Pine `base-nova` 无阴影发丝线（`ring-1 ring-foreground/10`），允许 `size="default"`（16px）或 `size="sm"`（12px），`CardFooter` 带 `bg-muted/50`；继续废弃 `variant="tray"` 与双层 `.card-tray` 壳 | 禁止覆写 `Card` 的 `py-*`/`px-*`/`gap-*`/`rounded-[20px]`；禁止手写 `div.rounded-xl.border.bg-card` |
 | **弹窗** | `Dialog` + `DialogContent`/`DialogHeader`/`DialogTitle`/`DialogDescription`/`DialogFooter` | 保持默认 `p-6 gap-4 sm:max-w-md`（宽表单可传 `sm:max-w-lg`）；默认保留右上角 `showCloseButton` | 禁止手写 `div` 替代 `DialogHeader`；禁止覆写 `DialogTitle` 字号 |
 | **抽屉** | `Sheet` + `SheetContent`/`SheetHeader`/`SheetTitle` | `side="left"`（移动端侧栏/搜索）或 `side="right"`（上下文侧栏） | 禁止手写 `fixed`/`absolute` 滑出面板 + 手动监听 Escape |
 | **表单** | `FieldGroup` + `Field` + `FieldLabel` + `FieldDescription` + `FieldError`；控件用 `Input` / `Textarea` / `Checkbox` / `Switch` / `RadioGroup` / `ToggleGroup` / `DropdownMenu`（单选替代缺失的 `Select`） / `Calendar` | `Input` 用 `variant="default"`；分段切换用 `ToggleGroup variant="outline" size="sm"`；开关只用 `Switch` | 禁止原生 `<input>`/`<select>`/`<textarea>`；禁止手写 `role="switch"` 与手写月历；禁止给 `Input`/`ToggleGroupItem` 加 `rounded-full` |
 | **状态标记** | `Badge`（文字标签）；极小状态点仅用 `size-1.5 rounded-full` + 语义状态色 | `Badge` 仅用 `variant="default" \| "secondary" \| "outline" \| "destructive"` | 禁止覆写 `Badge` 的 `px-1`/`py-0`/`text-[9px]`/`text-[10px]`/`text-[11px]` |
 | **错误提示** | `Alert` + `AlertTitle` + `AlertDescription`（表单字段校验用 `FieldError`） | `variant="destructive"`（错误）/ `variant="default"`（中性提示）；动作按钮放进 `AlertDescription` 内用 `Button variant="outline" size="xs"` | 禁止裸 `<p role="alert">`；禁止用 `flex` + `col-start-1` 破坏 `Alert` 内置 `grid-cols-[0_1fr]` 布局 |
-| **空态** | 居中文本 `<div className="flex flex-col items-center justify-center gap-1 py-8 text-center">` + `text-sm text-muted-foreground`（次行 `text-xs text-muted-foreground`）；命令面板内用 `CommandEmpty` | 无变体 | 禁止借用 `CardDescription` 裸放弹窗，禁止手写虚线框空态 |
-| **加载** | `Skeleton`（列表/区块骨架，**必须**带宽高如 `h-16 w-full`）；按钮内加载直接用文案 `加载中…` + `disabled` | 无变体 | 禁止空 `<Skeleton />`（0px 高度不可见）；禁止手写进度条（改用 `Progress`） |
+| **空态** | 统一使用 `Empty`（`EmptyHeader`/`EmptyMedia`/`EmptyTitle`/`EmptyDescription`/`EmptyContent`）；命令面板内用 `CommandEmpty` | `EmptyMedia` 用 `variant="default" \| "icon"` | 禁止借用 `CardDescription` 裸放弹窗，禁止手写居中 `<div>` 或虚线框空态 |
+| **加载** | `Skeleton`（列表/区块骨架，**必须**带宽高如 `h-16 w-full`，内置 300ms `skeleton-wait` 防闪烁）；AI 工作中/流式等待唯一使用 `<Pulse />`（锁步步进灰点）；按钮内加载直接用文案 `加载中…` + `disabled` | 无变体 | 禁止空 `<Skeleton />`（0px 高度不可见）；禁止呼吸点与弹跳三点；禁止手写进度条（改用 `Progress`） |
 
 ### 1.2 间距、字号与颜色档位
 
@@ -33,16 +33,17 @@
   - 常规（表单项/卡片区/列表区）：`gap-3`（12px）或 `gap-4`（16px），内边距 `p-4`（16px）
   - 宽松（弹窗/大卡片）：组件默认 `p-6`（24px）与 `gap-6`（24px）
 - **圆角仅用主题档位**：`rounded-sm` / `rounded-md` / `rounded-lg` / `rounded-xl`（严禁 `rounded-[5px]`、`rounded-[7px]`、`rounded-[9px]`、`rounded-[10px]`、`rounded-[12px]`、`rounded-[14px]`、`rounded-[18px]`、`rounded-[20px]`、`rounded-2xl`）。
-- **字号仅用 4 档**（严禁一切任意字号 `text-[8px]`–`text-[22px]`）：
+- **字号仅用 5 档**（严禁一切任意字号 `text-[8px]`–`text-[22px]`；Markdown 正文标题单列阶梯 `text-lg`/`text-xl`/`text-2xl` 配 `font-medium`）：
   - `text-xs`（12px）：辅助说明、时间戳、元信息、徽章、紧凑按钮
-  - `text-sm`（14px）：正文、列表标题、表单标签、标准按钮
+  - `text-sm`（14px）：界面正文、列表标题、表单标签、标准按钮
+  - `text-read`（15px / 1.625 行高）：对话长文本阅读正文
   - `text-base`（16px）：顶栏视图标题、卡片主标题
   - `text-xl`（20px）：聊天空态欢迎大标题
 - **图标尺寸仅用 3 档**：`size-3.5`（14px，紧凑行内）、`size-4`（16px，默认按钮/菜单/顶栏）、`size-5`（20px，空态/头图），严禁 `size-[13px]`/`size-[15px]`/`size-[18px]`。
-- **颜色只用 shadcn 主题语义类**：
-  - 表面与文字：`bg-background`、`bg-card`、`bg-popover`、`bg-secondary`、`bg-muted`、`bg-accent`、`bg-sidebar`、`bg-sidebar-accent`、`text-foreground`、`text-muted-foreground`、`text-primary`、`text-destructive`、`border-border`、`border-input`、`ring-ring`
+- **颜色只用 shadcn 主题语义类与 Pine 语义色**：
+  - 表面与文字：`bg-background`、`bg-card`、`bg-popover`、`bg-secondary`、`bg-muted`、`bg-accent`、`bg-sidebar`、`bg-sidebar-accent`、`text-foreground`、`text-muted-foreground`、`text-faint`、`text-primary`、`text-destructive`、`text-warn`、`bg-warn-soft`、`text-info`、`text-add`、`text-del`、`border-border`、`border-line-soft`、`border-input`、`ring-ring`（统一 1px `--ring: var(--faint)` 聚焦，无 3px 光晕）
   - 状态色：`bg-status-running` / `text-status-running`、`bg-status-attention`、`bg-status-error`、`bg-status-idle`
-  - **全部废弃**：`text-ink`、`text-dim`、`bg-lav`、`text-bot`、`bg-bot`、`--surface-*`、`--capsule-*`、`--card-tray-*`、`--sidebar-hover`、`--popover-shadow`，以及一切硬编码色（`bg-black/50`、`text-white`、`hover:bg-[#ff655d]`、`text-red-400/70`）。
+  - **全部废弃**：`text-ink`、`text-dim`、`bg-lav`、`text-bot`、`bg-bot`、`--surface-*`、`--capsule-*`、`--card-tray-*`、`--sidebar-hover`、`--popover-shadow`，以及一切紫/粉紫与硬编码色（`bg-black/50`、`text-white`、`hover:bg-[#ff655d]`、`text-red-400/70`）。
 
 ---
 
@@ -52,10 +53,10 @@
 
 | 维度 | `client/src/index.css`（现状） | `docs/v5-design-tokens.md`（参考图推导） | 建议采用哪边与理由 |
 | --- | --- | --- | --- |
-| **主色 `--primary` / `--ring`** | 中性黑白：浅色 `#18181b` / 深色 `#fafafa`（`--ring` 为 `#18181b` / `#d4d4d8`） | 暖沙金 `#8f744f`（浅）/ `#a68c67`（深），并新增 `--accent-lavender`（`#7b6899`/`#9b89b8`） | **以 `index.css` 为准**。需求明确「中性黑白，无品牌色」，直接采用 shadcn 默认中性色，不引入沙金或薰衣草紫品牌色。 |
-| **侧栏主色 `--sidebar-primary` / `--sidebar-ring`** | **异常**：L114/127/241/254 混入了 v5 文档的沙金色 `#8f744f` / `#a68c67` | 沙金色 `#8f744f` / `#a68c67` | **修正 `index.css`**：把 `--sidebar-primary` / `--sidebar-ring` 改回与 `--primary` / `--ring` 一致的中性黑白（浅 `#18181b` / 深 `#fafafa` 与 `#d4d4d8`）。 |
-| **深色基底与侧栏层次** | 画布 `#151517`，卡片 `#1b1c20`，侧栏下沉更暗 `#0f0f11`，次文字 `#b4b4bc`（对比度 > 7:1） | 画布 `#1a1c21`，侧栏反亮 `#212227`，次文字 `#6b6e78`（在 `#212227` 上对比度仅 ~3.0:1） | **以 `index.css` 为准**。shadcn 标准深色中性灰阶 + 侧栏微沉层次更清晰，且文字对比度显著更健康（v5 的 `#6b6e78` 在 Windows 屏上过灰难读）。 |
-| **浅色基底与边框** | 纯白 `#ffffff`，侧栏 `#f7f7f5`，边框 `#e4e4e7`，次文字 `#71717a` | 暖白 `#fcfcfb`，侧栏 `#f5f5f4`，次文字 `#8c8c94` | **以 `index.css` 为准**。纯中性 Zinc 体系无暖黄偏色，与 shadcn 默认完全对齐。 |
+| **主色 `--primary` / `--ring`** | 中性黑白（浅 `#18181b` / 深 `#e4f0fb`），`--ring: var(--faint)` + 1px 聚焦（去 3px 光晕），并补齐 `--faint`/`--warn`/`--warn-soft`/`--info`/`--line-soft`/`--add`/`--del` 语义色 | 暖沙金 `#8f744f`（浅）/ `#a68c67`（深），并新增 `--accent-lavender`（`#7b6899`/`#9b89b8`） | **以 `index.css` 为准**。保持中性基底与禁紫约束，同时吸收 Pine 的低干扰 1px `--faint` 聚焦与 5 层表面语义色。 |
+| **侧栏主色 `--sidebar-primary` / `--sidebar-ring`** | 与 `--primary` / `--ring` 一致的中性黑白与 `--faint` 聚焦 | 沙金色 `#8f744f` / `#a68c67` | **以 `index.css` 为准**：保持与 `--primary` / `--ring` 一致（`--sidebar-ring: var(--faint)`）。 |
+| **深色基底与侧栏层次** | Pine 5 层深灰蓝中性层次：画布 `--bg: #1b1e28`、卡片 `--surface: #1e212c`、抬升 `--raised: #232633`、下沉 `--sunk: #171922`、侧栏 `--side: #13151d`，次文字 `--text-muted: #a6accd` | 画布 `#1a1c21`，侧栏反亮 `#212227`，次文字 `#6b6e78`（在 `#212227` 上对比度仅 ~3.0:1） | **以 `index.css` 为准**。Pine 5 层明度递进 + 侧栏微沉层次清晰，文字对比度健康，且避免纯黑发灰。 |
+| **浅色基底与边框** | 纯白 `--bg: #ffffff`，侧栏 `--side: #f7f7f5`，边框 `--line`，次文字 `#71717a`（5 层表面语义与深色同构） | 暖白 `#fcfcfb`，侧栏 `#f5f5f4`，次文字 `#8c8c94` | **以 `index.css` 为准**。中性灰阶无暖黄偏色，与 Pine 5 层表面语义完全对齐。 |
 | **圆角与控件几何** | `--radius: 0.625rem`（10px），通过 `@theme inline` 推导 `sm(6)/md(8)/lg(10)/xl(14)` | 另起 `--radius-sm: 7px`、`--sidebar-row-h: 28px` | **以 `index.css` 为准**。v5 的 `7px`/`28px` 与 shadcn `rounded-md`(8px) 和 `h-8`(32px) 冲突，是侧栏充斥 `h-[30px]`、`rounded-[7px]` 的根源。 |
 | **字体与排版细节** | 已采纳 `Inter` + `Microsoft YaHei UI`、OpenType `cv02/03/04/11`、`font-synthesis-weight: none` | 同左（§6、§9 的 Windows 清晰度策略） | **保留 `index.css` 现有字体配置**（这部分 v5 文档有充分 Windows 渲染依据且已落地）。 |
 | **壁纸与全局毛玻璃** | 未实现；`dialog.tsx` 明确注释规避 WebView2 全屏 `backdrop-filter` 卡顿 | §8 提议透明侧栏 + 壁纸 + 毛玻璃 | **拒绝 v5 §8**，保持纯色主题表面，同时清除现有零散 `backdrop-blur-*`。 |

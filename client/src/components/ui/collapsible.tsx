@@ -1,5 +1,9 @@
-"use client"
-
+/**
+ * Adapted from Pine (https://github.com/pmndre/pine, commit 2f42823d), desktop/src/components/ui/collapsible.tsx.
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * See client/THIRD_PARTY_NOTICES.md for the full license text.
+ */
+import * as React from "react"
 import { Collapsible as CollapsiblePrimitive } from "radix-ui"
 
 function Collapsible({

@@ -22,7 +22,7 @@
       root.style.setProperty("--background", cachedBg);
     }
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", cachedBg || (theme === "light" ? "#ffffff" : "#0b0b0c"));
+    if (meta) meta.setAttribute("content", cachedBg || (theme === "light" ? "#ffffff" : "#1b1e28"));
   } catch (_) {
     document.documentElement.dataset.theme = "dark";
     document.documentElement.classList.add("dark");

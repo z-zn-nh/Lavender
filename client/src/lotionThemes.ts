@@ -143,6 +143,19 @@ function deriveUserBubble(palette: LotionPalette, surfaceCard: string): string {
 }
 
 export const THEME_CSS_VAR_KEYS = [
+	"--bg",
+	"--surface",
+	"--raised",
+	"--sunk",
+	"--side",
+	"--hover",
+	"--press",
+	"--line",
+	"--line-soft",
+	"--text",
+	"--text-muted",
+	"--faint",
+	"--select",
 	"--background",
 	"--foreground",
 	"--card",
@@ -185,9 +198,16 @@ export const THEME_CSS_VAR_KEYS = [
 
 export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME_CSS_VAR_KEYS)[number], string> {
 	const surface = ensureSurfaceContrast(palette.codeBackground, palette.background, palette.text);
+	const raised = mixHex(surface, palette.text, palette.isDark ? 0.04 : 0.025);
+	const sunk = palette.isDark
+		? mixHex(palette.background, "#000000", 0.14)
+		: mixHex(palette.background, palette.text, 0.035);
 	const primary = palette.accent ?? palette.text;
 	const primaryForeground = pickPrimaryForeground(palette, primary);
 	const accentHover = mixHex(surface, palette.text, palette.isDark ? 0.08 : 0.05);
+	const press = mixHex(surface, palette.text, palette.isDark ? 0.12 : 0.08);
+	const lineSoft = mixHex(palette.background, palette.rule, 0.65);
+	const faint = mixHex(palette.background, palette.secondary, palette.isDark ? 0.72 : 0.68);
 	const sidebar = palette.isDark
 		? (relativeLuminance(palette.background) < 0.012
 			? mixHex(palette.background, "#ffffff", 0.04)
@@ -203,8 +223,22 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 	const [bgR, bgG, bgB] = parseHex(palette.background);
 	const [txtR, txtG, txtB] = parseHex(palette.text);
 	const [priR, priG, priB] = parseHex(primary);
+	const selectionBg = `rgb(${priR} ${priG} ${priB} / ${palette.isDark ? "24%" : "16%"})`;
 
 	return {
+		"--bg": palette.background,
+		"--surface": surface,
+		"--raised": raised,
+		"--sunk": sunk,
+		"--side": sidebar,
+		"--hover": accentHover,
+		"--press": press,
+		"--line": palette.rule,
+		"--line-soft": lineSoft,
+		"--text": palette.text,
+		"--text-muted": palette.secondary,
+		"--faint": faint,
+		"--select": selectionBg,
 		"--background": palette.background,
 		"--foreground": palette.text,
 		"--card": surface,
@@ -213,15 +247,15 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--popover-foreground": palette.text,
 		"--primary": primary,
 		"--primary-foreground": primaryForeground,
-		"--secondary": surface,
+		"--secondary": raised,
 		"--secondary-foreground": palette.text,
-		"--muted": surface,
+		"--muted": sunk,
 		"--muted-foreground": palette.secondary,
 		"--accent": accentHover,
 		"--accent-foreground": palette.text,
 		"--border": palette.rule,
 		"--input": palette.rule,
-		"--ring": primary,
+		"--ring": faint,
 		"--link": primary,
 		"--sidebar": sidebar,
 		"--sidebar-foreground": sidebarForeground,
@@ -231,17 +265,17 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--sidebar-muted": sidebarMuted,
 		"--sidebar-icon": sidebarIcon,
 		"--sidebar-border": `rgb(${txtR} ${txtG} ${txtB} / 8%)`,
-		"--sidebar-ring": primary,
+		"--sidebar-ring": faint,
 		"--bubble-agent": surface,
 		"--bubble-user": bubbleUser,
 		"--inline-code": palette.inlineCode,
 		"--marker": palette.marker,
 		"--composer-bg": surface,
 		"--composer-border": palette.rule,
-		"--composer-focus-border": palette.accent ?? palette.secondary,
+		"--composer-focus-border": faint,
 		"--veil-solid": palette.background,
 		"--veil-transparent": `rgb(${bgR} ${bgG} ${bgB} / 0%)`,
-		"--selection-bg": `rgb(${priR} ${priG} ${priB} / ${palette.isDark ? "24%" : "16%"})`,
+		"--selection-bg": selectionBg,
 		"--avatar-eyes": palette.background,
 	};
 }

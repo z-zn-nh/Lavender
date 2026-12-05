@@ -1,5 +1,8 @@
-"use client"
-
+/**
+ * Adapted from Pine (https://github.com/pmndre/pine, commit 2f42823d), desktop/src/components/ui/progress.tsx.
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * See client/THIRD_PARTY_NOTICES.md for the full license text.
+ */
 import * as React from "react"
 import { cn } from "@/lib/utils"
 import { Progress as ProgressPrimitive } from "radix-ui"
@@ -12,8 +15,9 @@ function Progress({
   return (
     <ProgressPrimitive.Root
       data-slot="progress"
+      value={value}
       className={cn(
-        "relative h-2 w-full overflow-hidden rounded-full bg-primary/20",
+        "relative flex h-1 w-full items-center overflow-hidden rounded-full bg-muted",
         className
       )}
       {...props}
@@ -27,4 +31,27 @@ function Progress({
   )
 }
 
-export { Progress }
+function ProgressLabel({ className, ...props }: React.ComponentProps<"span">) {
+  return (
+    <span
+      data-slot="progress-label"
+      className={cn("text-sm font-medium", className)}
+      {...props}
+    />
+  )
+}
+
+function ProgressValue({ className, ...props }: React.ComponentProps<"span">) {
+  return (
+    <span
+      data-slot="progress-value"
+      className={cn(
+        "ml-auto text-sm text-muted-foreground tabular-nums",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export { Progress, ProgressLabel, ProgressValue }

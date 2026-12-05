@@ -48,9 +48,9 @@ const RULES = [
   },
   {
     id: "disallowed-font-weight",
-    label: "Disallowed font weight (font-bold/font-medium/font-light)",
+    label: "Disallowed font weight (font-bold/font-light/font-thin)",
     extensions: new Set([".ts", ".tsx", ".css"]),
-    regex: /\bfont-(?:bold|medium|light|thin|extralight|extrabold|black)\b/g,
+    regex: /\bfont-(?:bold|light|thin|extralight|extrabold|black)\b/g,
   },
   {
     id: "purple-violet",
@@ -241,10 +241,37 @@ function scanFile(filePath) {
   const relFile = path.relative(clientRoot, filePath).replaceAll("\\", "/");
   const findings = [];
 
+  let inCssTokenBlock = false;
+  let cssTokenBraceDepth = 0;
+
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const line = lines[lineIdx];
+    if (relFile === "src/index.css") {
+      if (!inCssTokenBlock && /^\s*(?::root\b|\.dark\b)/.test(line)) {
+        inCssTokenBlock = true;
+        cssTokenBraceDepth = 0;
+      }
+      if (inCssTokenBlock) {
+        for (const ch of line) {
+          if (ch === "{") cssTokenBraceDepth += 1;
+          else if (ch === "}") cssTokenBraceDepth -= 1;
+        }
+      }
+    }
+
     for (const rule of RULES) {
       if (!rule.extensions.has(ext)) continue;
+      if (rule.id === "hardcoded-color") {
+        if (relFile === "src/lotionThemesData.ts") continue;
+        if (relFile === "src/index.css" && inCssTokenBlock) continue;
+      }
+      if (
+        rule.id === "gradient"
+        && relFile === "src/index.css"
+        && /\bmask-image\s*:\s*linear-gradient\b/.test(line)
+      ) {
+        continue;
+      }
       rule.regex.lastIndex = 0;
       let match;
       while ((match = rule.regex.exec(line)) !== null) {
@@ -255,6 +282,10 @@ function scanFile(filePath) {
           match: match[0],
         });
       }
+    }
+
+    if (relFile === "src/index.css" && inCssTokenBlock && cssTokenBraceDepth <= 0 && line.includes("}")) {
+      inCssTokenBlock = false;
     }
   }
 

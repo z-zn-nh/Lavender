@@ -295,32 +295,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
     }
   },
   {
-    "id": "rose-pine",
-    "name": "Rosé Pine",
-    "light": {
-      "background": "#FAF4ED",
-      "text": "#575279",
-      "secondary": "#9590A5",
-      "marker": "#BFBAC3",
-      "accent": "#907AA9",
-      "codeBackground": "#F4EEE9",
-      "inlineCode": "#EFE9E5",
-      "rule": "#E8E2E0",
-      "isDark": false
-    },
-    "dark": {
-      "background": "#191724",
-      "text": "#E0DEF4",
-      "secondary": "#9492A5",
-      "marker": "#615F6F",
-      "accent": "#C4A7E7",
-      "codeBackground": "#22202D",
-      "inlineCode": "#2A2836",
-      "rule": "#33313F",
-      "isDark": true
-    }
-  },
-  {
     "id": "solarized",
     "name": "Solarized",
     "light": {
@@ -477,32 +451,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
     }
   },
   {
-    "id": "night-owl",
-    "name": "Night Owl",
-    "light": {
-      "background": "#FBFBFB",
-      "text": "#403F53",
-      "secondary": "#878693",
-      "marker": "#B8B7BF",
-      "accent": "#994CC3",
-      "codeBackground": "#F4F4F5",
-      "inlineCode": "#EFEFF0",
-      "rule": "#E6E6E9",
-      "isDark": false
-    },
-    "dark": {
-      "background": "#011627",
-      "text": "#D6DEEB",
-      "secondary": "#8592A1",
-      "marker": "#4E5E6E",
-      "accent": "#FF869A",
-      "codeBackground": "#0B1F30",
-      "inlineCode": "#132738",
-      "rule": "#1D3040",
-      "isDark": true
-    }
-  },
-  {
     "id": "material",
     "name": "Material",
     "light": {
@@ -551,32 +499,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
       "codeBackground": "#181C23",
       "inlineCode": "#1F2229",
       "rule": "#272A30",
-      "isDark": true
-    }
-  },
-  {
-    "id": "min",
-    "name": "Min",
-    "light": {
-      "background": "#FFFFFF",
-      "text": "#212121",
-      "secondary": "#757575",
-      "marker": "#AFAFAF",
-      "accent": "#000000",
-      "codeBackground": "#F7F7F7",
-      "inlineCode": "#F1F1F1",
-      "rule": "#E7E7E7",
-      "isDark": false
-    },
-    "dark": {
-      "background": "#1F1F1F",
-      "text": "#B392F0",
-      "secondary": "#7B66A1",
-      "marker": "#54486A",
-      "accent": "#CCCCCC",
-      "codeBackground": "#262428",
-      "inlineCode": "#2C2931",
-      "rule": "#322E3A",
       "isDark": true
     }
   },
@@ -641,22 +563,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
       "codeBackground": "#21242F",
       "inlineCode": "#272A36",
       "rule": "#2D303D",
-      "isDark": true
-    }
-  },
-  {
-    "id": "monokai",
-    "name": "Monokai",
-    "light": null,
-    "dark": {
-      "background": "#272822",
-      "text": "#F8F8F2",
-      "secondary": "#A9A9A3",
-      "marker": "#72736D",
-      "accent": "#AE81FF",
-      "codeBackground": "#30312B",
-      "inlineCode": "#393A34",
-      "rule": "#42433D",
       "isDark": true
     }
   },
@@ -793,22 +699,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
     }
   },
   {
-    "id": "rose-pine-moon",
-    "name": "Rosé Pine Moon",
-    "light": null,
-    "dark": {
-      "background": "#232136",
-      "text": "#E0DEF4",
-      "secondary": "#9896AC",
-      "marker": "#67657A",
-      "accent": "#C4A7E7",
-      "codeBackground": "#2C2A3F",
-      "inlineCode": "#333146",
-      "rule": "#3C3A4F",
-      "isDark": true
-    }
-  },
-  {
     "id": "kanagawa-dragon",
     "name": "Kanagawa Dragon",
     "light": null,
@@ -873,38 +763,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
     }
   },
   {
-    "id": "synthwave",
-    "name": "Synthwave ’84",
-    "light": null,
-    "dark": {
-      "background": "#262335",
-      "text": "#D4D4D4",
-      "secondary": "#929198",
-      "marker": "#65636E",
-      "accent": "#F97E72",
-      "codeBackground": "#2E2B3C",
-      "inlineCode": "#353243",
-      "rule": "#3D3A4A",
-      "isDark": true
-    }
-  },
-  {
-    "id": "laserwave",
-    "name": "Laserwave",
-    "light": null,
-    "dark": {
-      "background": "#27212E",
-      "text": "#FFFFFF",
-      "secondary": "#ADABB0",
-      "marker": "#757179",
-      "accent": "#B4DCE7",
-      "codeBackground": "#312B37",
-      "inlineCode": "#393440",
-      "rule": "#433E49",
-      "isDark": true
-    }
-  },
-  {
     "id": "aurora-x",
     "name": "Aurora X",
     "light": null,
@@ -917,22 +775,6 @@ export const LOTION_THEMES: readonly LotionTheme[] = [
       "codeBackground": "#101218",
       "inlineCode": "#181A20",
       "rule": "#222329",
-      "isDark": true
-    }
-  },
-  {
-    "id": "andromeeda",
-    "name": "Andromeeda",
-    "light": null,
-    "dark": {
-      "background": "#23262E",
-      "text": "#D5CED9",
-      "secondary": "#918E98",
-      "marker": "#63626C",
-      "accent": "#C74DED",
-      "codeBackground": "#2B2E36",
-      "inlineCode": "#32343D",
-      "rule": "#3A3C44",
       "isDark": true
     }
   },

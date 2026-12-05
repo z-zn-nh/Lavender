@@ -280,10 +280,10 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   assert.equal(pkgJson.dependencies["@fontsource/inter"], undefined);
   assert.equal(pkgJson.dependencies["@fontsource-variable/inter"], undefined);
 
-  // 3. Global scrollbar hiding removed; global thin scrollbar unified with .thread-scroll & color-mix tokens present
+  // 3. Global scrollbar hiding removed; global thin scrollbar unified with .thread-scroll, Pine auto-hiding ScrollArea overlay, & color-mix tokens present
   assert.doesNotMatch(cssSource, /\*\s*\{\s*scrollbar-width:\s*none;/);
   assert.doesNotMatch(cssSource, /\*::-webkit-scrollbar\s*\{\s*display:\s*none;/);
-  assert.doesNotMatch(cssSource, /\[data-slot="scroll-area-scrollbar"\]/);
+  assert.match(cssSource, /\[data-slot="scroll-area-scrollbar"\]\s*\{[^}]*opacity:\s*0;/);
   assert.match(cssSource, /\*\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*color-mix\(/);
   assert.match(cssSource, /\*::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/);
   assert.match(cssSource, /\*::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;/);

@@ -22,10 +22,22 @@ import {
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 
-test("LOTION_THEMES ships 46 themes with unique IDs and valid mode palettes", () => {
-  assert.equal(LOTION_THEMES.length, 46);
+test("LOTION_THEMES ships 38 non-purple themes with unique IDs and valid mode palettes", () => {
+  assert.equal(LOTION_THEMES.length, 38);
   const ids = new Set(LOTION_THEMES.map((t) => t.id));
   assert.equal(ids.size, LOTION_THEMES.length);
+  for (const banned of [
+    "rose-pine",
+    "rose-pine-moon",
+    "night-owl",
+    "min",
+    "monokai",
+    "synthwave",
+    "laserwave",
+    "andromeeda",
+  ]) {
+    assert.equal(isValidColorThemeId(banned), false, `${banned} purple/pink theme must be excluded`);
+  }
   assert.equal(isValidColorThemeId(DEFAULT_COLOR_THEME_ID), true);
   assert.equal(isValidColorThemeId("dracula"), true);
   assert.equal(isValidColorThemeId("not-a-theme"), false);
