@@ -44,11 +44,46 @@ test("LOTION_THEMES ships 38 non-purple themes with unique IDs and valid mode pa
   assert.equal(findLotionTheme(DEFAULT_COLOR_THEME_ID), null);
   assert.ok(findLotionTheme("catppuccin-mocha") ?? findLotionTheme("catppuccin-frappe"));
 
+  const hexToHsl = (hex) => {
+    const clean = hex.replace(/^#/, "");
+    const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
+    const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
+    const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const d = max - min;
+    const l = (max + min) / 2;
+    const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+    let h = 0;
+    if (d !== 0) {
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+      else if (max === g) h = ((b - r) / d + 2) * 60;
+      else h = ((r - g) / d + 4) * 60;
+    }
+    return { h, s, l };
+  };
+
   for (const theme of LOTION_THEMES) {
     assert.ok(theme.light || theme.dark, `${theme.id} must define light or dark palette`);
     if (theme.light) assert.equal(theme.light.isDark, false);
     if (theme.dark) assert.equal(theme.dark.isDark, true);
+    for (const [mode, palette] of [
+      ["light", theme.light],
+      ["dark", theme.dark],
+    ]) {
+      if (!palette || !palette.accent) continue;
+      const { h, s } = hexToHsl(palette.accent);
+      if (s > 0.15) {
+        assert.ok(
+          h < 255 || h >= 355,
+          `${theme.id}.${mode} accent ${palette.accent} has banned purple/pink hue ${h.toFixed(1)}°`,
+        );
+      }
+    }
   }
+  assert.equal(findLotionTheme("pierre")?.light?.accent, "#D3412A");
+  assert.equal(findLotionTheme("horizon")?.light?.accent, "#E8644A");
+  assert.equal(findLotionTheme("horizon")?.dark?.accent, "#E96C53");
 });
 
 test("themeSupportsMode and resolveThemePalette fall back cleanly for single-mode themes", () => {
