@@ -72,6 +72,7 @@ let ThreadView;
 let ThreadContextPanel;
 let RightPanel;
 let DiffBlock;
+let parseDiff;
 let TaskDetail;
 
 try {
@@ -82,6 +83,7 @@ try {
 	const threadViewMod = await import("../src/ThreadView.tsx");
 	const threadContextMod = await import("../src/ThreadContextPanel.tsx");
 	const rightPanelMod = await import("../src/RightPanel.tsx");
+	const panelMod = await import("../src/panel.ts");
 	const taskDetailMod = await import("../src/TaskDetail.tsx");
 	act = reactMod.act;
 	createElement = reactMod.createElement;
@@ -92,6 +94,7 @@ try {
 	ThreadContextPanel = threadContextMod.default;
 	RightPanel = rightPanelMod.default;
 	DiffBlock = rightPanelMod.DiffBlock;
+	parseDiff = panelMod.parseDiff;
 	TaskDetail = taskDetailMod.default;
 } finally {
 	hooks.deregister();
@@ -570,3 +573,178 @@ test("TaskDetail renders StreamdownMarkdown, Pine InputGroup composer, and submi
 
 	assert.deepEqual(sent, [{ id: "task-42", text: "请补齐单元测试" }]);
 });
+
+test("DiffBlock strips leading +/- and context space from rendered lines while keeping rawCopy intact", async (t) => {
+	const dom = setupDom(t);
+	let copiedText = null;
+	Object.defineProperty(dom.window.navigator, "clipboard", {
+		configurable: true,
+		value: {
+			writeText: async (value) => {
+				copiedText = value;
+			},
+		},
+	});
+
+	const rawDiff = [
+		"--- a/src/demo.ts",
+		"+++ b/src/demo.ts",
+		"@@ -1,4 +1,5 @@",
+		" const keep = 1;",
+		"  const indented = 2;",
+		"-const oldVal = 1;",
+		"+const newVal = 2;",
+		"+",
+	].join("\n");
+
+	await dom.render(createElement(DiffBlock, { diff: parseDiff(rawDiff) }));
+
+	const lines = Array.from(dom.container.querySelectorAll('[data-slot="code-block-line"]'));
+	assert.equal(lines.length, 8);
+
+	const lineData = lines.map((el) => ({
+		variant: el.getAttribute("data-variant"),
+		text: el.querySelector('[data-slot="code-block-line-content"]')?.textContent ?? "",
+	}));
+
+	assert.deepEqual(lineData, [
+		{ variant: "highlighted", text: "--- a/src/demo.ts" },
+		{ variant: "highlighted", text: "+++ b/src/demo.ts" },
+		{ variant: "highlighted", text: "@@ -1,4 +1,5 @@" },
+		{ variant: "default", text: "const keep = 1;" },
+		{ variant: "default", text: " const indented = 2;" },
+		{ variant: "removed", text: "const oldVal = 1;" },
+		{ variant: "added", text: "const newVal = 2;" },
+		{ variant: "added", text: "\n" },
+	]);
+
+	const copyBtn = dom.container.querySelector('[data-slot="code-block-copy-button"]');
+	assert.ok(copyBtn, "DiffBlock should expose copy button");
+	await act(async () => {
+		copyBtn.click();
+	});
+	assert.equal(copiedText, rawDiff, "Copy button must preserve original unified diff markers");
+});
+
+test("ThreadView completed work group error step removes unconditional text-foreground so TraceTitle inherits text-destructive", async (t) => {
+	const dom = setupDom(t);
+	const eventsPayload = [
+		{
+			id: 101,
+			conversation_id: "default",
+			kind: "worker.progress",
+			trust: "untrusted",
+			created_at: "2026-12-06T09:10:00Z",
+			payload: { thread_id: "thr-s3-err", run_id: "run-err", message: "读取 RightPanel.tsx" },
+		},
+		{
+			id: 102,
+			conversation_id: "default",
+			kind: "worker.progress",
+			trust: "untrusted",
+			created_at: "2026-12-06T09:10:02Z",
+			payload: { thread_id: "thr-s3-err", run_id: "run-err", message: "Pi tool bash failed: npm test" },
+		},
+		{
+			id: 103,
+			conversation_id: "default",
+			kind: "result.created",
+			trust: "core",
+			created_at: "2026-12-06T09:10:05Z",
+			payload: { thread_id: "thr-s3-err", run_id: "run-err", summary: "检查完成，存在一步失败。" },
+		},
+	];
+	mockJsonFetch(t, (url) => {
+		if (url.includes("/events")) {
+			return { events: eventsPayload, last_event_id: 103 };
+		}
+		if (url.includes("/history")) return { entries: [] };
+		if (url.includes("/usage")) return { input_tokens: 100, output_tokens: 50, total_tokens: 150 };
+		return {};
+	});
+
+	const detail = {
+		id: "thr-s3-err",
+		folder_id: "fld-1",
+		role: "writer",
+		goal: "验证异常步骤颜色继承",
+		status: "completed",
+		state: "idle",
+		active: false,
+		archived: false,
+		pending_approvals: 0,
+		created_at: "2026-12-06T09:10:00Z",
+		latest_run: null,
+		approvals: [],
+		runs: [],
+		settings: { adapter: "codex_app_server" },
+	};
+
+	await dom.render(
+		createElement(ThreadView, {
+			threadId: "thr-s3-err",
+			threadSummary: detail,
+			detail,
+			folders: [{ id: "fld-1", root_path: "D:\\Lavender-pine" }],
+			events: eventsPayload,
+			connected: true,
+			decisions: {},
+			busyApprovalIds: {},
+			reconcileFailedApprovalIds: new Set(),
+			approvalHints: {},
+			approvalReceipts: {},
+			approvalStateById: new Map(),
+			approvalStateDecided: {},
+			suppressedPendingApprovalIds: new Set(),
+			cancelledThreadIds: new Set(),
+			cancelledTaskIds: new Set(),
+			detailError: null,
+			onLoadDetail: async () => detail,
+			onDecide: async () => {},
+			onPromptThread: async () => ({ queued: false, steered: false }),
+			onUpdateThreadSettings: async () => detail,
+			onCancelThread: async () => ({ cancelled: true }),
+			onAskRouter: () => {},
+			onAskAboutApproval: () => {},
+		}),
+	);
+
+	const collapsible = dom.container.querySelector('[data-slot="thread-work-collapsible"]');
+	assert.ok(collapsible, "Completed work group with error step should render TraceCollapsible");
+	const trigger = collapsible.querySelector('[data-slot="trace-collapsible-trigger"]');
+	assert.ok(trigger);
+	assert.equal(trigger.textContent.trim(), "已完成 2 步（含异常）");
+	assert.equal(trigger.querySelector('[data-slot="trace-line"]')?.getAttribute("data-status"), "error");
+
+	await act(async () => {
+		trigger.click();
+	});
+
+	const stepLines = Array.from(
+		collapsible.querySelectorAll('[data-slot="trace-collapsible-content"] [data-slot="trace-line"]'),
+	);
+	assert.equal(stepLines.length, 2);
+
+	const normalLine = stepLines[0];
+	const errorLine = stepLines[1];
+	assert.equal(normalLine.getAttribute("data-status"), null);
+	assert.equal(errorLine.getAttribute("data-status"), "error");
+	assert.ok(
+		errorLine.className.includes("data-[status=error]:text-destructive"),
+		"Error TraceLine should carry destructive color rule",
+	);
+
+	const errorTitle = errorLine.querySelector('[data-slot="trace-title"]');
+	assert.ok(errorTitle);
+	assert.equal(errorTitle.textContent.trim(), "执行命令失败 npm test");
+	assert.ok(
+		!errorTitle.className.split(/\s+/).includes("text-foreground"),
+		"Error step TraceTitle must not override TraceLine text-destructive with text-foreground",
+	);
+
+	const normalTitle = normalLine.querySelector('[data-slot="trace-title"]');
+	assert.ok(normalTitle);
+	assert.equal(normalTitle.textContent.trim(), "读取 RightPanel.tsx");
+	assert.ok(!normalTitle.className.split(/\s+/).includes("text-foreground"));
+});
+

@@ -36,22 +36,30 @@ export function DiffBlock({ diff }: { diff: DiffLine[] }) {
 				<CodeBlockCopyButton value={rawCopy} />
 			</CodeBlockActions>
 			<CodeBlockContent wrap className="max-h-60 select-text">
-				{diff.map((line, index) => (
-					<CodeBlockLine
-						key={index}
-						variant={
-							line.type === "add"
-								? "added"
-								: line.type === "del"
-									? "removed"
-									: line.type === "hunk"
-										? "highlighted"
-										: "default"
-						}
-					>
-						{line.text || " "}
-					</CodeBlockLine>
-				))}
+				{diff.map((line, index) => {
+					const displayText =
+						(line.type === "add" && line.text.startsWith("+")) ||
+						(line.type === "del" && line.text.startsWith("-")) ||
+						(line.type === "context" && line.text.startsWith(" "))
+							? line.text.slice(1)
+							: line.text;
+					return (
+						<CodeBlockLine
+							key={index}
+							variant={
+								line.type === "add"
+									? "added"
+									: line.type === "del"
+										? "removed"
+										: line.type === "hunk"
+											? "highlighted"
+											: "default"
+							}
+						>
+							{displayText}
+						</CodeBlockLine>
+					);
+				})}
 			</CodeBlockContent>
 		</CodeBlock>
 	);

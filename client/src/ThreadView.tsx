@@ -1291,7 +1291,7 @@ export default function ThreadView({
                                           <Check className="size-3.5" aria-hidden="true" />
                                         )}
                                       </TraceIcon>
-                                      <TraceTitle className="whitespace-normal break-words font-medium text-foreground">
+                                      <TraceTitle className="whitespace-normal break-words font-medium">
                                         {step.title}
                                       </TraceTitle>
                                     </TraceLine>
