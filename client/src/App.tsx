@@ -8,7 +8,7 @@ import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } 
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Moon, Sun } from "lucide-react";
+import { Blocks, Moon, Sun } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -41,6 +41,7 @@ import { useWorkspace } from "./useWorkspace";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 
 type SidebarView = "chat" | NavTarget | "task" | "thread" | "panel";
 export type AppRoute =
@@ -413,17 +414,17 @@ export default function App() {
 						<Icon name="search" size={16} />
 					</Button>}
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
-						className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-2">
+						className="task-title-enter flex min-w-0 max-w-sm shrink items-center gap-2">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
 							className="text-muted-foreground hover:text-foreground">
 							Lavender
 						</Button>
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
 						<Avatar state={selectedTask.status === "running" && !usagePauses.has(selectedTask.id) ? "working" : "idle"} size={16} />
-						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">{selectedTask.goal}</h1>
+						<h1 className="pageview-title truncate text-base font-medium leading-none text-foreground">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-destructive">用量暂停</span>}
 					</div>}
-					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-[360px] shrink items-center gap-1.5">
+					{view === "panel" && <div className="task-title-enter flex min-w-0 max-w-sm shrink items-center gap-1.5">
 						<Button type="button" variant="ghost" size="xs" onClick={() => switchView("chat")}
 							className="text-muted-foreground hover:text-foreground">
 							Lavender
@@ -431,7 +432,7 @@ export default function App() {
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
 						<span className="shrink-0 text-sm text-muted-foreground">产出</span>
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-						<h1 className="pageview-title truncate text-base font-semibold leading-none text-foreground">
+						<h1 className="pageview-title truncate text-base font-medium leading-none text-foreground">
 							{selectedPanel ? `RSS · ${selectedPanel.id}` : selectedPanelId ?? "面板"}
 						</h1>
 					</div>}
@@ -441,7 +442,7 @@ export default function App() {
 							Lavender
 						</Button>
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-						<h1 className="pageview-title shrink-0 text-base font-semibold leading-none text-foreground">
+						<h1 className="pageview-title shrink-0 text-base font-medium leading-none text-foreground">
 							{PAGE_TITLES[view]}
 						</h1>
 					</div>}
@@ -619,10 +620,15 @@ export default function App() {
 					/>
 				)}
 				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
-					<div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col items-center justify-center gap-1 py-8 text-center">
-						<p className="text-sm font-semibold text-foreground">插件</p>
-						<p className="text-xs text-muted-foreground">插件功能暂未接入后端，后续将在此统一管理可用扩展。</p>
-					</div>
+					<Empty className="mx-auto w-full max-w-3xl flex-1">
+						<EmptyHeader>
+							<EmptyMedia variant="icon">
+								<Blocks />
+							</EmptyMedia>
+							<EmptyTitle>插件</EmptyTitle>
+							<EmptyDescription>插件功能暂未接入后端，后续将在此统一管理可用扩展。</EmptyDescription>
+						</EmptyHeader>
+					</Empty>
 				</section>}
 				{view === "task" && selectedTaskId && <div className="relative flex min-h-0 min-w-0 flex-col">
 					<TaskDetail taskId={selectedTaskId} detail={selectedTaskDetail} taskView={selectedTaskView}

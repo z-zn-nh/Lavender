@@ -255,18 +255,18 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   const pkgJson = JSON.parse(readFileSync(path.join(clientRoot, "package.json"), "utf8"));
   const cssSource = readFileSync(path.join(clientRoot, "src/index.css"), "utf8");
 
-  // 1. Thread work_group: running shows latest human-readable step only; finished uses collapsed single-line Collapsible + Item
+  // 1. Thread work_group: running shows latest human-readable step with Pulse; finished uses collapsed Pine TraceCollapsible
   assert.match(threadViewSource, /const latestStep = \[\.\.\.item\.steps\]\.reverse\(\)\.find\(/);
   assert.match(threadViewSource, /if \(item\.isRunning\)/);
   assert.match(threadViewSource, /data-slot="thread-work-running"/);
   assert.match(threadViewSource, /data-slot="thread-work-collapsible"/);
-  assert.match(threadViewSource, /<Collapsible\b[\s\S]*defaultOpen=\{false\}/);
+  assert.match(threadViewSource, /<TraceCollapsible\b[\s\S]*defaultOpen=\{false\}/);
+  assert.match(threadViewSource, /<Pulse\b/);
   assert.match(threadViewSource, /已完成 \{item\.steps\.length\} 步/);
   assert.match(threadViewSource, /className="thread-scroll\b/);
-  assert.match(threadViewSource, /\bh-lh\b/);
   assert.match(traceSource, /\bh-lh\b/);
   assert.match(traceSource, /animate-pulse-steps/);
-  assert.doesNotMatch(threadViewSource, /ChainOfThoughtStep|<TraceLine|<TraceTitle|\bstep\.kind\b|\bformatTime\b/);
+  assert.doesNotMatch(threadViewSource, /ChainOfThoughtStep|\bstep\.kind\b|\bformatTime\b/);
 
   // 2. Font stack puts CJK fonts ahead of Segoe UI and drops dead @fontsource/inter deps
   const fontSansMatch = /--font-sans:\s*("PingFang SC"[^;]+);/.exec(cssSource);

@@ -480,18 +480,18 @@ test("ThreadStatusBall and v5WorkspaceModel read ThreadView.state (working/needs
 	assert.equal(v5Model.threadStatusKind(makeThread("done_unread")), "done_unread");
 	assert.equal(v5Model.threadStatusKind(makeThread("idle")), "idle");
 
-	// Render each state in ThreadStatusBall
+	// Render each state in ThreadStatusBall (Pine StatusMark: Pulse for working, Badge for needs_you/done_unread, muted dot for idle)
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("working") }));
-	assert.ok(dom.container.querySelector('svg[data-thread-state="working"].animate-spin'));
+	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="working"] [data-slot="pulse"]'));
 
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("needs_you") }));
-	assert.ok(dom.container.querySelector('span[data-thread-state="needs_you"].bg-status-attention'));
+	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="needs_you"] [data-slot="badge"]'));
 
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("done_unread") }));
-	assert.ok(dom.container.querySelector('span[data-thread-state="done_unread"].bg-status-running'));
+	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="done_unread"] [data-slot="badge"]'));
 
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("idle") }));
-	assert.ok(dom.container.querySelector('span[data-thread-state="idle"].bg-status-idle'));
+	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="idle"] .bg-status-idle'));
 
 	// Folder grouping sorts needs_you > working > done_unread > idle and expands folders with done_unread
 	const groups = v5Model.groupThreadsByFolder(

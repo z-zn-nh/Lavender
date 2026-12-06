@@ -1,10 +1,11 @@
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { Loader2 } from "lucide-react";
 import type { AutomationItem, FolderView, RssPanelResponse, TaskView, ThreadCreateRequest, ThreadDetail, ThreadView } from "./api";
 import type { AttentionCard } from "./workspaceModel";
 import type { PendingApprovalItem } from "./v5WorkspaceModel";
 import { threadStatusKind } from "./v5WorkspaceModel";
 import type { ResourceErrors } from "./useWorkspace";
+import { StatusMark } from "@/components/status-mark";
+import type { Standing } from "@/components/status-mark";
 
 export type SettingsPage = "rename" | "persona" | "settings";
 export type NavTarget = "library" | "connectors" | "plugins";
@@ -67,50 +68,34 @@ export function formatThreadTime(iso: string): string {
 	});
 }
 
-export function ThreadStatusBall({ thread }: { thread: ThreadView }) {
+export function ThreadStatusBall({ thread, className }: { thread: ThreadView; className?: string }) {
 	const kind = threadStatusKind(thread);
-	if (kind === "running") {
-		return (
-			<Loader2
-				aria-hidden="true"
-				strokeWidth={2}
-				data-thread-state={thread.state ?? "working"}
-				className="size-3.5 animate-spin text-status-running"
-			/>
-		);
-	}
-	if (kind === "waiting") {
-		return (
-			<span
-				aria-hidden="true"
-				data-thread-state={thread.state ?? "needs_you"}
-				className="size-1.5 rounded-full bg-status-attention ring-2 ring-status-attention-soft"
-			/>
-		);
-	}
-	if (kind === "done_unread") {
-		return (
-			<span
-				aria-hidden="true"
-				data-thread-state="done_unread"
-				className="size-1.5 rounded-full bg-status-running"
-			/>
-		);
-	}
-	if (kind === "error") {
-		return (
-			<span
-				aria-hidden="true"
-				data-thread-state="error"
-				className="size-1.5 rounded-full bg-status-error"
-			/>
-		);
-	}
+	const standing: Standing =
+		kind === "running"
+			? "working"
+			: kind === "waiting"
+				? "waits"
+				: kind === "done_unread"
+					? "unread"
+					: kind === "error"
+						? "failed"
+						: "idle";
+	const stateAttr =
+		kind === "running"
+			? (thread.state ?? "working")
+			: kind === "waiting"
+				? (thread.state ?? "needs_you")
+				: kind === "done_unread"
+					? "done_unread"
+					: kind === "error"
+						? "error"
+						: (thread.state ?? "idle");
+
 	return (
-		<span
-			aria-hidden="true"
-			data-thread-state={thread.state ?? "idle"}
-			className="size-1.5 rounded-full bg-status-idle"
+		<StatusMark
+			standing={standing}
+			data-thread-state={stateAttr}
+			className={className}
 		/>
 	);
 }

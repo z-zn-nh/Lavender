@@ -6,7 +6,6 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
-  ChevronRight,
   MessageSquareShare,
   MoreHorizontal,
   PanelRight,
@@ -31,7 +30,8 @@ import type {
 import { getThreadEvents, getThreadHistory, getThreadUsage, patchThreadSettings } from "./api";
 import { chatDistanceFromBottom, reduceChatAutoFollow } from "./chatScroll";
 import type { ChatAutoFollowState } from "./chatScroll";
-import { Markdown } from "./markdown";
+import { StreamdownMarkdown } from "./components/StreamdownMarkdown";
+import { Pulse } from "@/components/pulse";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
 import {
@@ -53,14 +53,9 @@ import {
   threadSteerCapabilityHint,
 } from "./v5WorkspaceModel";
 import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -70,6 +65,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
   InputGroup,
   InputGroupAddon,
@@ -77,16 +73,18 @@ import {
   InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
-import {
-  Item,
-  ItemContent,
-  ItemDescription,
-  ItemGroup,
-  ItemMedia,
-  ItemTitle,
-} from "@/components/ui/item";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Bubble, BubbleContent } from "@/components/ai-elements/bubble";
 import { Message, MessageContent } from "@/components/ai-elements/message";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from "@/components/ai-elements/trace";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_APPROVAL_HINTS: Readonly<Record<string, ApprovalOwnershipHint>> = {};
@@ -968,7 +966,7 @@ export default function ThreadView({
           className={`flex min-w-0 flex-1 items-center justify-between gap-3 transition-[padding] duration-200 ease-out ${!hasTopBanner && headerLeftInset ? "pl-12" : "pl-4"} ${!hasTopBanner && headerRightReserve ? "pr-36" : "pr-4"}`}
         >
           <div className="flex min-w-0 shrink items-center gap-2">
-            <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
+            <h1 className="min-w-0 truncate text-sm font-medium text-foreground">
               {thread?.goal || "未命名线程"}
             </h1>
           </div>
@@ -1062,37 +1060,37 @@ export default function ThreadView({
           <div className="mx-auto flex w-full max-w-[46rem] shrink-0 flex-col gap-2 px-4 pt-3">
             {detailError && (
               <Alert variant="destructive">
-                <AlertDescription className="flex items-center justify-between gap-2 text-xs">
-                  <span className="min-w-0 truncate">{detailError.message}</span>
+                <AlertDescription className="truncate text-xs">
+                  {detailError.message}
+                </AlertDescription>
+                <AlertAction>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
                     onClick={() => void onLoadDetail(threadId).catch(() => {})}
-                    className="shrink-0"
                   >
                     重试
                   </Button>
-                </AlertDescription>
+                </AlertAction>
               </Alert>
             )}
 
             {hiddenReconcileApprovals.length > 0 && onRefreshApprovalState && (
               <Alert variant="destructive">
-                <AlertDescription className="flex items-center justify-between gap-2 text-xs">
-                  <span className="min-w-0 truncate">
-                    有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
-                  </span>
+                <AlertDescription className="truncate text-xs">
+                  有 {hiddenReconcileApprovals.length} 项审批状态同步失败，请刷新确认
+                </AlertDescription>
+                <AlertAction>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
                     onClick={() => void handleRefreshHiddenReconcileApprovals()}
-                    className="shrink-0"
                   >
                     刷新状态
                   </Button>
-                </AlertDescription>
+                </AlertAction>
               </Alert>
             )}
 
@@ -1106,18 +1104,19 @@ export default function ThreadView({
 
             {eventsError && (
               <Alert variant="destructive">
-                <AlertDescription className="flex items-center justify-between gap-2 text-xs">
-                  <span className="min-w-0 truncate">{eventsError}</span>
+                <AlertDescription className="truncate text-xs">
+                  {eventsError}
+                </AlertDescription>
+                <AlertAction>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
                     onClick={() => void fetchEvents(threadEvents.length > 0 ? "incremental" : "full")}
-                    className="shrink-0"
                   >
                     重试
                   </Button>
-                </AlertDescription>
+                </AlertAction>
               </Alert>
             )}
           </div>
@@ -1126,33 +1125,48 @@ export default function ThreadView({
         <div
           ref={scrollRef}
           onScroll={() => updateScrollFollow("scroll")}
-          className="thread-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4"
+          className="thread-scroll scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 py-4"
         >
           <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-4">
             {hasMoreEvents && (
               <Alert role="status">
-                <AlertDescription className="flex items-center justify-between gap-2 text-xs">
-                  <span>已加载 {threadEvents.length} 条记录，还有后续记录未加载。</span>
+                <AlertDescription className="text-xs">
+                  已加载 {threadEvents.length} 条记录，还有后续记录未加载。
+                </AlertDescription>
+                <AlertAction>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
                     disabled={eventsLoading}
                     onClick={() => void fetchEvents("incremental")}
-                    className="shrink-0"
                   >
                     {eventsLoading ? "加载中…" : "继续加载"}
                   </Button>
-                </AlertDescription>
+                </AlertAction>
               </Alert>
             )}
 
             {stream.isEmpty ? (
-              <div className="flex flex-1 items-center justify-center py-12">
-                <p className="text-sm text-muted-foreground">
-                  {eventsLoading ? "正在读取线程记录…" : "在下方输入开始"}
-                </p>
-              </div>
+              eventsLoading ? (
+                <div
+                  role="status"
+                  aria-label="正在读取线程记录…"
+                  className="skeleton-wait flex flex-1 flex-col justify-center gap-3 py-12"
+                >
+                  <Skeleton className="h-4 w-40" />
+                  <Skeleton className="h-14 w-full max-w-md" />
+                  <Skeleton className="h-4 w-56" />
+                  <span className="sr-only">正在读取线程记录…</span>
+                </div>
+              ) : (
+                <Empty className="flex-1 py-12">
+                  <EmptyHeader>
+                    <EmptyTitle>{thread?.goal || "未命名线程"}</EmptyTitle>
+                    <EmptyDescription>在下方输入开始</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )
             ) : (
               <>
                 {stream.items.map((item) => {
@@ -1195,7 +1209,7 @@ export default function ThreadView({
                         <MessageContent className="gap-2">
                           <Bubble variant="ghost" align="start" className="w-full">
                             <BubbleContent className="w-full text-foreground">
-                              <Markdown text={item.text} />
+                              <StreamdownMarkdown text={item.text} />
                             </BubbleContent>
                           </Bubble>
                           {item.artifacts.length > 0 && (
@@ -1220,120 +1234,83 @@ export default function ThreadView({
                       if (!latestStep) return null;
                       const latestIsError = latestStep.tone === "error";
                       return (
-                        <Item
-                          key={item.id}
-                          variant="muted"
-                          size="sm"
-                          data-slot="thread-work-running"
-                          className="items-start"
-                        >
-                          <ItemMedia className="h-lh w-4 translate-y-0 self-start text-xs leading-snug">
-                            {latestIsError ? (
-                              <AlertCircle className="size-3.5 text-destructive" aria-hidden="true" />
-                            ) : (
-                              <span
-                                className="size-1.5 rounded-full bg-status-running animate-pulse-steps motion-reduce:animate-none"
-                                aria-hidden="true"
-                              />
-                            )}
-                          </ItemMedia>
-                          <ItemContent className="min-w-0">
-                            <ItemTitle
-                              className={`w-full text-xs font-semibold leading-snug ${
-                                latestIsError
-                                  ? "text-destructive"
-                                  : "text-foreground animate-pulse-steps motion-reduce:animate-none"
+                        <Trace key={item.id} data-slot="thread-work-running" className="gap-1">
+                          <TraceLine status={latestIsError ? "error" : "running"}>
+                            <TraceIcon>
+                              {latestIsError ? (
+                                <AlertCircle className="size-3.5" aria-hidden="true" />
+                              ) : (
+                                <Pulse label="执行中" />
+                              )}
+                            </TraceIcon>
+                            <TraceTitle className="text-xs font-medium">
+                              {latestStep.title}
+                            </TraceTitle>
+                          </TraceLine>
+                          {latestStep.detail && (
+                            <p
+                              className={`line-clamp-2 pl-6 text-xs ${
+                                latestIsError ? "text-destructive" : "text-muted-foreground"
                               }`}
                             >
-                              {latestStep.title}
-                            </ItemTitle>
-                            {latestStep.detail && (
-                              <ItemDescription
-                                className={`line-clamp-2 text-xs ${
-                                  latestIsError ? "text-destructive" : "text-muted-foreground"
-                                }`}
-                              >
-                                {latestStep.detail}
-                              </ItemDescription>
-                            )}
-                          </ItemContent>
-                        </Item>
+                              {latestStep.detail}
+                            </p>
+                          )}
+                        </Trace>
                       );
                     }
 
                     return (
-                      <Collapsible
-                        key={item.id}
-                        defaultOpen={false}
-                        data-slot="thread-work-collapsible"
-                        className="flex w-full min-w-0 flex-col"
-                      >
-                        <CollapsibleTrigger className="group/work-trigger flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                          <span
-                            className="flex h-lh w-4 shrink-0 items-center justify-center"
-                            aria-hidden="true"
-                          >
-                            {item.hasError ? (
-                              <AlertCircle className="size-3.5 text-destructive" />
-                            ) : (
-                              <Check className="size-3 text-muted-foreground" />
-                            )}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">
-                            <span
-                              className={`font-semibold ${item.hasError ? "text-destructive" : "text-foreground"}`}
-                            >
-                              已完成 {item.steps.length} 步{item.hasError ? "（含异常）" : ""}
-                            </span>
-                          </span>
-                          <span
-                            className="flex h-lh w-4 shrink-0 items-center justify-center"
-                            aria-hidden="true"
-                          >
-                            <ChevronRight className="size-3.5 transition-transform group-aria-expanded/work-trigger:rotate-90" />
-                          </span>
-                        </CollapsibleTrigger>
-                        <CollapsibleContent className="pt-1 pl-4">
-                          <ItemGroup className="gap-1 border-l border-border pl-2">
-                            {item.steps.map((step) => {
-                              const stepIsError = step.tone === "error";
-                              return (
-                                <Item
-                                  key={step.id}
-                                  size="sm"
-                                  className="items-start px-2 py-1.5"
-                                >
-                                  <ItemMedia className="h-lh w-4 translate-y-0 self-start text-xs leading-snug">
-                                    {stepIsError ? (
-                                      <AlertCircle className="size-3.5 text-destructive" aria-hidden="true" />
-                                    ) : (
-                                      <Check className="size-3 text-muted-foreground" aria-hidden="true" />
-                                    )}
-                                  </ItemMedia>
-                                  <ItemContent className="min-w-0">
-                                    <ItemTitle
-                                      className={`w-full text-xs font-semibold leading-snug ${
-                                        stepIsError ? "text-destructive" : "text-foreground"
-                                      }`}
-                                    >
-                                      {step.title}
-                                    </ItemTitle>
+                      <Trace key={item.id}>
+                        <TraceCollapsible defaultOpen={false} data-slot="thread-work-collapsible">
+                          <TraceCollapsibleTrigger>
+                            <TraceLine status={item.hasError ? "error" : undefined} className="text-xs">
+                              <TraceIcon>
+                                {item.hasError ? (
+                                  <AlertCircle className="size-3.5" aria-hidden="true" />
+                                ) : (
+                                  <Check className="size-3.5" aria-hidden="true" />
+                                )}
+                              </TraceIcon>
+                              <TraceTitle className="font-medium">
+                                已完成 {item.steps.length} 步{item.hasError ? "（含异常）" : ""}
+                              </TraceTitle>
+                            </TraceLine>
+                          </TraceCollapsibleTrigger>
+                          <TraceCollapsibleContent>
+                            <Trace className="gap-1.5">
+                              {item.steps.map((step) => {
+                                const stepIsError = step.tone === "error";
+                                return (
+                                  <div key={step.id} className="flex min-w-0 flex-col gap-0.5">
+                                    <TraceLine status={stepIsError ? "error" : undefined} className="text-xs">
+                                      <TraceIcon>
+                                        {stepIsError ? (
+                                          <AlertCircle className="size-3.5" aria-hidden="true" />
+                                        ) : (
+                                          <Check className="size-3.5" aria-hidden="true" />
+                                        )}
+                                      </TraceIcon>
+                                      <TraceTitle className="whitespace-normal break-words font-medium text-foreground">
+                                        {step.title}
+                                      </TraceTitle>
+                                    </TraceLine>
                                     {step.detail && (
-                                      <ItemDescription
-                                        className={`line-clamp-none whitespace-pre-wrap break-words text-xs ${
+                                      <p
+                                        className={`pl-6 whitespace-pre-wrap break-words text-xs ${
                                           stepIsError ? "text-destructive" : "text-muted-foreground"
                                         }`}
                                       >
                                         {step.detail}
-                                      </ItemDescription>
+                                      </p>
                                     )}
-                                  </ItemContent>
-                                </Item>
-                              );
-                            })}
-                          </ItemGroup>
-                        </CollapsibleContent>
-                      </Collapsible>
+                                  </div>
+                                );
+                              })}
+                            </Trace>
+                          </TraceCollapsibleContent>
+                        </TraceCollapsible>
+                      </Trace>
                     );
                   }
 

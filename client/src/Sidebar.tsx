@@ -22,7 +22,7 @@ import { elapsedText } from "./workspaceModel";
 import { folderDisplayName, groupThreadsByFolder, threadMetaLabel, threadStatusKind } from "./v5WorkspaceModel";
 import { threadRuntimeLabel } from "./threadRuntimeModel";
 import { cn } from "@/lib/utils";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -210,12 +210,10 @@ function SidebarInner({
 						closeMobileDrawer();
 					}}
 				>
-					<span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
-						<ThreadStatusBall thread={thread} />
-					</span>
+					<ThreadStatusBall thread={thread} className="mt-0.5" />
 					<ItemContent className="min-w-0 gap-0">
 						<ItemHeader className="w-full min-w-0 basis-auto">
-							<ItemTitle className="block min-w-0 flex-1 truncate font-semibold leading-tight">
+							<ItemTitle className="block min-w-0 flex-1 truncate font-medium leading-tight">
 								{thread.goal}
 							</ItemTitle>
 							<span className="shrink-0 text-xs font-normal leading-tight tabular-nums text-sidebar-muted">
@@ -446,23 +444,21 @@ function SidebarInner({
 					<SidebarGroupContent>
 						{foldersOrThreadsError && (
 							<Alert variant="destructive" className="mb-2">
-								<AlertDescription className="text-xs">
-									<div className="flex w-full items-center justify-between gap-2">
-										<span className="min-w-0 flex-1 break-words">
-											{foldersOrThreadsError.restrictedLocal ? "仅本地可访问文件夹/线程（403）" : "工作区同步失败"}：{foldersOrThreadsError.message}
-										</span>
-										{onRetryResource && (
-											<Button
-												type="button"
-												variant="outline"
-												size="xs"
-												onClick={() => onRetryResource()}
-											>
-												重试
-											</Button>
-										)}
-									</div>
+								<AlertDescription className="text-xs break-words">
+									{foldersOrThreadsError.restrictedLocal ? "仅本地可访问文件夹/线程（403）" : "工作区同步失败"}：{foldersOrThreadsError.message}
 								</AlertDescription>
+								{onRetryResource && (
+									<AlertAction>
+										<Button
+											type="button"
+											variant="outline"
+											size="xs"
+											onClick={() => onRetryResource()}
+										>
+											重试
+										</Button>
+									</AlertAction>
+								)}
 							</Alert>
 						)}
 

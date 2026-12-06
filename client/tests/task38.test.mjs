@@ -25,7 +25,7 @@ test("sidebar v5 thread items keep 2-line truncation guards, runtime metadata, a
 	assert.doesNotMatch(threadsTree, /groups\.map\(/);
 	assert.match(threadsTree, /visibleThreads\.map\(renderThreadItem\)/);
 	assert.match(sidebar, /size="lg"/);
-	assert.match(sidebar, /<ThreadStatusBall thread=\{thread\} \/>/);
+	assert.match(sidebar, /<ThreadStatusBall thread=\{thread\}/);
 	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
 	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
@@ -41,9 +41,9 @@ test("RightPanel TaskProgressPanel uses simplified rounded cards without divider
 	assert.ok(panelBodyMatch, "TaskProgressPanel is defined in RightPanel");
 	assert.doesNotMatch(panelBodyMatch[0], /border-t border-white/);
 	assert.doesNotMatch(panelBodyMatch[0], /currentTask\.goal/);
-	assert.match(panelBodyMatch[0], /<article aria-label="运行记录" className="rounded-\[12px\] border border-border bg-card p-3/);
-	assert.match(panelBodyMatch[0], /<article aria-label="步骤" className="rounded-\[12px\] border border-border bg-card p-3/);
+	assert.match(panelBodyMatch[0], /<Card size="sm" aria-label="运行记录">/);
+	assert.match(panelBodyMatch[0], /<Card size="sm" aria-label="步骤">/);
 	assert.match(panelBodyMatch[0], /steps\.slice\(-4\)/);
 	assert.match(panelBodyMatch[0], /line-clamp-2/);
-	assert.match(panelBodyMatch[0], /<article aria-label="待审批" className="rounded-\[12px\] border border-border bg-card p-3/);
+	assert.match(panelBodyMatch[0], /<Card size="sm" aria-label="待审批">/);
 });

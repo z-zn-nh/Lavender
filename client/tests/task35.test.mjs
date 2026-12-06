@@ -37,8 +37,8 @@ test("no border-r or border-l divider classes remain across layout and page comp
 		assert.doesNotMatch(src, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, `${name} must not render border-r or border-l dividers`);
 	}
 	// Existing RightPanel only adds a left divider for split views, never floating Task progress.
-	assert.match(rightPanel, /\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/);
-	const existingPanel = rightPanel.slice(rightPanel.indexOf("export default function RightPanel")).replace(/\$\{!isTask \? "border-l border-border bg-background\/95" : ""\}/, "");
+	assert.match(rightPanel, /\$\{!isTask \? "border-l border-border bg-background" : ""\}/);
+	const existingPanel = rightPanel.slice(rightPanel.indexOf("export default function RightPanel")).replace(/\$\{!isTask \? "border-l border-border bg-background" : ""\}/, "");
 	assert.doesNotMatch(existingPanel, /\bborder-[rl](?:-\[[^\]]+\]|\b)/, "existing RightPanel only adds the split divider");
 	// Thread context intentionally has its own split divider.
 	assert.match(rightPanel, /ThreadContextContent[\s\S]*?border-l border-border/);

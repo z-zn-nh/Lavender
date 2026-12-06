@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Check, Circle, Clock, FileText, Globe, Maximize2, Minimize2, X } from "lucide-react";
 import type { Approval, InboxDetail, LavenderEvent, TaskView, WorkspaceFile } from "./api";
 import { getWorkspaceFile, workspaceRawUrl } from "./api";
 import type { AttentionCard } from "./workspaceModel";
@@ -6,35 +7,75 @@ import { elapsedText, errorText, record, taskStatusLabels, text } from "./worksp
 import { ApprovalBody } from "./Attention";
 import { artifactExt, artifactKind, artifactName, cardKindLabel, parseDiff } from "./panel";
 import type { DiffLine } from "./panel";
-import { Markdown } from "./markdown";
-import { Icon } from "./ui";
+import { StreamdownMarkdown } from "./components/StreamdownMarkdown";
+import { Printed } from "@/components/printed";
+import { Pulse } from "@/components/pulse";
 import { desktop } from "./WindowControls";
-import { Button } from "./components/ui/button";
-
-function diffClass(line: DiffLine): string {
-	switch (line.type) {
-		case "add": return "bg-[var(--diff-add-bg)] text-[var(--diff-add-fg)]";
-		case "del": return "bg-[var(--diff-del-bg)] text-[var(--diff-del-fg)]";
-		case "hunk": return "text-foreground/80";
-		default: return "text-muted-foreground";
-	}
-}
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Progress } from "@/components/ui/progress";
+import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+	CodeBlock,
+	CodeBlockActions,
+	CodeBlockContent,
+	CodeBlockCopyButton,
+	CodeBlockLine,
+} from "@/components/ai-elements/code-block";
 
 export function DiffBlock({ diff }: { diff: DiffLine[] }) {
 	if (diff.length === 0) return null;
-	return <pre aria-label="改动" className="mt-2 max-h-[240px] overflow-auto rounded-md border border-border bg-muted py-1.5 font-mono text-xs leading-5">
-		{diff.map((line, index) => <div key={index} className={`whitespace-pre px-2 ${diffClass(line)}`}>{line.text || " "}</div>)}
-	</pre>;
+	const rawCopy = diff.map(line => line.text).join("\n");
+	return (
+		<CodeBlock size="sm" aria-label="改动" className="mt-2">
+			<CodeBlockActions>
+				<CodeBlockCopyButton value={rawCopy} />
+			</CodeBlockActions>
+			<CodeBlockContent wrap className="max-h-60 select-text">
+				{diff.map((line, index) => (
+					<CodeBlockLine
+						key={index}
+						variant={
+							line.type === "add"
+								? "added"
+								: line.type === "del"
+									? "removed"
+									: line.type === "hunk"
+										? "highlighted"
+										: "default"
+						}
+					>
+						{line.text || " "}
+					</CodeBlockLine>
+				))}
+			</CodeBlockContent>
+		</CodeBlock>
+	);
 }
 
 function ArtifactPills({ paths, onOpenArtifact }: { paths: string[]; onOpenArtifact: (path: string) => void }) {
 	if (paths.length === 0) return null;
-	return <div className="mt-2 flex flex-wrap gap-1.5">
-		{paths.map(path => <button key={path} onClick={() => onOpenArtifact(path)}
-			className="flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground">
-			<Icon name="file" size={12} /><span className="truncate">{artifactName(path)}</span>
-		</button>)}
-	</div>;
+	return (
+		<div className="mt-2 flex flex-wrap gap-1.5">
+			{paths.map(path => (
+				<Button
+					key={path}
+					type="button"
+					variant="outline"
+					size="xs"
+					onClick={() => onOpenArtifact(path)}
+					className="max-w-full"
+				>
+					<FileText className="size-3 shrink-0" aria-hidden="true" />
+					<span className="truncate">{artifactName(path)}</span>
+				</Button>
+			))}
+		</div>
+	);
 }
 
 function ApprovalDecision({ approval, onDecide }: {
@@ -50,9 +91,13 @@ function ApprovalDecision({ approval, onDecide }: {
 		finally { setBusy(false); }
 	}
 	return <>
-		<Button size="sm" disabled={busy} className="h-8 rounded-full px-3.5 text-xs" onClick={() => void decide("approve")}>{busy ? "…" : "同意"}</Button>
-		<Button size="sm" variant="ghost" disabled={busy} className="h-8 rounded-full px-3 text-xs font-normal text-muted-foreground hover:text-foreground" onClick={() => void decide("reject")}>拒绝</Button>
-		{error && <span role="alert" className="w-full text-xs text-foreground">{error}</span>}
+		<Button type="button" size="sm" disabled={busy} onClick={() => void decide("approve")}>{busy ? "…" : "同意"}</Button>
+		<Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void decide("reject")}>拒绝</Button>
+		{error && (
+			<Alert variant="destructive" className="mt-1 w-full">
+				<AlertDescription className="text-xs">{error}</AlertDescription>
+			</Alert>
+		)}
 	</>;
 }
 
@@ -65,15 +110,20 @@ function MailDetail({ card, onDecide, onConnect, onOpenArtifact }: {
 }) {
 	const isApproval = card.kind === "approval" && Boolean(card.approval);
 	const diff = isApproval ? parseDiff(String(card.approval?.arguments.diff ?? "")) : [];
-	return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+	return <div className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
 		<span className="text-xs text-muted-foreground">{cardKindLabel(card.kind)} · {new Date(card.createdAt).toLocaleString("zh-CN")}</span>
-		<h3 className="mt-1 break-words text-sm font-semibold leading-snug text-foreground">{card.title}</h3>
+		<h3 className="mt-1 break-words text-sm font-medium leading-snug text-foreground">{card.title}</h3>
 		<p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">{card.body || "这条内容没有更多说明。"}</p>
-		{isApproval && card.approval && <div className="mt-3 border-t border-border pt-3"><ApprovalBody approval={card.approval} /></div>}
+		{isApproval && card.approval && (
+			<>
+				<Separator className="my-3" />
+				<ApprovalBody approval={card.approval} omitDiff={diff.length > 0} />
+			</>
+		)}
 		<DiffBlock diff={diff} />
 		<ArtifactPills paths={card.artifacts ?? []} onOpenArtifact={onOpenArtifact} />
 		<div className="mt-3 flex flex-wrap items-center gap-1.5">
-			{card.kind === "connection" && <Button size="sm" className="h-8 rounded-full px-3.5 text-xs" onClick={onConnect}>去连接</Button>}
+			{card.kind === "connection" && <Button type="button" size="sm" onClick={onConnect}>去连接</Button>}
 			{isApproval && card.approval && <ApprovalDecision approval={card.approval} onDecide={onDecide} />}
 		</div>
 	</div>;
@@ -93,11 +143,18 @@ const runStepLabels: Record<string, string> = {
 	stuck: "卡住", failed: "失败", cancelled: "已停止",
 };
 
-/** Step dot per base.css `.c` / `.c.d` / `.spin` — static, no infinite animation. */
 function StepDot({ state }: { state: "done" | "cur" | "todo" }) {
-	if (state === "done") return <span className="size-3.5 shrink-0 rounded-full border-[1.5px] border-foreground bg-foreground" aria-hidden="true" />;
-	if (state === "cur") return <span className="size-3 shrink-0 rounded-full border-2 border-foreground/20 border-t-foreground" aria-hidden="true" />;
-	return <span className="size-3.5 shrink-0 rounded-full border-[1.5px] border-foreground/25" aria-hidden="true" />;
+	return (
+		<span className="grid size-4 shrink-0 place-items-center" aria-hidden="true">
+			{state === "done" ? (
+				<Check className="size-3.5 text-foreground" strokeWidth={2} />
+			) : state === "cur" ? (
+				<Pulse label="进行中" />
+			) : (
+				<Circle className="size-2.5 text-muted-foreground/50" strokeWidth={2} />
+			)}
+		</span>
+	);
 }
 
 function collectTaskSteps(taskId: string, detail: InboxDetail | null | undefined, task: TaskView | null | undefined, liveEvents: LavenderEvent[]): { label: string; state: "done" | "cur" | "todo" }[] {
@@ -178,7 +235,14 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
 	onDecide: (approval: Approval, action: "approve" | "reject") => Promise<void>;
 }) {
 	const currentTask = detail?.task ?? (task?.task.id === taskId ? task.task : null);
-	if (!currentTask) return <p className="pt-6 text-center text-xs text-muted-foreground">正在加载当前 Task 进度…</p>;
+	if (!currentTask) {
+		return (
+			<div role="status" aria-label="正在加载当前 Task 进度…" className="skeleton-wait flex flex-col gap-2 pt-2">
+				<Skeleton className="h-20 w-full" />
+				<Skeleton className="h-14 w-full" />
+			</div>
+		);
+	}
 
 	const rawRuns = detail?.runs?.length ? detail.runs : (task?.task.id === taskId ? task.runs : []);
 	const runsAsc = [...rawRuns].sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -203,44 +267,57 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
 	const pendingApprovals = collectPendingApprovals(taskId, detail, liveEvents, decisions);
 
 	return <div className="pointer-events-auto flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-0.5" data-task-progress={currentTask.id}>
-		<article aria-label="运行记录" className="rounded-[12px] border border-border bg-card p-3">
-			<div className="flex items-center justify-between gap-2">
-				<span className="flex min-w-0 items-center gap-2 text-xs font-semibold text-foreground">
-					<StepDot state={statusDot} />
-					<span className="truncate">{statusText}</span>
-				</span>
-				<span className="shrink-0 text-xs text-muted-foreground">{elapsedText(currentTask.created_at)}</span>
-			</div>
-			<div className="mt-2.5 h-1.5 rounded-full bg-foreground/[0.08]" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-				<div className="h-full rounded-full bg-primary transition-[width] duration-300" style={{ width: `${percent}%` }} />
-			</div>
-			<div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-				<span className="truncate">{runSummary}</span>
-				{latestRun && latestRun.retry_count > 0 && <span className="shrink-0">重试 {latestRun.retry_count}</span>}
-			</div>
-		</article>
+		<Card size="sm" aria-label="运行记录">
+			<CardContent className="flex flex-col gap-2.5">
+				<div className="flex items-center justify-between gap-2">
+					<span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+						<StepDot state={statusDot} />
+						<span className="truncate">{statusText}</span>
+					</span>
+					<span className="shrink-0 text-xs tabular-nums text-muted-foreground">{elapsedText(currentTask.created_at)}</span>
+				</div>
+				<Progress value={percent} aria-label="任务进度" />
+				<div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+					<span className="truncate">{runSummary}</span>
+					{latestRun && latestRun.retry_count > 0 && <span className="shrink-0 tabular-nums">重试 {latestRun.retry_count}</span>}
+				</div>
+			</CardContent>
+		</Card>
 
-		{recentSteps.length > 0 && <article aria-label="步骤" className="rounded-[12px] border border-border bg-card p-3">
-			<h3 className="mb-2 text-xs font-semibold text-muted-foreground">关键步骤</h3>
-			<div className="flex flex-col gap-2">
-				{recentSteps.map((step, index) => <div key={`${step.label}:${index}`} className={`flex items-start gap-2 text-xs ${step.state === "cur" ? "text-foreground" : "text-muted-foreground"}`}>
-					<span className="pt-0.5"><StepDot state={step.state} /></span>
-					<span className="min-w-0 line-clamp-2 leading-snug">{step.label}</span>
-				</div>)}
-			</div>
-		</article>}
+		{recentSteps.length > 0 && (
+			<Card size="sm" aria-label="步骤">
+				<CardHeader>
+					<CardTitle className="text-xs font-medium text-muted-foreground">关键步骤</CardTitle>
+				</CardHeader>
+				<CardContent className="flex flex-col gap-2">
+					{recentSteps.map((step, index) => (
+						<div key={`${step.label}:${index}`} className={`flex items-start gap-1.5 text-xs ${step.state === "cur" ? "text-foreground" : "text-muted-foreground"}`}>
+							<StepDot state={step.state} />
+							<span className="min-w-0 line-clamp-2 leading-snug">{step.label}</span>
+						</div>
+					))}
+				</CardContent>
+			</Card>
+		)}
 
-		{pendingApprovals.length > 0 && <article aria-label="待审批" className="rounded-[12px] border border-border bg-card p-3">
-			<h3 className="mb-2 text-xs font-semibold text-destructive">待审批（{pendingApprovals.length}）</h3>
-			<div className="flex flex-col gap-2.5">
-				{pendingApprovals.map(approval => <div key={approval.id} className="rounded-[8px] border border-border bg-muted/40 px-2.5 py-2">
-					<ApprovalBody approval={approval} />
-					<div className="mt-2 flex flex-wrap items-center gap-1.5">
-						<ApprovalDecision approval={approval} onDecide={onDecide} />
-					</div>
-				</div>)}
-			</div>
-		</article>}
+		{pendingApprovals.length > 0 && (
+			<Card size="sm" aria-label="待审批">
+				<CardHeader>
+					<CardTitle className="text-xs font-medium text-destructive">待审批（{pendingApprovals.length}）</CardTitle>
+				</CardHeader>
+				<CardContent className="flex flex-col gap-3">
+					{pendingApprovals.map((approval, idx) => (
+						<div key={approval.id} className="flex flex-col gap-2">
+							{idx > 0 && <Separator />}
+							<ApprovalBody approval={approval} />
+							<div className="flex flex-wrap items-center gap-1.5">
+								<ApprovalDecision approval={approval} onDecide={onDecide} />
+							</div>
+						</div>
+					))}
+				</CardContent>
+			</Card>
+		)}
 	</div>;
 }
 
@@ -250,11 +327,17 @@ function TaskProgressPanel({ taskId, task, detail, liveEvents, decisions, onDeci
  * starts emitting, the live view mounts here without another layout change.
  */
 function BrowserPanel() {
-	return <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
-		<Icon name="globe" size={26} />
-		<p className="text-xs text-muted-foreground">浏览器画面会显示在这里</p>
-		<span className="text-xs leading-relaxed text-muted-foreground/80">浏览器插件还没接入，这里先留好位置和事件入口。</span>
-	</div>;
+	return (
+		<Empty className="min-h-0 flex-1 px-6">
+			<EmptyHeader>
+				<EmptyMedia variant="icon">
+					<Globe />
+				</EmptyMedia>
+				<EmptyTitle>浏览器画面会显示在这里</EmptyTitle>
+				<EmptyDescription>浏览器插件还没接入，这里先留好位置和事件入口。</EmptyDescription>
+			</EmptyHeader>
+		</Empty>
+	);
 }
 
 export function DocumentPanel({ path }: { path: string }) {
@@ -280,30 +363,41 @@ export function DocumentPanel({ path }: { path: string }) {
 		return <iframe title={artifactName(path)} src={workspaceRawUrl(path)} className="min-h-0 w-full flex-1 bg-muted" />;
 	}
 	if (error) {
-		return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-			<p className="pt-4 text-xs text-foreground" role="alert">{error}</p>
+		return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+			<Alert variant="destructive">
+				<AlertDescription className="text-xs">{error}</AlertDescription>
+			</Alert>
 		</div>;
 	}
-	if (!file) return <p className="pt-6 text-center text-xs text-muted-foreground">正在打开…</p>;
-	return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+	if (!file) {
+		return (
+			<div role="status" aria-label="正在打开…" className="skeleton-wait flex min-h-0 flex-1 flex-col gap-2.5 px-4 py-4">
+				<Skeleton className="h-4 w-36" />
+				<Skeleton className="h-24 w-full" />
+				<Skeleton className="h-4 w-48" />
+				<span className="sr-only">正在打开…</span>
+			</div>
+		);
+	}
+	return <div className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
 		{kind === "markdown"
-			? <Markdown text={file.content} />
-			: <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-6 text-foreground/90">{file.content}</pre>}
+			? <StreamdownMarkdown text={file.content} />
+			: <Printed text={file.content} contentClassName="max-h-none" />}
 		{file.truncated && <p className="pt-3 text-xs text-muted-foreground">内容较长，仅显示前一部分。</p>}
 	</div>;
 }
 
 function PanelTitle({ content }: { content: ExistingPanelContent }) {
 	if (content.kind === "task") return <div className="flex min-w-0 flex-1 items-center gap-1.5">
-		<Icon name="clock" size={14} className="shrink-0 text-muted-foreground" />
-		<h2 className="truncate text-sm font-semibold text-foreground">任务进度</h2>
+		<Clock className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+		<h2 className="truncate text-sm font-medium text-foreground">任务进度</h2>
 	</div>;
-	if (content.kind === "browser") return <><Icon name="globe" size={14} className="shrink-0 text-muted-foreground" /><h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">浏览器</h2></>;
+	if (content.kind === "browser") return <><Globe className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><h2 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">浏览器</h2></>;
 	const title = content.kind === "document" ? artifactName(content.path) : content.card.title;
 	const ext = content.kind === "document" ? artifactExt(content.path) : "";
 	return <>
-		{ext && <span className="grid h-6 w-5 shrink-0 place-items-center rounded-[5px] bg-muted text-xs font-semibold text-foreground" aria-hidden="true">{ext}</span>}
-		<h2 className="min-w-0 flex-1 truncate px-1 text-sm font-semibold text-foreground">{title}</h2>
+		{ext && <Badge variant="secondary" className="shrink-0 font-mono uppercase" aria-hidden="true">{ext}</Badge>}
+		<h2 className="min-w-0 flex-1 truncate px-1 text-sm font-medium text-foreground">{title}</h2>
 	</>;
 }
 
@@ -332,18 +426,33 @@ export default function RightPanel({ content, task, detail, liveEvents = [], dec
 	const closable = !isTask;
 	const paddingRight = headerRightReserve ?? (desktop ? 140 : 12);
 	return <aside data-floating-task={isTask || undefined}
-		className={`right-panel-enter flex min-h-0 min-w-0 flex-col ${!isTask ? "border-l border-border bg-background/95" : ""}`}
+		className={`right-panel-enter flex min-h-0 min-w-0 flex-col ${!isTask ? "border-l border-border bg-background" : ""}`}
 		aria-label={title}>
 		{!isTask && <header className="mt-2 flex h-8 shrink-0 items-center gap-1.5 pl-3" style={{ paddingRight }} data-tauri-drag-region={desktop || undefined}>
 			<PanelTitle content={content} />
-			{content.kind === "document" && <button type="button" aria-label={maximized ? "还原面板" : "放大幅度"} aria-pressed={maximized} onClick={onToggleMaximize}
-				className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground">
-				<Icon name={maximized ? "minimize" : "maximize"} size={14} />
-			</button>}
-			{closable && <button type="button" aria-label="关闭面板" onClick={onClose}
-				className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground">
-				<Icon name="close" size={15} />
-			</button>}
+			{content.kind === "document" && (
+				<Button
+					type="button"
+					variant="ghost"
+					size="icon-sm"
+					aria-label={maximized ? "还原面板" : "放大幅度"}
+					aria-pressed={maximized}
+					onClick={onToggleMaximize}
+				>
+					{maximized ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+				</Button>
+			)}
+			{closable && (
+				<Button
+					type="button"
+					variant="ghost"
+					size="icon-sm"
+					aria-label="关闭面板"
+					onClick={onClose}
+				>
+					<X className="size-4" />
+				</Button>
+			)}
 		</header>}
 		{content.kind === "task"
 			? <TaskProgressPanel taskId={content.taskId} task={task} detail={detail} liveEvents={liveEvents} decisions={decisions} onDecide={onDecide} />

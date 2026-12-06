@@ -3,7 +3,7 @@
 ## Pine
 
 Parts of `client/src/index.css`, `client/src/components/pulse.tsx`,
-`client/src/components/StreamdownMarkdown.tsx`,
+`client/src/components/status-mark.tsx`, `client/src/components/StreamdownMarkdown.tsx`,
 `client/src/components/ai-elements/`, and `client/src/components/ui/` are copied or
 adapted from Pine:
 
@@ -13,7 +13,7 @@ adapted from Pine:
 
 Verbatim / minimal-edit files (import path unified to `@/lib/utils`):
 
-- `src/components/pulse.tsx`
+- `src/components/pulse.tsx` (from `desktop/src/components/pulse.tsx`)
 - `src/components/ui/alert.tsx`
 - `src/components/ui/command.tsx`
 - `src/components/ui/empty.tsx`
@@ -27,13 +27,13 @@ Verbatim / minimal-edit files (import path unified to `@/lib/utils`):
 - `src/components/ui/textarea.tsx`
 
 Adapted files (Pine `base-nova` tokens, Streamdown/Shiki `--code-*` markdown theme,
-`ai-elements` primitives, and Tailwind classes ported onto Lavender's Radix UI
-primitives with `asChild` preserved; pink/purple `#d0679d`/`#f087bd` and
+`ai-elements` primitives, status indicators, and Tailwind classes ported onto Lavender's
+Radix UI primitives with `asChild` preserved; pink/purple `#d0679d`/`#f087bd` and
 Electron-specific translucency/titlebar rules removed):
 
 - `src/index.css` (includes Pine `--code-*` syntax tokens and scroll-driven `scroll-fade-x`/`scroll-fade-y`)
+- `src/components/status-mark.tsx` (adapted from `desktop/src/components/status-mark.tsx`)
 - `src/components/StreamdownMarkdown.tsx` (adapted from `desktop/src/markdown.tsx`)
-- `src/components/printed.tsx` (Lavender-authored diff/output wrapper in Pine's style built on Pine's `CodeBlock` primitives from `desktop/src/components/ui/code-block.tsx`)
 - `src/components/ai-elements/bubble.tsx` (adapted from `desktop/src/components/ui/bubble.tsx`)
 - `src/components/ai-elements/code-block.tsx` (adapted from `desktop/src/components/ui/code-block.tsx`)
 - `src/components/ai-elements/message.tsx` (adapted from `desktop/src/components/ui/message.tsx`)
@@ -61,6 +61,14 @@ Electron-specific translucency/titlebar rules removed):
 - `src/components/ui/toggle.tsx`
 - `src/components/ui/toggle-group.tsx`
 - `src/components/ui/tooltip.tsx`
+
+Lavender-authored components written in Pine's visual style (仿写, built on the ported
+Pine primitives above rather than copied from Pine source):
+
+- `src/components/printed.tsx` (diff/output wrapper built on `src/components/ai-elements/code-block.tsx`)
+- `src/SidebarHelpers.tsx`, `src/Sidebar.tsx`, `src/App.tsx`, `src/ThreadView.tsx`,
+  `src/ThreadContextPanel.tsx`, `src/RightPanel.tsx`, `src/TaskDetail.tsx` (Slice 3 workspace
+  shell, thread stream, side panels, and task detail views styled to match Pine)
 
 ```
 MIT License
