@@ -77,7 +77,7 @@ export function LocalDirectoryConnector({ filter }: { filter: "all" | "connected
   if (!loading && !loadError && filter !== "all" && (filter === "connected") !== active) return null;
   const disabled = loading || busy !== null || Boolean(loadError);
 
-  return <Card aria-label="本地目录监听" aria-busy={loading || busy !== null}>
+  return <Card size="sm" aria-label="本地目录监听" aria-busy={loading || busy !== null}>
     <CardHeader>
       <CardTitle>本地目录</CardTitle>
       <CardDescription>只读扫描元数据，产生不可信来源事件；不会读取或上传文件内容。登记文件夹不会自动授权监听。</CardDescription>

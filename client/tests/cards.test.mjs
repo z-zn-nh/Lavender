@@ -344,10 +344,9 @@ test("CardTray retires 27px double-shell tray and CardRenderer uses Pine Card pr
   assert.doesNotMatch(cardTray, /box-shadow:|--card-tray-shadow/);
   assert.doesNotMatch(cardTray, /framer-motion/);
   assert.doesNotMatch(cardTray, /#[0-9a-fA-F]{3,8}|rgba?\(|oklch\(/);
-  assert.match(uiCard, /CARD_VARIANT_CLASSES/);
-  assert.match(uiCard, /tray:/);
-  assert.match(uiCard, /data-variant=\{variant\}/);
-  assert.doesNotMatch(indexCss, /\.card-tray\s*\{/);
+  assert.doesNotMatch(uiCard, /CARD_VARIANT_CLASSES|\btray\s*:/);
+  assert.match(uiCard, /data-size=\{size\}/);
+  assert.doesNotMatch(indexCss, /\.card-tray\s*\{|--card-tray-/);
 
   // CardRenderer wraps every card in CardTray + Card, uses hairline dividers and Printed code blocks, and omits framer-motion.
   assert.doesNotMatch(cardRenderer, /framer-motion/);

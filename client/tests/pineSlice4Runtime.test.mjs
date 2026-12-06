@@ -1,0 +1,432 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { JSDOM } from "jsdom";
+import ts from "typescript";
+
+const srcRoot = new URL("../src/", import.meta.url);
+const srcHref = srcRoot.href;
+
+function resolveTsTarget(basePath) {
+	for (const candidate of [basePath, `${basePath}.tsx`, `${basePath}.ts`, `${basePath}/index.tsx`, `${basePath}/index.ts`]) {
+		if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+			return pathToFileURL(candidate).href;
+		}
+	}
+	return null;
+}
+
+const hooks = registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith("@/")) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier.slice(2), srcRoot)));
+			if (target) return nextResolve(target, context);
+		}
+		if (context.parentURL?.startsWith(srcHref) && /^\.\.?\//.test(specifier) && !/\.[^/]+$/.test(specifier)) {
+			const baseUrl = new URL(specifier, context.parentURL);
+			const target = resolveTsTarget(fileURLToPath(baseUrl));
+			if (target) return nextResolve(target, context);
+		}
+		return nextResolve(specifier, context);
+	},
+	load(url, context, nextLoad) {
+		if (url.endsWith(".css")) {
+			return { format: "module", source: "export default {};", shortCircuit: true };
+		}
+		if (url.startsWith(srcHref) && (url.endsWith(".tsx") || url.endsWith(".ts"))) {
+			const source = fs.readFileSync(fileURLToPath(url), "utf8");
+			const transpiled = ts.transpileModule(source, {
+				fileName: fileURLToPath(url),
+				compilerOptions: {
+					target: ts.ScriptTarget.ES2022,
+					module: ts.ModuleKind.ESNext,
+					jsx: ts.JsxEmit.ReactJSX,
+					esModuleInterop: true,
+				},
+			});
+			return { format: "module", source: transpiled.outputText, shortCircuit: true };
+		}
+		return nextLoad(url, context);
+	},
+});
+
+const bootstrapDom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
+const bootstrapRestores = [
+	["window", bootstrapDom.window],
+	["document", bootstrapDom.window.document],
+	["navigator", bootstrapDom.window.navigator],
+].map(([name, value]) => {
+	const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+	Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+	return () => (desc ? Object.defineProperty(globalThis, name, desc) : delete globalThis[name]);
+});
+
+let act;
+let createElement;
+let createRoot;
+let Card;
+let CardContent;
+let SettingsDialog;
+let SearchDialog;
+let PageView;
+let PanelView;
+let WorkersDialog;
+
+try {
+	const reactMod = await import("react");
+	const reactDomClientMod = await import("react-dom/client");
+	const cardMod = await import("../src/components/ui/card.tsx");
+	const settingsMod = await import("../src/SettingsDialog.tsx");
+	const searchMod = await import("../src/SearchDialog.tsx");
+	const pageViewMod = await import("../src/PageView.tsx");
+	const panelViewMod = await import("../src/PanelView.tsx");
+	const workersMod = await import("../src/WorkersDialog.tsx");
+	act = reactMod.act;
+	createElement = reactMod.createElement;
+	createRoot = reactDomClientMod.createRoot;
+	Card = cardMod.Card;
+	CardContent = cardMod.CardContent;
+	SettingsDialog = settingsMod.default;
+	SearchDialog = searchMod.default;
+	PageView = pageViewMod.default;
+	PanelView = panelViewMod.default;
+	WorkersDialog = workersMod.default;
+} finally {
+	hooks.deregister();
+	bootstrapDom.window.close();
+	for (const undo of bootstrapRestores.reverse()) undo();
+}
+
+function setupDom(t) {
+	const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+		url: "http://localhost/",
+	});
+	const { window } = dom;
+	if (!window.ResizeObserver) {
+		window.ResizeObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+	}
+	if (!window.matchMedia) {
+		window.matchMedia = () => ({
+			matches: false,
+			media: "",
+			onchange: null,
+			addListener() {},
+			removeListener() {},
+			addEventListener() {},
+			removeEventListener() {},
+			dispatchEvent() {
+				return false;
+			},
+		});
+	}
+	window.HTMLElement.prototype.scrollIntoView = () => {};
+	window.requestAnimationFrame = (cb) => {
+		cb(0);
+		return 1;
+	};
+	window.cancelAnimationFrame = () => {};
+
+	const restores = [
+		["IS_REACT_ACT_ENVIRONMENT", true],
+		["window", window],
+		["document", window.document],
+		["navigator", window.navigator],
+		["HTMLElement", window.HTMLElement],
+		["HTMLButtonElement", window.HTMLButtonElement],
+		["HTMLFormElement", window.HTMLFormElement],
+		["HTMLInputElement", window.HTMLInputElement],
+		["HTMLTextAreaElement", window.HTMLTextAreaElement],
+		["Node", window.Node],
+		["NodeFilter", window.NodeFilter],
+		["MutationObserver", window.MutationObserver],
+		["Element", window.Element],
+		["Event", window.Event],
+		["CustomEvent", window.CustomEvent],
+		["FocusEvent", window.FocusEvent],
+		["MouseEvent", window.MouseEvent],
+		["KeyboardEvent", window.KeyboardEvent],
+		["PointerEvent", window.MouseEvent],
+		["ResizeObserver", window.ResizeObserver],
+		["getComputedStyle", window.getComputedStyle.bind(window)],
+		["SVGElement", window.SVGElement],
+		["requestAnimationFrame", window.requestAnimationFrame],
+		["cancelAnimationFrame", window.cancelAnimationFrame],
+	].map(([name, value]) => {
+		const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+		return () => (desc ? Object.defineProperty(globalThis, name, desc) : delete globalThis[name]);
+	});
+
+	const container = window.document.getElementById("root");
+	const root = createRoot(container);
+
+	t.after(async () => {
+		await act(async () => {
+			root.unmount();
+		});
+		window.close();
+		for (const undo of restores.reverse()) undo();
+	});
+
+	return {
+		window,
+		document: window.document,
+		container,
+		async render(element) {
+			await act(async () => {
+				root.render(element);
+			});
+		},
+		async flush() {
+			await act(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			});
+		},
+	};
+}
+
+function setInputValue(window, input, value) {
+	const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+	setter.call(input, value);
+	input.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+
+test("Card renders stock Pine card without legacy data-variant attribute", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	await env.render(createElement(Card, { size: "sm" }, createElement(CardContent, null, "Pine card")));
+	const card = env.container.querySelector('[data-slot="card"]');
+	assert.ok(card, "Card renders with data-slot=card");
+	assert.equal(card.getAttribute("data-size"), "sm");
+	assert.equal(card.getAttribute("data-variant"), null, "legacy tray data-variant must be retired");
+});
+
+test("SettingsDialog renders Pine Switch, SVG swatch dots without inline style, and Empty for persona", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	let savedValue = null;
+	t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+		if (String(url).endsWith("/settings/event-screening") && init.method === "PATCH") {
+			savedValue = JSON.parse(init.body).allow_main_model;
+			return Response.json({ allow_main_model: savedValue });
+		}
+		return Response.json({ allow_main_model: false });
+	});
+
+	const changedThemes = [];
+	const changedColors = [];
+	await env.render(
+		createElement(SettingsDialog, {
+			page: "settings",
+			connected: true,
+			theme: "dark",
+			colorTheme: "default",
+			onChangeTheme: (next) => changedThemes.push(next),
+			onChangeColorTheme: (next) => changedColors.push(next),
+			onClose: () => {},
+		}),
+	);
+	await env.flush();
+
+	const dialog = env.document.querySelector('[role="dialog"]');
+	assert.ok(dialog, "SettingsDialog renders open dialog");
+	const colorGroup = dialog.querySelector('[role="radiogroup"][aria-label="配色主题"]');
+	assert.ok(colorGroup, "Color theme radiogroup renders");
+	assert.equal(colorGroup.querySelectorAll("[style]").length, 0, "ThemeDots must render SVG circles without inline style");
+	assert.ok(colorGroup.querySelectorAll("svg circle").length >= 3, "ThemeDots renders SVG circles");
+
+	const lightBtn = [...dialog.querySelectorAll('[role="radiogroup"][aria-label="外观模式"] [role="radio"]')]
+		.find((el) => el.textContent?.includes("亮色"));
+	assert.ok(lightBtn, "Light mode radio button renders");
+	await act(async () => {
+		lightBtn.click();
+	});
+	assert.deepEqual(changedThemes, ["light"]);
+
+	const switchEl = dialog.querySelector('[data-slot="switch"][role="switch"]');
+	assert.ok(switchEl, "Flash fallback renders Pine Radix Switch");
+	assert.equal(switchEl.getAttribute("aria-checked"), "false");
+	await act(async () => {
+		switchEl.click();
+	});
+	await env.flush();
+	assert.equal(savedValue, true, "Clicking Pine Switch persists allow_main_model=true");
+	assert.equal(switchEl.getAttribute("aria-checked"), "true");
+
+	await env.render(
+		createElement(SettingsDialog, {
+			page: "persona",
+			connected: true,
+			onClose: () => {},
+		}),
+	);
+	assert.ok(env.document.querySelector('[data-slot="empty"]'), "Persona page renders Pine Empty state");
+});
+
+test("SearchDialog filters results via InputGroup, clears query, handles Empty state and date picker", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	const pickedTasks = [];
+	const tasks = [
+		{
+			task: { id: "t-1", goal: "整理周报草稿", status: "completed", created_at: "2026-05-10T09:00:00Z" },
+			archived_at: null,
+		},
+	];
+	await env.render(
+		createElement(SearchDialog, {
+			open: true,
+			collapsed: false,
+			onOpenChange: () => {},
+			tasks,
+			archivedTasks: [],
+			automations: [],
+			events: [],
+			threads: [],
+			folders: [],
+			onSelectTask: (id) => pickedTasks.push(id),
+			onNavigate: () => {},
+			onOpenSettings: () => {},
+		}),
+	);
+
+	const inputGroup = env.container.querySelector('[data-slot="input-group"]');
+	assert.ok(inputGroup, "SearchDialog uses Pine InputGroup");
+	const input = env.container.querySelector('input[aria-label="搜索任务、对话或页面"]');
+	assert.ok(input);
+
+	await act(async () => {
+		setInputValue(env.window, input, "周报");
+	});
+	const option = env.container.querySelector('[role="option"]');
+	assert.ok(option?.textContent?.includes("整理周报草稿"), "Matching task appears in search results");
+	assert.ok(option.querySelector("mark"), "Matched query text is highlighted in <mark>");
+
+	await act(async () => {
+		option.click();
+	});
+	assert.deepEqual(pickedTasks, ["t-1"]);
+
+	await act(async () => {
+		setInputValue(env.window, input, "绝对不存在的关键词xyz");
+	});
+	assert.ok(env.container.querySelector('[data-slot="empty"]'), "No-match query renders Pine Empty");
+
+	const clearBtn = env.container.querySelector('button[aria-label="清空关键词"]');
+	assert.ok(clearBtn, "Clear button renders when query is non-empty");
+	await act(async () => {
+		clearBtn.click();
+	});
+	assert.equal(input.value, "");
+
+	const dateSection = env.container.querySelector('section[aria-label="日期选择器"]');
+	assert.ok(dateSection?.querySelector('[data-slot="card"]'), "Date picker renders inside Pine Card");
+	const dayBtn = dateSection.querySelector('button[aria-label$="-01"]');
+	assert.ok(dayBtn);
+	await act(async () => {
+		dayBtn.click();
+	});
+	assert.ok(env.container.textContent.includes("日期："), "Clicking calendar day activates date filter chip");
+});
+
+test("PageView renders Library Button rows, Empty tab, and Automation Pine Checkbox + Alert", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	const clickedTasks = [];
+	const tasks = [
+		{
+			task: { id: "task-1", goal: "完成 Pine Slice 4 视觉收尾", status: "completed", created_at: "2026-05-12T10:00:00Z" },
+			archived_at: "2026-05-12T12:00:00Z",
+		},
+	];
+	await env.render(
+		createElement(PageView, {
+			kind: "library",
+			tasks,
+			archivedTasks: [],
+			automations: [],
+			onTask: (id) => clickedTasks.push(id),
+		}),
+	);
+
+	const row = env.container.querySelector("button.pageview-row");
+	assert.ok(row?.textContent?.includes("完成 Pine Slice 4 视觉收尾"));
+	await act(async () => {
+		row.click();
+	});
+	assert.deepEqual(clickedTasks, ["task-1"]);
+
+	const fileTab = [...env.container.querySelectorAll('[data-slot="toggle-group-item"]')]
+		.find((el) => el.textContent?.trim() === "文件");
+	assert.ok(fileTab);
+	await act(async () => {
+		fileTab.click();
+	});
+	assert.ok(env.container.querySelector('[data-slot="empty"]')?.textContent?.includes("文件即将接入"));
+
+	const deterministicCalls = [];
+	await env.render(
+		createElement(PageView, {
+			kind: "automation",
+			tasks: [],
+			archivedTasks: [],
+			automations: [
+				{
+					id: "auto-1",
+					name: "关键邮件提醒",
+					enabled: true,
+					trigger_kind: "event",
+					action_kind: "router_work",
+					trigger: { source: "mail", include: ["发布"], deterministic: false },
+					action: {},
+					source_status: "blocked",
+					blocked_reason: "缺少用户设定",
+				},
+			],
+			onTask: () => {},
+			onDeterministicRule: async (item, checked) => {
+				deterministicCalls.push([item.id, checked]);
+			},
+		}),
+	);
+	assert.ok(env.container.querySelector('[data-slot="checkbox"]'), "Automation row uses Pine Checkbox");
+	assert.ok(env.container.querySelector('[data-slot="alert"]')?.textContent?.includes("缺少用户设定"), "Blocked automation renders Pine Alert");
+	assert.equal(deterministicCalls.length, 0);
+});
+
+test("PanelView and WorkersDialog render Pine Card, Skeleton, AlertAction, and Empty states", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	t.mock.method(globalThis, "fetch", async () => Response.json({ detail: "boom" }, { status: 500 }));
+
+	await env.render(
+		createElement(PanelView, {
+			panelId: "rss-demo",
+			cachedPanel: null,
+			onAskRouter: () => {},
+		}),
+	);
+	await env.flush();
+
+	assert.ok(env.container.querySelector('[data-slot="card"]'), "PanelView renders Pine Card header");
+	assert.ok(env.container.querySelector('[data-slot="alert-action"]'), "PanelView error alert renders AlertAction retry");
+	assert.ok(env.container.querySelector('[data-slot="empty"]'), "PanelView empty error state renders Pine Empty");
+
+	await env.render(
+		createElement(WorkersDialog, {
+			open: true,
+			onOpenChange: () => {},
+			workers: [],
+			activeCount: 0,
+			loading: false,
+			loadError: null,
+			onRetry: async () => {},
+			onPauseWorker: async () => ({}),
+			onResumeWorker: async () => ({}),
+		}),
+	);
+	const workersDialog = env.document.querySelector('[role="dialog"]');
+	assert.ok(workersDialog?.querySelector('[data-slot="empty"]')?.textContent?.includes("暂无后台 Worker"));
+	assert.ok(workersDialog?.querySelector('[data-slot="dialog-footer"]'), "WorkersDialog places close action in DialogFooter");
+});

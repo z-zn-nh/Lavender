@@ -2,13 +2,13 @@ import { useRef, useState } from "react";
 import type { WorkerKind, WorkerRunStatus, WorkerStatusView } from "./api";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { projectWorkerPanel } from "./threadContextModel";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { CardDescription } from "@/components/ui/card";
 import {
-  Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -75,25 +75,31 @@ export default function WorkersDialog({
 
   const pending = busy !== null || retrying;
   return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent showCloseButton={false} className="max-h-[min(36rem,82dvh)] overflow-y-auto">
+    <DialogContent showCloseButton={false} className="max-h-144 overflow-y-auto">
       <DialogHeader>
-        <DialogTitle>后台 Worker</DialogTitle>
+        <div className="flex items-center justify-between gap-2">
+          <DialogTitle>后台 Worker</DialogTitle>
+          {count !== null && (!loading || rows.length > 0) && (!loadError || rows.length > 0) && (
+            <Badge variant="secondary" role="status">{count} 活跃</Badge>
+          )}
+        </div>
         <DialogDescription>查看后台 Worker 与最新运行状态；暂停不会终止正在运行的任务。</DialogDescription>
       </DialogHeader>
-      {count !== null && (!loading || rows.length > 0) && (!loadError || rows.length > 0) && <Badge variant="secondary" role="status">{count} 活跃</Badge>}
       {loadError && <Alert variant="destructive">
         <AlertTitle>{loadError.restrictedLocal ? "仅本地受信任访问可查看后台 Worker" : "后台 Worker 列表同步失败"}</AlertTitle>
         {rows.length > 0 && <AlertDescription>当前展示上次缓存的数据。</AlertDescription>}
-        <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => void runAction("retry")}>
-          {retrying ? "重试中…" : "重试"}
-        </Button>
+        <AlertAction>
+          <Button type="button" size="xs" variant="outline" disabled={pending} onClick={() => void runAction("retry")}>
+            {retrying ? "重试中…" : "重试"}
+          </Button>
+        </AlertAction>
       </Alert>}
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {rows.length === 0 && (loading && !loadError
-        ? <Skeleton role="status" aria-label="正在加载后台 Worker" />
-        : !loadError && <CardDescription>暂无后台 Worker</CardDescription>)}
+        ? <Skeleton role="status" aria-label="正在加载后台 Worker" className="h-14 w-full" />
+        : !loadError && <Empty className="py-6"><EmptyDescription>暂无后台 Worker</EmptyDescription></Empty>)}
       {rows.length > 0 && <ScrollArea>
-        <ItemGroup aria-label="后台 Worker 列表">
+        <ItemGroup aria-label="后台 Worker 列表" className="gap-2">
           {rows.map(worker => {
             const status = registrationStatus(worker.status);
             const action = status.action;
@@ -101,15 +107,17 @@ export default function WorkersDialog({
             const run = worker.latestRun;
             return <Item key={worker.id} role="listitem" variant="outline" size="sm" aria-busy={rowBusy}>
               <ItemContent>
-                <ItemTitle>{worker.executor ?? "未知执行器"}</ItemTitle>
-                {worker.kind && <Badge variant="outline">{KIND_LABELS[worker.kind]}</Badge>}
-                <Badge variant={worker.active ? "default" : "secondary"}>{status.label}</Badge>
-                {worker.active && <Badge variant="outline">有排队或运行</Badge>}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ItemTitle>{worker.executor ?? "未知执行器"}</ItemTitle>
+                  {worker.kind && <Badge variant="outline">{KIND_LABELS[worker.kind]}</Badge>}
+                  <Badge variant={worker.active ? "default" : "secondary"}>{status.label}</Badge>
+                  {worker.active && <Badge variant="outline">有排队或运行</Badge>}
+                </div>
                 {worker.outputTarget && <ItemDescription>输出：{worker.outputTarget}</ItemDescription>}
-                <ItemDescription>{run ? `最近运行：${RUN_LABELS[run.status]}${run.createdAt ? ` · ${new Date(run.createdAt).toLocaleString("zh-CN")}` : ""}` : "暂无运行记录"}</ItemDescription>
+                <ItemDescription className="tabular-nums">{run ? `最近运行：${RUN_LABELS[run.status]}${run.createdAt ? ` · ${new Date(run.createdAt).toLocaleString("zh-CN")}` : ""}` : "暂无运行记录"}</ItemDescription>
               </ItemContent>
               {action && <ItemActions>
-				<Button type="button" size="sm" variant="outline" disabled={pending}
+                <Button type="button" size="sm" variant="outline" disabled={pending}
                   onClick={() => void runAction(action, worker.id)}>
                   {rowBusy ? (busy.action === "resume" ? "恢复中…" : "暂停中…") : action === "resume" ? "恢复" : "暂停"}
                 </Button>
@@ -118,7 +126,9 @@ export default function WorkersDialog({
           })}
         </ItemGroup>
       </ScrollArea>}
-      <DialogClose asChild><Button type="button" variant="ghost">关闭</Button></DialogClose>
+      <DialogFooter>
+        <DialogClose asChild><Button type="button" variant="ghost">关闭</Button></DialogClose>
+      </DialogFooter>
     </DialogContent>
   </Dialog>;
 }

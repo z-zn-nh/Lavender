@@ -967,7 +967,7 @@ function CodeBlockView({ lang, value }: { lang?: string; value: string }) {
 		),
 		createElement(
 			"pre",
-			{ className: "overflow-x-auto px-3 py-2.5 text-[0.82em] leading-relaxed" },
+			{ className: "overflow-x-auto px-3 py-2.5 text-xs leading-relaxed" },
 			createElement("code", { className: "font-mono whitespace-pre text-foreground" }, value),
 		),
 	);
@@ -979,8 +979,8 @@ function TaskCheckIcon({ checked }: { checked: boolean }) {
 		{
 			"aria-hidden": "true",
 			className: checked
-				? "mt-[4px] inline-flex size-3.5 shrink-0 items-center justify-center rounded-[4px] border border-primary bg-primary text-primary-foreground"
-				: "mt-[4px] inline-flex size-3.5 shrink-0 items-center justify-center rounded-[4px] border border-input bg-background/60",
+				? "mt-[4px] inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm border border-primary bg-primary text-primary-foreground"
+				: "mt-[4px] inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm border border-input bg-background/60",
 		},
 		checked
 			? createElement(
@@ -1042,7 +1042,7 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: r
 				"code",
 				{
 					key,
-					className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-foreground",
+					className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-xs text-foreground",
 				},
 				token.value,
 			);
@@ -1052,7 +1052,7 @@ function inlineNodes(tokens: InlineToken[], keyPrefix: string, mentionTitles?: r
 					return createElement("code", {
 						key,
 						"data-slot": "markdown-math-inline",
-						className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-[0.85em] text-foreground",
+						className: "rounded bg-[var(--inline-code)] px-1.5 py-0.5 font-mono text-xs text-foreground",
 					}, `$${token.value}$`);
 				}
 				return createElement("span", {
@@ -1087,7 +1087,7 @@ export function Markdown({ text, mentionTitles }: { text: string; mentionTitles?
 						return createElement("pre", {
 							key,
 							"data-slot": "markdown-math-block",
-							className: "my-2 max-w-full overflow-x-auto rounded-lg border border-border bg-muted px-3 py-2 font-mono text-[0.82em] text-foreground",
+							className: "my-2 max-w-full overflow-x-auto rounded-lg border border-border bg-muted px-3 py-2 font-mono text-xs text-foreground",
 						}, block.value);
 					}
 					return createElement("div", {

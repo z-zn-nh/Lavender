@@ -17,6 +17,16 @@ export interface LotionTheme {
   dark: LotionPalette | null;
 }
 
+export const DEFAULT_THEME_META_COLORS = {
+  light: "#ffffff",
+  dark: "#0b0b0c",
+} as const;
+
+export const DEFAULT_THEME_PREVIEW = {
+  light: { background: "#ffffff", text: "#09090b", accent: "#18181b" },
+  dark: { background: "#0b0b0c", text: "#fafafa", accent: "#fafafa" },
+} as const;
+
 export const LOTION_THEMES: readonly LotionTheme[] = [
   {
     "id": "paper",

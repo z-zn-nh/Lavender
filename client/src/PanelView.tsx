@@ -4,10 +4,12 @@ import type { RssPanelResponse } from "./api";
 import { ApiError, getPanel } from "./api";
 import type { ResourceErrorInfo } from "./useWorkspace";
 import { errorText } from "./workspaceModel";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
 
 function formatItemTime(iso: string): string {
   const parsed = new Date(iso);
@@ -81,16 +83,16 @@ export default function PanelView({
       aria-label="R 的产出现在面板"
       className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasTopBanner ? "pt-3" : "pt-[calc(var(--titlebar-h)+16px)]"}`}
     >
-      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
-        <Card className="py-3">
-          <CardHeader className="px-4">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+        <Card size="sm">
+          <CardHeader>
             <div className="flex min-w-0 items-center gap-3">
-              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--sidebar-hover)] text-foreground">
-                <Newspaper className="size-[18px]" strokeWidth={1.75} />
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                <Newspaper className="size-4" strokeWidth={1.75} />
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <CardTitle className="truncate text-sm font-semibold">
+                  <CardTitle className="truncate">
                     RSS 订阅面板 · {panel?.id ?? panelId}
                   </CardTitle>
                   <Badge variant={panel?.enabled ? "default" : "secondary"}>
@@ -129,49 +131,57 @@ export default function PanelView({
         </Card>
 
         {activeError && (
-          <Alert variant="destructive" className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
-            <AlertDescription className="col-start-1 min-w-0 flex-1 break-words text-xs">
+          <Alert variant="destructive">
+            <AlertDescription className="break-words text-xs">
               {activeError.message}
               {items.length > 0 ? "（当前展示上次缓存内容）" : ""}
             </AlertDescription>
-            <Button
-              type="button"
-              variant="link"
-              size="xs"
-              onClick={() => {
-                void loadPanel();
-                onRetryList?.();
-              }}
-              className="h-auto shrink-0 p-0"
-            >
-              重试
-            </Button>
+            <AlertAction>
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                onClick={() => {
+                  void loadPanel();
+                  onRetryList?.();
+                }}
+              >
+                重试
+              </Button>
+            </AlertAction>
           </Alert>
         )}
 
         {items.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border px-6 py-12 text-center">
-            <p className="text-sm font-semibold text-foreground">
-              {loading
-                ? "正在加载面板内容…"
-                : activeError
-                  ? (activeError.restrictedLocal ? "当前访问受限，无法读取面板（403）" : "面板内容加载失败")
-                  : "暂无面板条目"}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {activeError
-                ? "请确认本地服务连接正常后点击重试。"
-                : "后台 Worker 同步并提交新内容后，只读条目会显示在这里。"}
-            </p>
-          </div>
+          loading ? (
+            <div className="flex flex-col gap-2" role="status" aria-label="正在加载面板内容">
+              <Skeleton className="h-16 w-full rounded-xl" />
+              <Skeleton className="h-16 w-full rounded-xl" />
+            </div>
+          ) : (
+            <Empty className="border py-12">
+              <EmptyHeader>
+                <EmptyTitle>
+                  {activeError
+                    ? (activeError.restrictedLocal ? "当前访问受限，无法读取面板（403）" : "面板内容加载失败")
+                    : "暂无面板条目"}
+                </EmptyTitle>
+                <EmptyDescription className="text-xs">
+                  {activeError
+                    ? "请确认本地服务连接正常后点击重试。"
+                    : "后台 Worker 同步并提交新内容后，只读条目会显示在这里。"}
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          )
         ) : (
           <ul className="flex flex-col gap-2">
             {items.map((item) => (
               <li key={`${item.source_event_id}-${item.received_at}`}>
-                <Card className="gap-1.5 py-3">
-                  <CardContent className="flex flex-col gap-1.5 px-4">
+                <Card size="sm">
+                  <CardContent className="flex flex-col gap-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                      <Badge variant="outline" className="px-1.5 py-0 text-xs">
+                      <Badge variant="outline">
                         <ShieldAlert className="size-3" strokeWidth={1.75} />
                         <span>外部来源 · {item.trust}</span>
                       </Badge>

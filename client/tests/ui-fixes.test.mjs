@@ -4,8 +4,8 @@ import { test } from "node:test";
 
 const settings = await readFile(new URL("../src/SettingsDialog.tsx", import.meta.url), "utf8");
 
-test("Flash fallback preference is rendered as an accessible slider switch", () => {
-  assert.match(settings, /role="switch" aria-checked=\{allowMainModel === true\}/);
-  assert.match(settings, /allowMainModel \? "bg-primary" : "bg-foreground\/\[0\.14\]"/);
+test("Flash fallback preference is rendered as an accessible Pine Switch", () => {
+  assert.match(settings, /<Switch[\s\S]*?checked=\{allowMainModel === true\}[\s\S]*?aria-label="未配置 Flash 时允许主力模型代审"/);
   assert.doesNotMatch(settings, /<input type="checkbox" role="switch"/);
+  assert.doesNotMatch(settings, /<button[^>]*role="switch"/);
 });

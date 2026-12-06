@@ -5,6 +5,15 @@ import type { NavTarget, SettingsPage } from "./Sidebar";
 import { Icon } from "./ui";
 import { folderDisplayName, threadMetaLabel } from "./v5WorkspaceModel";
 import { elapsedText, record, taskStatusLabels, text } from "./workspaceModel";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import {
+	InputGroup,
+	InputGroupAddon,
+	InputGroupButton,
+	InputGroupInput,
+} from "@/components/ui/input-group";
 
 type SearchGroup = "线程" | "任务" | "聊天" | "导航";
 
@@ -55,7 +64,7 @@ function highlightMatch(value: string, query: string) {
 	const end = idx + query.length;
 	return <>
 		{value.slice(0, idx)}
-		<mark className="rounded-[3px] bg-accent px-0.5 text-foreground">{value.slice(idx, end)}</mark>
+		<mark className="rounded-xs bg-accent px-0.5 text-foreground">{value.slice(idx, end)}</mark>
 		{value.slice(end)}
 	</>;
 }
@@ -336,12 +345,13 @@ export default function SearchDialog({
 		aria-label="搜索任务、对话与日期"
 		data-state={open ? "open" : "closed"}
 		data-collapsed={collapsed ? "true" : "false"}
-		className="search-drawer absolute inset-y-0 left-0 z-[55] flex w-[var(--left-w)] flex-col gap-2.5 px-3 pb-3 pt-[48px]">
-		{/* CAD Top row: capsule 搜索框 + adjacent small circular close button */}
+		className="search-drawer absolute inset-y-0 left-0 z-[55] flex w-(--left-w) flex-col gap-2.5 px-3 pb-3 pt-[48px]">
 		<div className="flex shrink-0 items-center gap-2">
-			<div className="search-pill flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-border bg-foreground/[0.04] px-3.5 transition-colors focus-within:border-ring/60 focus-within:bg-background/60">
-				<Icon name="search" size={14} className="shrink-0 text-muted-foreground" />
-				<input
+			<InputGroup className="search-pill flex-1 bg-muted/40">
+				<InputGroupAddon align="inline-start">
+					<Icon name="search" size={14} />
+				</InputGroupAddon>
+				<InputGroupInput
 					ref={inputRef}
 					type="text"
 					value={query}
@@ -349,52 +359,63 @@ export default function SearchDialog({
 					placeholder="搜索…"
 					onChange={event => { setQuery(event.currentTarget.value); setActiveIndex(0); }}
 					onKeyDown={handleInputKeyDown}
-					className="h-full min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+					className="text-xs"
 				/>
-				{trimmed && <button
-					type="button"
-					aria-label="清空关键词"
-					onClick={() => { setQuery(""); inputRef.current?.focus(); }}
-					className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground">
-					<Icon name="close" size={11} />
-				</button>}
-			</div>
-			<button
+				{trimmed && (
+					<InputGroupAddon align="inline-end">
+						<InputGroupButton
+							type="button"
+							size="icon-xs"
+							aria-label="清空关键词"
+							onClick={() => { setQuery(""); inputRef.current?.focus(); }}
+						>
+							<Icon name="close" size={11} />
+						</InputGroupButton>
+					</InputGroupAddon>
+				)}
+			</InputGroup>
+			<Button
 				type="button"
+				variant="outline"
+				size="icon-sm"
 				aria-label="关闭搜索"
 				onClick={() => onOpenChange(false)}
-				className="search-close-circle flex size-9 shrink-0 items-center justify-center rounded-full border border-border bg-foreground/[0.04] text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground">
+				className="search-close-circle shrink-0"
+			>
 				<Icon name="close" size={14} />
-			</button>
+			</Button>
 		</div>
 
-		{selectedDate && <div className="flex shrink-0 items-center justify-between rounded-full border border-border bg-foreground/[0.04] px-3 py-1 text-xs">
-			<span className="truncate text-foreground">日期：{selectedDate}</span>
-			<button type="button" onClick={() => setSelectedDate(null)}
-				className="shrink-0 text-foreground transition-colors hover:text-muted-foreground">清除</button>
+		{selectedDate && <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-muted/50 px-2.5 py-1 text-xs">
+			<span className="truncate tabular-nums text-foreground">日期：{selectedDate}</span>
+			<Button type="button" variant="ghost" size="xs" onClick={() => setSelectedDate(null)}>清除</Button>
 		</div>}
 
 		{/* Scrollable results list */}
 		<div className="min-h-0 flex-1 overflow-y-auto py-0.5" role="listbox" aria-label="搜索结果">
-			{results.length === 0 ? <div className="flex h-full min-h-[120px] flex-col items-center justify-center px-3 text-center">
-				<p className="text-xs text-muted-foreground">没有找到匹配的内容</p>
-			</div> : results.map((item, idx) => {
+			{results.length === 0 ? (
+				<Empty className="h-full min-h-32 p-4">
+					<EmptyDescription className="text-xs">没有找到匹配的内容</EmptyDescription>
+				</Empty>
+			) : results.map((item, idx) => {
 				const selected = idx === activeIndex;
 				const prevGroup = idx > 0 ? results[idx - 1].group : null;
 				const showHeader = item.group !== prevGroup;
 				return <div key={item.id}>
-					{showHeader && <div className="px-2 pb-1 pt-2 text-xs font-semibold text-muted-foreground first:pt-0.5">
+					{showHeader && <div className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground first:pt-0.5">
 						{item.group}
 					</div>}
-					<button
+					<Button
 						ref={el => { rowRefs.current[idx] = el; }}
 						type="button"
 						role="option"
 						aria-selected={selected}
+						variant={selected ? "secondary" : "ghost"}
 						onMouseEnter={() => setActiveIndex(idx)}
 						onClick={item.onSelect}
-						className={`search-result-row flex w-full items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors duration-100 ${selected ? "bg-foreground/[0.08] text-foreground" : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"}`}>
-						<span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-foreground/[0.05] text-muted-foreground">
+						className="search-result-row h-auto w-full justify-start gap-2 rounded-lg px-2 py-1.5 text-left font-normal"
+					>
+						<span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
 							<Icon name={item.icon === "chat" ? "sparkle" : (item.icon ?? "search")} size={12} />
 						</span>
 						<span className="min-w-0 flex-1">
@@ -402,47 +423,51 @@ export default function SearchDialog({
 							{item.subtitle && <span className="block truncate text-xs text-muted-foreground">{item.subtitle}</span>}
 						</span>
 						{item.trailing && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{item.trailing}</span>}
-					</button>
+					</Button>
 				</div>;
 			})}
 		</div>
 
-		{/* CAD Bottom-left card: compact monthly 日期选择器 */}
-		<section aria-label="日期选择器" className="search-date-picker shrink-0 rounded-[14px] border border-border bg-foreground/[0.03] p-2.5">
-			<div className="mb-1.5 flex items-center justify-between px-0.5">
-				<span className="text-xs font-semibold text-foreground">{monthCursor.year}年{monthCursor.month + 1}月</span>
-				<div className="flex items-center gap-0.5">
-					<button type="button" aria-label="上个月" onClick={() => stepMonth(-1)}
-						className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
-						<Icon name="back" size={12} />
-					</button>
-					<button type="button" aria-label="下个月" onClick={() => stepMonth(1)}
-						className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
-						<Icon name="back" size={12} className="rotate-180" />
-					</button>
-				</div>
-			</div>
-			<div className="mb-1 grid grid-cols-7 text-center text-xs text-muted-foreground">
-				{WEEKDAYS.map(w => <span key={w}>{w}</span>)}
-			</div>
-			<div className="grid grid-cols-7 gap-0.5">
-				{calendarCells.map((cell, idx) => {
-					if (!cell) return <span key={`blank:${idx}`} className="h-6" aria-hidden="true" />;
-					const isSelected = selectedDate === cell.key;
-					const isToday = todayKey === cell.key;
-					const hasActivity = activityDays.has(cell.key);
-					return <button
-						key={cell.key}
-						type="button"
-						aria-label={cell.key}
-						aria-pressed={isSelected}
-						onClick={() => setSelectedDate(prev => (prev === cell.key ? null : cell.key))}
-						className={`relative flex h-6 w-full items-center justify-center rounded-full text-xs tabular-nums transition-colors ${isSelected ? "bg-primary font-semibold text-primary-foreground" : isToday ? "ring-1 ring-ring/50 text-foreground hover:bg-foreground/[0.06]" : "text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"}`}>
-						<span>{cell.day}</span>
-						{hasActivity && !isSelected && <span aria-hidden="true" className="absolute bottom-0.5 size-1 rounded-full bg-primary" />}
-					</button>;
-				})}
-			</div>
+		<section aria-label="日期选择器" className="search-date-picker shrink-0">
+			<Card size="sm" className="gap-1.5 py-2.5">
+				<CardContent className="px-2.5">
+					<div className="mb-1.5 flex items-center justify-between px-0.5">
+						<span className="text-xs font-medium tabular-nums text-foreground">{monthCursor.year}年{monthCursor.month + 1}月</span>
+						<div className="flex items-center gap-0.5">
+							<Button type="button" variant="ghost" size="icon-xs" aria-label="上个月" onClick={() => stepMonth(-1)}>
+								<Icon name="back" size={12} />
+							</Button>
+							<Button type="button" variant="ghost" size="icon-xs" aria-label="下个月" onClick={() => stepMonth(1)}>
+								<Icon name="back" size={12} className="rotate-180" />
+							</Button>
+						</div>
+					</div>
+					<div className="mb-1 grid grid-cols-7 text-center text-xs text-muted-foreground">
+						{WEEKDAYS.map(w => <span key={w}>{w}</span>)}
+					</div>
+					<div className="grid grid-cols-7 gap-0.5">
+						{calendarCells.map((cell, idx) => {
+							if (!cell) return <span key={`blank:${idx}`} className="h-6" aria-hidden="true" />;
+							const isSelected = selectedDate === cell.key;
+							const isToday = todayKey === cell.key;
+							const hasActivity = activityDays.has(cell.key);
+							return <Button
+								key={cell.key}
+								type="button"
+								variant={isSelected ? "default" : "ghost"}
+								size="xs"
+								aria-label={cell.key}
+								aria-pressed={isSelected}
+								onClick={() => setSelectedDate(prev => (prev === cell.key ? null : cell.key))}
+								className={`relative h-6 w-full px-0 text-xs tabular-nums ${isSelected ? "font-semibold" : isToday ? "ring-1 ring-ring/50 text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+							>
+								<span>{cell.day}</span>
+								{hasActivity && !isSelected && <span aria-hidden="true" className="absolute bottom-0.5 size-1 rounded-full bg-primary" />}
+							</Button>;
+						})}
+					</div>
+				</CardContent>
+			</Card>
 		</section>
 	</aside>;
 }

@@ -1,6 +1,7 @@
 import type { Approval, InboxDetail, LavenderEvent, ProviderWait, TaskView } from "./api";
 import {
   DEFAULT_COLOR_THEME_ID,
+  DEFAULT_THEME_META_COLORS,
   THEME_CSS_VAR_KEYS,
   deriveThemeCssVars,
   isValidColorThemeId,
@@ -131,7 +132,7 @@ export function applyTheme(theme: ThemeMode, persist = true): ThemeMode {
     root.classList.toggle("dark", theme === "dark");
     root.classList.toggle("light", theme === "light");
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "light" ? "#ffffff" : "#0b0b0c");
+    if (meta) meta.setAttribute("content", DEFAULT_THEME_META_COLORS[theme]);
   }
   if (persist) {
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
@@ -180,7 +181,7 @@ export function applyColorTheme(
         root.style.removeProperty(key);
       }
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute("content", effectiveMode === "light" ? "#ffffff" : "#0b0b0c");
+      if (meta) meta.setAttribute("content", DEFAULT_THEME_META_COLORS[effectiveMode]);
     }
   }
 

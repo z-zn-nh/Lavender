@@ -3413,7 +3413,7 @@ export default function Chat({
 				)}
 				<div className="chat-column flex flex-col gap-2">
 					{visibleHandles.length > 0 && (
-						<section className="rounded-lg border border-border bg-card px-3 py-2" aria-label="轻后台操作">
+						<section className="rounded-lg bg-card px-3 py-2 ring-1 ring-foreground/10" aria-label="轻后台操作">
 							<h3 className="text-xs font-medium text-foreground">正在执行的轻后台操作</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{visibleHandles.map(handle => (
@@ -3428,7 +3428,7 @@ export default function Chat({
 					)}
 
 					{providerWaits.length > 0 && (
-						<section className="rounded-lg border border-border bg-card px-3 py-2" aria-label="供应商排队">
+						<section className="rounded-lg bg-card px-3 py-2 ring-1 ring-foreground/10" aria-label="供应商排队">
 							<h3 className="text-xs font-medium text-foreground">供应商排队中</h3>
 							<ul className="mt-1 max-h-32 overflow-y-auto">
 								{providerWaits.map(wait => <ProviderWaitRow key={wait.id} wait={wait} />)}

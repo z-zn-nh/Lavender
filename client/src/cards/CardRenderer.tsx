@@ -477,16 +477,17 @@ function RenderBlock({
             variant={isSelected ? "muted" : "default"}
             className={itemLayoutClass}
           >
-            <button
+            <Button
               type="button"
-              className="text-left"
+              variant="ghost"
+              className="h-auto justify-start text-left font-normal"
               disabled={ctx.frozen || ctx.submitting}
               onClick={() =>
                 void ctx.setField(block.field!, block.value!, block.instantSubmit)
               }
             >
               {inner}
-            </button>
+            </Button>
           </Item>
         )
       }
@@ -928,8 +929,10 @@ function RenderBlock({
                       : "border-border/80 hover:bg-accent/50"
                   )}
                 >
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    className="h-auto justify-between text-left font-normal"
                     disabled={ctx.frozen || ctx.submitting || atCap}
                     onClick={() => {
                       if (ctx.frozen || ctx.submitting) return
@@ -947,7 +950,7 @@ function RenderBlock({
                         <Check className="size-4" />
                       </ItemActions>
                     )}
-                  </button>
+                  </Button>
                 </Item>
               )
             })}

@@ -74,7 +74,7 @@ export function GitHubConnector({ filter, targets }: {
 
   if (snapshot && !loadError && filter !== "all" && (filter === "configured") !== snapshot.status.enabled) return null;
   const blocked = loading || loadError || saving;
-  return <Card aria-label="GitHub 通知" aria-busy={loading || saving}>
+  return <Card size="sm" aria-label="GitHub 通知" aria-busy={loading || saving}>
     <CardHeader>
       <CardTitle>GitHub 通知</CardTitle>
       <CardDescription>只读采集通知，不会在 GitHub 上执行任何操作。令牌由 Core 环境配置。</CardDescription>

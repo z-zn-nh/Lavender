@@ -1,7 +1,11 @@
-import { LOTION_THEMES } from "./lotionThemesData.ts";
+import {
+	DEFAULT_THEME_META_COLORS,
+	DEFAULT_THEME_PREVIEW,
+	LOTION_THEMES,
+} from "./lotionThemesData.ts";
 import type { LotionPalette, LotionTheme } from "./lotionThemesData.ts";
 
-export { LOTION_THEMES };
+export { DEFAULT_THEME_META_COLORS, DEFAULT_THEME_PREVIEW, LOTION_THEMES };
 export type { LotionPalette, LotionTheme };
 
 export const DEFAULT_COLOR_THEME_ID = "default" as const;

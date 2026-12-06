@@ -85,7 +85,7 @@ export function MailConnector({ filter }: { filter: "all" | "connected" | "disco
 
   if (status && !loadError && filter !== "all" && (filter === "connected") !== state.connected) return null;
   const blocked = reading || pending !== null;
-  return <Card aria-label="Gmail" aria-busy={blocked}>
+  return <Card size="sm" aria-label="Gmail" aria-busy={blocked}>
     <CardHeader>
       <CardTitle>Gmail</CardTitle>
       <CardDescription>只读采集邮件通知，不发送邮件。</CardDescription>

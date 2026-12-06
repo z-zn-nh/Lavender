@@ -34,6 +34,7 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "@/components/ui/dialog";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Progress } from "@/components/ui/progress";
 
 function CategoryLucideIcon({ category }: { category: FileCategory }) {
@@ -127,8 +128,8 @@ export function FileAttachmentCard({
 					isError
 						? "bg-destructive/10 ring-destructive/70"
 						: mode === "draft"
-							? "bg-card text-card-foreground ring-border"
-							: "bg-muted/60 text-foreground ring-border"
+							? "bg-card text-card-foreground ring-foreground/10"
+							: "bg-muted/60 text-foreground ring-foreground/10"
 				}`}
 			>
 				<div
@@ -236,7 +237,7 @@ export function DraftImageCard({
 		>
 			<div
 				className={`relative flex size-full items-center justify-center overflow-hidden rounded-lg ring-1 transition-colors ${
-					isError ? "bg-destructive/10 ring-destructive/75" : "bg-card ring-border"
+					isError ? "bg-destructive/10 ring-destructive/75" : "bg-card ring-foreground/10"
 				}`}
 			>
 				<img
@@ -394,7 +395,7 @@ export function ScatteredPhotoStack({
 						variant="ghost"
 						onClick={() => onOpenImagePreview(images, idx)}
 						aria-label={`预览图片 ${img.filename}（第 ${idx + 1} / ${images.length} 张）`}
-						className="relative h-28 w-24 shrink-0 overflow-hidden rounded-lg bg-card p-0 ring-1 ring-border hover:ring-foreground/30 sm:h-32 sm:w-28"
+						className="relative h-28 w-24 shrink-0 overflow-hidden rounded-lg bg-card p-0 ring-1 ring-foreground/10 hover:ring-foreground/30 sm:h-32 sm:w-28"
 					>
 						<img src={img.url} alt={img.filename} className="size-full object-cover" />
 						{isTopmost && extraCount > 0 && (
@@ -523,11 +524,15 @@ export function DragDropOverlay({ active }: { active: boolean }) {
 			data-slot="prompt-input-drop-overlay"
 			className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-6"
 		>
-			<div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-8 py-6 text-center">
-				<UploadCloud className="size-7 text-primary" aria-hidden="true" />
-				<p className="text-sm font-medium text-foreground">松开即可添加附件</p>
-				<p className="text-xs text-muted-foreground">支持图片与常用文档、表格、压缩包、代码文件</p>
-			</div>
+			<Empty className="max-w-sm flex-none border bg-card px-8 py-6">
+				<EmptyHeader>
+					<EmptyMedia variant="icon">
+						<UploadCloud className="size-5 text-primary" aria-hidden="true" />
+					</EmptyMedia>
+					<EmptyTitle>松开即可添加附件</EmptyTitle>
+					<EmptyDescription className="text-xs">支持图片与常用文档、表格、压缩包、代码文件</EmptyDescription>
+				</EmptyHeader>
+			</Empty>
 		</div>,
 		document.body,
 	);

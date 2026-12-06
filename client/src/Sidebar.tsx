@@ -1,5 +1,4 @@
-import { useMemo, useState, useEffect } from "react";
-import type { CSSProperties } from "react";
+import { useMemo, useState, useEffect, type CSSProperties } from "react";
 import {
 	Activity,
 	Blocks,
@@ -587,8 +586,8 @@ export default function Sidebar(props: SidebarProps) {
 					<SidebarProvider
 						open={!props.collapsed}
 						onOpenChange={(open) => props.onToggleCollapsed?.(!open)}
-						className="h-full min-h-0 w-[var(--left-w)] min-w-0"
 						style={{ "--sidebar-width": "var(--left-w)" } as CSSProperties}
+						className="h-full min-h-0 w-(--left-w) min-w-0"
 					>
 						<SidebarInner {...props} hideRail />
 					</SidebarProvider>
@@ -603,13 +602,13 @@ export default function Sidebar(props: SidebarProps) {
 			aria-hidden={props.collapsed}
 		>
 			<div
-				className={`flex h-full w-[var(--left-w)] flex-col bg-sidebar transition-opacity duration-200 ease-out ${props.collapsed ? "opacity-0" : "opacity-100"}`}
+				className={`flex h-full w-(--left-w) flex-col bg-sidebar transition-opacity duration-200 ease-out ${props.collapsed ? "opacity-0" : "opacity-100"}`}
 			>
 				<SidebarProvider
 					open={!props.collapsed}
 					onOpenChange={(open) => props.onToggleCollapsed?.(!open)}
-					className="h-full min-h-0 w-[var(--left-w)] min-w-0"
 					style={{ "--sidebar-width": "var(--left-w)" } as CSSProperties}
+					className="h-full min-h-0 w-(--left-w) min-w-0"
 				>
 					<SidebarInner {...props} />
 				</SidebarProvider>

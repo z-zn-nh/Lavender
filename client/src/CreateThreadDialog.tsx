@@ -179,7 +179,7 @@ export function CreateThreadDialog({
 										<ChevronDown className="size-4 shrink-0 opacity-60" />
 									</Button>
 								</DropdownMenuTrigger>
-								<DropdownMenuContent className="w-[var(--radix-dropdown-menu-trigger-width)]">
+								<DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width)">
 									<DropdownMenuRadioGroup value={selectedFolder?.id ?? ""} onValueChange={setFolderId}>
 										{folders.map((folder) => (
 											<DropdownMenuRadioItem key={folder.id} value={folder.id}>
@@ -211,7 +211,7 @@ export function CreateThreadDialog({
 										<ChevronDown className="size-4 shrink-0 opacity-60" />
 									</Button>
 								</DropdownMenuTrigger>
-								<DropdownMenuContent className="w-[var(--radix-dropdown-menu-trigger-width)]">
+								<DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width)">
 									<DropdownMenuRadioGroup
 										value={adapter}
 										onValueChange={(value) => {

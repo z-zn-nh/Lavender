@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { getLegacyBindings, getRssBindings, getRssWatches, setRssBinding, setRssWatch } from "./api";
 import type { AutomationItem, LegacyBinding, RssBinding, TaskView } from "./api";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { RssRebindDialog } from "./RssRebindDialog";
 import { GitHubConnector } from "./GitHubConnector";
@@ -20,6 +26,9 @@ const statusLabels: Record<string, string> = {
 	cancelled: "已取消",
 };
 
+const SELECT_FIELD_CLASS =
+	"h-8 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
+
 function timeLabel(iso: string | null | undefined): string {
 	if (!iso) return "-";
 	const date = new Date(iso);
@@ -36,8 +45,8 @@ function triggerSummary(item: AutomationItem): string {
 	return `事件 · ${source} · ${action}`;
 }
 
-/** Generic main-area page (TASK-26 / TASK-31): aligned title, centered filter
-    tabs with a sliding pill, lightweight borderless list rows, and 16px bottom margin. */
+/** Generic main-area page (TASK-26 / TASK-31 / Pine Slice 4): centered filter
+    tabs, Pine flat list rows, Card-based connector settings, and Empty states. */
 export default function PageView({ kind, tasks, archivedTasks, automations, hasTopBanner = false, onTask, onToggleAutomation,
     onReanchorAutomation, onConvertAutomationToReminder, onDeterministicRule }: {
 	kind: PageKind;
@@ -155,40 +164,58 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 	}, [automations, filter]);
 
 	function empty(text: string) {
-		return <div className="pageview-empty flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">{text}</div>;
+		return (
+			<Empty className="pageview-empty h-full">
+				<EmptyDescription>{text}</EmptyDescription>
+			</Empty>
+		);
 	}
 
 	function taskRow(item: TaskView) {
 		const archived = Boolean(item.archived_at ?? item.task.archived_at);
-		return <button key={item.task.id} type="button" onClick={() => onTask(item.task.id)}
-			className="pageview-row flex w-full items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
-			<span className="flex min-w-0 flex-1 flex-col gap-0.5">
-				<span className="truncate text-sm text-foreground">{item.task.goal}</span>
-				<span className="text-xs text-muted-foreground">
-					{statusLabels[item.task.status] ?? item.task.status} · {timeLabel(item.task.created_at)}
+		return (
+			<Button
+				key={item.task.id}
+				type="button"
+				variant="ghost"
+				onClick={() => onTask(item.task.id)}
+				className="pageview-row h-auto w-full justify-between gap-3 rounded-lg px-4 py-3 text-left font-normal"
+			>
+				<span className="flex min-w-0 flex-1 flex-col gap-0.5">
+					<span className="truncate text-sm text-foreground">{item.task.goal}</span>
+					<span className="text-xs tabular-nums text-muted-foreground">
+						{statusLabels[item.task.status] ?? item.task.status} · {timeLabel(item.task.created_at)}
+					</span>
 				</span>
-			</span>
-			{archived && <Badge variant="secondary" className="shrink-0">已归档</Badge>}
-		</button>;
+				{archived && <Badge variant="secondary" className="shrink-0">已归档</Badge>}
+			</Button>
+		);
 	}
 
 	function automationRow(item: AutomationItem) {
 		const paused = !item.enabled;
 		if (item.legacy) {
-			return <button key={item.id} type="button" onClick={() => onTask(item.id)}
-				className="pageview-row flex w-full items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
-				<span className="flex min-w-0 flex-1 flex-col gap-0.5">
-					<span className="truncate text-sm text-foreground">{item.name}</span>
-					<span className="text-xs text-muted-foreground">{triggerSummary(item)}</span>
-				</span>
-				{paused && <Badge variant="outline" className="pageview-paused shrink-0">已暂停</Badge>}
-			</button>;
+			return (
+				<Button
+					key={item.id}
+					type="button"
+					variant="ghost"
+					onClick={() => onTask(item.id)}
+					className="pageview-row h-auto w-full justify-between gap-3 rounded-lg px-4 py-3 text-left font-normal"
+				>
+					<span className="flex min-w-0 flex-1 flex-col gap-0.5">
+						<span className="truncate text-sm text-foreground">{item.name}</span>
+						<span className="text-xs text-muted-foreground">{triggerSummary(item)}</span>
+					</span>
+					{paused && <Badge variant="outline" className="pageview-paused shrink-0">已暂停</Badge>}
+				</Button>
+			);
 		}
 		const precise = [item.trigger.include, item.trigger.from].some(list => Array.isArray(list)
 			&& list.some(value => typeof value === "string" && value.trim()));
 		const deterministic = item.trigger.deterministic === true;
 		return <div key={item.id}
-			className="pageview-row flex w-full flex-wrap items-center gap-3 rounded-[10px] px-4 py-3 text-left transition-colors duration-150 hover:bg-foreground/[0.05]">
+			className="pageview-row flex w-full flex-wrap items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors duration-150 hover:bg-muted/50">
 			<span className="flex min-w-0 flex-1 flex-col gap-0.5">
 				<span className="truncate text-sm text-foreground">{item.name}</span>
 				<span className="text-xs text-muted-foreground">{triggerSummary(item)}</span>
@@ -198,24 +225,29 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 			{item.trigger_kind === "event" && item.action_kind === "router_work" && onDeterministicRule &&
 				<label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
 					title={precise ? undefined : "确定性规则需要包含关键词或作者筛选"}>
-					<input type="checkbox" checked={deterministic}
+					<Checkbox
+						checked={deterministic}
 						disabled={(!precise && !deterministic) || savingRule !== null || item.source_status === "blocked"}
-						onChange={event => void saveDeterministicRule(item, event.target.checked)} />确定性规则
+						onCheckedChange={value => void saveDeterministicRule(item, value === true)}
+					/>确定性规则
 				</label>}
-			{item.action_kind === "router_work" && item.source_status === "blocked" && <div
-				className="min-w-0 flex-[2] rounded-md border border-destructive/40 px-3 py-2 text-xs text-destructive">
-				<p>{item.blocked_reason || "缺少可验证的用户设定，自动启动已阻止。"}</p>
-				{item.reanchor_quote && <p className="mt-1 whitespace-pre-wrap break-words text-foreground/75">用户设定：{item.reanchor_quote}</p>}
-				{!item.reanchor_message_id && <p className="mt-1">请先在原会话中发送这条自动化的用户设定。</p>}
-				<div className="mt-2 flex flex-wrap gap-2">
-					{item.reanchor_message_id && onReanchorAutomation && <Button type="button"
-						variant="ghost" size="xs"
-						onClick={() => onReanchorAutomation(item)}>确认并重锚定</Button>}
-					{onConvertAutomationToReminder && <Button type="button"
-						variant="ghost" size="xs"
-						onClick={() => onConvertAutomationToReminder(item)}>改为纯提醒</Button>}
-				</div>
-			</div>}
+			{item.action_kind === "router_work" && item.source_status === "blocked" && (
+				<Alert variant="destructive" className="min-w-0 flex-[2]">
+					<AlertDescription className="text-xs">
+						<p>{item.blocked_reason || "缺少可验证的用户设定，自动启动已阻止。"}</p>
+						{item.reanchor_quote && <p className="mt-1 whitespace-pre-wrap break-words text-foreground/75">用户设定：{item.reanchor_quote}</p>}
+						{!item.reanchor_message_id && <p className="mt-1">请先在原会话中发送这条自动化的用户设定。</p>}
+						<div className="mt-2 flex flex-wrap gap-2">
+							{item.reanchor_message_id && onReanchorAutomation && <Button type="button"
+								variant="ghost" size="xs"
+								onClick={() => onReanchorAutomation(item)}>确认并重锚定</Button>}
+							{onConvertAutomationToReminder && <Button type="button"
+								variant="ghost" size="xs"
+								onClick={() => onConvertAutomationToReminder(item)}>改为纯提醒</Button>}
+						</div>
+					</AlertDescription>
+				</Alert>
+			)}
 			{item.action_kind !== "rss_watch" && onToggleAutomation && (!paused || item.source_status !== "blocked") && <Button type="button"
 				variant="ghost" size="xs"
 				onClick={() => onToggleAutomation(item)}>
@@ -251,22 +283,33 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 		const valid = Number.isInteger(minutes) && minutes >= 5 && minutes <= 1440;
 		const enabled = watch?.enabled === true;
 		const busy = !rssLoaded || rssWatchSaving !== null;
-		return <section key={feedUrl} aria-label={feedUrl} className="border-b border-border py-3 text-xs text-muted-foreground">
+		return <section key={feedUrl} aria-label={feedUrl} className="border-b border-border py-3 text-xs text-muted-foreground last:border-b-0">
 			<div className="break-all text-foreground">{feedUrl}</div>
 			{bindings.map(binding => <div key={binding.item_id ?? ""}>
 				{binding.item_id ? `Item · ${binding.item_id}` : "整个 Feed"} → {rssTargets.get(binding.task_id)?.task.goal ?? "目标卷宗不可用"}
 			</div>)}
 			<div className="mt-2 flex flex-wrap items-center gap-3 text-foreground">
 				<label className="flex items-center gap-1.5">
-					<input type="checkbox" checked={enabled} disabled={busy}
-						onChange={event => void saveRssWatch(feedUrl, event.target.checked)} />启用定时监听
+					<Checkbox
+						checked={enabled}
+						disabled={busy}
+						onCheckedChange={value => void saveRssWatch(feedUrl, value === true)}
+					/>启用定时监听
 				</label>
 				<label className="flex items-center gap-1.5">轮询间隔（分钟）
-					<input type="number" min={5} max={1440} step={1} value={draft} disabled={busy}
+					<Input
+						type="number"
+						min={5}
+						max={1440}
+						step={1}
+						value={draft}
+						disabled={busy}
 						onChange={event => {
 							const value = event.target.value;
 							setRssIntervalDrafts(current => ({ ...current, [feedUrl]: value }));
-						}} className="w-20 rounded border border-border bg-background px-2 py-1 text-foreground" />
+						}}
+						className="h-7 w-20 text-xs tabular-nums"
+					/>
 				</label>
 				<Button type="button" variant="outline" size="xs" disabled={busy || !valid || minutes === savedMinutes}
 					onClick={() => void saveRssWatch(feedUrl, enabled, minutes)}>保存间隔</Button>
@@ -295,34 +338,98 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 			if (group) group.push(binding);
 			else feeds.set(binding.feed_url, [binding]);
 		}
-		body = <div className="px-4 py-3 sm:px-6">
+		body = <div className="flex flex-col gap-4 py-2">
 			<GitHubConnector filter={showSetup ? (showBindings ? "all" : "unconfigured") : "configured"} targets={rssTargets} />
 			<MailConnector filter={showSetup ? (showBindings ? "all" : "disconnected") : "connected"} />
 			<LocalDirectoryConnector filter={showSetup ? (showBindings ? "all" : "disconnected") : "connected"} />
-			{showSetup && <>
-			<h2 className="mb-3 text-sm font-semibold text-foreground">RSS 订阅绑定</h2>
-			<label className="mb-2 block text-xs text-muted-foreground">Feed URL<input aria-label="RSS Feed URL" type="url" value={rssUrl} onChange={event => setRssUrl(event.target.value)} placeholder="https://example.com/feed.xml" className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-foreground" /></label>
-			<label className="mb-2 block text-xs text-muted-foreground">匹配范围<select aria-label="匹配范围" value={rssScope} onChange={event => setRssScope(event.target.value as "" | "item" | "feed")} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-foreground"><option value="">选择范围</option><option value="feed">整个 Feed</option><option value="item">指定上游 Item ID</option></select></label>
-			{rssScope === "item" && <label className="mb-2 block text-xs text-muted-foreground">上游 Item ID<input aria-label="上游 Item ID" value={rssItem} onChange={event => setRssItem(event.target.value)} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-foreground" /></label>}
-			<label className="mb-3 block text-xs text-muted-foreground">目标卷宗<select aria-label="目标卷宗" value={rssTarget} onChange={event => setRssTask(event.target.value)} className="mt-1 block w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-foreground"><option value="">选择卷宗</option>{[...rssTargets.values()].map(item => <option key={item.task.id} value={item.task.id}>{item.task.goal}</option>)}</select></label>
-			<Button type="button" variant="outline" size="sm" disabled={rssSaving || !rssUrl.trim() || !rssTarget || !rssScope || (rssScope === "item" && !rssItem.trim())} onClick={() => void saveRssBinding()}>{rssSaving ? "保存中…" : "保存绑定"}</Button>
-			</>}
-			{rssError && <p role="alert" className="mt-2 text-xs text-destructive">{rssError}</p>}
-			{showLegacyBindings && legacyBindings.length > 0 && <div className="mt-5 border-t border-border pt-3">
-				<h2 className="mb-2 text-sm font-semibold text-foreground">已停用的旧绑定</h2>
-				{legacyBindings.map(binding => <div key={`${binding.source}:${binding.thread_key}`} className="border-b border-border py-2 text-xs">
-					<p className="text-foreground">{binding.source} · {binding.thread_key}</p>
-					<p className="mt-1 text-muted-foreground">原目标：{binding.target ?? "目标已不存在"} · {binding.reason}</p>
-					<RssRebindDialog initialUrl={binding.rss_feed_url ?? ""} targets={rssTargets} onSaved={saved => {
-						setRssBindings(current => [...current.filter(item => item.feed_url !== saved.feed_url || item.item_id !== saved.item_id), saved]);
-						setFilter("全部");
-					}} />
-				</div>)}
-			</div>}
-			{showBindings && <div className="mt-5 border-t border-border pt-3">
-				{[...feeds].map(([feedUrl, bindings]) => rssFeedRow(feedUrl, bindings))}
-				{rssLoaded && !feeds.size && !rssError && <p className="text-xs text-muted-foreground">尚无 RSS 绑定</p>}
-			</div>}
+			<Card size="sm">
+				<CardHeader>
+					<CardTitle>RSS 订阅绑定</CardTitle>
+					<CardDescription>将 RSS 订阅源绑定到目标卷宗，并按需配置定时轮询监听。</CardDescription>
+				</CardHeader>
+				<CardContent className="flex flex-col gap-4">
+					{showSetup && <>
+						<FieldGroup className="gap-3">
+							<Field>
+								<FieldLabel>Feed URL</FieldLabel>
+								<Input
+									aria-label="RSS Feed URL"
+									type="url"
+									value={rssUrl}
+									onChange={event => setRssUrl(event.target.value)}
+									placeholder="https://example.com/feed.xml"
+								/>
+							</Field>
+							<Field>
+								<FieldLabel>匹配范围</FieldLabel>
+								<select
+									aria-label="匹配范围"
+									value={rssScope}
+									onChange={event => setRssScope(event.target.value as "" | "item" | "feed")}
+									className={SELECT_FIELD_CLASS}
+								>
+									<option value="">选择范围</option>
+									<option value="feed">整个 Feed</option>
+									<option value="item">指定上游 Item ID</option>
+								</select>
+							</Field>
+							{rssScope === "item" && (
+								<Field>
+									<FieldLabel>上游 Item ID</FieldLabel>
+									<Input
+										aria-label="上游 Item ID"
+										value={rssItem}
+										onChange={event => setRssItem(event.target.value)}
+									/>
+								</Field>
+							)}
+							<Field>
+								<FieldLabel>目标卷宗</FieldLabel>
+								<select
+									aria-label="目标卷宗"
+									value={rssTarget}
+									onChange={event => setRssTask(event.target.value)}
+									className={SELECT_FIELD_CLASS}
+								>
+									<option value="">选择卷宗</option>
+									{[...rssTargets.values()].map(item => <option key={item.task.id} value={item.task.id}>{item.task.goal}</option>)}
+								</select>
+							</Field>
+							<div>
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={rssSaving || !rssUrl.trim() || !rssTarget || !rssScope || (rssScope === "item" && !rssItem.trim())}
+									onClick={() => void saveRssBinding()}
+								>
+									{rssSaving ? "保存中…" : "保存绑定"}
+								</Button>
+							</div>
+						</FieldGroup>
+					</>}
+					{rssError && (
+						<Alert variant="destructive" role="alert">
+							<AlertDescription>{rssError}</AlertDescription>
+						</Alert>
+					)}
+					{showLegacyBindings && legacyBindings.length > 0 && <div className="border-t border-border pt-3">
+						<h2 className="mb-2 text-sm font-medium text-foreground">已停用的旧绑定</h2>
+						{legacyBindings.map(binding => <div key={`${binding.source}:${binding.thread_key}`} className="border-b border-border py-2 text-xs last:border-b-0">
+							<p className="text-foreground">{binding.source} · {binding.thread_key}</p>
+							<p className="mt-1 text-muted-foreground">原目标：{binding.target ?? "目标已不存在"} · {binding.reason}</p>
+							<RssRebindDialog initialUrl={binding.rss_feed_url ?? ""} targets={rssTargets} onSaved={saved => {
+								setRssBindings(current => [...current.filter(item => item.feed_url !== saved.feed_url || item.item_id !== saved.item_id), saved]);
+								setFilter("全部");
+							}} />
+						</div>)}
+					</div>}
+					{showBindings && <div className="border-t border-border pt-3">
+						{[...feeds].map(([feedUrl, bindings]) => rssFeedRow(feedUrl, bindings))}
+						{rssLoaded && !feeds.size && !rssError && <p className="text-xs text-muted-foreground">尚无 RSS 绑定</p>}
+					</div>}
+				</CardContent>
+			</Card>
 		</div>;
 	} else {
 		if (filter === "文件") { body = empty("文件即将接入"); isEmpty = true; }
@@ -333,7 +440,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 	return <section className="pageview view-enter relative flex h-full min-h-0 min-w-0 flex-col" aria-label={title}>
 		<div
 			data-banner={hasTopBanner || undefined}
-			className="mx-auto flex w-full max-w-[760px] justify-center px-6 pb-3 data-[banner]:pt-2 pt-[calc(var(--titlebar-h)+8px)]"
+			className="mx-auto flex w-full max-w-3xl justify-center px-6 pb-3 data-[banner]:pt-2 pt-[calc(var(--titlebar-h)+8px)]"
 		>
 			<ToggleGroup
 				type="single"
@@ -348,9 +455,15 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 				</ToggleGroupItem>)}
 			</ToggleGroup>
 		</div>
-		<div className="pageview-list min-h-0 flex-1 overflow-y-auto pb-4">
-			{isAutomation && ruleError && <p role="alert" className="mx-auto max-w-[760px] px-4 text-xs text-destructive sm:px-6">{ruleError}</p>}
-			<div className={`mx-auto w-full max-w-[760px] px-4 sm:px-6 ${isEmpty ? "h-full" : "flex flex-col gap-0.5"}`}>
+		<div className="pageview-list min-h-0 flex-1 overflow-y-auto pb-6">
+			{isAutomation && ruleError && (
+				<div className="mx-auto mb-2 max-w-3xl px-4 sm:px-6">
+					<Alert variant="destructive" role="alert">
+						<AlertDescription>{ruleError}</AlertDescription>
+					</Alert>
+				</div>
+			)}
+			<div className={`mx-auto w-full max-w-3xl px-4 sm:px-6 ${isEmpty ? "h-full" : "flex flex-col gap-0.5"}`}>
 				{body}
 			</div>
 		</div>

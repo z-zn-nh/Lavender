@@ -6,28 +6,19 @@
 import * as React from "react"
 import { cn } from "@/lib/utils"
 
-const CARD_VARIANT_CLASSES = {
-  default:
-    "gap-(--card-spacing) overflow-hidden rounded-xl bg-card py-(--card-spacing) text-sm text-card-foreground ring-1 ring-foreground/10 [--card-spacing:--spacing(4)] has-data-[slot=card-footer]:pb-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(3)] data-[size=sm]:has-data-[slot=card-footer]:pb-0 *:[img:first-child]:rounded-t-xl *:[img:last-child]:rounded-b-xl",
-  tray:
-    "gap-4 rounded-[20px] border border-[color:var(--card-tray-surface-border)] bg-[var(--card-tray-surface-bg)] py-5 text-card-foreground [--card-spacing:--spacing(4)] [box-shadow:var(--card-tray-shadow)]",
-} as const
-
 function Card({
   className,
   size = "default",
-  variant = "default",
   ...props
-}: React.ComponentProps<"div"> & {
-  size?: "default" | "sm"
-  variant?: keyof typeof CARD_VARIANT_CLASSES
-}) {
+}: React.ComponentProps<"div"> & { size?: "default" | "sm" }) {
   return (
     <div
       data-slot="card"
       data-size={size}
-      data-variant={variant}
-      className={cn("group/card flex flex-col", CARD_VARIANT_CLASSES[variant], className)}
+      className={cn(
+        "group/card flex flex-col gap-(--card-spacing) overflow-hidden rounded-xl bg-card py-(--card-spacing) text-sm text-card-foreground ring-1 ring-foreground/10 [--card-spacing:--spacing(4)] has-data-[slot=card-footer]:pb-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(3)] data-[size=sm]:has-data-[slot=card-footer]:pb-0 *:[img:first-child]:rounded-t-xl *:[img:last-child]:rounded-b-xl",
+        className
+      )}
       {...props}
     />
   )
@@ -97,7 +88,7 @@ function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card-footer"
       className={cn(
-        "flex items-center rounded-b-xl border-t bg-muted/50 p-(--card-spacing)",
+        "flex items-center gap-2 rounded-b-xl border-t bg-muted/50 p-(--card-spacing)",
         className
       )}
       {...props}

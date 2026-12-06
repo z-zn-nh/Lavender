@@ -69,6 +69,12 @@ Pine primitives above rather than copied from Pine source):
 - `src/SidebarHelpers.tsx`, `src/Sidebar.tsx`, `src/App.tsx`, `src/ThreadView.tsx`,
   `src/ThreadContextPanel.tsx`, `src/RightPanel.tsx`, `src/TaskDetail.tsx` (Slice 3 workspace
   shell, thread stream, side panels, and task detail views styled to match Pine)
+- `src/SettingsDialog.tsx`, `src/SearchDialog.tsx`, `src/PageView.tsx`, `src/PanelView.tsx`,
+  `src/WorkersDialog.tsx`, `src/CreateThreadDialog.tsx`, `src/GitHubConnector.tsx`,
+  `src/LocalDirectoryConnector.tsx`, `src/MailConnector.tsx` (Slice 4 settings, left search
+  drawer, sub-pages, connector cards, and dialogs styled to match Pine using the ported
+  `Card`, `Field`, `Switch`, `Checkbox`, `InputGroup`, `Alert`, and `Empty` primitives;
+  `src/components/ui/card.tsx` retired its legacy `tray` variant back to Pine's stock `Card`)
 
 ```
 MIT License
@@ -110,8 +116,6 @@ Vendored files:
 
 - `src/lib/utils.ts`
 - `src/hooks/use-overflow-fade.ts`
-- `src/components/overflow-fade/OverflowFadeContainer.tsx`
-- `src/components/overflow-fade/fade-edge.css`
 - `src/components/ui/button.tsx` (Radix wrapper preserved; styles updated to Pine `base-nova`)
 - `src/components/ui/input.tsx` (native input wrapper preserved; styles updated to Pine `base-nova`)
 - `src/components/ui/textarea.tsx` (replaced by Pine `base-nova` pure textarea)

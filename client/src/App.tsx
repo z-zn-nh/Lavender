@@ -357,7 +357,7 @@ export default function App() {
 		</Button>
 		<WindowControls />
 		{(coreFailure || coreInfo) && (
-			<div className="fixed left-1/2 top-12 z-[100] max-h-[50vh] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto">
+			<div className="fixed left-1/2 top-12 z-[100] max-h-96 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 overflow-auto">
 				<Alert variant={coreFailure ? "destructive" : "default"} role={coreFailure ? "alert" : "status"}>
 					<AlertDescription>
 						<div className="flex flex-col items-start gap-2">
