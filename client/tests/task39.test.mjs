@@ -53,21 +53,19 @@ test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar Search a
 	assert.match(app, /collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick=\{\(\) => setSearchOpen\(true\)\}\s+className="sidebar-top-search mr-1\.5/);
 	assert.doesNotMatch(app, /TaskBallMenu/);
 
-	// Animated left-docked Search drawer (CAD prototype) wired to sidebar, top bar and Ctrl/Cmd+K
+	// Centered Pine CommandDialog palette wired to sidebar, top bar and Ctrl/Cmd+K
 	const searchMount = /(?:^|[\r\n>])[ \t]*(?:\{\s*searchOpen\s*&&\s*)?(<SearchDialog\b[\s\S]*?\/>)/.exec(app);
 	assert.ok(searchMount, "App.tsx must mount <SearchDialog /> when searchOpen is true (not under a negated/falsy guard)");
 	assert.match(searchMount[1], /\bopen=\{searchOpen\}/);
-	assert.match(searchMount[1], /\bcollapsed=\{collapsed\}/);
 	assert.match(searchMount[1], /\bonOpenChange=\{setSearchOpen\}/);
 	assert.match(app, /key\.toLowerCase\(\) === "k"/);
-	assert.match(searchDialog, /search-drawer/);
-	assert.match(searchDialog, /search-pill/);
-	assert.match(searchDialog, /search-close-circle/);
+	assert.match(searchDialog, /<CommandDialog\b/);
+	assert.match(searchDialog, /<CommandInput\b/);
+	assert.match(searchDialog, /<CommandList\b/);
+	assert.match(searchDialog, /<Kbd>/);
+	assert.match(searchDialog, /<Popover\b[\s\S]*?<Calendar\b/);
 	assert.match(searchDialog, /aria-label="日期选择器"/);
-	assert.doesNotMatch(searchDialog, /title=/);
-	assert.match(css, /\.search-drawer\[data-state="open"\]/);
-	assert.match(css, /@keyframes lav-search-in/);
-	assert.match(css, /@keyframes lav-search-out/);
+	assert.doesNotMatch(searchDialog, /search-close-circle|name="sparkle"/);
 
 	// Single floating chat header pill shows 16px Avatar + Lavender name without lower task/status capsule
 	assert.match(app, /<Badge variant="secondary" className="chat-header-pill pointer-events-auto">/);
@@ -90,8 +88,8 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.doesNotMatch(css, /--color-(?:ink|dim)\b/);
 	assert.match(css, /--bubble-user:/);
 	assert.match(main, /applyTheme\(readTheme\(\), false\)/);
-	assert.match(settingsDialog, /role="radiogroup" aria-label="外观模式"/);
-	assert.match(settingsDialog, /"亮色"/);
+	assert.match(settingsDialog, /<ToggleGroup[\s\S]*?aria-label="外观模式"/);
+	assert.match(settingsDialog, /亮色/);
 	assert.match(buttonTsx, /bg-primary\s+text-primary-foreground/);
 	assert.match(chat, /bg-bubble-user/);
 	assert.match(app, /handleThemeChange\(theme === "dark" \? "light" : "dark"\)/);
@@ -101,7 +99,7 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.equal(readTheme({ getItem: () => "invalid" }), "dark");
 });
 
-test("Solid theme chat background (fix37), default Settings button, and seamless flat Search rail work cleanly (Round 5 / fix37)", () => {
+test("Solid theme chat background (fix37), default Settings button, and Pine Command palette work cleanly (Round 5 / fix37)", () => {
 	// Solid theme background replaced wallpaper presets in fix37; legacy stored keys fall back to "none".
 	assert.deepEqual(CHAT_BG_OPTIONS.map(o => o.id), ["none"]);
 	assert.equal(readChatBg({ getItem: () => null }), "none");
@@ -117,12 +115,8 @@ test("Solid theme chat background (fix37), default Settings button, and seamless
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?aria-label="连接器"[\s\S]*?<\/SidebarFooter>/);
 	assert.match(sidebar, /onOpenWorkers\(\)/);
 
-	// Seamless full-height Search rail without floating card box-shadow or nested card shadows
+	// Search uses Pine CommandDialog without legacy left-drawer box shadows
 	assert.match(app, /sidebar-toggle[\s\S]*?z-\[65\]/);
-	assert.match(searchDialog, /search-drawer absolute inset-y-0 left-0 z-\[55\][\s\S]*?pt-\[48px\]/);
-	assert.doesNotMatch(searchDialog, /search-(?:pill|close-circle|date-picker)[^"]*shadow-xs/);
-	const drawerRule = /\.search-drawer\s*\{([^}]*)\}/.exec(css);
-	assert.ok(drawerRule, "index.css must style .search-drawer");
-	assert.doesNotMatch(drawerRule[1], /box-shadow:/);
-	assert.match(css, /\.app\.sidebar-collapsed\.search-open \.sidebar-top-search/);
+	assert.match(searchDialog, /<CommandDialog\b[\s\S]*?className="sm:max-w-xl"/);
+	assert.doesNotMatch(searchDialog, /shadow-xs/);
 });

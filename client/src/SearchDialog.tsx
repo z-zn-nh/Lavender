@@ -1,21 +1,39 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+/**
+ * Styled after Pine (https://github.com/pmndre/pine, commit 2f42823d), desktop/src/Palette.tsx.
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * See client/THIRD_PARTY_NOTICES.md for the full license text.
+ */
+import { useEffect, useMemo, useState } from "react";
+import {
+	CalendarIcon,
+	ClockIcon,
+	FileTextIcon,
+	MessageSquareIcon,
+	PlugIcon,
+	SettingsIcon,
+} from "lucide-react";
 import type { AutomationItem, FolderView, LavenderEvent, TaskView, ThreadView } from "./api";
 import type { NavTarget, SettingsPage } from "./Sidebar";
-import { Icon } from "./ui";
 import { folderDisplayName, threadMetaLabel } from "./v5WorkspaceModel";
 import { elapsedText, record, taskStatusLabels, text } from "./workspaceModel";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Calendar } from "@/components/ui/calendar";
 import {
-	InputGroup,
-	InputGroupAddon,
-	InputGroupButton,
-	InputGroupInput,
-} from "@/components/ui/input-group";
+	Command,
+	CommandDialog,
+	CommandEmpty,
+	CommandGroup,
+	CommandInput,
+	CommandItem,
+	CommandList,
+	CommandShortcut,
+} from "@/components/ui/command";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 type SearchGroup = "线程" | "任务" | "聊天" | "导航";
+type SearchIconKind = "chat" | "clock" | "plug" | "settings" | "file";
 
 interface SearchResult {
 	id: string;
@@ -23,11 +41,9 @@ interface SearchResult {
 	title: string;
 	subtitle?: string;
 	trailing?: string;
-	icon?: "chat" | "clock" | "plug" | "settings" | "file" | "sparkle";
+	icon: SearchIconKind;
 	onSelect: () => void;
 }
-
-const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
 function toLocalDateKey(iso: string | null | undefined): string | null {
 	if (!iso) return null;
@@ -40,21 +56,15 @@ function toLocalDateKey(iso: string | null | undefined): string | null {
 	return `${y}-${m}-${day}`;
 }
 
-function formatDateKey(year: number, monthIndex: number, day: number): string {
-	return `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+function formatDateKey(date: Date): string {
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function buildCalendarCells(year: number, monthIndex: number): Array<{ day: number; key: string } | null> {
-	const firstDay = new Date(year, monthIndex, 1);
-	// Monday-first offset: Sun (0) -> 6, Mon (1) -> 0 ... Sat (6) -> 5.
-	const offset = (firstDay.getDay() + 6) % 7;
-	const totalDays = new Date(year, monthIndex + 1, 0).getDate();
-	const cells: Array<{ day: number; key: string } | null> = [];
-	for (let i = 0; i < offset; i += 1) cells.push(null);
-	for (let day = 1; day <= totalDays; day += 1) {
-		cells.push({ day, key: formatDateKey(year, monthIndex, day) });
-	}
-	return cells;
+function parseDateKey(key: string | null): Date | undefined {
+	if (!key) return undefined;
+	const [y, m, d] = key.split("-").map(Number);
+	if (!y || !m || !d) return undefined;
+	return new Date(y, m - 1, d);
 }
 
 function highlightMatch(value: string, query: string) {
@@ -69,14 +79,28 @@ function highlightMatch(value: string, query: string) {
 	</>;
 }
 
+function ResultIcon({ kind }: { kind: SearchIconKind }) {
+	switch (kind) {
+		case "chat":
+			return <MessageSquareIcon className="size-4 shrink-0 text-muted-foreground" />;
+		case "clock":
+			return <ClockIcon className="size-4 shrink-0 text-muted-foreground" />;
+		case "plug":
+			return <PlugIcon className="size-4 shrink-0 text-muted-foreground" />;
+		case "settings":
+			return <SettingsIcon className="size-4 shrink-0 text-muted-foreground" />;
+		case "file":
+		default:
+			return <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />;
+	}
+}
+
 /**
- * Left-docked animated Search drawer matching the CAD prototype:
- * pill `搜索框` + adjacent circular close button at top-left,
- * scrollable results list in the middle, and `日期选择器` monthly calendar at bottom-left.
+ * Centered Pine-style Command palette for searching threads, tasks, chat messages,
+ * workspace navigation, and optional on-demand date filtering via Popover + Calendar.
  */
 export default function SearchDialog({
 	open,
-	collapsed,
 	onOpenChange,
 	folders = [],
 	threads = [],
@@ -90,7 +114,7 @@ export default function SearchDialog({
 	onOpenSettings,
 }: {
 	open: boolean;
-	collapsed: boolean;
+	collapsed?: boolean;
 	onOpenChange: (open: boolean) => void;
 	folders?: FolderView[];
 	threads?: ThreadView[];
@@ -104,45 +128,17 @@ export default function SearchDialog({
 	onGoChat: () => void;
 	onOpenSettings: (page: SettingsPage) => void;
 }) {
-	const [mounted, setMounted] = useState(open);
 	const [query, setQuery] = useState("");
 	const [selectedDate, setSelectedDate] = useState<string | null>(null);
-	const [monthCursor, setMonthCursor] = useState(() => {
-		const now = new Date();
-		return { year: now.getFullYear(), month: now.getMonth() };
-	});
-	const [activeIndex, setActiveIndex] = useState(0);
-	const inputRef = useRef<HTMLInputElement>(null);
-	const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
+	const [datePickerOpen, setDatePickerOpen] = useState(false);
 
 	useEffect(() => {
 		if (open) {
-			setMounted(true);
 			setQuery("");
 			setSelectedDate(null);
-			setActiveIndex(0);
-			const now = new Date();
-			setMonthCursor({ year: now.getFullYear(), month: now.getMonth() });
-			const frame = requestAnimationFrame(() => inputRef.current?.focus());
-			return () => cancelAnimationFrame(frame);
+			setDatePickerOpen(false);
 		}
-		const timer = window.setTimeout(() => setMounted(false), 160);
-		return () => window.clearTimeout(timer);
 	}, [open]);
-
-	useEffect(() => {
-		if (!open) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") {
-				event.preventDefault();
-				onOpenChange(false);
-			}
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [open, onOpenChange]);
-
-	const todayKey = useMemo(() => toLocalDateKey(new Date().toISOString()), []);
 
 	const folderNameMap = useMemo(() => {
 		const map = new Map<string, string>();
@@ -152,28 +148,28 @@ export default function SearchDialog({
 		return map;
 	}, [folders]);
 
-	const activityDays = useMemo(() => {
-		const days = new Set<string>();
+	const activityDates = useMemo(() => {
+		const keys = new Set<string>();
 		for (const thread of threads) {
 			const c = toLocalDateKey(thread.created_at);
-			if (c) days.add(c);
+			if (c) keys.add(c);
 		}
 		for (const item of [...tasks, ...archivedTasks]) {
 			const c = toLocalDateKey(item.task.created_at);
-			if (c) days.add(c);
+			if (c) keys.add(c);
 		}
 		for (const ev of events) {
 			if (ev.conversation_id !== "default") continue;
 			const d = toLocalDateKey(ev.created_at);
-			if (d) days.add(d);
+			if (d) keys.add(d);
 		}
-		return days;
+		const dates: Date[] = [];
+		for (const key of keys) {
+			const parsed = parseDateKey(key);
+			if (parsed) dates.push(parsed);
+		}
+		return dates;
 	}, [archivedTasks, events, tasks, threads]);
-
-	const calendarCells = useMemo(
-		() => buildCalendarCells(monthCursor.year, monthCursor.month),
-		[monthCursor.month, monthCursor.year],
-	);
 
 	const trimmed = query.trim();
 	const q = trimmed.toLowerCase();
@@ -212,7 +208,7 @@ export default function SearchDialog({
 			if (!q && !selectedDate && threadCount >= 6) break;
 		}
 
-		// 1. Legacy Tasks (active first, then archived, filtered by keyword and/or selected date)
+		// 1. Legacy Tasks (active first, then archived)
 		const seenTasks = new Set<string>();
 		const allTasks = [...tasks, ...archivedTasks];
 		for (const item of allTasks) {
@@ -278,7 +274,14 @@ export default function SearchDialog({
 		}
 
 		// 3. Quick workspace navigation
-		const navItems: Array<{ id: string; title: string; subtitle: string; keywords: string; icon: SearchResult["icon"]; action: () => void }> = [
+		const navItems: Array<{
+			id: string;
+			title: string;
+			subtitle: string;
+			keywords: string;
+			icon: SearchIconKind;
+			action: () => void;
+		}> = [
 			{ id: "nav:chat", title: "回到聊天", subtitle: "Lavender 对话主视图", keywords: "聊天 chat lavender 对话", icon: "chat", action: onGoChat },
 			{ id: "nav:library", title: "打开 Library", subtitle: "已归档任务与资料", keywords: "library 空间 库 归档 文档", icon: "file", action: () => onNavigate("library") },
 			{ id: "nav:connectors", title: "打开连接器", subtitle: "外部服务与账号", keywords: "连接器 connectors 服务", icon: "plug", action: () => onNavigate("connectors") },
@@ -304,170 +307,116 @@ export default function SearchDialog({
 		return list;
 	}, [archivedTasks, events, folderNameMap, onGoChat, onNavigate, onOpenChange, onOpenSettings, onSelectTask, onSelectThread, q, selectedDate, tasks, threads]);
 
-	useEffect(() => {
-		setActiveIndex(current => (results.length === 0 ? 0 : Math.min(current, results.length - 1)));
-	}, [results.length]);
-
-	useEffect(() => {
-		rowRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
-	}, [activeIndex]);
-
-	function handleInputKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
-		if (event.key === "ArrowDown") {
-			event.preventDefault();
-			if (results.length > 0) setActiveIndex(i => (i + 1) % results.length);
-		} else if (event.key === "ArrowUp") {
-			event.preventDefault();
-			if (results.length > 0) setActiveIndex(i => (i - 1 + results.length) % results.length);
-		} else if (event.key === "Enter") {
-			const target = results[activeIndex];
-			if (target) {
-				event.preventDefault();
-				target.onSelect();
-			}
-		} else if (event.key === "Escape") {
-			event.preventDefault();
-			onOpenChange(false);
+	const groups = useMemo(() => {
+		const out: Array<{ name: SearchGroup; rows: SearchResult[] }> = [];
+		for (const item of results) {
+			const prev = out[out.length - 1];
+			if (prev && prev.name === item.group) prev.rows.push(item);
+			else out.push({ name: item.group, rows: [item] });
 		}
-	}
+		return out;
+	}, [results]);
 
-	function stepMonth(delta: number) {
-		setMonthCursor(prev => {
-			const d = new Date(prev.year, prev.month + delta, 1);
-			return { year: d.getFullYear(), month: d.getMonth() };
-		});
-	}
+	const selectedDateObj = useMemo(() => parseDateKey(selectedDate), [selectedDate]);
 
-	if (!mounted) return null;
-
-	return <aside
-		role="search"
-		aria-label="搜索任务、对话与日期"
-		data-state={open ? "open" : "closed"}
-		data-collapsed={collapsed ? "true" : "false"}
-		className="search-drawer absolute inset-y-0 left-0 z-[55] flex w-(--left-w) flex-col gap-2.5 px-3 pb-3 pt-[48px]">
-		<div className="flex shrink-0 items-center gap-2">
-			<InputGroup className="search-pill flex-1 bg-muted/40">
-				<InputGroupAddon align="inline-start">
-					<Icon name="search" size={14} />
-				</InputGroupAddon>
-				<InputGroupInput
-					ref={inputRef}
-					type="text"
+	return (
+		<CommandDialog
+			open={open}
+			onOpenChange={onOpenChange}
+			title="搜索"
+			description="搜索线程、任务、对话与页面"
+			className="sm:max-w-xl"
+		>
+			<Command shouldFilter={false} loop>
+				<CommandInput
 					value={query}
+					onValueChange={setQuery}
 					aria-label="搜索任务、对话或页面"
-					placeholder="搜索…"
-					onChange={event => { setQuery(event.currentTarget.value); setActiveIndex(0); }}
-					onKeyDown={handleInputKeyDown}
-					className="text-xs"
+					placeholder="搜索线程、任务、对话或页面…"
 				/>
-				{trimmed && (
-					<InputGroupAddon align="inline-end">
-						<InputGroupButton
-							type="button"
-							size="icon-xs"
-							aria-label="清空关键词"
-							onClick={() => { setQuery(""); inputRef.current?.focus(); }}
-						>
-							<Icon name="close" size={11} />
-						</InputGroupButton>
-					</InputGroupAddon>
-				)}
-			</InputGroup>
-			<Button
-				type="button"
-				variant="outline"
-				size="icon-sm"
-				aria-label="关闭搜索"
-				onClick={() => onOpenChange(false)}
-				className="search-close-circle shrink-0"
-			>
-				<Icon name="close" size={14} />
-			</Button>
-		</div>
-
-		{selectedDate && <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-muted/50 px-2.5 py-1 text-xs">
-			<span className="truncate tabular-nums text-foreground">日期：{selectedDate}</span>
-			<Button type="button" variant="ghost" size="xs" onClick={() => setSelectedDate(null)}>清除</Button>
-		</div>}
-
-		{/* Scrollable results list */}
-		<div className="min-h-0 flex-1 overflow-y-auto py-0.5" role="listbox" aria-label="搜索结果">
-			{results.length === 0 ? (
-				<Empty className="h-full min-h-32 p-4">
-					<EmptyDescription className="text-xs">没有找到匹配的内容</EmptyDescription>
-				</Empty>
-			) : results.map((item, idx) => {
-				const selected = idx === activeIndex;
-				const prevGroup = idx > 0 ? results[idx - 1].group : null;
-				const showHeader = item.group !== prevGroup;
-				return <div key={item.id}>
-					{showHeader && <div className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground first:pt-0.5">
-						{item.group}
-					</div>}
-					<Button
-						ref={el => { rowRefs.current[idx] = el; }}
-						type="button"
-						role="option"
-						aria-selected={selected}
-						variant={selected ? "secondary" : "ghost"}
-						onMouseEnter={() => setActiveIndex(idx)}
-						onClick={item.onSelect}
-						className="search-result-row h-auto w-full justify-start gap-2 rounded-lg px-2 py-1.5 text-left font-normal"
-					>
-						<span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-							<Icon name={item.icon === "chat" ? "sparkle" : (item.icon ?? "search")} size={12} />
-						</span>
-						<span className="min-w-0 flex-1">
-							<span className="block truncate text-xs text-foreground">{highlightMatch(item.title, trimmed)}</span>
-							{item.subtitle && <span className="block truncate text-xs text-muted-foreground">{item.subtitle}</span>}
-						</span>
-						{item.trailing && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{item.trailing}</span>}
-					</Button>
-				</div>;
-			})}
-		</div>
-
-		<section aria-label="日期选择器" className="search-date-picker shrink-0">
-			<Card size="sm" className="gap-1.5 py-2.5">
-				<CardContent className="px-2.5">
-					<div className="mb-1.5 flex items-center justify-between px-0.5">
-						<span className="text-xs font-medium tabular-nums text-foreground">{monthCursor.year}年{monthCursor.month + 1}月</span>
-						<div className="flex items-center gap-0.5">
-							<Button type="button" variant="ghost" size="icon-xs" aria-label="上个月" onClick={() => stepMonth(-1)}>
-								<Icon name="back" size={12} />
+				<CommandList className="scrollbar-thin max-h-80">
+					{groups.map((group) => (
+						<CommandGroup key={group.name} heading={group.name}>
+							{group.rows.map((item) => (
+								<CommandItem key={item.id} value={item.id} onSelect={item.onSelect}>
+									<ResultIcon kind={item.icon} />
+									<span className="max-w-3/5 flex-none truncate text-foreground">
+										{highlightMatch(item.title, trimmed)}
+									</span>
+									{item.subtitle ? (
+										<span className="min-w-0 truncate text-xs text-muted-foreground">
+											{item.subtitle}
+										</span>
+									) : null}
+									{item.trailing ? (
+										<CommandShortcut className="tabular-nums tracking-normal">
+											{item.trailing}
+										</CommandShortcut>
+									) : null}
+								</CommandItem>
+							))}
+						</CommandGroup>
+					))}
+					<CommandEmpty>
+						<Empty className="py-4">
+							<EmptyDescription>没有找到匹配的内容</EmptyDescription>
+						</Empty>
+					</CommandEmpty>
+				</CommandList>
+				<div className="flex items-center justify-between gap-2 border-t border-border px-2 py-1.5 text-xs text-muted-foreground">
+					<div className="flex items-center gap-1.5">
+						<Popover open={datePickerOpen} onOpenChange={setDatePickerOpen}>
+							<PopoverTrigger asChild>
+								<Button
+									type="button"
+									variant={selectedDate ? "secondary" : "ghost"}
+									size="xs"
+									aria-label="按日期筛选"
+								>
+									<CalendarIcon className="size-3.5" />
+									<span className="tabular-nums">{selectedDate ? `日期：${selectedDate}` : "按日期筛选"}</span>
+								</Button>
+							</PopoverTrigger>
+							<PopoverContent align="start" className="w-auto p-0" aria-label="日期选择器">
+								<Calendar
+									mode="single"
+									selected={selectedDateObj}
+									onSelect={(date) => {
+										setSelectedDate(date ? formatDateKey(date) : null);
+										setDatePickerOpen(false);
+									}}
+									modifiers={{ activity: activityDates }}
+									modifiersClassNames={{
+										activity: "font-semibold underline decoration-primary underline-offset-4",
+									}}
+								/>
+							</PopoverContent>
+						</Popover>
+						{selectedDate && (
+							<Button type="button" variant="ghost" size="xs" onClick={() => setSelectedDate(null)}>
+								清除日期
 							</Button>
-							<Button type="button" variant="ghost" size="icon-xs" aria-label="下个月" onClick={() => stepMonth(1)}>
-								<Icon name="back" size={12} className="rotate-180" />
-							</Button>
-						</div>
+						)}
 					</div>
-					<div className="mb-1 grid grid-cols-7 text-center text-xs text-muted-foreground">
-						{WEEKDAYS.map(w => <span key={w}>{w}</span>)}
+					<div className="hidden items-center gap-2 sm:flex">
+						<span className="inline-flex items-center gap-1">
+							<KbdGroup>
+								<Kbd>↑</Kbd>
+								<Kbd>↓</Kbd>
+							</KbdGroup>
+							<span>选择</span>
+						</span>
+						<span className="inline-flex items-center gap-1">
+							<Kbd>↵</Kbd>
+							<span>打开</span>
+						</span>
+						<span className="inline-flex items-center gap-1">
+							<Kbd>Esc</Kbd>
+							<span>关闭</span>
+						</span>
 					</div>
-					<div className="grid grid-cols-7 gap-0.5">
-						{calendarCells.map((cell, idx) => {
-							if (!cell) return <span key={`blank:${idx}`} className="h-6" aria-hidden="true" />;
-							const isSelected = selectedDate === cell.key;
-							const isToday = todayKey === cell.key;
-							const hasActivity = activityDays.has(cell.key);
-							return <Button
-								key={cell.key}
-								type="button"
-								variant={isSelected ? "default" : "ghost"}
-								size="xs"
-								aria-label={cell.key}
-								aria-pressed={isSelected}
-								onClick={() => setSelectedDate(prev => (prev === cell.key ? null : cell.key))}
-								className={`relative h-6 w-full px-0 text-xs tabular-nums ${isSelected ? "font-semibold" : isToday ? "ring-1 ring-ring/50 text-foreground" : "text-muted-foreground hover:text-foreground"}`}
-							>
-								<span>{cell.day}</span>
-								{hasActivity && !isSelected && <span aria-hidden="true" className="absolute bottom-0.5 size-1 rounded-full bg-primary" />}
-							</Button>;
-						})}
-					</div>
-				</CardContent>
-			</Card>
-		</section>
-	</aside>;
+				</div>
+			</Command>
+		</CommandDialog>
+	);
 }

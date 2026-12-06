@@ -243,9 +243,9 @@ test("SettingsDialog renders Pine Switch, SVG swatch dots without inline style, 
 	assert.equal(colorGroup.querySelectorAll("[style]").length, 0, "ThemeDots must render SVG circles without inline style");
 	assert.ok(colorGroup.querySelectorAll("svg circle").length >= 3, "ThemeDots renders SVG circles");
 
-	const lightBtn = [...dialog.querySelectorAll('[role="radiogroup"][aria-label="外观模式"] [role="radio"]')]
+	const lightBtn = [...dialog.querySelectorAll('[aria-label="外观模式"] [data-slot="toggle-group-item"]')]
 		.find((el) => el.textContent?.includes("亮色"));
-	assert.ok(lightBtn, "Light mode radio button renders");
+	assert.ok(lightBtn, "Light mode ToggleGroupItem renders");
 	await act(async () => {
 		lightBtn.click();
 	});
@@ -271,7 +271,7 @@ test("SettingsDialog renders Pine Switch, SVG swatch dots without inline style, 
 	assert.ok(env.document.querySelector('[data-slot="empty"]'), "Persona page renders Pine Empty state");
 });
 
-test("SearchDialog filters results via InputGroup, clears query, handles Empty state and date picker", { concurrency: false }, async (t) => {
+test("SearchDialog filters results via Pine CommandDialog, handles Empty state and on-demand Calendar popover", { concurrency: false }, async (t) => {
 	const env = setupDom(t);
 	const pickedTasks = [];
 	const tasks = [
@@ -293,19 +293,23 @@ test("SearchDialog filters results via InputGroup, clears query, handles Empty s
 			folders: [],
 			onSelectTask: (id) => pickedTasks.push(id),
 			onNavigate: () => {},
+			onGoChat: () => {},
 			onOpenSettings: () => {},
 		}),
 	);
 
-	const inputGroup = env.container.querySelector('[data-slot="input-group"]');
-	assert.ok(inputGroup, "SearchDialog uses Pine InputGroup");
-	const input = env.container.querySelector('input[aria-label="搜索任务、对话或页面"]');
-	assert.ok(input);
+	const command = env.document.querySelector('[data-slot="command"]');
+	assert.ok(command, "SearchDialog uses Pine Command");
+	const inputGroup = command.querySelector('[data-slot="input-group"]');
+	assert.ok(inputGroup, "CommandInput uses Pine InputGroup");
+	const input = command.querySelector('input[data-slot="command-input"]');
+	assert.ok(input, "CommandInput mounts input");
+	assert.ok(command.querySelector('[data-slot="kbd"]'), "Footer renders Pine Kbd hints");
 
 	await act(async () => {
 		setInputValue(env.window, input, "周报");
 	});
-	const option = env.container.querySelector('[role="option"]');
+	const option = command.querySelector('[data-slot="command-item"]');
 	assert.ok(option?.textContent?.includes("整理周报草稿"), "Matching task appears in search results");
 	assert.ok(option.querySelector("mark"), "Matched query text is highlighted in <mark>");
 
@@ -317,26 +321,26 @@ test("SearchDialog filters results via InputGroup, clears query, handles Empty s
 	await act(async () => {
 		setInputValue(env.window, input, "绝对不存在的关键词xyz");
 	});
-	assert.ok(env.container.querySelector('[data-slot="empty"]'), "No-match query renders Pine Empty");
+	assert.ok(command.querySelector('[data-slot="empty"]'), "No-match query renders Pine Empty");
 
-	const clearBtn = env.container.querySelector('button[aria-label="清空关键词"]');
-	assert.ok(clearBtn, "Clear button renders when query is non-empty");
+	// Date calendar is tucked inside a Popover (not always visible)
+	assert.equal(env.document.querySelector('[aria-label="日期选择器"]'), null, "Calendar is closed until date filter button is clicked");
+	const dateTrigger = command.querySelector('button[aria-label="按日期筛选"]');
+	assert.ok(dateTrigger, "Date filter trigger renders");
 	await act(async () => {
-		clearBtn.click();
+		dateTrigger.click();
 	});
-	assert.equal(input.value, "");
-
-	const dateSection = env.container.querySelector('section[aria-label="日期选择器"]');
-	assert.ok(dateSection?.querySelector('[data-slot="card"]'), "Date picker renders inside Pine Card");
-	const dayBtn = dateSection.querySelector('button[aria-label$="-01"]');
-	assert.ok(dayBtn);
+	const datePopover = env.document.querySelector('[aria-label="日期选择器"]');
+	assert.ok(datePopover, "Clicking date trigger opens Calendar popover");
+	const dayBtn = datePopover.querySelector('button[data-day]');
+	assert.ok(dayBtn, "Calendar renders day buttons");
 	await act(async () => {
 		dayBtn.click();
 	});
-	assert.ok(env.container.textContent.includes("日期："), "Clicking calendar day activates date filter chip");
+	assert.ok(command.textContent.includes("日期："), "Selecting a calendar day activates date filter label");
 });
 
-test("PageView renders Library Button rows, Empty tab, and Automation Pine Checkbox + Alert", { concurrency: false }, async (t) => {
+test("PageView renders Library ItemGroup rows, Empty tab, and Automation Pine Checkbox + Alert", { concurrency: false }, async (t) => {
 	const env = setupDom(t);
 	const clickedTasks = [];
 	const tasks = [
@@ -355,7 +359,8 @@ test("PageView renders Library Button rows, Empty tab, and Automation Pine Check
 		}),
 	);
 
-	const row = env.container.querySelector("button.pageview-row");
+	assert.ok(env.container.querySelector('[data-slot="item-group"]'), "Library renders Pine ItemGroup");
+	const row = env.container.querySelector('button[data-slot="item"]');
 	assert.ok(row?.textContent?.includes("完成 Pine Slice 4 视觉收尾"));
 	await act(async () => {
 		row.click();

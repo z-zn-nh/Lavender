@@ -8,6 +8,7 @@ import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "./components/ui/card";
 import { FieldDescription, FieldGroup } from "./components/ui/field";
+import { Skeleton } from "./components/ui/skeleton";
 
 export function MailConnector({ filter }: { filter: "all" | "connected" | "disconnected" }) {
   const desktop = isTauri();
@@ -94,7 +95,7 @@ export function MailConnector({ filter }: { filter: "all" | "connected" | "disco
       <FieldGroup>
         {loadError ? <Alert variant="destructive"><AlertDescription>无法读取 Gmail 状态。</AlertDescription></Alert>
           : status ? <FieldDescription role="status"><Badge variant="secondary">{state.label}</Badge></FieldDescription>
-            : <FieldDescription role="status">读取 Gmail 状态…</FieldDescription>}
+            : <FieldGroup role="status" aria-label="读取 Gmail 状态…"><Skeleton /></FieldGroup>}
         {!loadError && state.authorizing && <FieldDescription>请在系统浏览器完成授权；也可以在此取消。</FieldDescription>}
         {!loadError && state.canAuthorize && !desktop && <FieldDescription>请在 Lavender 桌面应用中授权。</FieldDescription>}
         {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}

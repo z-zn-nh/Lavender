@@ -7,9 +7,11 @@ import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "./components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu";
+import { Empty, EmptyDescription } from "./components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "./components/ui/field";
 import { Input } from "./components/ui/input";
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "./components/ui/item";
+import { Skeleton } from "./components/ui/skeleton";
 
 type Snapshot = { status: GitHubSourceStatus; bindings: GitHubBinding[] };
 
@@ -84,12 +86,17 @@ export function GitHubConnector({ filter, targets }: {
     </CardHeader>
     <CardContent>
       <FieldGroup>
-        {loading && <FieldDescription role="status">正在读取 GitHub 状态与绑定…</FieldDescription>}
+        {loading && <FieldGroup role="status" aria-label="正在读取 GitHub 状态与绑定…">
+          <Skeleton />
+          <Skeleton />
+        </FieldGroup>}
         {loadError && <Alert variant="destructive"><AlertDescription>无法读取 GitHub 状态或绑定。</AlertDescription></Alert>}
         {snapshot && !loadError && <>
-          {snapshot.bindings.length === 0 && <FieldDescription>尚无 GitHub 通知绑定。</FieldDescription>}
+          {snapshot.bindings.length === 0 && <Empty>
+            <EmptyDescription>尚无 GitHub 通知绑定。</EmptyDescription>
+          </Empty>}
           {snapshot.bindings.length > 0 && <ItemGroup aria-label="GitHub 通知绑定">
-            {snapshot.bindings.map(binding => <Item variant="outline" key={binding.thread_id}>
+            {snapshot.bindings.map(binding => <Item variant="outline" size="sm" key={binding.thread_id}>
               <ItemContent>
                 <ItemTitle>通知 ID：{binding.thread_id}</ItemTitle>
                 <ItemDescription>{targets.get(binding.task_id)?.task.goal ?? "目标卷宗不可用"}</ItemDescription>

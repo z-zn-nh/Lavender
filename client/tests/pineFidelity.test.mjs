@@ -75,12 +75,20 @@ let Sheet;
 let SheetContent;
 let SheetTitle;
 let sheetContentVariants;
+let SearchDialog;
+let SettingsDialog;
+let LocalDirectoryConnector;
+let PageView;
 
 try {
 	const reactMod = await import("react");
 	const reactDomClientMod = await import("react-dom/client");
 	const dialogMod = await import("../src/components/ui/dialog.tsx");
 	const sheetMod = await import("../src/components/ui/sheet.tsx");
+	const searchMod = await import("../src/SearchDialog.tsx");
+	const settingsMod = await import("../src/SettingsDialog.tsx");
+	const localDirMod = await import("../src/LocalDirectoryConnector.tsx");
+	const pageViewMod = await import("../src/PageView.tsx");
 	act = reactMod.act;
 	createElement = reactMod.createElement;
 	createRoot = reactDomClientMod.createRoot;
@@ -91,6 +99,10 @@ try {
 	SheetContent = sheetMod.SheetContent;
 	SheetTitle = sheetMod.SheetTitle;
 	sheetContentVariants = sheetMod.sheetContentVariants;
+	SearchDialog = searchMod.default;
+	SettingsDialog = settingsMod.default;
+	LocalDirectoryConnector = localDirMod.LocalDirectoryConnector;
+	PageView = pageViewMod.default;
 } finally {
 	hooks.deregister();
 	for (const restore of bootstrapRestores.reverse()) restore();
@@ -221,3 +233,94 @@ test("Pine fidelity #4: global * scrollbar rules are removed in favor of opt-in 
 	assert.match(css, /@utility scrollbar-thin\b/);
 	assert.match(css, /\[data-slot="scroll-area-scrollbar"\]/);
 });
+
+test("Pine fidelity #5: SearchDialog uses Pine CommandDialog, Kbd, no double close buttons, and on-demand Calendar popover", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	await env.render(
+		createElement(SearchDialog, {
+			open: true,
+			onOpenChange: () => {},
+			tasks: [],
+			archivedTasks: [],
+			events: [],
+			threads: [],
+			folders: [],
+			onSelectTask: () => {},
+			onNavigate: () => {},
+			onGoChat: () => {},
+			onOpenSettings: () => {},
+		}),
+	);
+	const dialog = env.document.querySelector('[data-slot="dialog-content"]');
+	assert.ok(dialog, "SearchDialog mounts inside DialogContent");
+	assert.ok(dialog.querySelector('[data-slot="command"]'), "SearchDialog uses Command");
+	assert.ok(dialog.querySelector('[data-slot="command-input"]'), "SearchDialog uses CommandInput");
+	assert.ok(dialog.querySelector('[data-slot="kbd"]'), "SearchDialog renders Kbd shortcuts");
+	assert.equal(dialog.querySelector('[data-slot="dialog-close"]'), null, "CommandDialog has no redundant close button");
+	assert.equal(dialog.querySelector('.search-close-circle'), null, "Legacy close circle removed");
+	assert.equal(env.document.querySelector('[aria-label="日期选择器"]'), null, "Calendar is not always visible");
+});
+
+test("Pine fidelity #6: SettingsDialog has zero nested Cards, uses ToggleGroup + FieldSeparator, and no h-auto Button overrides", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	t.mock.method(globalThis, "fetch", async () => Response.json({ allow_main_model: false }));
+	await env.render(
+		createElement(SettingsDialog, {
+			page: "settings",
+			connected: true,
+			theme: "dark",
+			colorTheme: "default",
+			onChangeTheme: () => {},
+			onChangeColorTheme: () => {},
+			onClose: () => {},
+		}),
+	);
+	const dialog = env.document.querySelector('[data-slot="dialog-content"]');
+	assert.ok(dialog, "SettingsDialog mounts");
+	assert.equal(dialog.querySelectorAll('[data-slot="card"]').length, 0, "SettingsDialog must not nest Card inside Dialog");
+	assert.ok(dialog.querySelector('[data-slot="toggle-group"][aria-label="外观模式"]'), "Appearance mode uses ToggleGroup");
+	assert.ok(dialog.querySelectorAll('[data-slot="field-separator"]').length >= 3, "Settings rows are separated by FieldSeparator");
+	const swatchButtons = Array.from(dialog.querySelectorAll('[role="radiogroup"][aria-label="配色主题"] button'));
+	assert.ok(swatchButtons.length > 0);
+	for (const btn of swatchButtons) {
+		assert.doesNotMatch(btn.className, /\bh-auto\b/, "Theme swatch buttons must not override stock height with h-auto");
+	}
+});
+
+test("Pine fidelity #7: LocalDirectoryConnector keeps primary button in CardFooter with Skeleton/Empty and PageView uses ItemGroup without h-7 override", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	const resolvers = [];
+	t.mock.method(globalThis, "fetch", () => new Promise((resolve) => {
+		resolvers.push(() => resolve(Response.json({ folders: [], watches: [], environment: [] })));
+	}));
+
+	await env.render(createElement(LocalDirectoryConnector, { filter: "all" }));
+	assert.ok(env.document.querySelector('[data-slot="skeleton"]'), "LocalDirectoryConnector renders Skeleton while loading");
+
+	const card = env.document.querySelector('[data-slot="card"]');
+	const fieldGroup = card.querySelector('[data-slot="field-group"]');
+	const footer = card.querySelector('[data-slot="card-footer"]');
+	const submitBtn = Array.from(card.querySelectorAll("button")).find((b) => b.textContent?.includes("授权并开始监听"));
+	assert.ok(submitBtn, "Submit button renders");
+	assert.ok(footer.contains(submitBtn), "Primary submit button must live in CardFooter, not stretched full-width inside FieldGroup");
+	assert.equal(fieldGroup.contains(submitBtn), false, "Primary submit button must not be inside FieldGroup");
+
+	for (const flush of resolvers) flush();
+	await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+	assert.ok(card.querySelector('[data-slot="empty"]'), "Empty watch list renders Pine Empty");
+
+	await env.render(
+		createElement(PageView, {
+			kind: "library",
+			tasks: [{ task: { id: "t1", goal: "测试任务", status: "completed", created_at: "2026-05-12T10:00:00Z" }, archived_at: null }],
+			archivedTasks: [],
+			automations: [],
+			onTask: () => {},
+		}),
+	);
+	assert.ok(env.document.querySelector('[data-slot="item-group"]'), "PageView renders ItemGroup");
+	assert.equal(env.document.querySelector(".pageview-row"), null, "Legacy .pageview-row class removed");
+	const pageViewSrc = read("../src/PageView.tsx");
+	assert.doesNotMatch(pageViewSrc, /\bh-7\b/, "PageView must not override Input height with h-7");
+});
+

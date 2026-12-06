@@ -21,8 +21,9 @@ test("Sidebar omits empty Task placeholder and has no bottom hairline divider (T
 	assert.doesNotMatch(sidebar, /border-t border-white/);
 });
 
-test("SettingsDialog removes Separator dividers and Inbox copy (TASK-30)", () => {
-	assert.doesNotMatch(settings, /Separator/);
+test("SettingsDialog uses Pine flat FieldSeparator layout and removes Inbox copy (TASK-30 / Pine)", () => {
+	assert.match(settings, /FieldSeparator/);
+	assert.doesNotMatch(settings, /<Card\b/);
 	assert.doesNotMatch(settings, /回到 Inbox/);
 });
 

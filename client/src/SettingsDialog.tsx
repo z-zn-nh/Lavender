@@ -14,7 +14,6 @@ import type { ThemeMode } from "./workspaceModel";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import {
 	Dialog,
 	DialogContent,
@@ -23,10 +22,19 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+	Field,
+	FieldContent,
+	FieldDescription,
+	FieldGroup,
+	FieldLabel,
+	FieldSeparator,
+} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 function ThemeDots({ background, text, accent }: { background: string; text: string; accent: string }) {
 	return (
@@ -89,33 +97,33 @@ export default function SettingsDialog({
 		: (findLotionTheme(colorTheme)?.name ?? "默认");
 	const defaultDots = DEFAULT_THEME_PREVIEW[theme];
 
-	return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-		<DialogContent aria-describedby={undefined} className="max-h-160 overflow-y-auto scrollbar-thin p-6 sm:max-w-lg">
-			<DialogHeader>
-				<DialogTitle>{titles[page]}</DialogTitle>
-				<DialogDescription className="sr-only">{titles[page]}</DialogDescription>
-			</DialogHeader>
-			{page === "rename" && (
-				<FieldGroup className="gap-3">
-					<Field>
-						<FieldLabel htmlFor="bot-name">名字</FieldLabel>
-						<Input id="bot-name" value="Lavender" readOnly className="bg-muted" />
-						<FieldDescription>改名功能暂未开放。</FieldDescription>
-					</Field>
-				</FieldGroup>
-			)}
-			{page === "persona" && (
-				<Empty className="py-8">
-					<EmptyHeader>
-						<EmptyTitle>还没有可编辑的人设</EmptyTitle>
-						<EmptyDescription>人设设置开放后，可以在这里调整。</EmptyDescription>
-					</EmptyHeader>
-				</Empty>
-			)}
-			{page === "settings" && (
-				<FieldGroup className="gap-4 pb-1">
-					<Card size="sm">
-						<CardContent className="flex flex-col gap-4">
+	return (
+		<Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+			<DialogContent aria-describedby={undefined} className="max-h-160 overflow-y-auto scrollbar-thin sm:max-w-lg">
+				<DialogHeader>
+					<DialogTitle>{titles[page]}</DialogTitle>
+					<DialogDescription className="sr-only">{titles[page]}</DialogDescription>
+				</DialogHeader>
+				{page === "rename" && (
+					<FieldGroup className="gap-3">
+						<Field>
+							<FieldLabel htmlFor="bot-name">名字</FieldLabel>
+							<Input id="bot-name" value="Lavender" readOnly className="bg-muted" />
+							<FieldDescription>改名功能暂未开放。</FieldDescription>
+						</Field>
+					</FieldGroup>
+				)}
+				{page === "persona" && (
+					<Empty className="py-8">
+						<EmptyHeader>
+							<EmptyTitle>还没有可编辑的人设</EmptyTitle>
+							<EmptyDescription>人设设置开放后，可以在这里调整。</EmptyDescription>
+						</EmptyHeader>
+					</Empty>
+				)}
+				{page === "settings" && (
+					<div className="flex flex-col gap-4">
+						<FieldGroup className="gap-4">
 							<Field orientation="horizontal" className="justify-between">
 								<FieldContent>
 									<FieldLabel className="text-muted-foreground">外观</FieldLabel>
@@ -125,90 +133,85 @@ export default function SettingsDialog({
 										</FieldDescription>
 									)}
 								</FieldContent>
-								<div
-									className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5"
-									role="radiogroup" aria-label="外观模式"
+								<ToggleGroup
+									type="single"
+									variant="outline"
+									size="sm"
+									value={theme}
+									onValueChange={value => {
+										if (value === "dark" || value === "light") onChangeTheme?.(value);
+									}}
+									aria-label="外观模式"
 								>
-									{([["dark", "暗色"], ["light", "亮色"]] as const).map(([value, label]) => {
-										const active = theme === value;
-										const supported = themeSupportsMode(colorTheme, value);
-										return (
-											<Button
-												key={value}
-												type="button"
-												role="radio"
-												aria-checked={active}
-												size="xs"
-												variant={active ? "default" : "ghost"}
-												disabled={!supported}
-												onClick={() => onChangeTheme?.(value)}
-											>
-												{label}
-											</Button>
-										);
-									})}
-								</div>
+									<ToggleGroupItem value="dark" disabled={!themeSupportsMode(colorTheme, "dark")}>
+										暗色
+									</ToggleGroupItem>
+									<ToggleGroupItem value="light" disabled={!themeSupportsMode(colorTheme, "light")}>
+										亮色
+									</ToggleGroupItem>
+								</ToggleGroup>
 							</Field>
+
+							<FieldSeparator />
 
 							<Field className="gap-2">
 								<div className="flex items-center justify-between">
 									<FieldLabel className="text-muted-foreground">配色</FieldLabel>
 									<span className="text-xs text-muted-foreground">{activeThemeName}</span>
 								</div>
-								<Card size="sm" className="bg-muted/30 py-0">
-									<ScrollArea className="w-full [&_[data-slot=scroll-area-viewport]]:max-h-52">
-										<div className="grid grid-cols-2 gap-1.5 p-2" role="radiogroup" aria-label="配色主题">
-											<Button
-												type="button"
-												role="radio"
-												aria-checked={colorTheme === DEFAULT_COLOR_THEME_ID}
-												variant={colorTheme === DEFAULT_COLOR_THEME_ID ? "secondary" : "ghost"}
-												size="sm"
-												onClick={() => onChangeColorTheme?.(DEFAULT_COLOR_THEME_ID)}
-												className={`h-auto w-full justify-between px-2.5 py-2 ${colorTheme === DEFAULT_COLOR_THEME_ID ? "ring-1 ring-ring" : ""}`}
-											>
-												<span className="flex min-w-0 items-center gap-2">
-													<ThemeDots {...defaultDots} />
-													<span className="truncate text-xs">默认</span>
-												</span>
-											</Button>
-											{LOTION_THEMES.map(item => {
-												const active = colorTheme === item.id;
-												const preview = themePreviewColors(item, theme);
-												return (
-													<Button
-														key={item.id}
-														type="button"
-														role="radio"
-														aria-checked={active}
-														variant={active ? "secondary" : "ghost"}
-														size="sm"
-														onClick={() => onChangeColorTheme?.(item.id)}
-														className={`h-auto w-full justify-between px-2.5 py-2 ${active ? "ring-1 ring-ring" : ""}`}
-													>
-														<span className="flex min-w-0 items-center gap-2">
-															<ThemeDots background={preview.background} text={preview.text} accent={preview.accent} />
-															<span className="truncate text-xs">{item.name}</span>
-														</span>
-														{preview.modeLabel && (
-															<span className="shrink-0 text-xs text-muted-foreground">{preview.modeLabel}</span>
-														)}
-													</Button>
-												);
-											})}
-										</div>
-									</ScrollArea>
-								</Card>
+								<ScrollArea className="w-full rounded-lg bg-muted/30 [&_[data-slot=scroll-area-viewport]]:max-h-52">
+									<div className="grid grid-cols-2 gap-1 p-1.5" role="radiogroup" aria-label="配色主题">
+										<Button
+											type="button"
+											role="radio"
+											aria-checked={colorTheme === DEFAULT_COLOR_THEME_ID}
+											variant={colorTheme === DEFAULT_COLOR_THEME_ID ? "secondary" : "ghost"}
+											size="sm"
+											onClick={() => onChangeColorTheme?.(DEFAULT_COLOR_THEME_ID)}
+											className={`w-full justify-between ${colorTheme === DEFAULT_COLOR_THEME_ID ? "ring-1 ring-ring" : ""}`}
+										>
+											<span className="flex min-w-0 items-center gap-2">
+												<ThemeDots {...defaultDots} />
+												<span className="truncate text-xs">默认</span>
+											</span>
+										</Button>
+										{LOTION_THEMES.map(item => {
+											const active = colorTheme === item.id;
+											const preview = themePreviewColors(item, theme);
+											return (
+												<Button
+													key={item.id}
+													type="button"
+													role="radio"
+													aria-checked={active}
+													variant={active ? "secondary" : "ghost"}
+													size="sm"
+													onClick={() => onChangeColorTheme?.(item.id)}
+													className={`w-full justify-between ${active ? "ring-1 ring-ring" : ""}`}
+												>
+													<span className="flex min-w-0 items-center gap-2">
+														<ThemeDots background={preview.background} text={preview.text} accent={preview.accent} />
+														<span className="truncate text-xs">{item.name}</span>
+													</span>
+													{preview.modeLabel && (
+														<span className="shrink-0 text-xs text-muted-foreground">{preview.modeLabel}</span>
+													)}
+												</Button>
+											);
+										})}
+									</div>
+								</ScrollArea>
 							</Field>
-						</CardContent>
-					</Card>
+						</FieldGroup>
 
-					<Card size="sm">
-						<CardContent className="flex flex-col gap-3">
+						<Separator />
+
+						<FieldGroup className="gap-3">
 							<Field orientation="horizontal" className="justify-between">
 								<span className="text-sm text-muted-foreground">服务连接</span>
 								<Badge variant={connected ? "secondary" : "outline"}>{connected ? "已连接" : "正在重连"}</Badge>
 							</Field>
+							<FieldSeparator />
 							<Field orientation="horizontal" className="justify-between">
 								<FieldLabel htmlFor="allow-main-model-switch" className="font-normal text-muted-foreground">
 									未配置 Flash 时允许主力模型代审
@@ -226,14 +229,15 @@ export default function SettingsDialog({
 									<AlertDescription>{screeningError}</AlertDescription>
 								</Alert>
 							)}
+							<FieldSeparator />
 							<Field orientation="horizontal" className="justify-between">
 								<span className="text-sm text-muted-foreground">应用</span>
 								<span className="text-sm text-foreground">Lavender</span>
 							</Field>
-						</CardContent>
-					</Card>
-				</FieldGroup>
-			)}
-		</DialogContent>
-	</Dialog>;
+						</FieldGroup>
+					</div>
+				)}
+			</DialogContent>
+		</Dialog>
+	);
 }
