@@ -579,7 +579,7 @@ const DefaultCode = defaultComponents.code as React.ComponentType<ComponentProps
  */
 const v = (name: string) => `var(--code-${name})`;
 export const CODE_THEME = {
-	name: "pine-code",
+	name: "lavender-code",
 	type: "dark" as const,
 	fg: v("text"),
 	bg: "transparent",
