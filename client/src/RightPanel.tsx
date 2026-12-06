@@ -363,7 +363,7 @@ export function DocumentPanel({ path }: { path: string }) {
 	}, [path, kind]);
 
 	if (kind === "image") {
-		return <div className="min-h-0 flex-1 overflow-auto bg-muted p-4">
+		return <div className="scrollbar-thin min-h-0 flex-1 overflow-auto bg-muted p-4">
 			<img src={workspaceRawUrl(path)} alt={artifactName(path)} className="mx-auto max-w-full rounded-md" />
 		</div>;
 	}
@@ -371,7 +371,7 @@ export function DocumentPanel({ path }: { path: string }) {
 		return <iframe title={artifactName(path)} src={workspaceRawUrl(path)} className="min-h-0 w-full flex-1 bg-muted" />;
 	}
 	if (error) {
-		return <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+		return <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
 			<Alert variant="destructive">
 				<AlertDescription className="text-xs">{error}</AlertDescription>
 			</Alert>
@@ -387,7 +387,7 @@ export function DocumentPanel({ path }: { path: string }) {
 			</div>
 		);
 	}
-	return <div className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
+	return <div className="scroll-fade-y scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">
 		{kind === "markdown"
 			? <StreamdownMarkdown text={file.content} />
 			: <Printed text={file.content} contentClassName="max-h-none" />}

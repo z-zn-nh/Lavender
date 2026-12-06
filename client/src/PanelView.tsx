@@ -81,7 +81,7 @@ export default function PanelView({
   return (
     <section
       aria-label="R 的产出现在面板"
-      className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasTopBanner ? "pt-3" : "pt-[calc(var(--titlebar-h)+16px)]"}`}
+      className={`view-enter scrollbar-thin flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasTopBanner ? "pt-3" : "pt-[calc(var(--titlebar-h)+16px)]"}`}
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
         <Card size="sm">

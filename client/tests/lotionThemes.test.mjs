@@ -13,6 +13,10 @@ import {
   themeSupportsMode,
 } from "../src/lotionThemes.ts";
 import {
+  DEFAULT_THEME_META_COLORS,
+  DEFAULT_THEME_PREVIEW,
+} from "../src/lotionThemesData.ts";
+import {
   COLOR_THEME_BG_KEY,
   COLOR_THEME_KEY,
   THEME_KEY,
@@ -21,6 +25,13 @@ import {
 } from "../src/workspaceModel.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+
+test("default dark theme metadata and preview swatch match Pine #1b1e28 / #e4f0fb", () => {
+  assert.equal(DEFAULT_THEME_META_COLORS.dark, "#1b1e28");
+  assert.equal(DEFAULT_THEME_PREVIEW.dark.background, "#1b1e28");
+  assert.equal(DEFAULT_THEME_PREVIEW.dark.text, "#e4f0fb");
+  assert.equal(DEFAULT_THEME_PREVIEW.dark.accent, "#e4f0fb");
+});
 
 test("LOTION_THEMES ships 38 non-purple themes with unique IDs and valid mode palettes", () => {
   assert.equal(LOTION_THEMES.length, 38);

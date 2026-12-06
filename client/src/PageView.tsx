@@ -467,7 +467,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 				</ToggleGroupItem>)}
 			</ToggleGroup>
 		</div>
-		<div className="pageview-list min-h-0 flex-1 overflow-y-auto pb-6">
+		<div className="pageview-list scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-6">
 			{isAutomation && ruleError && (
 				<div className="mx-auto mb-2 max-w-3xl px-4 sm:px-6">
 					<Alert variant="destructive" role="alert">

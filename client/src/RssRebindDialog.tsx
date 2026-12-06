@@ -58,7 +58,7 @@ export function RssRebindDialog({ initialUrl, targets, onSaved }: {
 
   return <Dialog modal open={open} onOpenChange={changeOpen}>
     <DialogTrigger asChild><Button type="button" variant="link" size="sm" className="px-0">手动重绑到 RSS 资源</Button></DialogTrigger>
-    <DialogContent showCloseButton={!busy}>
+    <DialogContent showCloseButton={!busy} className="sm:max-w-md">
       <DialogHeader>
         <DialogTitle>确认 RSS 手动重绑</DialogTitle>
         <DialogDescription>旧绑定保持停用。保存新绑定不会开启定时监听，也不会补发历史。</DialogDescription>

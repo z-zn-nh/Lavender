@@ -153,7 +153,7 @@ export function CreateThreadDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-w-md">
+			<DialogContent className="sm:max-w-md">
 				<DialogHeader>
 					<DialogTitle>新建线程</DialogTitle>
 					<DialogDescription>

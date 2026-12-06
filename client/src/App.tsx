@@ -622,7 +622,7 @@ export default function App() {
 						onOpenThreadContext={opener => openThreadContext(selectedThreadId!, opener)}
 					/>
 				)}
-				{view === "plugins" && <section className={`view-enter flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
+				{view === "plugins" && <section className={`view-enter scrollbar-thin flex min-h-0 min-w-0 flex-col overflow-y-auto px-6 pb-8 ${hasNonChatBanner ? "pt-4" : "pt-[calc(var(--titlebar-h)+16px)]"}`}>
 					<Empty className="mx-auto w-full max-w-3xl flex-1">
 						<EmptyHeader>
 							<EmptyMedia variant="icon">

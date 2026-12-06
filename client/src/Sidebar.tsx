@@ -579,7 +579,11 @@ export default function Sidebar(props: SidebarProps) {
 	if (mobileViewport) {
 		return (
 			<Sheet open={!props.collapsed} onOpenChange={(open) => props.onToggleCollapsed?.(!open)}>
-				<SheetContent side="left" showCloseButton={false}>
+				<SheetContent
+					side="left"
+					showCloseButton={false}
+					className="w-(--left-w) gap-0 border-sidebar-border bg-sidebar p-0 text-sidebar-foreground sm:max-w-none"
+				>
 					<SheetHeader className="sr-only">
 						<SheetTitle>侧边栏</SheetTitle>
 					</SheetHeader>

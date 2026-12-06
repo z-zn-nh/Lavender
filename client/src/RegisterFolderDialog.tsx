@@ -69,7 +69,7 @@ export function RegisterFolderDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={handleOpenChange}>
-			<DialogContent className="max-w-md">
+			<DialogContent className="sm:max-w-md">
 				<DialogHeader>
 					<DialogTitle>登记文件夹</DialogTitle>
 					<DialogDescription>

@@ -3255,7 +3255,7 @@ export default function Chat({
 				)}
 
 			<div
-				className="chat-log min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
+				className="chat-log min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin"
 				ref={logRef}
 				role="log"
 				aria-label="与 Lavender 的连续对话"

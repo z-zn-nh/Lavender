@@ -1125,7 +1125,7 @@ export default function ThreadView({
         <div
           ref={scrollRef}
           onScroll={() => updateScrollFollow("scroll")}
-          className="thread-scroll scroll-fade-y min-h-0 flex-1 overflow-y-auto px-4 py-4"
+          className="thread-scroll scroll-fade-y scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-4"
         >
           <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-4">
             {hasMoreEvents && (

@@ -90,7 +90,7 @@ export default function SettingsDialog({
 	const defaultDots = DEFAULT_THEME_PREVIEW[theme];
 
 	return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-		<DialogContent aria-describedby={undefined} className="max-h-160 overflow-y-auto p-6 sm:max-w-lg">
+		<DialogContent aria-describedby={undefined} className="max-h-160 overflow-y-auto scrollbar-thin p-6 sm:max-w-lg">
 			<DialogHeader>
 				<DialogTitle>{titles[page]}</DialogTitle>
 				<DialogDescription className="sr-only">{titles[page]}</DialogDescription>

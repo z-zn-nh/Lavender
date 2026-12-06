@@ -19,12 +19,12 @@ export interface LotionTheme {
 
 export const DEFAULT_THEME_META_COLORS = {
   light: "#ffffff",
-  dark: "#0b0b0c",
+  dark: "#1b1e28",
 } as const;
 
 export const DEFAULT_THEME_PREVIEW = {
   light: { background: "#ffffff", text: "#09090b", accent: "#18181b" },
-  dark: { background: "#0b0b0c", text: "#fafafa", accent: "#fafafa" },
+  dark: { background: "#1b1e28", text: "#e4f0fb", accent: "#e4f0fb" },
 } as const;
 
 export const LOTION_THEMES: readonly LotionTheme[] = [

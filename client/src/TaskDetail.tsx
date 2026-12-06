@@ -136,7 +136,7 @@ export default function TaskDetail({
 			: "给这个 Task 追加指令…";
 
 	return <section className="task-detail view-enter relative isolate flex min-h-0 min-w-0 flex-1 flex-col" aria-label={task?.goal ?? "Task 详情"}>
-		<div className="chat-log scroll-fade-y min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
+		<div className="chat-log scroll-fade-y scrollbar-thin min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden"
 			ref={logRef} role="log" aria-label="Task 协作记录" aria-live="polite"
 			onScroll={() => { const log = logRef.current; if (log) nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < 100; }}>
 			<div className="chat-column flex min-h-full flex-col pt-[calc(var(--titlebar-h)+18px)]">

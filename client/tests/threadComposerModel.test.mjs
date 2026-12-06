@@ -280,13 +280,12 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   assert.equal(pkgJson.dependencies["@fontsource/inter"], undefined);
   assert.equal(pkgJson.dependencies["@fontsource-variable/inter"], undefined);
 
-  // 3. Global scrollbar hiding removed; global thin scrollbar unified with .thread-scroll, Pine auto-hiding ScrollArea overlay, & color-mix tokens present
-  assert.doesNotMatch(cssSource, /\*\s*\{\s*scrollbar-width:\s*none;/);
-  assert.doesNotMatch(cssSource, /\*::-webkit-scrollbar\s*\{\s*display:\s*none;/);
+  // 3. Global * scrollbar rules removed (avoids Chromium arrowed scrollbars); opt-in scrollbar-thin + Pine auto-hiding ScrollArea overlay present
+  assert.doesNotMatch(cssSource, /\*\s*\{[^}]*scrollbar-width:/);
+  assert.doesNotMatch(cssSource, /\*::-webkit-scrollbar/);
   assert.match(cssSource, /\[data-slot="scroll-area-scrollbar"\]\s*\{[^}]*opacity:\s*0;/);
-  assert.match(cssSource, /\*\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*color-mix\(/);
-  assert.match(cssSource, /\*::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/);
-  assert.match(cssSource, /\*::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;/);
+  assert.match(cssSource, /@utility scrollbar-thin\s*\{[\s\S]*&::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/);
+  assert.match(cssSource, /@utility scrollbar-thin\s*\{[\s\S]*&::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;/);
   assert.match(cssSource, /\.thread-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;/);
   assert.match(cssSource, /@keyframes lav-pulse-steps\b/);
   assert.match(cssSource, /--inline-code:\s*color-mix\(in srgb, var\(--foreground\) 4%, var\(--background\)\);/);

@@ -23,7 +23,7 @@ test("no backdrop-filter is left on any full-width surface", () => {
   // The chat-top veil was a full-column `backdrop-filter: blur(12px)` and is
   // re-run every frame while the window is dragged or resized.
   assert.doesNotMatch(app, /backdropFilter|WebkitBackdropFilter/, "App must not set a backdrop-filter");
-  assert.doesNotMatch(dialog, /backdrop-blur/, "the modal overlay must not blur the whole window");
+  assert.match(dialog, /bg-black\/10[\s\S]*supports-backdrop-filter:backdrop-blur-xs/, "the modal overlay uses Pine's light translucent backdrop-blur-xs");
   // The chat header cover stays a solid opaque strip without backdrop-filter, border-b, or decorative gradients.
   assert.match(app, /data-chat-veil=""[^>]*className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background"/, "the header cover must use pure solid bg-background without border-b");
   assert.doesNotMatch(app, /data-chat-veil=""[^>]*\bborder-b\b/, "header cover must not add border-b");

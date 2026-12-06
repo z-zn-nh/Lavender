@@ -75,7 +75,7 @@ export default function WorkersDialog({
 
   const pending = busy !== null || retrying;
   return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent showCloseButton={false} className="max-h-144 overflow-y-auto">
+    <DialogContent showCloseButton={false} className="max-h-144 overflow-y-auto scrollbar-thin sm:max-w-md">
       <DialogHeader>
         <div className="flex items-center justify-between gap-2">
           <DialogTitle>后台 Worker</DialogTitle>
