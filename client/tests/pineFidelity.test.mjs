@@ -79,6 +79,10 @@ let SearchDialog;
 let SettingsDialog;
 let LocalDirectoryConnector;
 let PageView;
+let Bubble;
+let BubbleContent;
+let Message;
+let StatusMark;
 
 try {
 	const reactMod = await import("react");
@@ -89,6 +93,9 @@ try {
 	const settingsMod = await import("../src/SettingsDialog.tsx");
 	const localDirMod = await import("../src/LocalDirectoryConnector.tsx");
 	const pageViewMod = await import("../src/PageView.tsx");
+	const bubbleMod = await import("../src/components/ai-elements/bubble.tsx");
+	const messageMod = await import("../src/components/ai-elements/message.tsx");
+	const statusMarkMod = await import("../src/components/status-mark.tsx");
 	act = reactMod.act;
 	createElement = reactMod.createElement;
 	createRoot = reactDomClientMod.createRoot;
@@ -103,6 +110,10 @@ try {
 	SettingsDialog = settingsMod.default;
 	LocalDirectoryConnector = localDirMod.LocalDirectoryConnector;
 	PageView = pageViewMod.default;
+	Bubble = bubbleMod.Bubble;
+	BubbleContent = bubbleMod.BubbleContent;
+	Message = messageMod.Message;
+	StatusMark = statusMarkMod.StatusMark;
 } finally {
 	hooks.deregister();
 	for (const restore of bootstrapRestores.reverse()) restore();
@@ -323,4 +334,76 @@ test("Pine fidelity #7: LocalDirectoryConnector keeps primary button in CardFoot
 	const pageViewSrc = read("../src/PageView.tsx");
 	assert.doesNotMatch(pageViewSrc, /\bh-7\b/, "PageView must not override Input height with h-7");
 });
+
+test("Pine fidelity #8: Bubble and Message retain Pine text-sm defaults while conversation containers opt into text-read", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	await env.render(
+		createElement("div", null,
+			createElement(Bubble, { variant: "muted" },
+				createElement(BubbleContent, null, "User prompt"),
+			),
+			createElement(Bubble, { variant: "tinted" },
+				createElement(BubbleContent, null, "Tinted prompt"),
+			),
+			createElement(Message, { from: "assistant" }, "Assistant output"),
+		),
+	);
+	const bubbleRoots = env.document.querySelectorAll('[data-slot="bubble"]');
+	const bubbles = env.document.querySelectorAll('[data-slot="bubble-content"]');
+	assert.equal(bubbleRoots.length, 2);
+	assert.equal(bubbles.length, 2);
+	assert.match(bubbles[0].className, /\btext-sm\b/);
+	assert.match(bubbles[0].className, /\brounded-2xl\b/);
+	assert.match(bubbleRoots[0].className, /bg-muted/);
+	assert.match(bubbleRoots[1].className, /oklch\(/);
+
+	const msg = env.document.querySelector('[data-slot="message"]');
+	assert.ok(msg);
+	assert.match(msg.className, /\btext-sm\b/);
+
+	for (const rel of ["../src/Chat.tsx", "../src/ThreadView.tsx", "../src/TaskDetail.tsx"]) {
+		const src = read(rel);
+		assert.match(src, /\[&_\[data-slot=bubble-content\]\]:text-read/, `${rel} should set bubble-content text-read on container`);
+		assert.match(src, /\[&_\[data-slot=message\]\]:text-read/, `${rel} should set message text-read on container`);
+	}
+});
+
+test("Pine fidelity #9: user bubbles, composer buttons, clean header, and ThreadView max-w-3xl match Pine", () => {
+	const appSrc = read("../src/App.tsx");
+	assert.doesNotMatch(appSrc, /chat-header-pill/, "Main chat header must not render floating Lavender pill");
+	assert.doesNotMatch(appSrc, /纯白|纯黑/, "Main chat header must not render floating theme toggle pill");
+
+	const chatSrc = read("../src/Chat.tsx");
+	assert.doesNotMatch(chatSrc, /bg-bubble-user/, "Chat user bubble must use Pine Bubble variant=muted without bg-bubble-user");
+	assert.doesNotMatch(chatSrc, /<InputGroup[^>]*bg-card/, "Chat composer InputGroup must not override stock surface with bg-card");
+	assert.match(chatSrc, /size="icon-sm"[^>]*rounded-full|rounded-full[^>]*size="icon-sm"/, "Chat composer action buttons use circular icon-sm");
+
+	const threadSrc = read("../src/ThreadView.tsx");
+	assert.match(threadSrc, /max-w-3xl/, "ThreadView uses Pine max-w-3xl");
+	assert.doesNotMatch(threadSrc, /max-w-\[46rem\]/, "ThreadView no longer uses 46rem");
+	assert.doesNotMatch(threadSrc, /bg-bubble-user/, "ThreadView user bubble uses stock muted surface");
+	assert.match(threadSrc, /size="icon-sm"[^>]*rounded-full|rounded-full[^>]*size="icon-sm"/, "ThreadView composer buttons use circular icon-sm");
+});
+
+test("Pine fidelity #10: Sidebar uses Pine muted foreground, stock item metrics, and StatusMark hides idle dots", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	await env.render(createElement(StatusMark, { standing: "idle" }));
+	assert.equal(env.document.getElementById("root").innerHTML, "", "StatusMark idle must render null");
+
+	await env.render(createElement(StatusMark, { standing: "working" }));
+	assert.ok(env.document.querySelector('[data-slot="status-mark"] [data-slot="pulse"]'));
+
+	const css = read("../src/index.css");
+	const lightSidebarFg = css.match(/--sidebar-foreground:\s*var\(--text-muted\)/g) ?? [];
+	assert.ok(lightSidebarFg.length >= 2, "Both light and dark --sidebar-foreground must resolve to var(--text-muted)");
+
+	const themesSrc = read("../src/lotionThemes.ts");
+	assert.match(themesSrc, /sidebarForeground\s*=\s*palette\.secondary/, "Custom themes map --sidebar-foreground to palette.secondary");
+
+	const sidebarUi = read("../src/components/ui/sidebar.tsx");
+	assert.match(sidebarUi, /gap-0/, "Pine SidebarMenu uses gap-0");
+	assert.match(sidebarUi, /\bh-8\b/, "Pine SidebarMenuButton default uses h-8");
+	assert.match(sidebarUi, /size-4/, "Pine SidebarMenuButton icons use size-4");
+});
+
 

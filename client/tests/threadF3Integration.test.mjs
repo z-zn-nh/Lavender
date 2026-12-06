@@ -480,7 +480,7 @@ test("ThreadStatusBall and v5WorkspaceModel read ThreadView.state (working/needs
 	assert.equal(v5Model.threadStatusKind(makeThread("done_unread")), "done_unread");
 	assert.equal(v5Model.threadStatusKind(makeThread("idle")), "idle");
 
-	// Render each state in ThreadStatusBall (Pine StatusMark: Pulse for working, Badge for needs_you/done_unread, muted dot for idle)
+	// Render each state in ThreadStatusBall (Pine StatusMark: Pulse for working, Badge for needs_you/done_unread, null for idle)
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("working") }));
 	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="working"] [data-slot="pulse"]'));
 
@@ -491,7 +491,7 @@ test("ThreadStatusBall and v5WorkspaceModel read ThreadView.state (working/needs
 	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="done_unread"] [data-slot="badge"]'));
 
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("idle") }));
-	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-thread-state="idle"] .bg-status-idle'));
+	assert.equal(dom.container.innerHTML, "");
 
 	// Folder grouping sorts needs_you > working > done_unread > idle and expands folders with done_unread
 	const groups = v5Model.groupThreadsByFolder(

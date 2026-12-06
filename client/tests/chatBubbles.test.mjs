@@ -91,7 +91,7 @@ test("【H】含附件、换行或块级 Markdown 元素时退回常规圆角", 
 	}
 });
 
-test("【H】高度测量区分单行与折行多行气泡并采用 Pine rounded-xl 圆角", () => {
+test("【H】高度测量区分单行与折行多行气泡并采用 Pine rounded-2xl 圆角", () => {
 	assert.equal(measureSingleLineHeight(23, 23.8), true);
 	assert.equal(measureSingleLineHeight(28, 22.75), true);
 	assert.equal(measureSingleLineHeight(46, 23.8), false);
@@ -99,9 +99,9 @@ test("【H】高度测量区分单行与折行多行气泡并采用 Pine rounded
 	assert.equal(measureSingleLineHeight(Number.NaN, 23.8), false);
 
 	assert.equal(resolveBubbleContentClass(true), BUBBLE_CONTENT_PILL_CLASS);
-	assert.match(resolveBubbleContentClass(true), /\brounded-xl\b/);
+	assert.match(resolveBubbleContentClass(true), /\brounded-2xl\b/);
 	assert.equal(resolveBubbleContentClass(false), BUBBLE_CONTENT_MULTILINE_CLASS);
-	assert.match(resolveBubbleContentClass(false), /\brounded-xl\b/);
+	assert.match(resolveBubbleContentClass(false), /\brounded-2xl\b/);
 });
 
 test("【H】Chat.tsx 通过 useLayoutEffect + ResizeObserver 同步判定并保持助手扁平化与用户气泡不变量", () => {

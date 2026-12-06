@@ -229,8 +229,8 @@ test("ThreadView satisfies F1 Batch 1 layout and anti-slop structural contracts"
   assert.doesNotMatch(source, /文件差异/);
   assert.doesNotMatch(source, /resolveThreadStatus/);
 
-  // 2. Unified 736px (46rem) column width across alerts, stream, scroll button, and composer
-  assert.match(source, /max-w-\[46rem\]/);
+  // 2. Unified Pine max-w-3xl column width across alerts, stream, scroll button, and composer
+  assert.match(source, /max-w-3xl/);
   assert.doesNotMatch(source, /max-w-\[760px\]/);
 
   // 3. Dual-zone composer via official InputGroup: InputGroupTextarea upper zone + InputGroupAddon block-end footer

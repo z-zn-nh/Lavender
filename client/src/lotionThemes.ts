@@ -217,7 +217,7 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 			? mixHex(palette.background, "#ffffff", 0.04)
 			: mixHex(palette.background, "#000000", 0.14))
 		: mixHex(palette.background, "#78716c", 0.035);
-	const sidebarForeground = mixHex(sidebar, palette.text, palette.isDark ? 0.58 : 0.66);
+	const sidebarForeground = palette.secondary;
 	const sidebarMuted = mixHex(sidebar, palette.text, palette.isDark ? 0.44 : 0.48);
 	const sidebarIcon = mixHex(sidebar, palette.text, palette.isDark ? 0.48 : 0.52);
 	const sidebarHover = mixHex(sidebar, palette.text, palette.isDark ? 0.045 : 0.035);

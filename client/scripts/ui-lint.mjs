@@ -209,6 +209,14 @@ function scanComponentOverrides(clean, relFile, findings) {
     const overrideRegex = /(?:[\w-]+:)?(?:border-0|shadow-none|ring-0)\b|\brounded-full\b/g;
     let ov;
     while ((ov = overrideRegex.exec(attrs)) !== null) {
+      // Pine Composer.tsx:628,786,796 uses rounded-full on icon-only InputGroupButton (attach/send/stop).
+      if (
+        ov[0] === "rounded-full"
+        && tagName === "InputGroupButton"
+        && /\bsize\s*=\s*["']icon-(?:xs|sm)["']/.test(attrs)
+      ) {
+        continue;
+      }
       findings.push({
         file: relFile,
         line: lineNumberAt(clean, tagMatch.index + ov.index),
@@ -292,6 +300,14 @@ function scanFile(filePath) {
       rule.regex.lastIndex = 0;
       let match;
       while ((match = rule.regex.exec(line)) !== null) {
+        // Pine user bubbles use rounded-2xl (fidelity review #9).
+        if (
+          rule.id === "arbitrary-radius"
+          && match[0] === "rounded-2xl"
+          && (relFile === "src/components/ai-elements/bubble.tsx" || relFile === "src/chatBubbles.ts")
+        ) {
+          continue;
+        }
         findings.push({
           file: relFile,
           line: lineIdx + 1,

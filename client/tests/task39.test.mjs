@@ -67,11 +67,8 @@ test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar Search a
 	assert.match(searchDialog, /aria-label="日期选择器"/);
 	assert.doesNotMatch(searchDialog, /search-close-circle|name="sparkle"/);
 
-	// Single floating chat header pill shows 16px Avatar + Lavender name without lower task/status capsule
-	assert.match(app, /<Badge variant="secondary" className="chat-header-pill pointer-events-auto">/);
-	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
-	assert.match(app, /<span[^>]*>Lavender<\/span>/);
-	assert.doesNotMatch(app, /chat-status-capsule|size=\{44\}/, "old 44px avatar and second-row capsule removed");
+	// Main chat omits floating center pill and legacy status capsules (Pine #9)
+	assert.doesNotMatch(app, /chat-header-pill|chat-status-capsule|size=\{44\}/, "floating pill, 44px avatar, and second-row capsule removed");
 	assert.doesNotMatch(app, /running && background !== running\.task\.id && <span/, "duplicate floating task goal capsule removed");
 });
 
@@ -86,13 +83,12 @@ test("WindowControls stack above <main> veils and Light mode palette + theme tog
 	assert.match(css, /--color-foreground:\s*var\(--foreground\)/);
 	assert.match(css, /--color-muted-foreground:\s*var\(--muted-foreground\)/);
 	assert.doesNotMatch(css, /--color-(?:ink|dim)\b/);
-	assert.match(css, /--bubble-user:/);
 	assert.match(main, /applyTheme\(readTheme\(\), false\)/);
 	assert.match(settingsDialog, /<ToggleGroup[\s\S]*?aria-label="外观模式"/);
 	assert.match(settingsDialog, /亮色/);
 	assert.match(buttonTsx, /bg-primary\s+text-primary-foreground/);
-	assert.match(chat, /bg-bubble-user/);
-	assert.match(app, /handleThemeChange\(theme === "dark" \? "light" : "dark"\)/);
+	assert.match(chat, /variant=\{isUser \? "muted" : "ghost"\}/);
+	assert.match(app, /onChangeTheme=\{handleThemeChange\}/);
 
 	assert.equal(readTheme({ getItem: () => null }), "dark");
 	assert.equal(readTheme({ getItem: (k) => (k === THEME_KEY ? "light" : null) }), "light");

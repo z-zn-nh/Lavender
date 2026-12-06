@@ -169,11 +169,11 @@ export default function TaskDetail({
 									</EmptyHeader>
 								</Empty>
 							)
-							: <div className="flex flex-col gap-4 pb-6">
+							: <div className="flex flex-col gap-4 pb-6 [&_[data-slot=bubble-content]]:text-read [&_[data-slot=message]]:text-read">
 								{collabStream.map(item => {
 									if (item.sender === "user") {
 										return <div key={item.id} className="task-msg task-msg-user flex justify-end">
-											<Bubble align="end" className={USER_BUBBLE_SURFACE}>
+											<Bubble variant="muted" align="end" className={USER_BUBBLE_SURFACE}>
 												<BubbleContent><p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{item.text}</p></BubbleContent>
 											</Bubble>
 										</div>;
@@ -252,12 +252,12 @@ export default function TaskDetail({
 							<InputGroupButton
 								type="submit"
 								variant="default"
-								size="icon-xs"
+								size="icon-sm"
 								disabled={!canSend}
 								aria-label="发送指令"
-								className="ml-auto"
+								className="ml-auto rounded-full"
 							>
-								<ArrowUp className="size-3.5" strokeWidth={2} />
+								<ArrowUp />
 							</InputGroupButton>
 						</InputGroupAddon>
 					</InputGroup>

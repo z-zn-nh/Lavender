@@ -8,7 +8,7 @@ import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } 
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Blocks, Moon, Sun } from "lucide-react";
+import { Blocks } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -35,11 +35,9 @@ import {
 	readTheme,
 } from "./workspaceModel";
 import type { BotState, ThemeMode } from "./workspaceModel";
-import { DEFAULT_COLOR_THEME_ID, themeSupportsMode } from "./lotionThemes";
 import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 
@@ -452,37 +450,7 @@ export default function App() {
 					</div>}
 				</div>
 				<div className="pointer-events-auto h-full min-w-3 flex-1" data-tauri-drag-region={desktop || undefined} aria-hidden="true" />
-				<div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
-					{view === "chat" && (() => {
-						const nextMode: ThemeMode = theme === "dark" ? "light" : "dark";
-						const canToggleVariant = themeSupportsMode(colorTheme, nextMode);
-						const isDefaultColor = colorTheme === DEFAULT_COLOR_THEME_ID;
-						const lightLabel = isDefaultColor ? "纯白" : "亮色";
-						const darkLabel = isDefaultColor ? "纯黑" : "暗色";
-						return (
-							<Button
-								type="button"
-								variant="ghost"
-								size="sm"
-								disabled={!canToggleVariant}
-								onClick={() => handleThemeChange(theme === "dark" ? "light" : "dark")}
-								aria-label={!canToggleVariant ? `当前配色仅支持${theme === "dark" ? "暗色" : "亮色"}` : theme === "dark" ? `切换到${lightLabel}主题` : `切换到${darkLabel}主题`}
-							>
-								{theme === "dark" ? (
-									<>
-										<Sun />
-										<span className="hidden sm:inline">{lightLabel}</span>
-									</>
-								) : (
-									<>
-										<Moon />
-										<span className="hidden sm:inline">{darkLabel}</span>
-									</>
-								)}
-							</Button>
-						);
-					})()}
-				</div>
+				<div className="pointer-events-auto flex shrink-0 items-center gap-1.5" />
 			</div>
 			)}
 
@@ -646,12 +614,6 @@ export default function App() {
 					aria-label="聊天"
 				>
 					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background" />
-					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-(--chat-header-h) items-center justify-center pt-2">
-						<Badge variant="secondary" className="chat-header-pill pointer-events-auto">
-							<Avatar state={approvalDot ? "waiting" : state} size={16} />
-							<span className="font-semibold">Lavender</span>
-						</Badge>
-					</header>
 					<Chat
 						visible={view === "chat"}
 						events={data.events}

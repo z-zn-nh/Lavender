@@ -75,7 +75,7 @@ test("user bubbles can never be clipped at the right edge (TASK-21b)", () => {
   const surface = /export const USER_BUBBLE_SURFACE =\s*"([^"]+)"/.exec(chat);
   assert.ok(surface, "Chat.tsx must define USER_BUBBLE_SURFACE");
   assert.match(surface[1], /\bmin-w-0\b/, "the bubble must be allowed to shrink");
-  assert.match(surface[1], /\bmax-w-\[72%\]/, "the bubble must leave side clearance");
+  assert.match(surface[1], /\bmax-w-\[80%\]/, "the bubble must leave side clearance");
   assert.match(bubble, /\bmin-w-0\b[^"]*wrap-break-word/, "BubbleContent must shrink and wrap long tokens");
   assert.match(chat, /whitespace-pre-wrap break-words \[overflow-wrap:anywhere\]/, "long tokens must wrap inside the bubble");
   // Long unbreakable text in the log scrolls vertically, never horizontally.

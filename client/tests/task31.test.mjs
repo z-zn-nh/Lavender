@@ -68,12 +68,8 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 	assert.match(controls, /aria-label="关闭窗口"/);
 });
 
-test("chat header centers compact Lavender pill without 44px avatar, and connectors is a page (TASK-31 / TASK-32)", () => {
-	assert.match(app, /flex h-\(--chat-header-h\) items-center justify-center pt-2/);
-	assert.match(app, /<Badge variant="secondary" className="chat-header-pill/);
-	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
-	assert.match(app, /Lavender<\/span>/);
-	assert.doesNotMatch(app, /size=\{44\}|chat-status-capsule/);
+test("chat header omits floating pill and 44px avatar, and connectors is a page (TASK-31 / Pine)", () => {
+	assert.doesNotMatch(app, /chat-header-pill|size=\{44\}|chat-status-capsule/);
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?aria-label="连接器"[\s\S]*?<\/SidebarFooter>/);
 	assert.match(app, /sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.match(pageView, /export type PageKind = "library" \| "automation" \| "connectors";/);

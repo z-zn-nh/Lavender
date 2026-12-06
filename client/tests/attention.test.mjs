@@ -216,7 +216,7 @@ test("the UI only consumes attention for the avatar, leaving chat and sidebar ap
   assert.match(workspace, /if \(value\) \{[\s\S]*?\} else \{[\s\S]*?feed\.setConnected\(false\)/);
   assert.match(workspace, /addEventListener\("focus", refreshVisibleAttention\)/);
   assert.match(workspace, /addEventListener\("visibilitychange", refreshVisibleAttention\)/);
-  assert.match(source("App.tsx"), /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>[\s\S]*?<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
+  assert.match(source("App.tsx"), /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
   assert.doesNotMatch(source("App.tsx"), /size=\{44\}/);
   assert.match(source("ui.tsx"), /badge > 0 \? <span className="avatar-badge">\{badge\}<\/span>\s*: dot && state === "waiting"/);
   assert.match(source("Chat.tsx"), /chatApprovals\(events\)/);

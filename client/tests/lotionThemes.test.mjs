@@ -168,7 +168,7 @@ test("Lotion themes are wired into theme-init, App, SettingsDialog and index.css
   assert.match(css, /--color-inline-code:\s*var\(--inline-code\)/);
   assert.match(css, /--color-marker:\s*var\(--marker\)/);
   assert.match(app, /handleColorThemeChange/);
-  assert.match(app, /themeSupportsMode/);
+  assert.match(settings, /themeSupportsMode/);
   assert.match(settings, /aria-label="配色主题"/);
   assert.match(settings, /LOTION_THEMES\.map/);
   assert.ok(THEME_KEY === "lavender.theme");

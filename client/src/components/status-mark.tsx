@@ -30,7 +30,7 @@ export function StatusMark({
 	className,
 	...props
 }: { standing?: Standing; label?: string } & ComponentProps<"span">) {
-	if (!standing) return null;
+	if (!standing || standing === "idle") return null;
 	const ariaLabel = label ?? STANDING_WORD[standing];
 	return (
 		<span
@@ -49,10 +49,8 @@ export function StatusMark({
 				</Badge>
 			) : standing === "working" ? (
 				<Pulse label={ariaLabel} />
-			) : standing === "unread" ? (
-				<Badge aria-label={ariaLabel} className="size-2 p-0" />
 			) : (
-				<span aria-hidden="true" className="size-1.5 rounded-full bg-status-idle" />
+				<Badge aria-label={ariaLabel} className="size-2 p-0" />
 			)}
 		</span>
 	);

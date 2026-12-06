@@ -1057,7 +1057,7 @@ export default function ThreadView({
 
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {(detailError || (hiddenReconcileApprovals.length > 0 && onRefreshApprovalState) || actionError || eventsError) && (
-          <div className="mx-auto flex w-full max-w-[46rem] shrink-0 flex-col gap-2 px-4 pt-3">
+          <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 px-4 pt-3">
             {detailError && (
               <Alert variant="destructive">
                 <AlertDescription className="truncate text-xs">
@@ -1127,7 +1127,7 @@ export default function ThreadView({
           onScroll={() => updateScrollFollow("scroll")}
           className="thread-scroll scroll-fade-y scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-4"
         >
-          <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-[46rem] flex-col gap-4">
+          <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4 [&_[data-slot=bubble-content]]:text-read [&_[data-slot=message]]:text-read">
             {hasMoreEvents && (
               <Alert role="status">
                 <AlertDescription className="text-xs">
@@ -1177,10 +1177,10 @@ export default function ThreadView({
                           <Bubble
                             variant="muted"
                             align="end"
-                            className="max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user"
+                            className="max-w-[80%] min-w-0"
                           >
                             <BubbleContent>
-                              <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                              <p className="whitespace-pre-wrap break-words text-foreground">
                                 {item.text}
                               </p>
                             </BubbleContent>
@@ -1338,7 +1338,7 @@ export default function ThreadView({
         </div>
 
         {showScrollToBottom && (
-          <div className="pointer-events-none mx-auto flex w-full max-w-[46rem] justify-center px-4 pb-2">
+          <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-center px-4 pb-2">
             <Button
               type="button"
               variant="outline"
@@ -1354,7 +1354,7 @@ export default function ThreadView({
         )}
 
         <div className="shrink-0 bg-background px-4 pb-4 pt-2">
-          <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-2">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
             {isCancelled && (
               <p role="status" className="text-xs text-muted-foreground">
                 线程已取消，无法继续发送指令。
@@ -1437,7 +1437,7 @@ export default function ThreadView({
                         className="max-w-44 min-w-0"
                       >
                         <span className="truncate">{composerSettings.modelLabel}</span>
-                        <ChevronDown className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        <ChevronDown className="size-3.5 shrink-0" />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent side="top" align="start">
@@ -1464,7 +1464,7 @@ export default function ThreadView({
                         aria-label="选择推理强度"
                       >
                         <span>推理: {composerSettings.reasoningLabel}</span>
-                        <ChevronDown className="size-3.5" strokeWidth={1.75} />
+                        <ChevronDown className="size-3.5" />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent side="top" align="start">
@@ -1493,22 +1493,24 @@ export default function ThreadView({
                     <InputGroupButton
                       type="button"
                       variant="default"
-                      size="icon-xs"
+                      size="icon-sm"
                       disabled={cancelBusy !== null}
                       aria-label={cancelBusy === "run" ? "停止中…" : "停止当前轮次"}
+                      className="rounded-full"
                       onClick={() => void handleStopRun()}
                     >
-                      <Square className="size-3" strokeWidth={2} />
+                      <Square />
                     </InputGroupButton>
                   ) : (
                     <InputGroupButton
                       type="submit"
                       variant="default"
-                      size="icon-xs"
+                      size="icon-sm"
                       disabled={promptBusy || isCancelled || !promptDraft.trim()}
                       aria-label={promptBusy ? "发送中…" : steerHint.submitLabel}
+                      className="rounded-full"
                     >
-                      <ArrowUp className="size-3.5" strokeWidth={2} />
+                      <ArrowUp />
                     </InputGroupButton>
                   )}
                 </InputGroupAddon>

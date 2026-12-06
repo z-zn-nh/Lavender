@@ -15,6 +15,7 @@ import {
 	ExternalLink,
 	ImageIcon,
 	Paperclip,
+	Plus,
 	Quote,
 	TriangleAlert,
 	X,
@@ -185,7 +186,7 @@ const QUICK_PROMPTS = [
 ] as const;
 
 export const USER_BUBBLE_SURFACE =
-	"max-w-[72%] min-w-0 *:data-[slot=bubble-content]:bg-bubble-user";
+	"max-w-[80%] min-w-0";
 
 export const ASSISTANT_BUBBLE_SURFACE =
 	"w-full max-w-full min-w-0";
@@ -3314,7 +3315,7 @@ export default function Chat({
 					}
 				}}
 			>
-				<div ref={contentColumnRef} className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)]">
+				<div ref={contentColumnRef} className="chat-column flex min-h-full flex-col pt-[var(--chat-content-top)] [&_[data-slot=bubble-content]]:text-read [&_[data-slot=message]]:text-read">
 					{entries.length === 0 && leftovers.length === 0 && !optimistic && !busy ? (
 						<Empty className="pb-12">
 							<EmptyHeader>
@@ -3543,7 +3544,7 @@ export default function Chat({
 										void send();
 									}}
 								>
-									<InputGroup data-slot="composer" className="bg-card">
+									<InputGroup data-slot="composer">
 										<InputGroupTextarea
 											ref={inputRef}
 											value={draft}
@@ -3593,11 +3594,12 @@ export default function Chat({
 												<DropdownMenuTrigger asChild>
 													<InputGroupButton
 														type="button"
-														variant="ghost"
+														variant="outline"
 														size="icon-sm"
 														aria-label="添加附件"
+														className="rounded-full"
 													>
-														<Icon name="plus" size={16} />
+														<Plus />
 													</InputGroupButton>
 												</DropdownMenuTrigger>
 												<DropdownMenuContent side="top" align="start" sideOffset={8} className="w-48 border-border">
@@ -3620,6 +3622,7 @@ export default function Chat({
 												size="icon-sm"
 												disabled={!canSend}
 												aria-label="发送消息"
+												className="rounded-full"
 											>
 												<ArrowUp />
 											</InputGroupButton>

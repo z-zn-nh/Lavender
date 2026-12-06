@@ -157,13 +157,13 @@
 	--link: var(--primary);
 
 	--sidebar: var(--side);
-	--sidebar-foreground: #18181b;
+	--sidebar-foreground: var(--text-muted);
 	--sidebar-folder: #3f3f46;
 	--sidebar-item: #3f3f46;
 	--sidebar-primary: var(--brand);
 	--sidebar-primary-foreground: var(--on-accent);
 	--sidebar-accent: var(--press);
-	--sidebar-accent-foreground: #18181b;
+	--sidebar-accent-foreground: var(--text);
 	--sidebar-active: var(--press);
 	--sidebar-active-border: rgba(24, 24, 27, 0.06);
 	--sidebar-hover: var(--hover);
@@ -299,7 +299,7 @@
 	--link: var(--text);
 
 	--sidebar: var(--side);
-	--sidebar-foreground: var(--text);
+	--sidebar-foreground: var(--text-muted);
 	--sidebar-folder: var(--text-muted);
 	--sidebar-item: var(--text-muted);
 	--sidebar-primary: var(--brand);

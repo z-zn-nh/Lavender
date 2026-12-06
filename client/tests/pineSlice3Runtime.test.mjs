@@ -237,7 +237,7 @@ test("StatusMark & ThreadStatusBall render Pine Pulse, destructive Badges, and m
 	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-standing="unread"] [data-slot="badge"]'));
 
 	await dom.render(createElement(ThreadStatusBall, { thread: makeThread("idle", { active: false }) }));
-	assert.ok(dom.container.querySelector('[data-slot="status-mark"][data-standing="idle"] .bg-status-idle'));
+	assert.equal(dom.container.innerHTML, "");
 });
 
 test("ThreadView renders Pine Empty state, StreamdownMarkdown assistant output, and TraceCollapsible / Pulse work groups", async (t) => {

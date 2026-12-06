@@ -208,6 +208,7 @@ function SidebarInner({
 						onSelectThread(thread.id);
 						closeMobileDrawer();
 					}}
+					className="items-start py-1.5"
 				>
 					<ThreadStatusBall thread={thread} className="mt-0.5" />
 					<ItemContent className="min-w-0 gap-0">
@@ -215,11 +216,11 @@ function SidebarInner({
 							<ItemTitle className="block min-w-0 flex-1 truncate font-medium leading-tight">
 								{thread.goal}
 							</ItemTitle>
-							<span className="shrink-0 text-xs font-normal leading-tight tabular-nums text-sidebar-muted">
+							<span className="shrink-0 text-xs font-normal leading-tight tabular-nums text-sidebar-foreground/70">
 								{timeText}
 							</span>
 						</ItemHeader>
-						<ItemDescription className="line-clamp-none block w-full min-w-0 text-xs leading-tight text-sidebar-muted">
+						<ItemDescription className="line-clamp-none block w-full min-w-0 text-xs leading-tight text-sidebar-foreground/70">
 							<span className="flex w-full min-w-0 items-center gap-1 whitespace-nowrap">
 								<span className="min-w-0 truncate">{runtimeText}</span>
 								{pendingCount > 0 && (
@@ -240,7 +241,7 @@ function SidebarInner({
 	const renderEmptyThreadsRow = (label: string, onClick?: () => void) => (
 		<SidebarMenu>
 			<SidebarMenuItem>
-				<SidebarMenuButton size="sm" disabled={!onClick} onClick={onClick}>
+				<SidebarMenuButton disabled={!onClick} onClick={onClick}>
 					<span className="truncate">{label}</span>
 				</SidebarMenuButton>
 			</SidebarMenuItem>
@@ -257,7 +258,7 @@ function SidebarInner({
 							event.preventDefault();
 							onToggleCollapsed?.(!collapsed);
 						} : undefined}
-						className="shrink-0 text-sidebar-icon"
+						className="shrink-0 text-sidebar-foreground"
 					/>
 					<span
 						className="h-7 min-w-2 flex-1"
@@ -270,7 +271,7 @@ function SidebarInner({
 						size="icon-xs"
 						aria-label="登记文件夹"
 						onClick={() => setRegisterOpen(true)}
-						className="shrink-0 text-sidebar-icon"
+						className="shrink-0 text-sidebar-foreground"
 					>
 						<FolderPlus strokeWidth={1.5} />
 					</Button>
@@ -283,7 +284,6 @@ function SidebarInner({
 						<SidebarMenu>
 							<SidebarMenuItem>
 								<SidebarMenuButton
-									size="sm"
 									aria-label="搜索"
 									onClick={() => {
 										onOpenSearch?.();
@@ -297,7 +297,6 @@ function SidebarInner({
 
 							<SidebarMenuItem>
 								<SidebarMenuButton
-									size="sm"
 									isActive={view === "plugins"}
 									aria-current={view === "plugins" ? "page" : undefined}
 									onClick={() => {
@@ -312,7 +311,6 @@ function SidebarInner({
 
 							<SidebarMenuItem>
 								<SidebarMenuButton
-									size="sm"
 									isActive={view === "library"}
 									aria-current={view === "library" ? "page" : undefined}
 									onClick={() => {
@@ -328,7 +326,7 @@ function SidebarInner({
 							<SidebarMenuItem>
 								<DropdownMenu>
 									<DropdownMenuTrigger asChild>
-										<SidebarMenuButton size="sm" aria-label={`项目范围：${scopeLabel}`}>
+										<SidebarMenuButton aria-label={`项目范围：${scopeLabel}`}>
 											{resolvedScope === "none" ? (
 												<Inbox strokeWidth={1.5} />
 											) : (
@@ -382,7 +380,7 @@ function SidebarInner({
 									variant="ghost"
 									size="icon-xs"
 									aria-label="线程列表操作"
-									className="text-sidebar-icon"
+									className="text-sidebar-foreground"
 								>
 									<MoreHorizontal strokeWidth={1.5} />
 								</Button>
@@ -431,7 +429,7 @@ function SidebarInner({
 									onClick={() =>
 										folders.length === 0 ? setRegisterOpen(true) : openCreateThreadDialog()
 									}
-									className="text-sidebar-icon"
+									className="text-sidebar-foreground"
 								>
 									<Plus strokeWidth={1.5} />
 								</Button>
@@ -482,7 +480,6 @@ function SidebarInner({
 				<SidebarMenu>
 					<SidebarMenuItem>
 						<SidebarMenuButton
-							size="sm"
 							onClick={() => {
 								onOpenSettings?.("settings");
 								closeMobileDrawer();
