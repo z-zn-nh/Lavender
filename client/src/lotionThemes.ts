@@ -222,7 +222,6 @@ export const THEME_CSS_VAR_KEYS = [
 	"--code-punctuation",
 	"--code-operator",
 	"--selection-bg",
-	"--avatar-eyes",
 ] as const;
 
 export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME_CSS_VAR_KEYS)[number], string> {
@@ -360,6 +359,5 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--code-punctuation": palette.secondary,
 		"--code-operator": codeDefinition,
 		"--selection-bg": selectionBg,
-		"--avatar-eyes": palette.background,
 	};
 }

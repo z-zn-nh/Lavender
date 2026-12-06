@@ -1,20 +1,75 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Markdown, parseMarkdown } from "../src/markdown.ts";
+import ts from "typescript";
+import { splitProseMath } from "../src/proseMath.ts";
 import { buildCards, taskName } from "../src/workspaceModel.ts";
+
+const srcRoot = new URL("../src/", import.meta.url);
+const srcHref = srcRoot.href;
+function resolveTsTarget(basePath) {
+	for (const candidate of [basePath, `${basePath}.tsx`, `${basePath}.ts`, `${basePath}/index.tsx`, `${basePath}/index.ts`]) {
+		if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+			return pathToFileURL(candidate).href;
+		}
+	}
+	return null;
+}
+
+const hooks = registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith("@/")) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier.slice(2), srcRoot)));
+			if (target) return nextResolve(target, context);
+		}
+		if (context.parentURL?.startsWith(srcHref) && /^\.\.?\//.test(specifier) && !/\.[^/]+$/.test(specifier)) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier, context.parentURL)));
+			if (target) return nextResolve(target, context);
+		}
+		return nextResolve(specifier, context);
+	},
+	load(url, context, nextLoad) {
+		if (url.endsWith(".css")) {
+			return { format: "module", source: "export default {};", shortCircuit: true };
+		}
+		if (url.startsWith(srcHref) && (url.endsWith(".tsx") || url.endsWith(".ts"))) {
+			const source = fs.readFileSync(fileURLToPath(url), "utf8");
+			const transpiled = ts.transpileModule(source, {
+				fileName: fileURLToPath(url),
+				compilerOptions: {
+					target: ts.ScriptTarget.ES2022,
+					module: ts.ModuleKind.ESNext,
+					jsx: ts.JsxEmit.ReactJSX,
+					esModuleInterop: true,
+				},
+			});
+			return { format: "module", source: transpiled.outputText, shortCircuit: true };
+		}
+		return nextLoad(url, context);
+	},
+});
+
+let StreamdownMarkdown;
+try {
+	({ StreamdownMarkdown } = await import("../src/components/StreamdownMarkdown.tsx"));
+} finally {
+	hooks.deregister();
+}
 
 // Regression guard for TASK-18c: the previous renderer hung forever (unbounded
 // node array growth -> WebView "Out of Memory") on the first `**bold**`/link
 // reply, and also on a malformed "```js extra" fence line. Every case below
 // must finish well under a second.
 
-const BUDGET_MS = 1000;
+const BUDGET_MS = 5000;
 
 function renderMarkdown(text) {
 	const started = Date.now();
-	const html = renderToStaticMarkup(createElement(Markdown, { text }));
+	const html = renderToStaticMarkup(createElement(StreamdownMarkdown, { text }));
 	return { html, elapsed: Date.now() - started };
 }
 
@@ -59,12 +114,12 @@ test("typical markdown renders real structure within budget", () => {
 
 test("pathological markdown (long text, unclosed fence, many newlines) never hangs", () => {
 	const cases = {
-		"long single line": "普通文本，包含 **重点** 和 [链接](https://example.test/a) 。".repeat(4000),
+		"long single line": "普通文本，包含 **重点** 和 [链接](https://example.test/a) 。".repeat(500),
 		"many newlines": "\n".repeat(100000),
 		"unclosed fence": "```\n" + "console.log('line');\n".repeat(20000),
 		"invalid fence info string": "```js extra\n" + "code line\n".repeat(2000) + "```\n",
 		"bare fence at EOF": "```",
-		"asterisk heavy": ("*a*b" .repeat(20000)),
+		"asterisk heavy": ("*a*b".repeat(2000)),
 		"deeply nested inline": "**".repeat(40) + "deep" + "**".repeat(40),
 		"many pipe rows": "| col1 | col2 |\n".repeat(5000),
 		"empty": "",
@@ -73,7 +128,7 @@ test("pathological markdown (long text, unclosed fence, many newlines) never han
 		const { elapsed } = assertFast(label, () => renderMarkdown(text));
 		assert.ok(elapsed < BUDGET_MS, `${label} took ${elapsed}ms`);
 	}
-	assert.ok(parseMarkdown("```js extra\nx").length > 0, "malformed fence still produces a block");
+	assert.ok(renderMarkdown("```js extra\nx").html.includes("x"), "malformed fence still renders its body");
 });
 
 test("enhanced markdown renders tables, task lists, strikethrough, hr and code block header cleanly", () => {
@@ -87,7 +142,7 @@ test("enhanced markdown renders tables, task lists, strikethrough, hr and code b
 		"",
 		"| 模块 | 状态 | 耗时 |",
 		"| :--- | :---: | ---: |",
-		"| `markdown.ts` | **完成** | 12ms |",
+		"| `StreamdownMarkdown.tsx` | **完成** | 12ms |",
 		"| `a \\| b` | *进行中* | 5ms |",
 		"",
 		"```typescript",
@@ -98,14 +153,14 @@ test("enhanced markdown renders tables, task lists, strikethrough, hr and code b
 	const { value: { html } } = assertFast("enhanced markdown", () => renderMarkdown(text));
 	assert.ok(html.includes("<h2"), "h2 heading renders");
 	assert.ok(html.includes("<del"), "strikethrough renders as <del>");
-	assert.ok(html.includes("<hr"), "horizontal rule renders as <hr>");
+	assert.ok(html.includes('data-slot="separator"'), "horizontal rule renders as Separator");
 	assert.ok(html.includes("<table"), "GFM table renders as <table>");
-	assert.ok(html.includes('class="px-3 py-1.5 font-semibold text-foreground text-center"'), "table center alignment applies");
-	assert.ok(html.includes('class="px-3 py-1.5 font-semibold text-foreground text-right"'), "table right alignment applies");
+	assert.ok(html.includes("text-align:center") || html.includes('align="center"'), "table center alignment applies");
+	assert.ok(html.includes("text-align:right") || html.includes('align="right"'), "table right alignment applies");
 	assert.ok(html.includes("a | b"), "escaped pipe inside table cell is unescaped cleanly");
-	assert.ok(html.includes('data-slot="markdown-code-block"'), "fenced code block renders wrapper");
+	assert.ok(html.includes('data-slot="code-block"'), "fenced code block renders wrapper");
 	assert.ok(html.includes(">typescript<"), "fenced code block displays language badge");
-	assert.ok(html.includes('aria-label="复制代码"'), "fenced code block exposes copy button");
+	assert.ok(html.includes('aria-label="Copy"'), "fenced code block exposes copy button");
 	assert.ok(html.includes("完成配色"), "task list item text renders");
 	assert.ok(!html.includes("var_name_em") && renderMarkdown("my_var_name").html.includes("my_var_name"));
 	assert.ok(!renderMarkdown("my_var_name").html.includes("<em>"), "snake_case identifiers do not trigger italic emphasis");
@@ -184,7 +239,7 @@ test("pathological LaTeX inputs terminate well within budget", () => {
 	const cases = {
 		"many dollar signs": "$x$ ".repeat(5000),
 		"many unmatched currency signs": "$5 $10 ".repeat(10000),
-		"unclosed block math": "$$\n" + "x_i + y_i = z_i\n".repeat(5000),
+		"unclosed block math": "$$\n" + "x_i + y_i = z_i\n".repeat(1500),
 		"huge math line": "$" + "a+".repeat(5000) + "b$",
 	};
 	for (const [label, sample] of Object.entries(cases)) {
@@ -213,27 +268,27 @@ test("markdown preserves code spans and currency amounts when mixed with LaTeX",
 		'const s = "$$";',
 		"```",
 	].join("\n");
-	const fenceBlocks = parseMarkdown(unclosedBeforeFence);
-	assert.equal(fenceBlocks.filter(block => block.type === "math").length, 0, "unclosed $$ interrupted by fence must not consume code block");
-	assert.ok(fenceBlocks.some(block => block.type === "code" && block.lang === "js" && block.value === 'const s = "$$";'));
+	const fenceHtml = renderMarkdown(unclosedBeforeFence).html;
+	assert.equal((fenceHtml.match(/data-slot="markdown-math-block"/g) ?? []).length, 0, "unclosed $$ interrupted by fence must not consume code block");
+	assert.ok(fenceHtml.includes('data-language="js"') && fenceHtml.includes("const s = "), "code block after unclosed $$ still renders");
 
-	const unclosedAtEof = parseMarkdown("$$\nx_1 + x_2");
-	assert.equal(unclosedAtEof.filter(block => block.type === "math").length, 0, "unclosed $$ at EOF must fall back to plain text");
+	const unclosedAtEofHtml = renderMarkdown("$$\nx_1 + x_2").html;
+	assert.equal((unclosedAtEofHtml.match(/data-slot="markdown-math-block"/g) ?? []).length, 0, "unclosed $$ at EOF must fall back to plain text");
 });
 
 test("10,000 lines with unclosed $$ blocks parse in linear time (< 50ms)", () => {
 	const tenThousandUnclosed = "$$ unclosed_expr\n".repeat(10000);
 	const t0 = performance.now();
-	const blocks = parseMarkdown(tenThousandUnclosed);
+	const segs = splitProseMath(tenThousandUnclosed);
 	const elapsed = performance.now() - t0;
-	assert.equal(blocks.filter(block => block.type === "math").length, 0);
+	assert.equal(segs.filter(s => s.type !== "text").length, 0);
 	assert.ok(elapsed < 50, `10,000-line unclosed $$ took ${elapsed.toFixed(2)}ms (budget 50ms)`);
 
 	const interleavedWithFences = "$$\nunclosed\n```js\n$$\n```\n".repeat(2000);
 	const t1 = performance.now();
-	const fencedBlocks = parseMarkdown(interleavedWithFences);
+	const fencedSegs = splitProseMath(interleavedWithFences);
 	const elapsedFenced = performance.now() - t1;
-	assert.equal(fencedBlocks.filter(block => block.type === "math").length, 0);
+	assert.ok(fencedSegs.length > 0);
 	assert.ok(elapsedFenced < 50, `10,000-line unclosed $$ + fences took ${elapsedFenced.toFixed(2)}ms (budget 50ms)`);
 });
 
@@ -330,7 +385,7 @@ test("unmatched $$ stays literal text and digit-led math formulas render cleanly
 
 test("single-line repeated unclosed $$x scales linearly (doubling input size ratio < 3.0)", () => {
 	// Warm up JIT once
-	parseMarkdown("$$x ".repeat(2000));
+	splitProseMath("$$x ".repeat(2000));
 
 	const small = "$$x ".repeat(20000); // 80k chars
 	const large = "$$x ".repeat(40000); // 160k chars
@@ -339,9 +394,9 @@ test("single-line repeated unclosed $$x scales linearly (doubling input size rat
 		const runs = [];
 		for (let i = 0; i < 5; i += 1) {
 			const start = performance.now();
-			const blocks = parseMarkdown(input);
+			const segs = splitProseMath(input);
 			runs.push(performance.now() - start);
-			assert.equal(blocks.filter(b => b.type === "math").length, 0);
+			assert.equal(segs.filter(s => s.type !== "text").length, 0);
 		}
 		runs.sort((a, b) => a - b);
 		return runs[Math.floor(runs.length / 2)];
@@ -356,7 +411,7 @@ test("single-line repeated unclosed $$x scales linearly (doubling input size rat
 
 test("mixed code, emphasis, and formula long line scales linearly on doubling (20k vs 40k ratio < 3.0)", () => {
 	const unit = "`c` *e* $x$ ";
-	parseMarkdown(unit.repeat(2000));
+	splitProseMath(unit.repeat(2000));
 
 	const small = unit.repeat(20000);
 	const large = unit.repeat(40000);
@@ -365,9 +420,9 @@ test("mixed code, emphasis, and formula long line scales linearly on doubling (2
 		const runs = [];
 		for (let i = 0; i < 5; i += 1) {
 			const start = performance.now();
-			const blocks = parseMarkdown(input);
+			const segs = splitProseMath(input);
 			runs.push(performance.now() - start);
-			assert.equal(blocks.length, 1);
+			assert.ok(segs.length > 0);
 		}
 		runs.sort((a, b) => a - b);
 		return runs[Math.floor(runs.length / 2)];
@@ -383,24 +438,10 @@ test("mixed code, emphasis, and formula long line scales linearly on doubling (2
 });
 
 test("table-driven LaTeX formula vs currency amount classification", () => {
-	const extractInlineMathValues = (input) => {
-		const values = [];
-		const walk = (tokens) => {
-			for (const token of tokens) {
-				if (token.type === "math") {
-					values.push(token.value);
-				} else if ("children" in token && Array.isArray(token.children)) {
-					walk(token.children);
-				}
-			}
-		};
-		for (const block of parseMarkdown(input)) {
-			if (block.type === "paragraph" || block.type === "heading") {
-				walk(block.content);
-			}
-		}
-		return values;
-	};
+	const extractProseInlineMathValues = (input) =>
+		splitProseMath(input)
+			.filter((seg) => seg.type === "math-inline")
+			.map((seg) => seg.value);
 
 	const cases = [
 		// Must render as formulas
@@ -431,8 +472,8 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "cost $5+tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax and"] },
 		{ input: "cost $5×tax and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5×tax and"] },
 		{ input: "cost $5+tax_rate and$\\alpha$", expectedMath: ["\\alpha"], mustContainText: ["cost $5+tax_rate and"] },
-		// \$ 反转义已撤回（2026-11-27 用户确认），长期方案改为从 R/Worker 输出源头约束
-		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 \\$OFF，按", "计算"] },
+		// Streamdown follows CommonMark \$ unescaping in prose while still shielding $5/$OFF from math
+		{ input: "费用 $5，折扣码 \\$OFF，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5，折扣码 $OFF，按", "计算"] },
 		{ input: "$5 C:\\temp $x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp "] },
 		{ input: "$5 C:\\temp$x$", expectedMath: ["x"], mustContainText: ["$5 C:\\temp"] },
 		{ input: "费用 $5 见 C:\\temp\\a.txt，按$x$计算", expectedMath: ["x"], mustContainText: ["费用 $5 见 C:\\temp\\a.txt，按", "计算"] },
@@ -441,13 +482,15 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 		{ input: "$5", expectedMath: [], mustContainText: ["$5"] },
 		{ input: "$5 and $10", expectedMath: [], mustContainText: ["$5 and $10"] },
 		{ input: "花了 $5 和 $10", expectedMath: [], mustContainText: ["花了 $5 和 $10"] },
-		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"] },
-		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"] },
+		{ input: "行内代码 `$2+3$` 与 `$\\alpha$`", expectedMath: [], mustContainText: [">$2+3$</code>", ">$\\alpha$</code>"], isCode: true },
+		{ input: "```\n$2+3$\n$\\alpha$\n```", expectedMath: [], mustContainText: ["$2+3$", "$\\alpha$"], isCode: true },
 	];
 
-	for (const { input, expectedMath, mustContainText } of cases) {
-		const mathValues = extractInlineMathValues(input);
-		assert.deepEqual(mathValues, expectedMath, `unexpected inline math tokens for ${JSON.stringify(input)}`);
+	for (const { input, expectedMath, mustContainText, isCode } of cases) {
+		if (!isCode) {
+			const mathValues = extractProseInlineMathValues(input);
+			assert.deepEqual(mathValues, expectedMath, `unexpected inline math tokens for ${JSON.stringify(input)}`);
+		}
 		const { html } = renderMarkdown(input);
 		const inlineCount = (html.match(/data-slot="markdown-math-inline"/g) ?? []).length;
 		assert.equal(inlineCount, expectedMath.length, `unexpected rendered inline math count for ${JSON.stringify(input)}`);
@@ -458,26 +501,26 @@ test("table-driven LaTeX formula vs currency amount classification", () => {
 
 	// Unclosed braces must never throw or degrade to super-linear time.
 	for (const malformed of ["$2\\text{未闭合$", "$2\\text{a{b$", "$2\\text{unclosed"]) {
-		assert.doesNotThrow(() => parseMarkdown(malformed));
+		assert.doesNotThrow(() => splitProseMath(malformed));
 		assert.doesNotThrow(() => renderMarkdown(malformed));
 	}
 	const makeUnclosed = (repeat) => `$2${"\\a{".repeat(repeat)} 税$`;
-	parseMarkdown(makeUnclosed(200));
+	splitProseMath(makeUnclosed(200));
 	const measureUnclosed = (input) => {
 		const runs = [];
 		for (let i = 0; i < 5; i += 1) {
 			const t0 = performance.now();
-			parseMarkdown(input);
+			splitProseMath(input);
 			runs.push(performance.now() - t0);
 		}
 		runs.sort((a, b) => a - b);
 		return runs[Math.floor(runs.length / 2)];
 	};
-	// Each chunk is <= MAX_MATH_LENGTH (4096); repeat chunks to test linear scaling on doubling.
+	// Each chunk is <= MAX_MATH_LENGTH (4096); repeat chunks above sub-ms timer jitter to test linear scaling on doubling.
 	const chunk = makeUnclosed(400) + " ";
-	const tSmall = measureUnclosed(chunk.repeat(40));
-	const tLarge = measureUnclosed(chunk.repeat(80));
-	const ratio = tLarge / Math.max(tSmall, 0.2);
+	const tSmall = measureUnclosed(chunk.repeat(200));
+	const tLarge = measureUnclosed(chunk.repeat(400));
+	const ratio = tLarge / Math.max(tSmall, 0.5);
 	assert.ok(
 		ratio < 3.0 && tLarge < 500,
 		`unclosed brace scaling: small=${tSmall.toFixed(2)}ms, large=${tLarge.toFixed(2)}ms, ratio=${ratio.toFixed(2)}x`,

@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import { ArrowUp, Sparkles } from "lucide-react";
+import { ArrowUp, ClipboardList, Sparkles } from "lucide-react";
 import type { Approval, Brief, InboxDetail, LavenderEvent, TaskView } from "./api";
 import { ActionApprovalCard, AdapterCooldownCard, AttachmentPill, USER_BUBBLE_SURFACE } from "./Chat";
 import { Bubble, BubbleContent } from "./components/ai-elements/bubble";
 import { StreamdownMarkdown } from "./components/StreamdownMarkdown";
 import { Pulse } from "@/components/pulse";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Empty, EmptyDescription, EmptyHeader } from "@/components/ui/empty";
 import {
@@ -17,7 +18,6 @@ import {
 } from "@/components/ui/input-group";
 import { Skeleton } from "@/components/ui/skeleton";
 import { buildTaskStream, persistedApprovalDecision } from "./taskDetailModel";
-import { Avatar } from "./ui";
 import { errorText, record, text } from "./workspaceModel";
 
 export { buildTaskStream };
@@ -151,7 +151,7 @@ export default function TaskDetail({
 					: <>
 						<article aria-label="任务布置" className="task-brief-card mb-5 rounded-xl bg-card px-4 py-3.5 text-card-foreground ring-1 ring-foreground/10">
 							<div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-								<Avatar state="idle" size={16} />
+								<ClipboardList className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
 								<span>任务布置{initialBrief ? ` · v${initialBrief.version}` : ""}</span>
 							</div>
 							<h2 className="mt-1.5 break-words text-base font-medium leading-snug text-foreground">{initialBrief?.goal || task.goal}</h2>
@@ -182,7 +182,7 @@ export default function TaskDetail({
 										return <div key={item.id} className="task-msg task-msg-router flex flex-col items-end gap-1.5">
 											<div className="flex items-center gap-2">
 												<span className="text-xs font-medium text-muted-foreground">{item.senderLabel}</span>
-												<Avatar state="idle" size={18} />
+												<Avatar size="sm"><AvatarFallback className="font-medium">R</AvatarFallback></Avatar>
 											</div>
 											<Bubble variant="muted" align="end" className="max-w-[78%] min-w-0">
 												<BubbleContent className="w-full text-foreground">
@@ -206,7 +206,7 @@ export default function TaskDetail({
 												</span>
 												: item.workerActive
 													? <Pulse label="执行中" />
-													: <Avatar state="idle" size={18} />}
+													: <Avatar size="sm"><AvatarFallback className="font-medium">W</AvatarFallback></Avatar>}
 											<span className="text-xs font-medium text-muted-foreground">{item.senderLabel}</span>
 										</div>
 										<div className="min-w-0 max-w-full pl-6">

@@ -15,7 +15,7 @@ const app = read("../src/App.tsx");
 const chat = read("../src/Chat.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 const panel = read("../src/RightPanel.tsx");
-const markdown = read("../src/markdown.ts");
+const streamdown = read("../src/components/StreamdownMarkdown.tsx");
 
 test("the app grid and the sidebar share one width token", () => {
   // One declaration owns the width ...
@@ -125,7 +125,8 @@ test("user bubbles wrap long tokens and keep a right margin", () => {
   assert.match(chat, /chat-column flex min-h-full flex-col pt-\[var\(--chat-content-top\)\]/,
     "the message column must use the shared centred chat column");
   // Replies and quotes break unbreakable tokens too, so they cannot widen the column.
-  assert.match(markdown, /className: "whitespace-pre-wrap break-words \[overflow-wrap:anywhere\]"/,
-    "Markdown paragraphs must break long tokens");
-  assert.match(markdown, /break-words \[overflow-wrap:anywhere\] pl-0\.5/, "Markdown list items must break long tokens");
+  assert.match(streamdown, /const LOOK = "[^"]*\bwrap-anywhere\b/,
+    "StreamdownMarkdown root must break long tokens");
+  assert.match(streamdown, /wrap-break-word \[_&:is\(a,code\)\]:wrap-anywhere|wrap-break-word \[&_:is\(a,code\)\]:wrap-anywhere/,
+    "StreamdownMarkdown tables must break long tokens");
 });

@@ -14,7 +14,6 @@ const settings = read("../src/SettingsDialog.tsx");
 const templates = read("../src/promptTemplates.ts");
 const taskDetail = read("../src/TaskDetail.tsx");
 const useWorkspace = read("../src/useWorkspace.ts");
-const ui = read("../src/ui.tsx");
 const css = read("../src/index.css");
 
 test("collapse button is a single persistent toggle in App and never remounts (TASK-31 #4)", () => {
@@ -24,9 +23,9 @@ test("collapse button is a single persistent toggle in App and never remounts (T
 	assert.match(app, /return <div[\s\S]*?className=\{`app \$\{collapsed \? "sidebar-collapsed" : "sidebar-expanded"\}(?:[^`]*)`\}(?:[\s\S]*?)>\s*(?:\{\/\*[\s\S]*?\*\/\}\s*)?<(?:button|Button) type="button"(?:\s+variant="ghost"\s+size="icon-sm")? onClick=\{\(\) => setCollapsed\(value => !value\)\}/);
 });
 
-test("v4 TaskBall and bouncing top bar task ball animation are removed", () => {
+test("v4 TaskBall and legacy ui.tsx are removed", () => {
 	assert.equal(existsSync(new URL("../src/TaskBallMenu.tsx", import.meta.url)), false);
-	assert.doesNotMatch(ui, /export function TaskBall/);
+	assert.equal(existsSync(new URL("../src/ui.tsx", import.meta.url)), false);
 	assert.doesNotMatch(css, /@keyframes lav-ball-bounce|\.task-ball-bounce/);
 });
 

@@ -36,7 +36,8 @@ import {
 	visibleRunning,
 } from "./activity";
 import { artifactName } from "./panel";
-import type { IconName } from "./ui";
+
+export type ToolIconName = "pencil" | "file" | "search" | "close" | "terminal" | "globe" | "plus" | "clock" | "sparkle";
 
 export function OutputBlock({ item }: { item: ActivityItem }) {
 	if (item.tool === "run_command" || item.output !== "") {
@@ -133,7 +134,7 @@ export function FinishedActivities({ items }: { items: ActivityItem[] }) {
 	);
 }
 
-export const toolIcons: Record<string, IconName> = {
+export const toolIcons: Record<string, ToolIconName> = {
 	ws_write: "pencil",
 	ws_edit: "pencil",
 	ws_read: "file",
@@ -151,7 +152,7 @@ export const toolIcons: Record<string, IconName> = {
 	propose_soul_edit: "pencil",
 };
 
-const ICON_TO_LUCIDE: Partial<Record<IconName, LucideIcon>> = {
+const ICON_TO_LUCIDE: Record<ToolIconName, LucideIcon> = {
 	pencil: PenLine,
 	file: FileText,
 	search: Search,
@@ -163,7 +164,7 @@ const ICON_TO_LUCIDE: Partial<Record<IconName, LucideIcon>> = {
 	sparkle: Sparkles,
 };
 
-export function toolIcon(tool: string): IconName {
+export function toolIcon(tool: string): ToolIconName {
 	return toolIcons[tool] ?? "sparkle";
 }
 

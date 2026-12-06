@@ -91,12 +91,12 @@ import {
 	extractKnownMentionTitles,
 	filterMentionTasks,
 	filterUnfinishedMentionTasks,
+	MENTION_CHIP_CLASS,
 	splitTaskMentions,
 	type MentionTaskItem,
 } from "./chatMentions";
 import { chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "./chatScroll";
 import { artifactKind, artifactName } from "./panel";
-import { MENTION_CHIP_CLASS } from "./markdown";
 import SoulEditCard from "./SoulEditCard";
 
 import { CardRenderer } from "@/cards/CardRenderer";

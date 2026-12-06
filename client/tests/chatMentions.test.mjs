@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 import {
 	applyMentionSelection,
 	detectAtMention,
@@ -12,7 +15,57 @@ import {
 	isUnfinishedMentionTask,
 	splitTaskMentions,
 } from "../src/chatMentions.ts";
-import { Markdown } from "../src/markdown.ts";
+
+const srcRoot = new URL("../src/", import.meta.url);
+const srcHref = srcRoot.href;
+function resolveTsTarget(basePath) {
+	for (const candidate of [basePath, `${basePath}.tsx`, `${basePath}.ts`, `${basePath}/index.tsx`, `${basePath}/index.ts`]) {
+		if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+			return pathToFileURL(candidate).href;
+		}
+	}
+	return null;
+}
+
+const hooks = registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith("@/")) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier.slice(2), srcRoot)));
+			if (target) return nextResolve(target, context);
+		}
+		if (context.parentURL?.startsWith(srcHref) && /^\.\.?\//.test(specifier) && !/\.[^/]+$/.test(specifier)) {
+			const target = resolveTsTarget(fileURLToPath(new URL(specifier, context.parentURL)));
+			if (target) return nextResolve(target, context);
+		}
+		return nextResolve(specifier, context);
+	},
+	load(url, context, nextLoad) {
+		if (url.endsWith(".css")) {
+			return { format: "module", source: "export default {};", shortCircuit: true };
+		}
+		if (url.startsWith(srcHref) && (url.endsWith(".tsx") || url.endsWith(".ts"))) {
+			const source = fs.readFileSync(fileURLToPath(url), "utf8");
+			const transpiled = ts.transpileModule(source, {
+				fileName: fileURLToPath(url),
+				compilerOptions: {
+					target: ts.ScriptTarget.ES2022,
+					module: ts.ModuleKind.ESNext,
+					jsx: ts.JsxEmit.ReactJSX,
+					esModuleInterop: true,
+				},
+			});
+			return { format: "module", source: transpiled.outputText, shortCircuit: true };
+		}
+		return nextLoad(url, context);
+	},
+});
+
+let StreamdownMarkdown;
+try {
+	({ StreamdownMarkdown } = await import("../src/components/StreamdownMarkdown.tsx"));
+} finally {
+	hooks.deregister();
+}
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 const chat = read("../src/Chat.tsx");
@@ -124,7 +177,7 @@ test("splitTaskMentions and Markdown render chip pills in text while skipping co
 	]);
 
 	const html = renderToStaticMarkup(
-		createElement(Markdown, {
+		createElement(StreamdownMarkdown, {
 			text: "请推进 @预算审批流程 吧，但不要高亮 `@预算` 或 $@预算$。\n\n```txt\n@预算\n```",
 			mentionTitles: titles,
 		}),

@@ -22,7 +22,6 @@ import ThreadView from "./ThreadView";
 import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
-import { Avatar } from "./ui";
 import type { Approval, ThreadApprovalView } from "./api";
 import { buildApprovalQuoteContext } from "./v5WorkspaceModel";
 import type { ApprovalQuoteContext } from "./v5WorkspaceModel";
@@ -37,7 +36,9 @@ import {
 import type { BotState, ThemeMode } from "./workspaceModel";
 import type { ColorThemeId } from "./lotionThemes";
 import { useWorkspace } from "./useWorkspace";
+import { StatusMark } from "@/components/status-mark";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 
@@ -422,7 +423,7 @@ export default function App() {
 							Lavender
 						</Button>
 						<span aria-hidden="true" className="shrink-0 text-xs text-muted-foreground/60">/</span>
-						<Avatar state={selectedTask.status === "running" && !usagePauses.has(selectedTask.id) ? "working" : "idle"} size={16} />
+						<StatusMark standing={selectedTask.status === "running" && !usagePauses.has(selectedTask.id) ? "working" : "idle"} />
 						<h1 className="pageview-title truncate text-base font-medium leading-none text-foreground">{selectedTask.goal}</h1>
 						{usagePauses.has(selectedTask.id) && <span className="shrink-0 text-xs text-destructive">用量暂停</span>}
 					</div>}
@@ -462,7 +463,19 @@ export default function App() {
 					<Button type="button" variant="ghost" size="icon-sm" className="router-avatar"
 						aria-label={approvalCount ? `回到聊天，${approvalCount} 项逾期待审批` : approvalDot ? "回到聊天，有待审批" : "回到聊天"}
 						onClick={() => switchView("chat")}>
-						<Avatar state={approvalDot ? "waiting" : state} size={26} badge={approvalCount} dot={approvalDot} />
+						<Avatar size="sm" data-bot-state={approvalDot ? "waiting" : state}>
+							<AvatarFallback className="font-medium">R</AvatarFallback>
+							{approvalCount > 0 ? (
+								<span
+									data-slot="avatar-count"
+									className="absolute -top-1 -right-1 z-10 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-xs font-medium leading-none text-primary-foreground ring-2 ring-background"
+								>
+									{approvalCount > 99 ? "99+" : approvalCount}
+								</span>
+							) : approvalDot ? (
+								<AvatarBadge className="bg-destructive" />
+							) : null}
+						</Avatar>
 					</Button>
 				</div>
 			)}

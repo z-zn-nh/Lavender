@@ -216,9 +216,10 @@ test("the UI only consumes attention for the avatar, leaving chat and sidebar ap
   assert.match(workspace, /if \(value\) \{[\s\S]*?\} else \{[\s\S]*?feed\.setConnected\(false\)/);
   assert.match(workspace, /addEventListener\("focus", refreshVisibleAttention\)/);
   assert.match(workspace, /addEventListener\("visibilitychange", refreshVisibleAttention\)/);
-  assert.match(source("App.tsx"), /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
-  assert.doesNotMatch(source("App.tsx"), /size=\{44\}/);
-  assert.match(source("ui.tsx"), /badge > 0 \? <span className="avatar-badge">\{badge\}<\/span>\s*: dot && state === "waiting"/);
+  const app = source("App.tsx");
+  assert.match(app, /<Avatar size="sm" data-bot-state=\{approvalDot \? "waiting" : state\}>/);
+  assert.match(app, /approvalCount > 0 \? \([\s\S]*?data-slot="avatar-count"[\s\S]*?\) : approvalDot \? \([\s\S]*?<AvatarBadge className="bg-destructive" \/>/);
+  assert.doesNotMatch(app, /size=\{44\}/);
   assert.match(source("Chat.tsx"), /chatApprovals\(events\)/);
   assert.match(source("RightPanel.tsx"), /collectPendingApprovals\(taskId, detail, liveEvents, decisions\)/);
   for (const file of ["Chat.tsx", "RightPanel.tsx"]) assert.doesNotMatch(source(file), /getAttention|approvalAttention/);

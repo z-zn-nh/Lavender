@@ -55,8 +55,8 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { splitTaskMentions } from "../chatMentions.ts";
-import { MENTION_CHIP_CLASS, splitProseMath } from "../markdown.ts";
+import { MENTION_CHIP_CLASS, splitTaskMentions } from "../chatMentions.ts";
+import { splitProseMath } from "../proseMath.ts";
 
 interface HastNode {
 	type: string;
@@ -154,25 +154,90 @@ function taskBoxes() {
 }
 
 const ESCAPED_DOLLAR = "\uE000\uE001\uF8FF";
+const MATH_BACKSLASH = "\uE000\uE002\uF8FF";
+const MATH_STAR = "\uE000\uE003\uF8FF";
+const MATH_UNDERSCORE = "\uE000\uE004\uF8FF";
+const MATH_TILDE = "\uE000\uE005\uF8FF";
 const MATH_SKIP_TAGS = new Set(["code", "pre", "kbd", "script", "style"]);
 
 function restoreEscapedDollar(value: string, inMath: boolean): string {
 	return value.includes(ESCAPED_DOLLAR) ? value.split(ESCAPED_DOLLAR).join(inMath ? "\\$" : "$") : value;
 }
 
+function shieldMathBody(value: string): string {
+	if (!/[\\*_~]/.test(value)) return value;
+	return value
+		.split("\\").join(MATH_BACKSLASH)
+		.split("*").join(MATH_STAR)
+		.split("_").join(MATH_UNDERSCORE)
+		.split("~").join(MATH_TILDE);
+}
+
+function restoreMathChars(value: string): string {
+	if (!value.includes("\uE000")) return value;
+	return value
+		.split(MATH_BACKSLASH).join("\\")
+		.split(MATH_STAR).join("*")
+		.split(MATH_UNDERSCORE).join("_")
+		.split(MATH_TILDE).join("~");
+}
+
+function shieldProseChunk(chunk: string): string {
+	if (!chunk.includes("$")) return chunk;
+
+	let working = chunk;
+	if (working.includes("\\$")) {
+		let out = "";
+		let cursor = 0;
+		for (let pos = 0; pos < working.length; pos += 1) {
+			if (working[pos] === "$") {
+				let bs = 0;
+				while (pos - 1 - bs >= cursor && working[pos - 1 - bs] === "\\") bs += 1;
+				if (bs % 2 === 1) {
+					out += working.slice(cursor, pos - 1) + ESCAPED_DOLLAR;
+					cursor = pos + 1;
+				}
+			}
+		}
+		if (cursor > 0) working = out + working.slice(cursor);
+	}
+
+	if (!working.includes("$")) return working;
+	const segments = splitProseMath(working);
+	if (segments.length === 1 && segments[0].type === "text") return working;
+
+	let rebuilt = "";
+	for (const seg of segments) {
+		if (seg.type === "text") {
+			rebuilt += seg.value;
+		} else if (seg.type === "math-block") {
+			rebuilt += `$$${shieldMathBody(seg.value)}$$`;
+		} else {
+			rebuilt += `$${shieldMathBody(seg.value)}$`;
+		}
+	}
+	return rebuilt;
+}
+
 /**
- * Shields odd-backslash `\$` outside fenced code blocks and inline code spans
- * so CommonMark does not strip the escape before `splitProseMath` runs.
+ * Shields odd-backslash `\$` and CommonMark-sensitive punctuation (`\`, `*`, `_`, `~`)
+ * inside prose math spans outside fenced code blocks and inline code spans so
+ * CommonMark does not strip LaTeX escapes like `\{`, `\\`, `\,` before `splitProseMath` runs.
  */
-function shieldEscapedDollars(source: string): string {
-	if (!source.includes("\\$") || source.includes(ESCAPED_DOLLAR)) return source;
+function shieldProseMath(source: string): string {
+	if (!source.includes("$") || source.includes("\uE000")) return source;
 
 	let out = "";
-	let cursor = 0;
+	let proseStart = 0;
 	let pos = 0;
 	let fenceChar = "";
 	let fenceLen = 0;
 	let atLineStart = true;
+
+	const flushProse = (end: number) => {
+		if (end <= proseStart) return;
+		out += shieldProseChunk(source.slice(proseStart, end));
+	};
 
 	while (pos < source.length) {
 		if (atLineStart) {
@@ -188,18 +253,23 @@ function shieldEscapedDollars(source: string): string {
 					if (!fenceChar) {
 						const info = source.slice(pos + indent + run, nl === -1 ? source.length : nl);
 						if (ch === "~" || !info.includes("`")) {
+							flushProse(pos);
+							out += source.slice(pos, lineEnd);
 							fenceChar = ch;
 							fenceLen = run;
 							pos = lineEnd;
+							proseStart = pos;
 							atLineStart = true;
 							continue;
 						}
 					} else if (ch === fenceChar && run >= fenceLen) {
 						const tail = source.slice(pos + indent + run, nl === -1 ? source.length : nl);
 						if (tail.trim() === "") {
+							out += source.slice(pos, lineEnd);
 							fenceChar = "";
 							fenceLen = 0;
 							pos = lineEnd;
+							proseStart = pos;
 							atLineStart = true;
 							continue;
 						}
@@ -208,7 +278,10 @@ function shieldEscapedDollars(source: string): string {
 			}
 			if (fenceChar) {
 				const nl = source.indexOf("\n", pos);
-				pos = nl === -1 ? source.length : nl + 1;
+				const lineEnd = nl === -1 ? source.length : nl + 1;
+				out += source.slice(pos, lineEnd);
+				pos = lineEnd;
+				proseStart = pos;
 				atLineStart = true;
 				continue;
 			}
@@ -237,27 +310,26 @@ function shieldEscapedDollars(source: string): string {
 				}
 				search = idx + closeTicks;
 			}
-			pos = closed === -1 ? pos + ticks : closed;
-			continue;
-		}
-		if (ch === "$") {
-			let bs = 0;
-			while (pos - 1 - bs >= cursor && source[pos - 1 - bs] === "\\") bs += 1;
-			if (bs % 2 === 1) {
-				out += source.slice(cursor, pos - 1) + ESCAPED_DOLLAR;
-				cursor = pos + 1;
+			if (closed !== -1) {
+				flushProse(pos);
+				out += source.slice(pos, closed);
+				pos = closed;
+				proseStart = pos;
+			} else {
+				pos += ticks;
 			}
+			continue;
 		}
 		pos += 1;
 	}
 
-	if (cursor === 0) return source;
-	return out + source.slice(cursor);
+	flushProse(source.length);
+	return out;
 }
 
 /**
  * Runs after `rehypeSanitize` so raw HTML cannot spoof `data-math` spans.
- * Uses `splitProseMath` from `markdown.ts` to enforce currency-exclusion and
+ * Uses `splitProseMath` from `proseMath.ts` to enforce currency-exclusion and
  * `\$` escape rules on prose text nodes while keeping code nodes untouched.
  */
 function mathAndRestoreDollars() {
@@ -265,8 +337,8 @@ function mathAndRestoreDollars() {
 		const skip = inSkipped || (node.type === "element" && node.tagName !== undefined && MATH_SKIP_TAGS.has(node.tagName));
 		if (node.properties) {
 			for (const [key, val] of Object.entries(node.properties)) {
-				if (typeof val === "string" && val.includes(ESCAPED_DOLLAR)) {
-					node.properties[key] = restoreEscapedDollar(val, false);
+				if (typeof val === "string" && val.includes("\uE000")) {
+					node.properties[key] = restoreEscapedDollar(restoreMathChars(val), false);
 				}
 			}
 		}
@@ -274,8 +346,8 @@ function mathAndRestoreDollars() {
 
 		if (skip) {
 			for (const child of node.children) {
-				if (child.type === "text" && typeof child.value === "string" && child.value.includes(ESCAPED_DOLLAR)) {
-					child.value = restoreEscapedDollar(child.value, false);
+				if (child.type === "text" && typeof child.value === "string" && child.value.includes("\uE000")) {
+					child.value = restoreEscapedDollar(restoreMathChars(child.value), false);
 				} else {
 					walk(child, true);
 				}
@@ -288,11 +360,12 @@ function mathAndRestoreDollars() {
 		for (const child of node.children) {
 			if (child.type === "text" && typeof child.value === "string") {
 				const raw = child.value;
-				if (!raw.includes("$") && !raw.includes(ESCAPED_DOLLAR)) {
+				if (!raw.includes("$") && !raw.includes("\uE000")) {
 					nextChildren.push(child);
 					continue;
 				}
-				const segments = splitProseMath(raw);
+				const unshielded = restoreMathChars(raw);
+				const segments = splitProseMath(unshielded);
 				if (segments.length === 1 && segments[0].type === "text") {
 					const restored = restoreEscapedDollar(segments[0].value, false);
 					if (restored !== raw) {
@@ -372,7 +445,7 @@ function renderMentionsInString(text: string, mentionTitles: readonly string[] |
 	if (segments.length <= 1 && !segments[0]?.isMention) return text;
 	return segments.map((seg, idx) =>
 		seg.isMention ? (
-			<span key={`${prefix}-m-${idx}`} className={MENTION_CHIP_CLASS}>
+			<span key={`${prefix}-m-${idx}`} data-slot="task-mention-chip" className={MENTION_CHIP_CLASS}>
 				{seg.text}
 			</span>
 		) : (
@@ -860,7 +933,7 @@ export const StreamdownMarkdown = memo(function StreamdownMarkdown({
 	mentionTitles?: readonly string[];
 	className?: string;
 }): ReactNode {
-	const shielded = shieldEscapedDollars(text);
+	const shielded = shieldProseMath(text);
 	return (
 		<MentionContext.Provider value={mentionTitles}>
 			<Streamdown
@@ -875,6 +948,7 @@ export const StreamdownMarkdown = memo(function StreamdownMarkdown({
 				linkSafety={LINK_SAFETY}
 				shikiTheme={CODE_THEMES}
 				isAnimating={live}
+				parseIncompleteMarkdown={live}
 				lineNumbers={false}
 			>
 				{shielded}

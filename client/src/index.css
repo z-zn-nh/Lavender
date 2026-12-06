@@ -99,12 +99,6 @@
 
 	--color-inline-code: var(--inline-code);
 	--color-marker: var(--marker);
-	--color-status-running: var(--status-running);
-	--color-status-running-soft: var(--status-running-soft);
-	--color-status-attention: var(--status-attention);
-	--color-status-attention-soft: var(--status-attention-soft);
-	--color-status-error: var(--status-error);
-	--color-status-error-soft: var(--status-error-soft);
 }
 
 /* Monochrome White (light) default palette — Pine 5-level neutral surface roles */
@@ -173,14 +167,6 @@
 	--sidebar-border: var(--line);
 	--sidebar-ring: var(--faint);
 
-	/* Unified Semantic Status Palette (neutral + destructive only) */
-	--status-running: var(--foreground);
-	--status-running-soft: color-mix(in srgb, var(--foreground) 10%, transparent);
-	--status-attention: var(--destructive);
-	--status-attention-soft: color-mix(in srgb, var(--destructive) 14%, transparent);
-	--status-error: var(--destructive);
-	--status-error-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
-
 	--inline-code: color-mix(in srgb, var(--foreground) 4%, var(--background));
 	--marker: var(--muted-foreground);
 
@@ -218,7 +204,6 @@
 
 	--scrim: rgb(9 9 11 / 22%);
 	--selection-bg: var(--select);
-	--avatar-eyes: var(--background);
 
 	/* Shared layout geometry tokens */
 	--left-w: 256px;
@@ -228,10 +213,6 @@
 	--chat-header-h: 40px;
 	--chat-fade-h: 28px;
 	--chat-content-top: calc(var(--chat-header-h) + var(--chat-fade-h));
-	--avatar-size: 32px;
-	--ring-width: 1px;
-	--ring-gap: 3px;
-	--badge-size: 16px;
 }
 
 /* Monochrome Black (dark) palette — Pine 5-level cool-neutral dark surface roles */
@@ -299,14 +280,6 @@
 	--sidebar-border: var(--line);
 	--sidebar-ring: var(--faint);
 
-	/* Unified Semantic Status Palette (neutral + destructive only) */
-	--status-running: var(--foreground);
-	--status-running-soft: color-mix(in srgb, var(--foreground) 12%, transparent);
-	--status-attention: var(--destructive);
-	--status-attention-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
-	--status-error: var(--destructive);
-	--status-error-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
-
 	--inline-code: var(--sunk);
 	--marker: var(--muted-foreground);
 
@@ -344,7 +317,6 @@
 
 	--scrim: rgb(0 0 0 / 50%);
 	--selection-bg: var(--select);
-	--avatar-eyes: var(--background);
 }
 
 @layer base {
@@ -657,24 +629,6 @@
 	}
 }
 
-@keyframes lav-orbit {
-	to {
-		stroke-dashoffset: -100;
-	}
-}
-
-@keyframes lav-ripple {
-	from {
-		transform: scale(1);
-		opacity: 0.7;
-	}
-
-	to {
-		transform: scale(1.6);
-		opacity: 0;
-	}
-}
-
 @keyframes lav-appear {
 	from {
 		opacity: 0;
@@ -842,140 +796,17 @@
 		}
 	}
 
-	/* The Lavender mascot: a rounded hexagon with two vertical bar eyes. Kept as
-	   CSS so the per-state gaze, halo, orbit and ripple motion stays in one place. */
-	.avatar {
-		display: inline-block;
-		position: relative;
-		width: var(--avatar-size);
-		height: var(--avatar-size);
-		flex-shrink: 0;
-		isolation: isolate;
-	}
-
-	.avatar > svg {
-		position: relative;
-		display: block;
-		width: 100%;
-		height: 100%;
-	}
-
-	.avatar-face {
-		fill: var(--avatar-color, var(--foreground));
-	}
-
-	.avatar-eyes {
-		fill: var(--avatar-eyes, var(--background));
-		stroke: var(--avatar-eyes, var(--background));
-	}
-
-	.avatar-gaze {
-		transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
-	}
-
-	.avatar-thinking .avatar-gaze {
-		transform: translate(4px, -9px);
-	}
-
-	.avatar-working .avatar-gaze {
-		transform: translateY(5px);
-	}
-
-	.avatar-waiting .avatar-gaze {
-		transform: translateX(6px);
-	}
-
-	.avatar-ring {
-		position: absolute;
-		inset: calc(-1 * var(--ring-gap));
-		pointer-events: none;
-	}
-
-	.avatar-ring-svg {
-		display: block;
-		width: 100%;
-		height: 100%;
-		overflow: visible;
-	}
-
-	.avatar-ring-track,
-	.avatar-ring-orbit {
-		fill: none;
-		stroke: transparent;
-	}
-
-	.avatar-large .avatar-ring-track {
-		stroke: color-mix(in srgb, var(--foreground) 22%, transparent);
-		stroke-width: 1px;
-	}
-
-	.avatar-thinking .avatar-ring {
-		inset: 0;
-		animation: lav-ripple 1.6s cubic-bezier(0.25, 0.6, 0.35, 1) infinite;
-	}
-
-	.avatar-thinking .avatar-ring-track {
-		stroke: var(--avatar-color, var(--foreground));
-		stroke-width: calc(var(--ring-width) * 1.2);
-	}
-
-	.avatar-thinking .avatar-ripple-two {
-		animation-delay: 0.53s;
-	}
-
-	.avatar-thinking .avatar-ripple-three {
-		animation-delay: 1.06s;
-	}
-
-	.avatar-working .avatar-ring-track {
-		stroke: color-mix(in srgb, var(--avatar-color, var(--foreground)) 22%, transparent);
-		stroke-width: var(--ring-width);
-	}
-
-	.avatar-working .avatar-ring-orbit {
-		stroke: var(--avatar-color, var(--foreground));
-		stroke-width: calc(var(--ring-width) * 1.6);
-		stroke-dasharray: 28 72;
-		stroke-linecap: round;
-		animation: lav-orbit 1.4s linear infinite;
-	}
-
-	.avatar-stuck .avatar-ring-track {
-		stroke: var(--destructive);
-		stroke-width: calc(var(--ring-width) * 1.2);
-	}
-
-	.avatar-badge {
-		position: absolute;
-		top: -2%;
-		right: -2%;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: var(--badge-size);
-		height: var(--badge-size);
-		padding: 0 5px;
-		border-radius: 999px;
-		background: var(--primary);
-		color: var(--primary-foreground);
-		font-size: calc(var(--badge-size) * 0.58);
-		font-weight: 600;
-		line-height: 1;
-	}
-
 	.appear {
 		animation: lav-appear 0.22s ease both;
 	}
 
 	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */
-	[data-slot="markdown"] .katex,
-	.markdown .katex {
+	[data-slot="markdown"] .katex {
 		font-size: 1.04em;
 		color: inherit;
 	}
 
-	[data-slot="markdown"] .katex-display,
-	.markdown .katex-display {
+	[data-slot="markdown"] .katex-display {
 		width: max-content;
 		min-width: 100%;
 		margin: 0;

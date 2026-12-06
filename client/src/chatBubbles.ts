@@ -1,7 +1,8 @@
-import { parseMarkdown } from "./markdown.ts";
-
 export const BUBBLE_CONTENT_PILL_CLASS = "rounded-2xl px-3.5 py-2";
 export const BUBBLE_CONTENT_MULTILINE_CLASS = "rounded-2xl px-3.5 py-2";
+
+const SINGLE_LINE_BLOCK_MARKDOWN_RE =
+	/^\s{0,3}(?:#{1,6}(?:\s|$)|[-*+]\s+|\d+\.\s+|>|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|`{3,}|~{3,})|^\s*\$\$[\s\S]*\$\$\s*$/;
 
 export function isBubbleTextPillCandidate(options: {
 	text?: string;
@@ -13,11 +14,8 @@ export function isBubbleTextPillCandidate(options: {
 	if (!text || !text.trim()) return false;
 	if (/[\r\n]/.test(text)) return false;
 
-	if (options.isMarkdown) {
-		const blocks = parseMarkdown(text);
-		if (blocks.length !== 1 || blocks[0]?.type !== "paragraph") {
-			return false;
-		}
+	if (options.isMarkdown && SINGLE_LINE_BLOCK_MARKDOWN_RE.test(text)) {
+		return false;
 	}
 
 	return true;

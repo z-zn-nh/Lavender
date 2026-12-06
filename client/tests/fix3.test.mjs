@@ -49,7 +49,7 @@ test("App renders no legacy inline Inbox; approvals live in the chat, TaskDetail
   assert.match(app, /switchView\("task"\);/);
   // Router 头像角标仅显示逾期数字、待审批状态点，并复用单个持久化的 Avatar。
   assert.match(app, /const \{ count: approvalCount, waiting: approvalDot \} = data\.approvalAttention;/);
-  assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
+  assert.match(app, /<Avatar size="sm" data-bot-state=\{approvalDot \? "waiting" : state\}>[\s\S]*?data-slot="avatar-count"[\s\S]*?<AvatarBadge className="bg-destructive" \/>/);
   assert.doesNotMatch(app, /size=\{44\}/);
   assert.doesNotMatch(app, /badge=\{data\.pending\.length\}/);
 });

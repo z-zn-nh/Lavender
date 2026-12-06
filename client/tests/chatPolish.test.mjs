@@ -1,28 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { avatarEyeMetrics, pickContrastEyeColor } from "../src/avatarMetrics.ts";
 import { canScrollChat, chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "../src/chatScroll.ts";
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+const app = read("../src/App.tsx");
 const chat = read("../src/Chat.tsx");
+const taskDetail = read("../src/TaskDetail.tsx");
 const contextMenu = read("../src/components/ui/context-menu.tsx");
 const css = read("../src/index.css");
-const markdown = read("../src/markdown.ts");
-
-function contrastRatio(hexA, hexB) {
-	const lum = (hex) => {
-		const h = hex.replace("#", "");
-		const rgb = [0, 2, 4].map((idx) => {
-			const c = Number.parseInt(h.slice(idx, idx + 2), 16) / 255;
-			return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-		});
-		return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-	};
-	const la = lum(hexA);
-	const lb = lum(hexB);
-	return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
-}
+const streamdown = read("../src/components/StreamdownMarkdown.tsx");
 
 test("Chat hides bubble timestamps by default and toggles on safe bubble click", () => {
 	assert.match(chat, /const \[visibleTimestamps, setVisibleTimestamps\] = useState<Record<string, boolean>>\(\{\}\);/);
@@ -75,13 +62,12 @@ test("Chat wraps multi-image ScatteredPhotoStack branch with shared ContextMenu 
 	assert.match(bubbleBranch, /<ContextMenu>[\s\S]*?<Bubble[\s\S]*?<MessageContextMenuContent[\s\S]*?<\/ContextMenu>/);
 });
 
-test("Chat assistant bubble and Markdown use Lotion theme tokens cleanly without title hints", () => {
+test("Chat assistant bubble and StreamdownMarkdown use Pine/Lotion theme tokens cleanly", () => {
 	assert.match(chat, /export const ASSISTANT_BUBBLE_SURFACE =\s*"w-full max-w-full min-w-0"/);
-	assert.match(markdown, /var\(--inline-code\)/);
-	assert.match(markdown, /\bbg-muted\b/);
-	assert.match(markdown, /text-link/);
-	assert.match(markdown, /marker:text-marker/);
-	assert.doesNotMatch(markdown, /\btitle\s*:/, "markdown.ts buttons must use aria-label instead of title attributes");
+	assert.match(streamdown, /--code-\$\{name\}/);
+	assert.match(streamdown, /text-link/);
+	assert.match(streamdown, /border-border/);
+	assert.doesNotMatch(streamdown, /aria-label="[^"]*"[^>]*\stitle=/, "StreamdownMarkdown buttons must use aria-label without redundant title hints");
 });
 
 test("chatScroll helpers follow bottom on send, follow when near bottom, and surface button when scrolled away", () => {
@@ -133,52 +119,27 @@ test("Chat.tsx updates nearBottom on ResizeObserver, cancels smooth scroll on sc
 });
 
 test("Block math delegates scrolling to outer container while inner .katex-display spans max-content", () => {
-	const blockRule = /\.markdown \.katex-display\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+	const blockRule = /\[data-slot="markdown"\] \.katex-display\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
 	assert.ok(blockRule.length > 0);
 	assert.match(blockRule, /width:\s*max-content;/);
 	assert.match(blockRule, /min-width:\s*100%;/);
 	assert.doesNotMatch(blockRule, /overflow-x:\s*auto/);
-	assert.match(markdown, /"data-slot": "markdown-math-block"[\s\S]*?overflow-x-auto/);
+	assert.match(streamdown, /data-slot=\{mode === "block" \? "markdown-math-block" : "markdown-math-inline"\}[\s\S]*?overflow-x-auto/);
 });
 
-test("Avatar renders rounded hexagon with contrast-safe eyes, thickened small eyes, and hexagonal ring track", () => {
-	const ui = read("../src/ui.tsx");
+test("Legacy hexagon ui.tsx / avatarMetrics.ts are removed and App / TaskDetail use Pine shadcn Avatar and StatusMark", () => {
+	assert.equal(existsSync(new URL("../src/ui.tsx", import.meta.url)), false);
+	assert.equal(existsSync(new URL("../src/avatarMetrics.ts", import.meta.url)), false);
+	assert.equal(existsSync(new URL("../src/markdown.ts", import.meta.url)), false);
 
-	assert.match(ui, /const HEXAGON_FACE_PATH =/);
-	assert.match(ui, /<path className="avatar-face" d=\{HEXAGON_FACE_PATH\} \/>/);
-	assert.doesNotMatch(ui, /<circle className="avatar-face"/);
-	assert.doesNotMatch(ui, /<ellipse\b/);
-	assert.match(ui, /function AvatarRing[\s\S]*?d=\{HEXAGON_FACE_PATH\}[\s\S]*?pathLength=\{100\}/);
-	assert.doesNotMatch(ui, /avatar-glow-halo/);
-	assert.match(ui, /avatarEyeMetrics\(size\)/);
-	assert.match(ui, /"--avatar-eyes": eyeColor/);
-	assert.doesNotMatch(ui, /function TaskBall/);
+	assert.match(app, /from "@\/components\/ui\/avatar"/);
+	assert.match(app, /from "@\/components\/status-mark"/);
+	assert.match(taskDetail, /from "@\/components\/ui\/avatar"/);
+	assert.doesNotMatch(app, /from "\.\/ui"/);
+	assert.doesNotMatch(taskDetail, /from "\.\/ui"/);
 
-	for (const bg of ["#86efac", "#18181b", "#312e81", "#7c3aed", "#ffffff"]) {
-		const eye = pickContrastEyeColor(bg);
-		assert.ok(contrastRatio(bg, eye) >= 3, `eye ${eye} on ${bg} must have >= 3:1 contrast`);
-	}
-	assert.equal(pickContrastEyeColor("#86efac"), "#09090b");
-	assert.equal(pickContrastEyeColor("#18181b"), "#ffffff");
-
-	const largeEyes = avatarEyeMetrics(48);
-	assert.equal(largeEyes.eyeWidth, 9);
-	assert.equal(largeEyes.leftEyeX, 33);
-	assert.equal(largeEyes.rightEyeX, 58);
-
-	for (const smallSize of [18, 16, 14]) {
-		const metrics = avatarEyeMetrics(smallSize);
-		const renderedPx = (metrics.eyeWidth * smallSize) / 100;
-		assert.ok(renderedPx >= 2, `size ${smallSize} eye width should be >= 2px, got ${renderedPx}px`);
-	}
-
-	const avatarSection = /\/\* The Lavender mascot[\s\S]*?\.avatar-badge/.exec(css)?.[0] ?? "";
-	assert.ok(avatarSection.length > 0);
-	assert.doesNotMatch(avatarSection, /border-radius:\s*50%/);
-	assert.doesNotMatch(avatarSection, /clip-path:\s*polygon\(/);
-	assert.doesNotMatch(avatarSection, /avatar-glow-halo|filter:\s*blur\(/);
-	assert.match(avatarSection, /\.avatar-large \.avatar-ring-track\s*\{[\s\S]*?stroke:/);
-	assert.match(avatarSection, /\.avatar-face\s*\{\s*fill:\s*var\(--avatar-color,\s*var\(--foreground\)\);/);
-	assert.match(avatarSection, /\.avatar-working \.avatar-ring-orbit\s*\{[\s\S]*?animation:\s*lav-orbit/);
-	assert.match(css, /@keyframes lav-orbit\s*\{[\s\S]*?stroke-dashoffset:\s*-100;/);
+	assert.doesNotMatch(css, /\.avatar\b|\.avatar-face|\.avatar-eyes|\.avatar-badge/);
+	assert.doesNotMatch(css, /@keyframes lav-orbit|@keyframes lav-ripple/);
+	assert.doesNotMatch(css, /--status-(?:running|attention|error)/);
+	assert.doesNotMatch(css, /--avatar-(?:eyes|size)/);
 });

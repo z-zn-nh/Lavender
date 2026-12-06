@@ -49,7 +49,7 @@ test("chat header omits floating pill and top-right avatar centers with controls
 	assert.doesNotMatch(app, /chat-header-pill|size=\{44\}/);
 	assert.match(app, /\{view !== "thread" && \(\s*<div className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\]/);
 	assert.match(app, /view !== "chat" && view !== "thread" && \(\s*<div\s+className=\{`router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center \$\{desktop \? "right-35" : "right-3"\}`\}/);
-	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
+	assert.match(app, /<Avatar size="sm" data-bot-state=\{approvalDot \? "waiting" : state\}>[\s\S]*?<AvatarFallback[^>]*>R<\/AvatarFallback>[\s\S]*?data-slot="avatar-count"[\s\S]*?<AvatarBadge className="bg-destructive" \/>/);
 });
 
 test("SettingsDialog omits removed v4 演示 Task 动画 toggle", () => {

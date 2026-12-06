@@ -1,5 +1,8 @@
 import type { TaskStatus, TaskView } from "./api";
 
+export const MENTION_CHIP_CLASS =
+	"mx-0.5 inline-flex items-center rounded-md bg-[var(--selection-bg)] px-1.5 py-0.5 text-sm font-semibold text-foreground ring-1 ring-primary/20";
+
 export interface MentionTaskItem {
 	id: string;
 	title: string;

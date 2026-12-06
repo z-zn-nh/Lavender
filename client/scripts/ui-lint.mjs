@@ -327,11 +327,6 @@ const FILE_RULE_EXEMPTIONS = new Map([
   // Color palette derivation engine (RGB/hex parsing, mixing & WCAG contrast for 38 Lotion themes;
   // sibling of src/lotionThemesData.ts).
   ["src/lotionThemes.ts", new Set(["hardcoded-color"])],
-  // WCAG luminance contrast math (#09090b / #ffffff) for dynamic hexagon mascot eyes.
-  ["src/avatarMetrics.ts", new Set(["hardcoded-color"])],
-  // Dynamic runtime CSS custom properties (--avatar-size, --ring-width, --ring-gap, --badge-size,
-  // --avatar-color) derived from numeric size/color props on <Avatar>.
-  ["src/ui.tsx", new Set(["inline-style"])],
   // Continuous user-draggable sidebar resize width (--left-w: `${sidebarWidth}px`, 220-320px).
   ["src/App.tsx", new Set(["inline-style"])],
   // Pine upstream CodeBlockContent dynamic CSS counterReset (`line ${startLine - 1}`) for line numbers.

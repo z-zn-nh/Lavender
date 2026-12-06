@@ -632,5 +632,34 @@ test("Pine fidelity round 2 #2 & #5: non-Pine shadows are removed from ui primit
 	assert.equal(uiJson.byRule["disallowed-shadow"], 1, "ui-lint must flag non-whitelisted shadow-xs in src/components/ui");
 });
 
+test("Pine fidelity round 2 #4: legacy ui.tsx, avatarMetrics.ts, markdown.ts, unused --status-* tokens, and .avatar* CSS are removed", () => {
+	assert.equal(fs.existsSync(new URL("../src/ui.tsx", import.meta.url)), false, "legacy ui.tsx must be deleted");
+	assert.equal(fs.existsSync(new URL("../src/avatarMetrics.ts", import.meta.url)), false, "legacy avatarMetrics.ts must be deleted");
+	assert.equal(fs.existsSync(new URL("../src/markdown.ts", import.meta.url)), false, "legacy markdown.ts must be deleted");
+	assert.equal(fs.existsSync(new URL("../src/proseMath.ts", import.meta.url)), true, "pure proseMath.ts helper must remain");
+
+	const css = read("../src/index.css");
+	assert.doesNotMatch(css, /--status-(?:running|attention|error)/, "unused --status-* tokens must be removed");
+	assert.doesNotMatch(css, /--color-status-/, "unused --color-status-* tokens must be removed");
+	assert.doesNotMatch(css, /@keyframes lav-orbit|@keyframes lav-ripple/, "unused mascot keyframes must be removed");
+	assert.doesNotMatch(css, /\.avatar(?:\b|-face|-eyes|-gaze|-ring|-badge)/, "legacy .avatar* CSS rules must be removed");
+	assert.doesNotMatch(css, /\.markdown \.katex/, "legacy .markdown .katex* selectors must be removed");
+	assert.match(css, /\[data-slot="markdown"\] \.katex/, "StreamdownMarkdown KaTeX rule must remain");
+
+	const appSrc = read("../src/App.tsx");
+	const taskDetailSrc = read("../src/TaskDetail.tsx");
+	const activitySrc = read("../src/activityView.tsx");
+	const lotionThemesSrc = read("../src/lotionThemes.ts");
+	const lintSrc = read("../scripts/ui-lint.mjs");
+	assert.match(appSrc, /from "@\/components\/ui\/avatar"/);
+	assert.match(taskDetailSrc, /from "@\/components\/ui\/avatar"/);
+	assert.doesNotMatch(appSrc, /from "\.\/ui"/);
+	assert.doesNotMatch(taskDetailSrc, /from "\.\/ui"/);
+	assert.doesNotMatch(activitySrc, /from "\.\/ui"/);
+	assert.doesNotMatch(lotionThemesSrc, /--avatar-eyes/);
+	assert.doesNotMatch(lintSrc, /src\/ui\.tsx|src\/avatarMetrics\.ts/);
+});
+
+
 
 
