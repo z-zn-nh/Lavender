@@ -119,7 +119,7 @@ test("themeSupportsMode and resolveThemePalette fall back cleanly for single-mod
   assert.equal(preview.modeLabel, "仅暗");
 });
 
-test("deriveThemeCssVars outputs every theme CSS variable with distinct bubbles and readable surfaces", () => {
+test("deriveThemeCssVars outputs every theme CSS variable with Pine surface, semantic, and syntax tokens", () => {
   for (const theme of LOTION_THEMES) {
     for (const palette of [theme.light, theme.dark]) {
       if (!palette) continue;
@@ -129,12 +129,25 @@ test("deriveThemeCssVars outputs every theme CSS variable with distinct bubbles 
         assert.ok(vars[key].length > 0, `${theme.id} empty ${key}`);
       }
       assert.notEqual(
-        vars["--bubble-user"].toLowerCase(),
-        vars["--bubble-agent"].toLowerCase(),
-        `${theme.id} bubbles should remain distinguishable`,
+        vars["--surface"].toLowerCase(),
+        vars["--background"].toLowerCase(),
+        `${theme.id} surface should remain distinguishable from background`,
       );
+      assert.equal(vars["--popover"], vars["--surface"]);
       assert.equal(vars["--inline-code"], palette.inlineCode);
       assert.equal(vars["--marker"], palette.marker);
+      assert.ok(vars["--warn"].startsWith("#"), `${theme.id} derives --warn`);
+      assert.ok(vars["--bad"].startsWith("#"), `${theme.id} derives --bad`);
+      assert.ok(vars["--info"].startsWith("#"), `${theme.id} derives --info`);
+      assert.ok(vars["--plan"].startsWith("#"), `${theme.id} derives --plan`);
+      assert.ok(vars["--add"].startsWith("#"), `${theme.id} derives --add`);
+      assert.ok(vars["--del"].startsWith("#"), `${theme.id} derives --del`);
+      assert.ok(vars["--code-keyword"].length > 0, `${theme.id} derives --code-keyword`);
+      assert.ok(vars["--code-string"].length > 0, `${theme.id} derives --code-string`);
+      assert.ok(vars["--code-comment"].length > 0, `${theme.id} derives --code-comment`);
+      assert.equal(vars["--bubble-user"], undefined);
+      assert.equal(vars["--bubble-agent"], undefined);
+      assert.equal(vars["--composer-border"], undefined);
     }
   }
 });

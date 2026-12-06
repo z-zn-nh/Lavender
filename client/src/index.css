@@ -32,10 +32,17 @@
 	--text-read--line-height: 1.625;
 }
 
-@theme inline {
-	--font-sans: var(--font-sans);
-	--font-mono: var(--font-mono);
+/* Pine @theme static font stacks (CJK-first for Chinese readability on Windows/macOS). */
+@theme static {
+	--font-sans: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+		-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter",
+		"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+	--font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code",
+		Menlo, Consolas, monospace;
 	--font-heading: var(--font-sans);
+}
+
+@theme inline {
 	--radius-xs: var(--radius-xs);
 	--radius-sm: calc(var(--radius) * 0.6);
 	--radius-md: calc(var(--radius) * 0.8);
@@ -65,41 +72,39 @@
 	--color-ring: var(--ring);
 	--color-link: var(--link);
 
-	/* Pine semantic role utilities */
+	/* Pine semantic & chart role utilities */
 	--color-warn: var(--warn);
 	--color-warn-soft: var(--warn-soft);
 	--color-info: var(--info);
+	--color-plan: var(--plan);
 	--color-faint: var(--faint);
 	--color-select: var(--select);
 	--color-line-soft: var(--line-soft);
 	--color-add: var(--add);
 	--color-del: var(--del);
+	--color-chart-1: var(--chart-1);
+	--color-chart-2: var(--chart-2);
+	--color-chart-3: var(--chart-3);
+	--color-chart-4: var(--chart-4);
+	--color-chart-5: var(--chart-5);
 
 	--color-sidebar: var(--sidebar);
 	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
 	--color-sidebar-accent: var(--sidebar-accent);
 	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-	--color-sidebar-hover: var(--sidebar-hover);
-	--color-sidebar-muted: var(--sidebar-muted);
-	--color-sidebar-icon: var(--sidebar-icon);
 	--color-sidebar-border: var(--sidebar-border);
 	--color-sidebar-ring: var(--sidebar-ring);
-	--color-bubble-agent: var(--bubble-agent);
-	--color-bubble-user: var(--bubble-user);
+
 	--color-inline-code: var(--inline-code);
 	--color-marker: var(--marker);
-	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-	--color-sidebar-primary: var(--sidebar-primary);
-	--color-sidebar-divider: var(--sidebar-divider);
-	--color-sidebar-folder: var(--sidebar-folder);
-	--color-sidebar-item: var(--sidebar-item);
 	--color-status-running: var(--status-running);
 	--color-status-running-soft: var(--status-running-soft);
 	--color-status-attention: var(--status-attention);
 	--color-status-attention-soft: var(--status-attention-soft);
 	--color-status-error: var(--status-error);
 	--color-status-error-soft: var(--status-error-soft);
-	--color-status-idle: var(--status-idle);
 }
 
 /* Monochrome White (light) default palette — Pine 5-level neutral surface roles */
@@ -107,10 +112,6 @@
 :root[data-theme="light"],
 :root[data-theme="white"] {
 	color-scheme: light;
-	--font-sans: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
-		-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI",
-		system-ui, sans-serif;
-	--font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 	--radius: 0.625rem;
 	--radius-xs: 5px;
 
@@ -132,6 +133,7 @@
 	--warn-soft: #fef3c7;
 	--bad: oklch(0.577 0.245 27.325);
 	--info: #0369a1;
+	--plan: #0284c7;
 	--add: #0f766e;
 	--del: oklch(0.577 0.245 27.325);
 	--select: #18181b24;
@@ -140,7 +142,7 @@
 	--foreground: var(--text);
 	--card: var(--surface);
 	--card-foreground: var(--text);
-	--popover: var(--bg);
+	--popover: var(--surface);
 	--popover-foreground: var(--text);
 	--primary: var(--brand);
 	--primary-foreground: var(--on-accent);
@@ -156,23 +158,19 @@
 	--ring: var(--faint);
 	--link: var(--primary);
 
+	--chart-1: var(--brand);
+	--chart-2: var(--info);
+	--chart-3: var(--plan);
+	--chart-4: var(--warn);
+	--chart-5: var(--bad);
+
 	--sidebar: var(--side);
 	--sidebar-foreground: var(--text-muted);
-	--sidebar-folder: #3f3f46;
-	--sidebar-item: #3f3f46;
 	--sidebar-primary: var(--brand);
 	--sidebar-primary-foreground: var(--on-accent);
 	--sidebar-accent: var(--press);
 	--sidebar-accent-foreground: var(--text);
-	--sidebar-active: var(--press);
-	--sidebar-active-border: rgba(24, 24, 27, 0.06);
-	--sidebar-hover: var(--hover);
-	--sidebar-muted: var(--text-muted);
-	--sidebar-icon: var(--text-muted);
 	--sidebar-border: var(--line);
-	--sidebar-divider: var(--line-soft);
-	--sidebar-tree-guide: rgba(24, 24, 27, 0.08);
-	--sidebar-tree-guide-hover: rgba(24, 24, 27, 0.16);
 	--sidebar-ring: var(--faint);
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
@@ -182,10 +180,7 @@
 	--status-attention-soft: color-mix(in srgb, var(--destructive) 14%, transparent);
 	--status-error: var(--destructive);
 	--status-error-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
-	--status-idle: color-mix(in srgb, var(--foreground) 22%, transparent);
 
-	--bubble-agent: var(--surface);
-	--bubble-user: var(--raised);
 	--inline-code: color-mix(in srgb, var(--foreground) 4%, var(--background));
 	--marker: var(--muted-foreground);
 
@@ -221,9 +216,6 @@
 	--code-punctuation: #71717a;
 	--code-operator: #0369a1;
 
-	--composer-bg: var(--bg);
-	--composer-border: color-mix(in srgb, var(--foreground) 11%, var(--background));
-	--composer-focus-border: var(--faint);
 	--scrim: rgb(9 9 11 / 22%);
 	--selection-bg: var(--select);
 	--avatar-eyes: var(--background);
@@ -240,13 +232,6 @@
 	--ring-width: 1px;
 	--ring-gap: 3px;
 	--badge-size: 16px;
-	--sidebar-row-h: 30px;
-	--sidebar-thread-h: 44px;
-	--sidebar-item-gap: 2px;
-	--sidebar-section-gap: 20px;
-	--sidebar-folder-gap: 12px;
-	--sidebar-icon-size: 15px;
-	--sidebar-icon-xs: 12px;
 }
 
 /* Monochrome Black (dark) palette — Pine 5-level cool-neutral dark surface roles */
@@ -274,6 +259,7 @@
 	--warn-soft: #fffac21a;
 	--bad: oklch(0.704 0.191 22.216);
 	--info: #add7ff;
+	--plan: #89ddff;
 	--add: #5de4c7;
 	--del: oklch(0.704 0.191 22.216);
 	--select: #717cb44d;
@@ -298,23 +284,19 @@
 	--ring: var(--faint);
 	--link: var(--text);
 
+	--chart-1: var(--brand);
+	--chart-2: var(--info);
+	--chart-3: var(--plan);
+	--chart-4: var(--warn);
+	--chart-5: var(--bad);
+
 	--sidebar: var(--side);
 	--sidebar-foreground: var(--text-muted);
-	--sidebar-folder: var(--text-muted);
-	--sidebar-item: var(--text-muted);
 	--sidebar-primary: var(--brand);
 	--sidebar-primary-foreground: var(--on-accent);
 	--sidebar-accent: var(--press);
 	--sidebar-accent-foreground: var(--text);
-	--sidebar-active: var(--press);
-	--sidebar-active-border: var(--line);
-	--sidebar-hover: var(--hover);
-	--sidebar-muted: var(--faint);
-	--sidebar-icon: var(--text-muted);
 	--sidebar-border: var(--line);
-	--sidebar-divider: var(--line-soft);
-	--sidebar-tree-guide: var(--line-soft);
-	--sidebar-tree-guide-hover: var(--line);
 	--sidebar-ring: var(--faint);
 
 	/* Unified Semantic Status Palette (neutral + destructive only) */
@@ -324,10 +306,7 @@
 	--status-attention-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
 	--status-error: var(--destructive);
 	--status-error-soft: color-mix(in srgb, var(--destructive) 16%, transparent);
-	--status-idle: color-mix(in srgb, var(--foreground) 20%, transparent);
 
-	--bubble-agent: var(--surface);
-	--bubble-user: var(--raised);
 	--inline-code: var(--sunk);
 	--marker: var(--muted-foreground);
 
@@ -363,23 +342,9 @@
 	--code-punctuation: #a6accd;
 	--code-operator: #91b4d5;
 
-	--composer-bg: var(--surface);
-	--composer-border: var(--line);
-	--composer-focus-border: var(--faint);
 	--scrim: rgb(0 0 0 / 50%);
 	--selection-bg: var(--select);
 	--avatar-eyes: var(--background);
-}
-
-/* Preserve Lotion color theme sidebar hierarchy cleanly */
-:root[data-color-theme]:not([data-color-theme="default"]) {
-	--sidebar-folder: var(--sidebar-foreground);
-	--sidebar-item: var(--sidebar-foreground);
-	--sidebar-active: var(--sidebar-accent);
-	--sidebar-active-border: color-mix(in srgb, var(--sidebar-accent-foreground) 8%, transparent);
-	--sidebar-divider: var(--sidebar-border);
-	--sidebar-tree-guide: color-mix(in srgb, var(--sidebar-foreground) 12%, transparent);
-	--sidebar-tree-guide-hover: color-mix(in srgb, var(--sidebar-foreground) 24%, transparent);
 }
 
 @layer base {
@@ -394,20 +359,27 @@
 	}
 
 	#root {
-		isolation: isolate;
+		@apply isolate;
+	}
+
+	html {
+		@apply font-sans;
 	}
 
 	body {
-		@apply bg-background text-foreground antialiased;
+		@apply overflow-hidden bg-background text-foreground antialiased select-none cursor-default;
 		margin: 0;
-		font-family: var(--font-sans);
 		font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 		font-synthesis-weight: none;
-		font-size: 14px;
-		line-height: 1.6;
-		overflow: hidden;
 		-webkit-font-smoothing: antialiased;
 		text-rendering: optimizeLegibility;
+	}
+
+	[data-slot="bubble-content"],
+	[data-slot="message"],
+	[data-slot="code-block-content"] {
+		user-select: text;
+		cursor: auto;
 	}
 
 	h1,
@@ -476,6 +448,8 @@
 	}
 	&::-webkit-scrollbar-button {
 		display: none;
+		width: 0;
+		height: 0;
 	}
 	&::-webkit-scrollbar-track {
 		background: transparent;
@@ -647,16 +621,6 @@
 	animation: accordion-up 150ms ease-out;
 }
 
-@keyframes lav-enter {
-	from {
-		opacity: 0;
-	}
-
-	to {
-		opacity: 1;
-	}
-}
-
 @keyframes lav-pop-in {
 	from {
 		opacity: 0;
@@ -666,30 +630,6 @@
 	to {
 		opacity: 1;
 		transform: scale(1) translateY(0);
-	}
-}
-
-@keyframes lav-search-in {
-	from {
-		opacity: 0;
-		transform: translateX(-14px) scale(0.985);
-	}
-
-	to {
-		opacity: 1;
-		transform: translateX(0) scale(1);
-	}
-}
-
-@keyframes lav-search-out {
-	from {
-		opacity: 1;
-		transform: translateX(0) scale(1);
-	}
-
-	to {
-		opacity: 0;
-		transform: translateX(-12px) scale(0.985);
 	}
 }
 
@@ -731,44 +671,6 @@
 
 	to {
 		transform: scale(1.6);
-		opacity: 0;
-	}
-}
-
-@keyframes lav-thinking {
-	0%,
-	70%,
-	100% {
-		opacity: 0.4;
-		transform: translateY(0);
-	}
-
-	35% {
-		opacity: 1;
-		transform: translateY(-3px);
-	}
-}
-
-@keyframes lav-breathe {
-	50% {
-		opacity: 0.35;
-	}
-}
-
-@keyframes lav-hint {
-	0% {
-		opacity: 0;
-	}
-
-	12% {
-		opacity: 1;
-	}
-
-	72% {
-		opacity: 1;
-	}
-
-	100% {
 		opacity: 0;
 	}
 }
@@ -844,31 +746,6 @@
 		border-right: 1px solid var(--sidebar-border);
 	}
 
-	.search-drawer {
-		background: var(--sidebar);
-		border-right: 1px solid var(--sidebar-border);
-	}
-
-	.app.sidebar-collapsed.search-open > main > div:first-child {
-		padding-left: calc(var(--left-w) + 12px);
-	}
-
-	.app.sidebar-collapsed.search-open .sidebar-top-search {
-		width: 0;
-		margin-right: 0;
-		opacity: 0;
-		overflow: hidden;
-		pointer-events: none;
-	}
-
-	.search-drawer[data-state="open"] {
-		animation: lav-search-in 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
-	}
-
-	.search-drawer[data-state="closed"] {
-		animation: lav-search-out 150ms ease-out both;
-	}
-
 	/* TASK-30: lightweight view, bar and panel transitions (160-200ms ease-out). */
 	.view-enter {
 		animation: lav-view-enter 200ms ease-out both;
@@ -892,23 +769,8 @@
 		animation: lav-pop-in 180ms ease-out both;
 	}
 
-	.bar-fade-enter {
-		animation: lav-enter 180ms ease-out both;
-	}
-
 	.task-title-enter {
 		animation: lav-view-enter 180ms ease-out both;
-	}
-
-	[data-slot="dialog-content"][data-state="open"],
-	[data-slot="dropdown-menu-content"][data-state="open"],
-	[data-slot="context-menu-content"][data-state="open"],
-	[data-slot="context-menu-sub-content"][data-state="open"] {
-		animation: lav-pop-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
-	}
-
-	.search-result-row {
-		animation: lav-view-enter 160ms ease-out both;
 	}
 
 	/* TASK-27 B2: one centred column owns the whole chat page. The header, the
@@ -935,25 +797,6 @@
 		}
 	}
 
-	/* Pine-aligned flat composer container (clean radius, hairline border). */
-	.composer {
-		padding: 6px 8px;
-		border: 1px solid var(--composer-border);
-		border-radius: var(--radius);
-		background: var(--composer-bg);
-		transition:
-			border-color 160ms ease-out,
-			background-color 160ms ease-out;
-	}
-
-	.composer:focus-within {
-		border-color: var(--composer-focus-border);
-	}
-
-	.composer textarea {
-		transition: height 160ms ease-out;
-	}
-
 	.quote-clamp-body {
 		max-height: 6lh;
 	}
@@ -961,15 +804,6 @@
 	.quote-clamp-fade {
 		mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);
 		-webkit-mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);
-	}
-
-	kbd {
-		font: inherit;
-		font-size: 12px;
-		padding: 1px 4px;
-		border-radius: 4px;
-		background: var(--card);
-		color: var(--muted-foreground);
 	}
 
 	.thread-scroll {
@@ -1131,31 +965,6 @@
 
 	.appear {
 		animation: lav-appear 0.22s ease both;
-	}
-
-	/* "没有新邮件": fades in under the Inbox icon, holds, then fades out. */
-	.hint-fade {
-		animation: lav-hint 1.5s ease forwards;
-	}
-
-	.breathe {
-		animation: lav-breathe 1.8s ease-in-out infinite;
-	}
-
-	.thinking-dot {
-		width: 4px;
-		height: 4px;
-		border-radius: 50%;
-		background: var(--muted-foreground);
-		animation: lav-thinking 1.3s ease-in-out infinite;
-	}
-
-	.thinking-dot:nth-child(2) {
-		animation-delay: 0.18s;
-	}
-
-	.thinking-dot:nth-child(3) {
-		animation-delay: 0.36s;
 	}
 
 	/* KaTeX formulas inherit active theme text color and scroll cleanly on overflow. */

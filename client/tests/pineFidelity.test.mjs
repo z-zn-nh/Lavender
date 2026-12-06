@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { JSDOM } from "jsdom";
 import ts from "typescript";
 import { DEFAULT_THEME_META_COLORS, DEFAULT_THEME_PREVIEW } from "../src/lotionThemesData.ts";
+import { deriveThemeCssVars, findLotionTheme } from "../src/lotionThemes.ts";
 
 const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
 const srcRoot = new URL("../src/", import.meta.url);
@@ -405,5 +406,74 @@ test("Pine fidelity #10: Sidebar uses Pine muted foreground, stock item metrics,
 	assert.match(sidebarUi, /\bh-8\b/, "Pine SidebarMenuButton default uses h-8");
 	assert.match(sidebarUi, /size-4/, "Pine SidebarMenuButton icons use size-4");
 });
+
+test("Pine fidelity #11: tokens, @theme static typography, custom theme derivation, dead CSS cleanup, and Lucide icon migration", () => {
+	const css = read("../src/index.css");
+	assert.match(css, /@theme static\s*\{[\s\S]*--font-sans:/, "Fonts live in @theme static");
+	assert.doesNotMatch(css, /--font-sans:\s*var\(--font-sans\)/, "No self-referencing --font-sans");
+	assert.match(css, /--plan:\s*#0284c7;/, "Light --plan token defined");
+	assert.match(css, /--plan:\s*#89ddff;/, "Dark --plan token defined");
+	assert.match(css, /--color-chart-1:\s*var\(--chart-1\)/, "Chart palette wired in @theme inline");
+	assert.match(css, /--color-chart-5:\s*var\(--chart-5\)/, "Chart-5 wired in @theme inline");
+	const popoverMatches = css.match(/--popover:\s*var\(--surface\);/g) ?? [];
+	assert.equal(popoverMatches.length, 2, "Both light and dark --popover map to var(--surface)");
+
+	// Removed parallel private tokens and dead legacy rules
+	for (const removed of [
+		"--bubble-user:",
+		"--bubble-agent:",
+		"--composer-border:",
+		"--sidebar-hover:",
+		"--sidebar-folder:",
+		"--sidebar-row-h:",
+		"--status-idle:",
+		".search-drawer",
+		".thinking-dot",
+		".breathe",
+		".bar-fade-enter",
+		".hint-fade",
+		'[data-slot="dialog-content"][data-state="open"]',
+	]) {
+		assert.equal(css.includes(removed), false, `index.css should not retain ${removed}`);
+	}
+	assert.doesNotMatch(css, /^\s*kbd\s*\{/m, "Bare kbd rule must be removed so ui/kbd.tsx stays unpolluted");
+	assert.match(css, /#root\s*\{\s*@apply isolate;/, "#root uses @apply isolate");
+	assert.match(css, /body\s*\{[\s\S]*select-none cursor-default/, "body applies Pine select-none cursor-default");
+	assert.doesNotMatch(css, /body\s*\{[^}]*font-size:\s*14px/, "body does not hardcode 14px");
+
+	// Custom theme derivation covers semantic + --code-* syntax tokens
+	const nord = findLotionTheme("nord");
+	assert.ok(nord?.dark);
+	const nordVars = deriveThemeCssVars(nord.dark);
+	for (const key of [
+		"--warn",
+		"--warn-soft",
+		"--bad",
+		"--destructive",
+		"--info",
+		"--plan",
+		"--add",
+		"--del",
+		"--chart-1",
+		"--chart-5",
+		"--code-text",
+		"--code-keyword",
+		"--code-string",
+		"--code-function",
+		"--code-comment",
+	]) {
+		assert.ok(nordVars[key], `Nord theme must derive ${key}`);
+	}
+
+	// Remaining legacy <Icon> calls migrated to Lucide
+	for (const rel of ["../src/WindowControls.tsx", "../src/App.tsx", "../src/Chat.tsx"]) {
+		assert.doesNotMatch(read(rel), /<Icon\b/, `${rel} must not use legacy <Icon>`);
+	}
+
+	// ui/select.tsx carries Pine MIT license header
+	const selectSrc = read("../src/components/ui/select.tsx");
+	assert.match(selectSrc, /MIT License[\s\S]*Paul Henschel/, "ui/select.tsx must include Pine MIT header");
+});
+
 
 

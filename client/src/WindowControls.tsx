@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Icon } from "./ui";
+import { Copy, Minus, Square, X } from "lucide-react";
 
 export const desktop = isTauri();
 
@@ -64,13 +64,13 @@ export default function WindowControls() {
 	return <>
 		<div className="absolute right-3 top-2 z-[70] flex h-8 items-center gap-0.5" role="group" aria-label="窗口控制">
 			<Button type="button" variant="ghost" size="icon-sm" aria-label="最小化" disabled={busy} onClick={() => void act("minimize")}>
-				<Icon name="minimize" />
+				<Minus className="size-4" aria-hidden="true" />
 			</Button>
 			<Button type="button" variant="ghost" size="icon-sm" aria-label={maximized ? "还原" : "最大化"} disabled={busy} onClick={() => void act("toggleMaximize")}>
-				<Icon name={maximized ? "restore" : "maximize"} size={14} />
+				{maximized ? <Copy className="size-3.5" aria-hidden="true" /> : <Square className="size-3.5" aria-hidden="true" />}
 			</Button>
 			<Button type="button" variant="ghost" size="icon-sm" className="hover:bg-destructive/15 hover:text-destructive" aria-label="关闭窗口" disabled={busy} onClick={() => void act("close")}>
-				<Icon name="close" />
+				<X className="size-4" aria-hidden="true" />
 			</Button>
 		</div>
 		{error && (
@@ -80,7 +80,7 @@ export default function WindowControls() {
 						<div className="flex w-full items-center justify-between gap-2">
 							<span>{error}</span>
 							<Button type="button" variant="ghost" size="icon-xs" aria-label="关闭提示" onClick={() => setError(null)}>
-								<Icon name="close" size={14} />
+								<X className="size-3.5" aria-hidden="true" />
 							</Button>
 						</div>
 					</AlertDescription>

@@ -31,7 +31,8 @@ Adapted files (Pine `base-nova` tokens, Streamdown/Shiki `--code-*` markdown the
 Radix UI primitives with `asChild` preserved; pink/purple `#d0679d`/`#f087bd` and
 Electron-specific translucency/titlebar rules removed):
 
-- `src/index.css` (includes Pine `--code-*` syntax tokens and scroll-driven `scroll-fade-x`/`scroll-fade-y`)
+- `src/index.css` (includes Pine `@theme static` font stacks, 5-level surface roles, `--plan`/`--chart-1..5`, `--code-*` syntax tokens, and scroll-driven `scroll-fade-x`/`scroll-fade-y`)
+- `src/lotionThemes.ts` (adopts Pine's `readableColor` contrast solver and full semantic + `--code-*` syntax token derivation from `desktop/src/themes/`)
 - `src/components/status-mark.tsx` (adapted from `desktop/src/components/status-mark.tsx`)
 - `src/components/StreamdownMarkdown.tsx` (adapted from `desktop/src/markdown.tsx`)
 - `src/components/ai-elements/bubble.tsx` (adapted from `desktop/src/components/ui/bubble.tsx`)
@@ -53,6 +54,7 @@ Electron-specific translucency/titlebar rules removed):
 - `src/components/ui/popover.tsx`
 - `src/components/ui/progress.tsx`
 - `src/components/ui/scroll-area.tsx`
+- `src/components/ui/select.tsx` (adapted from `desktop/src/components/ui/select.tsx` onto Radix Select)
 - `src/components/ui/separator.tsx`
 - `src/components/ui/sheet.tsx`
 - `src/components/ui/sidebar.tsx`
@@ -69,12 +71,11 @@ Pine primitives above rather than copied from Pine source):
 - `src/SidebarHelpers.tsx`, `src/Sidebar.tsx`, `src/App.tsx`, `src/ThreadView.tsx`,
   `src/ThreadContextPanel.tsx`, `src/RightPanel.tsx`, `src/TaskDetail.tsx` (Slice 3 workspace
   shell, thread stream, side panels, and task detail views styled to match Pine)
-- `src/components/ui/select.tsx` (Radix `Select` primitive styled to match Pine tokens and 1px `--ring` focus)
 - `src/SettingsDialog.tsx`, `src/SearchDialog.tsx`, `src/PageView.tsx`, `src/PanelView.tsx`,
   `src/WorkersDialog.tsx`, `src/CreateThreadDialog.tsx`, `src/GitHubConnector.tsx`,
-  `src/LocalDirectoryConnector.tsx`, `src/MailConnector.tsx` (Slice 4 settings, left search
-  drawer, sub-pages, connector cards, and dialogs styled to match Pine using the ported
-  `Card`, `Field`, `Select`, `Switch`, `Checkbox`, `InputGroup`, `Alert`, and `Empty` primitives;
+  `src/LocalDirectoryConnector.tsx`, `src/MailConnector.tsx` (Slice 4 settings dialog with
+  flat `FieldSeparator` + `ToggleGroup`, `CommandDialog` search palette, sub-pages, connector
+  cards with `CardFooter` + `Skeleton` + `Empty`, and dialogs styled to match Pine;
   `src/components/ui/card.tsx` retired its legacy `tray` variant back to Pine's stock `Card`)
 
 ```

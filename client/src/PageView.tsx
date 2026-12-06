@@ -17,6 +17,7 @@ import {
 	ItemGroup,
 	ItemTitle,
 } from "@/components/ui/item";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
 	Select,
 	SelectContent,
@@ -522,7 +523,7 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 				</ToggleGroupItem>)}
 			</ToggleGroup>
 		</div>
-		<div className="pageview-list scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-6">
+		<ScrollArea className="pageview-list min-h-0 flex-1">
 			{isAutomation && ruleError && (
 				<div className="mx-auto mb-2 max-w-3xl px-4 sm:px-6">
 					<Alert variant="destructive" role="alert">
@@ -530,9 +531,9 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 					</Alert>
 				</div>
 			)}
-			<div className={`mx-auto w-full max-w-3xl px-4 sm:px-6 ${isEmpty ? "h-full" : "flex flex-col gap-0.5"}`}>
+			<div className={`mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6 ${isEmpty ? "h-full" : "flex flex-col gap-0.5"}`}>
 				{body}
 			</div>
-		</div>
+		</ScrollArea>
 	</section>;
 }

@@ -37,7 +37,8 @@ test("Chat hides bubble timestamps by default and toggles on safe bubble click",
 test("Chat wraps message bubbles with Radix ContextMenu for copy, quote, timestamp toggle and source task", () => {
 	assert.match(contextMenu, /from "radix-ui"/);
 	assert.match(contextMenu, /data-slot="context-menu-content"/);
-	assert.match(css, /\[data-slot="context-menu-content"\]\[data-state="open"\]/);
+	assert.match(contextMenu, /data-open:animate-in/);
+	assert.doesNotMatch(css, /\[data-slot="context-menu-content"\]\[data-state="open"\]/);
 
 	assert.match(chat, /<ContextMenu>/);
 	assert.match(chat, /<ContextMenuTrigger asChild>/);

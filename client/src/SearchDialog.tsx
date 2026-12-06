@@ -349,7 +349,7 @@ export default function SearchDialog({
 										</span>
 									) : null}
 									{item.trailing ? (
-										<CommandShortcut className="tabular-nums tracking-normal">
+										<CommandShortcut className="shrink-0 whitespace-nowrap tabular-nums tracking-normal">
 											{item.trailing}
 										</CommandShortcut>
 									) : null}

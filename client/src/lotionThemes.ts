@@ -126,24 +126,13 @@ function pickPrimaryForeground(palette: LotionPalette, primary: string): string 
 		: "#0b0b0c";
 }
 
-function deriveUserBubble(palette: LotionPalette, surfaceCard: string): string {
-	if (palette.accent) {
-		const weights = palette.isDark ? [0.2, 0.14, 0.09] : [0.12, 0.08, 0.05];
-		for (const weight of weights) {
-			const candidate = mixHex(palette.background, palette.accent, weight);
-			if (
-				contrastRatio(palette.text, candidate) >= 4.5 &&
-				candidate.toLowerCase() !== surfaceCard.toLowerCase()
-			) {
-				return candidate;
-			}
-		}
+function readableColor(base: string, background: string, text: string, minRatio: number): string {
+	if (contrastRatio(base, background) >= minRatio) return base;
+	for (let step = 0.05; step <= 1; step += 0.05) {
+		const candidate = mixHex(base, text, step);
+		if (contrastRatio(candidate, background) >= minRatio) return candidate;
 	}
-	const fallback = mixHex(palette.background, palette.text, palette.isDark ? 0.11 : 0.07);
-	if (fallback.toLowerCase() === surfaceCard.toLowerCase()) {
-		return mixHex(palette.background, palette.text, palette.isDark ? 0.15 : 0.1);
-	}
-	return fallback;
+	return text;
 }
 
 export const THEME_CSS_VAR_KEYS = [
@@ -159,6 +148,15 @@ export const THEME_CSS_VAR_KEYS = [
 	"--text",
 	"--text-muted",
 	"--faint",
+	"--brand",
+	"--on-accent",
+	"--warn",
+	"--warn-soft",
+	"--bad",
+	"--info",
+	"--plan",
+	"--add",
+	"--del",
 	"--select",
 	"--background",
 	"--foreground",
@@ -174,28 +172,55 @@ export const THEME_CSS_VAR_KEYS = [
 	"--muted-foreground",
 	"--accent",
 	"--accent-foreground",
+	"--destructive",
 	"--border",
 	"--input",
 	"--ring",
 	"--link",
+	"--chart-1",
+	"--chart-2",
+	"--chart-3",
+	"--chart-4",
+	"--chart-5",
 	"--sidebar",
 	"--sidebar-foreground",
+	"--sidebar-primary",
+	"--sidebar-primary-foreground",
 	"--sidebar-accent",
 	"--sidebar-accent-foreground",
-	"--sidebar-hover",
-	"--sidebar-muted",
-	"--sidebar-icon",
 	"--sidebar-border",
 	"--sidebar-ring",
-	"--bubble-agent",
-	"--bubble-user",
 	"--inline-code",
 	"--marker",
-	"--composer-bg",
-	"--composer-border",
-	"--composer-focus-border",
-	"--veil-solid",
-	"--veil-transparent",
+	"--diff-add-bg",
+	"--diff-add-fg",
+	"--diff-del-bg",
+	"--diff-del-fg",
+	"--code-text",
+	"--code-comment",
+	"--code-meta",
+	"--code-keyword",
+	"--code-definition",
+	"--code-control",
+	"--code-modifier",
+	"--code-string",
+	"--code-regexp",
+	"--code-literal",
+	"--code-null",
+	"--code-name",
+	"--code-attribute",
+	"--code-call",
+	"--code-function",
+	"--code-type",
+	"--code-namespace",
+	"--code-tag",
+	"--code-heading",
+	"--code-emphasis",
+	"--code-link",
+	"--code-inserted",
+	"--code-deleted",
+	"--code-punctuation",
+	"--code-operator",
 	"--selection-bg",
 	"--avatar-eyes",
 ] as const;
@@ -218,16 +243,35 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 			: mixHex(palette.background, "#000000", 0.14))
 		: mixHex(palette.background, "#78716c", 0.035);
 	const sidebarForeground = palette.secondary;
-	const sidebarMuted = mixHex(sidebar, palette.text, palette.isDark ? 0.44 : 0.48);
-	const sidebarIcon = mixHex(sidebar, palette.text, palette.isDark ? 0.48 : 0.52);
-	const sidebarHover = mixHex(sidebar, palette.text, palette.isDark ? 0.045 : 0.035);
 	const sidebarAccent = mixHex(sidebar, palette.text, palette.isDark ? 0.085 : 0.07);
-	const bubbleUser = deriveUserBubble(palette, surface);
 
-	const [bgR, bgG, bgB] = parseHex(palette.background);
+	const warn = readableColor(palette.isDark ? "#f2c97d" : "#b45309", palette.background, palette.text, 4.5);
+	const bad = readableColor(palette.isDark ? "#ef6b5b" : "#c63527", palette.background, palette.text, 4.5);
+	const info = readableColor(palette.isDark ? "#7cc4fa" : "#0369a1", palette.background, palette.text, 4.5);
+	const plan = readableColor(palette.isDark ? "#7dd3fc" : "#0284c7", palette.background, palette.text, 4.5);
+	const add = readableColor(palette.isDark ? "#5de4c7" : "#0f766e", palette.background, palette.text, 4.5);
+	const del = bad;
+
 	const [txtR, txtG, txtB] = parseHex(palette.text);
 	const [priR, priG, priB] = parseHex(primary);
+	const [warnR, warnG, warnB] = parseHex(warn);
+	const [addR, addG, addB] = parseHex(add);
+	const [delR, delG, delB] = parseHex(del);
 	const selectionBg = `rgb(${priR} ${priG} ${priB} / ${palette.isDark ? "24%" : "16%"})`;
+	const warnSoft = `rgb(${warnR} ${warnG} ${warnB} / 12%)`;
+	const diffAddBg = `rgb(${addR} ${addG} ${addB} / 12%)`;
+	const diffDelBg = `rgb(${delR} ${delG} ${delB} / 12%)`;
+
+	const codeComment = readableColor(faint, surface, palette.text, 3.0);
+	const codeKeyword = readableColor(palette.accent ?? info, surface, palette.text, 4.5);
+	const codeDefinition = readableColor(info, surface, palette.text, 4.5);
+	const codeControl = readableColor(add, surface, palette.text, 4.5);
+	const codeRegexp = readableColor(mixHex(add, info, 0.35), surface, palette.text, 4.5);
+	const codeLiteral = readableColor(warn, surface, palette.text, 4.5);
+	const codeNull = readableColor(del, surface, palette.text, 4.5);
+	const codeCall = readableColor(mixHex(palette.text, info, 0.35), surface, palette.text, 4.5);
+	const codeType = readableColor(plan, surface, palette.text, 4.5);
+	const codeHeading = readableColor(primary, surface, palette.text, 4.5);
 
 	return {
 		"--bg": palette.background,
@@ -242,6 +286,15 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--text": palette.text,
 		"--text-muted": palette.secondary,
 		"--faint": faint,
+		"--brand": primary,
+		"--on-accent": primaryForeground,
+		"--warn": warn,
+		"--warn-soft": warnSoft,
+		"--bad": bad,
+		"--info": info,
+		"--plan": plan,
+		"--add": add,
+		"--del": del,
 		"--select": selectionBg,
 		"--background": palette.background,
 		"--foreground": palette.text,
@@ -257,28 +310,55 @@ export function deriveThemeCssVars(palette: LotionPalette): Record<(typeof THEME
 		"--muted-foreground": palette.secondary,
 		"--accent": accentHover,
 		"--accent-foreground": palette.text,
+		"--destructive": bad,
 		"--border": palette.rule,
 		"--input": palette.rule,
 		"--ring": faint,
 		"--link": primary,
+		"--chart-1": primary,
+		"--chart-2": info,
+		"--chart-3": plan,
+		"--chart-4": warn,
+		"--chart-5": bad,
 		"--sidebar": sidebar,
 		"--sidebar-foreground": sidebarForeground,
+		"--sidebar-primary": primary,
+		"--sidebar-primary-foreground": primaryForeground,
 		"--sidebar-accent": sidebarAccent,
 		"--sidebar-accent-foreground": palette.text,
-		"--sidebar-hover": sidebarHover,
-		"--sidebar-muted": sidebarMuted,
-		"--sidebar-icon": sidebarIcon,
 		"--sidebar-border": `rgb(${txtR} ${txtG} ${txtB} / 8%)`,
 		"--sidebar-ring": faint,
-		"--bubble-agent": surface,
-		"--bubble-user": bubbleUser,
 		"--inline-code": palette.inlineCode,
 		"--marker": palette.marker,
-		"--composer-bg": surface,
-		"--composer-border": palette.rule,
-		"--composer-focus-border": faint,
-		"--veil-solid": palette.background,
-		"--veil-transparent": `rgb(${bgR} ${bgG} ${bgB} / 0%)`,
+		"--diff-add-bg": diffAddBg,
+		"--diff-add-fg": add,
+		"--diff-del-bg": diffDelBg,
+		"--diff-del-fg": del,
+		"--code-text": palette.text,
+		"--code-comment": codeComment,
+		"--code-meta": palette.secondary,
+		"--code-keyword": codeKeyword,
+		"--code-definition": codeDefinition,
+		"--code-control": codeControl,
+		"--code-modifier": codeControl,
+		"--code-string": codeControl,
+		"--code-regexp": codeRegexp,
+		"--code-literal": codeLiteral,
+		"--code-null": codeNull,
+		"--code-name": palette.text,
+		"--code-attribute": codeDefinition,
+		"--code-call": codeCall,
+		"--code-function": codeDefinition,
+		"--code-type": codeType,
+		"--code-namespace": codeType,
+		"--code-tag": codeControl,
+		"--code-heading": codeHeading,
+		"--code-emphasis": palette.secondary,
+		"--code-link": codeDefinition,
+		"--code-inserted": add,
+		"--code-deleted": del,
+		"--code-punctuation": palette.secondary,
+		"--code-operator": codeDefinition,
 		"--selection-bg": selectionBg,
 		"--avatar-eyes": palette.background,
 	};

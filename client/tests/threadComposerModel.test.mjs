@@ -289,6 +289,7 @@ test("ThreadView and index.css satisfy F2 Batch 2 step-row, font-stack, scrollba
   assert.match(cssSource, /\.thread-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;/);
   assert.match(cssSource, /@keyframes lav-pulse-steps\b/);
   assert.match(cssSource, /--inline-code:\s*color-mix\(in srgb, var\(--foreground\) 4%, var\(--background\)\);/);
-  assert.match(cssSource, /--composer-border:\s*color-mix\(in srgb, var\(--foreground\) 11%, var\(--background\)\);/);
+  assert.match(cssSource, /--border:\s*var\(--line\);/);
+  assert.doesNotMatch(cssSource, /--composer-border:/);
 });
 

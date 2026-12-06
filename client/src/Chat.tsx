@@ -13,6 +13,7 @@ import {
 	CornerDownRight,
 	CornerUpLeft,
 	ExternalLink,
+	FileText,
 	ImageIcon,
 	Paperclip,
 	Plus,
@@ -95,7 +96,6 @@ import {
 } from "./chatMentions";
 import { chatDistanceFromBottom, isNearChatBottom, reduceChatAutoFollow } from "./chatScroll";
 import { artifactKind, artifactName } from "./panel";
-import { Icon } from "./ui";
 import { MENTION_CHIP_CLASS } from "./markdown";
 import SoulEditCard from "./SoulEditCard";
 
@@ -1404,7 +1404,7 @@ export function AttachmentPill({ path, onOpen }: { path: string; onOpen: (path: 
 		);
 	}
 	return <Button type="button" variant="outline" size="xs" onClick={() => onOpen(path)} className="max-w-full">
-		<Icon name="file" size={12} className="shrink-0" /><span className="truncate">{name}</span>
+		<FileText className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{name}</span>
 	</Button>;
 }
 
@@ -3538,7 +3538,7 @@ export default function Chat({
 								<form
 									ref={composerFormRef}
 									data-multiline={isMultiline ? "true" : "false"}
-									className="composer w-full min-w-0 border-0 bg-transparent p-0"
+									className="w-full min-w-0"
 									onSubmit={event => {
 										event.preventDefault();
 										void send();

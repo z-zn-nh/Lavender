@@ -28,7 +28,7 @@ test("SettingsDialog uses Pine flat FieldSeparator layout and removes Inbox copy
 });
 
 test("Composer uses Pine InputGroup flat container without bottom shortcut line (TASK-30 / Pine Slice 2)", () => {
-	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*var\(--radius\)\s*;/);
+	assert.doesNotMatch(css, /^\s*\.composer\s*\{/m);
 	assert.match(chat, /<InputGroup[\s\S]*?data-slot="composer"/);
 	assert.match(chat, /rows=\{1\}/);
 	assert.doesNotMatch(chat, /Shift\+Enter 换行<\/span>/);

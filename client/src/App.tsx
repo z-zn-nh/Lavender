@@ -8,7 +8,7 @@ import Sidebar, { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } 
 import type { NavTarget, SettingsPage } from "./Sidebar";
 import SettingsDialog from "./SettingsDialog";
 import WorkersDialog from "./WorkersDialog";
-import { Blocks } from "lucide-react";
+import { Blocks, PanelLeft, PanelLeftOpen, Search, Settings } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import RightPanel from "./RightPanel";
@@ -22,7 +22,7 @@ import ThreadView from "./ThreadView";
 import UsageGuardNotices from "./UsageGuardNotices";
 import { activeUsagePauses } from "./usageGuardModel";
 import WindowControls, { desktop } from "./WindowControls";
-import { Avatar, Icon } from "./ui";
+import { Avatar } from "./ui";
 import type { Approval, ThreadApprovalView } from "./api";
 import { buildApprovalQuoteContext } from "./v5WorkspaceModel";
 import type { ApprovalQuoteContext } from "./v5WorkspaceModel";
@@ -356,7 +356,7 @@ export default function App() {
 			aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!collapsed}
 			className="sidebar-toggle absolute left-3 top-2 z-[65]"
 			hidden={!collapsed}>
-			<Icon name={collapsed ? "expand" : "collapse"} size={16} />
+			{collapsed ? <PanelLeftOpen className="size-4" aria-hidden="true" /> : <PanelLeft className="size-4" aria-hidden="true" />}
 		</Button>
 		<WindowControls />
 		{(coreFailure || coreInfo) && (
@@ -402,7 +402,7 @@ export default function App() {
 		<Button type="button" variant="outline" size="icon-sm" onClick={() => setSettings("settings")} aria-label="设置"
 			className="sidebar-settings-toggle absolute bottom-2 left-3 z-50"
 			hidden={!collapsed}>
-			<Icon name="settings" size={16} />
+			<Settings className="size-4" aria-hidden="true" />
 		</Button>
 
 		<main className="relative col-start-2 row-start-1 min-h-0 min-w-0 overflow-x-clip">
@@ -413,7 +413,7 @@ export default function App() {
 				<div className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
 					{collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick={() => setSearchOpen(true)}
 						className="sidebar-top-search mr-1.5 text-muted-foreground hover:text-foreground">
-						<Icon name="search" size={16} />
+						<Search className="size-4" aria-hidden="true" />
 					</Button>}
 					{view === "task" && selectedTask && <div key={`task-title:${selectedTask.id}`}
 						className="task-title-enter flex min-w-0 max-w-sm shrink items-center gap-2">

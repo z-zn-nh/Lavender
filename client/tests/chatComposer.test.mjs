@@ -192,13 +192,13 @@ test("ChatAttachmentCards renders horizontal Pine file cards, single-line extens
 });
 
 test("Composer uses Pine InputGroup with clean radius, strip above composer, paste/drop, and Backspace delete", () => {
-	assert.match(css, /\.composer\s*\{[^}]*border-radius:\s*var\(--radius\);/);
+	assert.doesNotMatch(css, /^\s*\.composer\s*\{/m);
 	assert.match(chat, /<InputGroup data-slot="composer"/);
 	assert.match(chat, /<InputGroupTextarea/);
 	assert.match(chat, /<InputGroupAddon align="block-end"/);
 
 	assert.match(chat, /data-multiline=\{isMultiline \? "true" : "false"\}/);
-	assert.match(chat, /<DraftAttachmentStrip[\s\S]*?<form[\s\S]*?className="composer /);
+	assert.match(chat, /<DraftAttachmentStrip[\s\S]*?<form[\s\S]*?<InputGroup data-slot="composer"/);
 	assert.match(chat, /onPaste=\{handleTextareaPaste\}/);
 	assert.match(chat, /document\.addEventListener\("paste", onDocumentPaste\)/);
 	assert.match(chat, /document\.addEventListener\("drop", onDrop\)/);

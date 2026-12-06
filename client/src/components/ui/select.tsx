@@ -1,3 +1,9 @@
+/**
+ * Styled after Pine (https://github.com/pmndre/pine, commit 2f42823d),
+ * desktop/src/components/ui/select.tsx.
+ * MIT License, Copyright (c) 2026 Paul Henschel.
+ * Adapted to Radix UI primitives; see client/THIRD_PARTY_NOTICES.md.
+ */
 "use client"
 
 import * as React from "react"
