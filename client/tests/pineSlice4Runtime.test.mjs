@@ -73,6 +73,7 @@ let SearchDialog;
 let PageView;
 let PanelView;
 let WorkersDialog;
+let CardRenderer;
 
 try {
 	const reactMod = await import("react");
@@ -83,6 +84,7 @@ try {
 	const pageViewMod = await import("../src/PageView.tsx");
 	const panelViewMod = await import("../src/PanelView.tsx");
 	const workersMod = await import("../src/WorkersDialog.tsx");
+	const cardRendererMod = await import("../src/cards/CardRenderer.tsx");
 	act = reactMod.act;
 	createElement = reactMod.createElement;
 	createRoot = reactDomClientMod.createRoot;
@@ -93,6 +95,7 @@ try {
 	PageView = pageViewMod.default;
 	PanelView = panelViewMod.default;
 	WorkersDialog = workersMod.default;
+	CardRenderer = cardRendererMod.CardRenderer;
 } finally {
 	hooks.deregister();
 	bootstrapDom.window.close();
@@ -143,6 +146,7 @@ function setupDom(t) {
 		["HTMLInputElement", window.HTMLInputElement],
 		["HTMLTextAreaElement", window.HTMLTextAreaElement],
 		["Node", window.Node],
+		["DocumentFragment", window.DocumentFragment],
 		["NodeFilter", window.NodeFilter],
 		["MutationObserver", window.MutationObserver],
 		["Element", window.Element],
@@ -430,3 +434,107 @@ test("PanelView and WorkersDialog render Pine Card, Skeleton, AlertAction, and E
 	assert.ok(workersDialog?.querySelector('[data-slot="empty"]')?.textContent?.includes("暂无后台 Worker"));
 	assert.ok(workersDialog?.querySelector('[data-slot="dialog-footer"]'), "WorkersDialog places close action in DialogFooter");
 });
+
+test("CardRenderer selectable item and multi_select Item asChild > Button allow long text wrapping without whitespace-nowrap", async (t) => {
+	const env = setupDom(t);
+	const longItemTitle = "超长单选方案标题：在窄卡片中必须自动换行，不得因 Button 的 whitespace-nowrap 被横向裁切";
+	const longMultiLabel = "超长多选条目文本：包含较长中文说明以确保 Item asChild 合并 Button 后依然可以自然换行";
+
+	await env.render(
+		createElement(CardRenderer, {
+			spec: {
+				id: "card-wrap-runtime",
+				title: "长文本选项换行验证",
+				body: {
+					layout: "stack",
+					children: [
+						{
+							type: "item_row",
+							field: "plan",
+							value: "plan-a",
+							title: longItemTitle,
+							subtitle: "副标题说明同样需要正常换行而不被裁切",
+						},
+						{
+							type: "multi_select",
+							field: "extras",
+							label: "多选配置",
+							options: [{ value: "opt-1", label: longMultiLabel }],
+						},
+					],
+				},
+			},
+		}),
+	);
+
+	const itemButtons = Array.from(env.container.querySelectorAll('button[data-slot="item"]'));
+	assert.equal(itemButtons.length, 2, "Both selectable item and multi_select option should render button[data-slot=item]");
+
+	for (const btn of itemButtons) {
+		const classes = btn.className.split(/\s+/);
+		assert.ok(classes.includes("whitespace-normal"), "Merged Item+Button must carry whitespace-normal");
+		assert.ok(!classes.includes("whitespace-nowrap"), "twMerge must strip Button whitespace-nowrap in favor of whitespace-normal");
+		const content = btn.querySelector('[data-slot="item-content"]');
+		assert.ok(content?.className.split(/\s+/).includes("min-w-0"), "ItemContent must carry min-w-0 to allow flex wrapping");
+		const title = btn.querySelector('[data-slot="item-title"]');
+		assert.ok(title?.className.split(/\s+/).includes("line-clamp-none"), "ItemTitle must override line-clamp-1 for multi-line wrap");
+	}
+
+	assert.ok(itemButtons[0].textContent.includes(longItemTitle));
+	assert.ok(itemButtons[1].textContent.includes(longMultiLabel));
+
+	// Clicking multi_select option toggles active state cleanly
+	await act(async () => {
+		itemButtons[1].click();
+	});
+	assert.equal(itemButtons[1].getAttribute("data-variant"), "muted");
+});
+
+test("PageView connectors RSS binding form uses Radix ui/select with 1px focus ring and zero native select tags", async (t) => {
+	const env = setupDom(t);
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async () => ({
+		ok: true,
+		status: 200,
+		json: async () => ({ bindings: [], watches: [], folders: [], environment: [], status: { configured: false, enabled: false } }),
+	});
+	t.after(() => {
+		globalThis.fetch = origFetch;
+	});
+
+	await env.render(
+		createElement(PageView, {
+			kind: "connectors",
+			tasks: [
+				{
+					task: {
+						id: "task-rss-1",
+						goal: "整理每日 RSS 摘要",
+						kind: "single_step",
+						status: "open",
+						created_at: "2026-12-06T09:00:00Z",
+						archived_at: null,
+						parent_task_id: null,
+					},
+					brief: { id: "br-1", task_id: "task-rss-1", version: 1, goal: "整理每日 RSS 摘要", created_at: "2026-12-06T09:00:00Z" },
+					dossier_stage: "active",
+					archived_at: null,
+				},
+			],
+			archivedTasks: [],
+			automations: [],
+			onTask: () => {},
+		}),
+	);
+
+	assert.equal(env.container.querySelectorAll("select").length, 0, "PageView connectors must not render native <select>");
+	const triggers = Array.from(env.container.querySelectorAll('[data-slot="select-trigger"]'));
+	assert.equal(triggers.length, 2, "RSS binding form should render 2 Radix Select triggers (匹配范围 & 目标卷宗)");
+	assert.equal(triggers[0].getAttribute("aria-label"), "匹配范围");
+	assert.equal(triggers[1].getAttribute("aria-label"), "目标卷宗");
+	for (const trigger of triggers) {
+		assert.ok(trigger.className.includes("focus-visible:ring-1"), "SelectTrigger should use 1px focus-visible ring");
+		assert.ok(!trigger.className.includes("focus-visible:ring-3"), "SelectTrigger must not use legacy ring-3");
+	}
+});
+

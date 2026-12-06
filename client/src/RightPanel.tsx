@@ -433,10 +433,20 @@ export default function RightPanel({ content, task, detail, liveEvents = [], dec
 		: content.kind === "document" ? artifactName(content.path) : content.card.title;
 	const closable = !isTask;
 	const paddingRight = headerRightReserve ?? (desktop ? 140 : 12);
+	const paddingRightClass =
+		paddingRight >= 172
+			? "pr-43"
+			: paddingRight >= 140
+				? "pr-35"
+				: paddingRight >= 136
+					? "pr-34"
+					: paddingRight >= 48
+						? "pr-12"
+						: "pr-3";
 	return <aside data-floating-task={isTask || undefined}
 		className={`right-panel-enter flex min-h-0 min-w-0 flex-col ${!isTask ? "border-l border-border bg-background" : ""}`}
 		aria-label={title}>
-		{!isTask && <header className="mt-2 flex h-8 shrink-0 items-center gap-1.5 pl-3" style={{ paddingRight }} data-tauri-drag-region={desktop || undefined}>
+		{!isTask && <header className={`mt-2 flex h-8 shrink-0 items-center gap-1.5 pl-3 ${paddingRightClass}`} data-tauri-drag-region={desktop || undefined}>
 			<PanelTitle content={content} />
 			{content.kind === "document" && (
 				<Button

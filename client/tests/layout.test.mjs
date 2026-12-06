@@ -24,7 +24,7 @@ test("the app grid and the sidebar share one width token", () => {
   assert.match(css, /\.app\s*\{[^}]*grid-template-columns:\s*var\(--left-w\)\s+minmax\(0,\s*1fr\)/,
     "the app grid must reserve var(--left-w) and let the chat track shrink");
   // ... and the sidebar does not hard-code its own width.
-  assert.match(sidebar, /w-\[var\(--left-w\)\]/, "Sidebar must use the shared width");
+  assert.match(sidebar, /w-\(--left-w\)/, "Sidebar must use the shared width");
   assert.doesNotMatch(sidebar, /w-\[\d+px\]/, "Sidebar must not hard-code a pixel width");
   // The narrow-screen overlay keeps the same width.
   assert.match(css, /\.sidebar\s*\{[^}]*width:\s*var\(--left-w\)/, "the overlay sidebar must reuse --left-w");

@@ -154,6 +154,7 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
 import {
 	InputGroup,
 	InputGroupAddon,
@@ -702,7 +703,7 @@ function HarkQuoteClone({
 		>
 			<span
 				ref={textRef}
-				className={`block max-h-[6lh] overflow-hidden break-words [overflow-wrap:anywhere] ${
+				className={`quote-clamp-body block overflow-hidden break-words [overflow-wrap:anywhere] ${
 					isClamped ? "quote-clamp-fade" : ""
 				}`}
 			>
@@ -3625,7 +3626,7 @@ export default function Chat({
 										</InputGroupAddon>
 									</InputGroup>
 
-									<input
+									<Input
 										ref={imageInputRef}
 										type="file"
 										accept="image/*"
@@ -3634,7 +3635,7 @@ export default function Chat({
 										aria-label="上传图片"
 										onChange={handleFileInputChange}
 									/>
-									<input
+									<Input
 										ref={fileInputRef}
 										type="file"
 										multiple

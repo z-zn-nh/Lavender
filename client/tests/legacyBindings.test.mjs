@@ -14,6 +14,6 @@ test("disabled legacy bindings open a separate confirmation dialog on matching t
   assert.doesNotMatch(rebind, /setRss(?:Url|Scope|Item|Task|Watch)\(/);
   assert.match(page, /const showSetup = filter !== "已连接";/);
   assert.match(page, /\{showSetup && <>[\s\S]*?aria-label="匹配范围"/);
-  assert.match(page, /<option value="">选择范围<\/option>/);
+  assert.match(page, /<SelectValue placeholder="选择范围" \/>/);
   assert.doesNotMatch(page, /setRssScope\("item"\)/);
 });

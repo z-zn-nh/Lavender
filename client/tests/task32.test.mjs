@@ -50,7 +50,7 @@ test("chat header renders floating 16px Lavender pill and top-right avatar cente
 	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
 	assert.doesNotMatch(app, /size=\{44\}/);
 	assert.match(app, /\{view !== "thread" && \(\s*<div className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\]/);
-	assert.match(app, /view !== "chat" && view !== "thread" && \(\s*<div\s+style=\{\{\s*right:\s*cornerRight\s*\}\}\s+className="router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center"/);
+	assert.match(app, /view !== "chat" && view !== "thread" && \(\s*<div\s+className=\{`router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center \$\{desktop \? "right-35" : "right-3"\}`\}/);
 	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{26\} badge=\{approvalCount\} dot=\{approvalDot\} \/>/);
 });
 

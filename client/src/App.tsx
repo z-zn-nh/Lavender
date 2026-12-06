@@ -336,11 +336,16 @@ export default function App() {
 
 	const threadContextDrawer = panelContent?.kind === "thread" && narrowThreadContext;
 	const splitRightPanel = Boolean(panelContent && panelContent.kind !== "task" && !threadContextDrawer);
-	const cornerRight = desktop ? "calc(12px + 8rem)" : "12px";
 	const rightPanelHeaderReserve = (desktop ? 136 : 12) + (view !== "chat" && view !== "thread" ? 36 : 0);
-	const topBarRightReserve = splitRightPanel
-		? (panelMaximized ? "calc(61.5% + 12px)" : "332px")
-		: `${rightPanelHeaderReserve}px`;
+	const topBarRightReserveClass = splitRightPanel
+		? (panelMaximized ? "pr-[calc(61.5%+12px)]" : "pr-83")
+		: rightPanelHeaderReserve >= 172
+			? "pr-43"
+			: rightPanelHeaderReserve >= 136
+				? "pr-34"
+				: rightPanelHeaderReserve >= 48
+					? "pr-12"
+					: "pr-3";
 	const showChatConnectionStatus = !data.coreUnresponsive && (data.error || !data.connected);
 	const hasNonChatBanner = view !== "chat" && Boolean(data.coreUnresponsive || showChatConnectionStatus || actionError);
 
@@ -406,8 +411,7 @@ export default function App() {
 			{/* Single unified top bar row (TASK-34 / TASK-35): z-[60] beats chat headers/veils;
 			    Thread view merges title + folder + status + actions into its own header row. */}
 			{view !== "thread" && (
-			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 pr-[var(--titlebar-right-reserve)] transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}
-				style={{ "--titlebar-right-reserve": topBarRightReserve } as CSSProperties}>
+			<div className={`pointer-events-none absolute inset-x-0 top-0 z-[60] flex h-10 items-center gap-2 pt-2 ${topBarRightReserveClass} transition-[padding] duration-200 ease-out ${collapsed ? "pl-12" : "pl-3"}`}>
 				<div className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
 					{collapsed && <Button type="button" variant="ghost" size="icon-sm" aria-label="搜索" onClick={() => setSearchOpen(true)}
 						className="sidebar-top-search mr-1.5 text-muted-foreground hover:text-foreground">
@@ -485,8 +489,7 @@ export default function App() {
 			{/* Top-right Router return button on non-chat views (omitted on thread view), aligned with window controls. */}
 			{view !== "chat" && view !== "thread" && (
 				<div
-					style={{ right: cornerRight }}
-					className="router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center"
+					className={`router-avatar-slot router-avatar-enter pointer-events-auto absolute top-2 z-50 flex size-8 items-center justify-center ${desktop ? "right-35" : "right-3"}`}
 				>
 					<Button type="button" variant="ghost" size="icon-sm" className="router-avatar"
 						aria-label={approvalCount ? `回到聊天，${approvalCount} 项逾期待审批` : approvalDot ? "回到聊天，有待审批" : "回到聊天"}
@@ -643,7 +646,7 @@ export default function App() {
 					aria-label="聊天"
 				>
 					<div data-chat-veil="" aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background" />
-					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-[var(--chat-header-h)] items-center justify-center pt-2">
+					<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-(--chat-header-h) items-center justify-center pt-2">
 						<Badge variant="secondary" className="chat-header-pill pointer-events-auto">
 							<Avatar state={approvalDot ? "waiting" : state} size={16} />
 							<span className="font-semibold">Lavender</span>

@@ -47,7 +47,7 @@ test("no border-r or border-l divider classes remain across layout and page comp
 test("collapsed top-left icons align on titlebar row and persistent bottom-left Settings clears chat without Connectors (TASK-35 #1 & #2)", () => {
 	// Persistent collapse toggle sits at left-3 top-2; collapsed main top bar offsets by pl-12 and pt-2.
 	assert.match(app, /sidebar-toggle absolute left-3 top-2/);
-	assert.match(app, /className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\] flex h-10 items-center gap-2 pt-2(?:\s+pr-\[var\(--titlebar-right-reserve\)\])?(?:\s+transition-\[padding\] duration-200 ease-out)? \$\{collapsed \? "pl-12" : "pl-3"\}`\}/);
+	assert.match(app, /className=\{`pointer-events-none absolute inset-x-0 top-0 z-\[60\] flex h-10 items-center gap-2 pt-2 \$\{topBarRightReserveClass\} transition-\[padding\] duration-200 ease-out \$\{collapsed \? "pl-12" : "pl-3"\}`\}/);
 	// Persistent bottom-left Settings sits at bottom-2 left-3 without Connectors or vertical rail.
 	assert.match(app, /<(?:button|Button) type="button"(?:\s+variant="outline"\s+size="icon-sm")? onClick=\{\(\) => setSettings\("settings"\)\} aria-label="设置"\s+className="sidebar-settings-toggle absolute bottom-2 left-3 z-50/);
 	assert.doesNotMatch(app, /collapsed && <div[^>]*bottom-2 left-3[\s\S]*?aria-label="连接器"/);
@@ -86,7 +86,7 @@ test("centered floating Lavender pill stays inside --chat-header-h and never ove
 	assert.equal(contentTop, headerH + fadeH, "--chat-content-top in index.css must equal --chat-header-h + --chat-fade-h");
 	assert.ok(fadeH > 0 && contentTop > headerH, `message list start (${contentTop}px) must sit below ${headerH}px header`);
 
-	const headerBlockMatch = /<header className="([^"]*h-\[var\(--chat-header-h\)\][^"]*)">\s*<Badge\b[^>]*variant="secondary"[^>]*className="([^"]*\bchat-header-pill\b[^"]*)"[^>]*>([\s\S]*?)<\/Badge>\s*<\/header>/.exec(app);
+	const headerBlockMatch = /<header className="([^"]*h-\(--chat-header-h\)[^"]*)">\s*<Badge\b[^>]*variant="secondary"[^>]*className="([^"]*\bchat-header-pill\b[^"]*)"[^>]*>([\s\S]*?)<\/Badge>\s*<\/header>/.exec(app);
 	assert.ok(headerBlockMatch, "App.tsx must render chat header with Badge.chat-header-pill");
 	const [, headerClass, capsuleClass, capsuleInner] = headerBlockMatch;
 	assert.doesNotMatch(capsuleInner, /foregroundTask\.task\.goal/);

@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect, type CSSProperties } from "react";
+import { useMemo, useState, useEffect } from "react";
 import {
 	Activity,
 	Blocks,
@@ -248,7 +248,7 @@ function SidebarInner({
 	);
 
 	return (
-		<ShadcnSidebar collapsible="none" className="w-[var(--left-w)] min-w-0">
+		<ShadcnSidebar collapsible="none" className="w-(--left-w) min-w-0">
 			<SidebarHeader>
 				<div className="flex h-8 shrink-0 items-center justify-between gap-1 px-1">
 					<SidebarTrigger
@@ -586,7 +586,7 @@ export default function Sidebar(props: SidebarProps) {
 					<SidebarProvider
 						open={!props.collapsed}
 						onOpenChange={(open) => props.onToggleCollapsed?.(!open)}
-						style={{ "--sidebar-width": "var(--left-w)" } as CSSProperties}
+						sidebarWidth="var(--left-w)"
 						className="h-full min-h-0 w-(--left-w) min-w-0"
 					>
 						<SidebarInner {...props} hideRail />
@@ -607,7 +607,7 @@ export default function Sidebar(props: SidebarProps) {
 				<SidebarProvider
 					open={!props.collapsed}
 					onOpenChange={(open) => props.onToggleCollapsed?.(!open)}
-					style={{ "--sidebar-width": "var(--left-w)" } as CSSProperties}
+					sidebarWidth="var(--left-w)"
 					className="h-full min-h-0 w-(--left-w) min-w-0"
 				>
 					<SidebarInner {...props} />

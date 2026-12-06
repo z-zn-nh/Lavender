@@ -69,11 +69,12 @@ Pine primitives above rather than copied from Pine source):
 - `src/SidebarHelpers.tsx`, `src/Sidebar.tsx`, `src/App.tsx`, `src/ThreadView.tsx`,
   `src/ThreadContextPanel.tsx`, `src/RightPanel.tsx`, `src/TaskDetail.tsx` (Slice 3 workspace
   shell, thread stream, side panels, and task detail views styled to match Pine)
+- `src/components/ui/select.tsx` (Radix `Select` primitive styled to match Pine tokens and 1px `--ring` focus)
 - `src/SettingsDialog.tsx`, `src/SearchDialog.tsx`, `src/PageView.tsx`, `src/PanelView.tsx`,
   `src/WorkersDialog.tsx`, `src/CreateThreadDialog.tsx`, `src/GitHubConnector.tsx`,
   `src/LocalDirectoryConnector.tsx`, `src/MailConnector.tsx` (Slice 4 settings, left search
   drawer, sub-pages, connector cards, and dialogs styled to match Pine using the ported
-  `Card`, `Field`, `Switch`, `Checkbox`, `InputGroup`, `Alert`, and `Empty` primitives;
+  `Card`, `Field`, `Select`, `Switch`, `Checkbox`, `InputGroup`, `Alert`, and `Empty` primitives;
   `src/components/ui/card.tsx` retired its legacy `tray` variant back to Pine's stock `Card`)
 
 ```

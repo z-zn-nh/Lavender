@@ -427,8 +427,8 @@ function RenderBlock({
               </ItemMedia>
             )
           )}
-          <ItemContent>
-            <ItemTitle>
+          <ItemContent className="min-w-0">
+            <ItemTitle className="line-clamp-none whitespace-normal break-words">
               <span>{block.title}</span>
               {block.tag && <ItemDescription>{block.tag}</ItemDescription>}
             </ItemTitle>
@@ -480,7 +480,7 @@ function RenderBlock({
             <Button
               type="button"
               variant="ghost"
-              className="h-auto justify-start text-left font-normal"
+              className="h-auto min-w-0 justify-start text-left font-normal whitespace-normal"
               disabled={ctx.frozen || ctx.submitting}
               onClick={() =>
                 void ctx.setField(block.field!, block.value!, block.instantSubmit)
@@ -631,7 +631,7 @@ function RenderBlock({
               variant="link"
               size="sm"
               asChild
-              className="px-0"
+              className="h-auto max-w-full px-0 text-left whitespace-normal"
             >
               <a href={link.url} target="_blank" rel="noreferrer">
                 <span>{link.label}</span>
@@ -925,14 +925,14 @@ function RenderBlock({
                   className={cn(
                     "w-full rounded-lg border px-3.5",
                     active
-                      ? "border-primary bg-primary text-primary-foreground"
+                      ? "border-primary bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
                       : "border-border/80 hover:bg-accent/50"
                   )}
                 >
                   <Button
                     type="button"
                     variant="ghost"
-                    className="h-auto justify-between text-left font-normal"
+                    className="h-auto min-w-0 justify-between text-left font-normal whitespace-normal"
                     disabled={ctx.frozen || ctx.submitting || atCap}
                     onClick={() => {
                       if (ctx.frozen || ctx.submitting) return
@@ -942,8 +942,8 @@ function RenderBlock({
                       void ctx.setField(block.field, next)
                     }}
                   >
-                    <ItemContent>
-                      <ItemTitle>{opt.label}</ItemTitle>
+                    <ItemContent className="min-w-0">
+                      <ItemTitle className="line-clamp-none whitespace-normal break-words">{opt.label}</ItemTitle>
                     </ItemContent>
                     {active && (
                       <ItemActions>

@@ -57,7 +57,7 @@ export function RssRebindDialog({ initialUrl, targets, onSaved }: {
   }
 
   return <Dialog modal open={open} onOpenChange={changeOpen}>
-    <DialogTrigger asChild><Button type="button" variant="link" size="sm">手动重绑到 RSS 资源</Button></DialogTrigger>
+    <DialogTrigger asChild><Button type="button" variant="link" size="sm" className="px-0">手动重绑到 RSS 资源</Button></DialogTrigger>
     <DialogContent showCloseButton={!busy}>
       <DialogHeader>
         <DialogTitle>确认 RSS 手动重绑</DialogTitle>
@@ -83,8 +83,8 @@ export function RssRebindDialog({ initialUrl, targets, onSaved }: {
         <Field>
           <FieldLabel htmlFor={`${id}-target`}>目标卷宗</FieldLabel>
           <DropdownMenu>
-            <DropdownMenuTrigger asChild><Button id={`${id}-target`} type="button" variant="outline" disabled={busy || targets.size === 0}>
-              {target?.task.goal ?? (targets.size ? "选择有效目标卷宗" : "没有可用的目标卷宗")}
+            <DropdownMenuTrigger asChild><Button id={`${id}-target`} type="button" variant="outline" disabled={busy || targets.size === 0} className="w-full max-w-full justify-between font-normal">
+              <span className="truncate">{target?.task.goal ?? (targets.size ? "选择有效目标卷宗" : "没有可用的目标卷宗")}</span>
             </Button></DropdownMenuTrigger>
             <DropdownMenuContent><DropdownMenuRadioGroup value={target ? taskId : ""} onValueChange={setTaskId}>
               {[...targets.values()].map(({ task }) => <DropdownMenuRadioItem key={task.id} value={task.id}>{task.goal}</DropdownMenuRadioItem>)}

@@ -1434,9 +1434,10 @@ export default function ThreadView({
                         size="xs"
                         disabled={isCancelled || settingsBusy || !composerSettings.modelSelectionSupported}
                         aria-label="选择模型"
+                        className="max-w-44 min-w-0"
                       >
                         <span className="truncate">{composerSettings.modelLabel}</span>
-                        <ChevronDown className="size-3.5" strokeWidth={1.75} />
+                        <ChevronDown className="size-3.5 shrink-0" strokeWidth={1.75} />
                       </InputGroupButton>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent side="top" align="start">

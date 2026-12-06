@@ -44,7 +44,7 @@ test("collapsed chat and composer clear floating bottom-left Settings without al
 });
 
 test("RightPanel header aligns on the top-2 h-8 titlebar row and reserves clearance for desktop WindowControls (TASK-34 #4)", () => {
-	assert.match(rightPanel, /<header className="mt-2 flex h-8 shrink-0 items-center gap-1\.5 pl-3" style=\{\{ paddingRight \}\}/);
+	assert.match(rightPanel, /<header className=\{`mt-2 flex h-8 shrink-0 items-center gap-1\.5 pl-3 \$\{paddingRightClass\}`\}/);
 	assert.match(rightPanel, /const paddingRight = headerRightReserve \?\? \(desktop \? 140 : 12\);/);
 	assert.match(app, /const rightPanelHeaderReserve = \(desktop \? 136 : 12\)/);
 	assert.match(app, /headerRightReserve=\{rightPanelHeaderReserve\}/);

@@ -9,6 +9,13 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { RssRebindDialog } from "./RssRebindDialog";
 import { GitHubConnector } from "./GitHubConnector";
@@ -25,9 +32,6 @@ const statusLabels: Record<string, string> = {
 	failed: "失败",
 	cancelled: "已取消",
 };
-
-const SELECT_FIELD_CLASS =
-	"h-8 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
 
 function timeLabel(iso: string | null | undefined): string {
 	if (!iso) return "-";
@@ -362,16 +366,18 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 							</Field>
 							<Field>
 								<FieldLabel>匹配范围</FieldLabel>
-								<select
-									aria-label="匹配范围"
+								<Select
 									value={rssScope}
-									onChange={event => setRssScope(event.target.value as "" | "item" | "feed")}
-									className={SELECT_FIELD_CLASS}
+									onValueChange={value => setRssScope(value as "" | "item" | "feed")}
 								>
-									<option value="">选择范围</option>
-									<option value="feed">整个 Feed</option>
-									<option value="item">指定上游 Item ID</option>
-								</select>
+									<SelectTrigger aria-label="匹配范围" className="w-full">
+										<SelectValue placeholder="选择范围" />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="feed">整个 Feed</SelectItem>
+										<SelectItem value="item">指定上游 Item ID</SelectItem>
+									</SelectContent>
+								</Select>
 							</Field>
 							{rssScope === "item" && (
 								<Field>
@@ -385,15 +391,21 @@ export default function PageView({ kind, tasks, archivedTasks, automations, hasT
 							)}
 							<Field>
 								<FieldLabel>目标卷宗</FieldLabel>
-								<select
-									aria-label="目标卷宗"
+								<Select
 									value={rssTarget}
-									onChange={event => setRssTask(event.target.value)}
-									className={SELECT_FIELD_CLASS}
+									onValueChange={value => setRssTask(value)}
 								>
-									<option value="">选择卷宗</option>
-									{[...rssTargets.values()].map(item => <option key={item.task.id} value={item.task.id}>{item.task.goal}</option>)}
-								</select>
+									<SelectTrigger aria-label="目标卷宗" className="w-full">
+										<SelectValue placeholder="选择卷宗" />
+									</SelectTrigger>
+									<SelectContent>
+										{[...rssTargets.values()].map(item => (
+											<SelectItem key={item.task.id} value={item.task.id}>
+												{item.task.goal}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
 							</Field>
 							<div>
 								<Button

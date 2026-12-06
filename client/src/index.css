@@ -958,6 +958,10 @@
 		transition: height 160ms ease-out;
 	}
 
+	.quote-clamp-body {
+		max-height: 6lh;
+	}
+
 	.quote-clamp-fade {
 		mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);
 		-webkit-mask-image: linear-gradient(to bottom, black 0%, black 66%, transparent 100%);

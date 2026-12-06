@@ -60,7 +60,7 @@ export default function ThreadContextPanel({ context, drawer, approvals, receipt
   const title = "线程状态";
   const focusClose = (event: Event) => { event.preventDefault(); closeRef.current?.focus({ preventScroll: true }); };
   const restoreFocus = (event: Event) => { event.preventDefault(); onRestoreFocus(); };
-  const close = <Button ref={closeRef} type="button" variant="ghost" size="sm" aria-label="关闭线程状态">关闭</Button>;
+  const close = <Button ref={closeRef} type="button" variant="ghost" size="sm" className="self-start" aria-label="关闭线程状态">关闭</Button>;
   const run = context?.latestRun;
   const content = <ScrollArea className="min-h-0 flex-1">
     <div className="flex flex-col gap-3 pr-1 pb-2">

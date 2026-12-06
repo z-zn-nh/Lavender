@@ -148,7 +148,7 @@ assert.ok(veilCoverMatch, "App.tsx must render the opaque header boundary strip 
 const veilCoverClasses = veilCoverMatch[1].split(/\s+/);
 
 test("header boundary strip is solid and opaque behind the centered Lavender header pill", () => {
-	assert.match(app, /flex h-\[var\(--chat-header-h\)\] items-center justify-center pt-2/);
+	assert.match(app, /flex h-\(--chat-header-h\) items-center justify-center pt-2/);
 	assert.doesNotMatch(app, /chat-status-capsule|size=\{44\}/, "old 44px avatar and second-row task capsule are removed");
 	assert.ok(!capsuleTokens.includes("flex-wrap"), ".chat-header-pill must stay single-line without flex-wrap");
 	assert.match(capsuleInner, /<Avatar\b[^>]*size=\{16\}[^>]*\/>/, ".chat-header-pill renders 16px Avatar");
@@ -190,7 +190,7 @@ test("header is a stacking layer above the message layer", () => {
 	const veilTag = /data-chat-veil=""[^>]*className="pointer-events-none absolute inset-x-0 top-0 z-40 h-10 bg-background"/;
 	assert.match(app, veilTag, "the solid header cover must be z-40, span the chat column and cover --chat-header-h (40px) without border-b");
 	// ... and the header content on top.
-	assert.match(app, /<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-\[var\(--chat-header-h\)\]/,
+	assert.match(app, /<header className="pointer-events-none absolute inset-x-0 top-0 z-50 flex h-\(--chat-header-h\)/,
 		"the header content must be z-50 above the cover");
 	assert.match(chat, /createPortal\([\s\S]*?document\.body,/, "selection quote popup portals to document.body outside .conversation");
 	const chatWithoutPortal = chat.replace(/createPortal\([\s\S]*?document\.body,\s*\)/, "");

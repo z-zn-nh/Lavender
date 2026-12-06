@@ -233,6 +233,22 @@ function collectFiles(dir, out = []) {
   return out;
 }
 
+// Narrow per-file rule exemptions for math/palette engines and genuinely dynamic runtime CSS vars.
+const FILE_RULE_EXEMPTIONS = new Map([
+  // Color palette derivation engine (RGB/hex parsing, mixing & WCAG contrast for 38 Lotion themes;
+  // sibling of src/lotionThemesData.ts).
+  ["src/lotionThemes.ts", new Set(["hardcoded-color"])],
+  // WCAG luminance contrast math (#09090b / #ffffff) for dynamic hexagon mascot eyes.
+  ["src/avatarMetrics.ts", new Set(["hardcoded-color"])],
+  // Dynamic runtime CSS custom properties (--avatar-size, --ring-width, --ring-gap, --badge-size,
+  // --avatar-color) derived from numeric size/color props on <Avatar>.
+  ["src/ui.tsx", new Set(["inline-style"])],
+  // Continuous user-draggable sidebar resize width (--left-w: `${sidebarWidth}px`, 220-320px).
+  ["src/App.tsx", new Set(["inline-style"])],
+  // Pine upstream CodeBlockContent dynamic CSS counterReset (`line ${startLine - 1}`) for line numbers.
+  ["src/components/ai-elements/code-block.tsx", new Set(["inline-style"])],
+]);
+
 function scanFile(filePath) {
   const ext = path.extname(filePath);
   const raw = readFileSync(filePath, "utf8");
@@ -261,6 +277,7 @@ function scanFile(filePath) {
 
     for (const rule of RULES) {
       if (!rule.extensions.has(ext)) continue;
+      if (FILE_RULE_EXEMPTIONS.get(relFile)?.has(rule.id)) continue;
       if (rule.id === "hardcoded-color") {
         if (relFile === "src/lotionThemesData.ts") continue;
         if (relFile === "src/index.css" && inCssTokenBlock) continue;

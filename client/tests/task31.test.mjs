@@ -69,7 +69,7 @@ test("all buttons have no title or Radix Tooltip hover hints while keeping aria-
 });
 
 test("chat header centers compact Lavender pill without 44px avatar, and connectors is a page (TASK-31 / TASK-32)", () => {
-	assert.match(app, /flex h-\[var\(--chat-header-h\)\] items-center justify-center pt-2/);
+	assert.match(app, /flex h-\(--chat-header-h\) items-center justify-center pt-2/);
 	assert.match(app, /<Badge variant="secondary" className="chat-header-pill/);
 	assert.match(app, /<Avatar state=\{approvalDot \? "waiting" : state\} size=\{16\} \/>/);
 	assert.match(app, /Lavender<\/span>/);

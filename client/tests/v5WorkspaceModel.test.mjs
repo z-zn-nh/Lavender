@@ -1767,7 +1767,7 @@ test("V5-4b & V5-4c + 6.2sol UI contracts: cancellation guard, Promise.allSettle
 	assert.match(hook, /threadDetailVersionRef/);
 
 	assert.match(sidebar, /export const SIDEBAR_DEFAULT_WIDTH = 256;/);
-	assert.match(sidebar, /"--sidebar-width": "var\(--left-w\)"/);
+	assert.match(sidebar, /sidebarWidth="var\(--left-w\)"/);
 	assert.match(sidebar, /后台 Worker · \$\{workersCount\}/);
 	assert.match(sidebar, /foldersOrThreadsError/);
 	assert.match(sidebar, /All projects[\s\S]*?No project/);
