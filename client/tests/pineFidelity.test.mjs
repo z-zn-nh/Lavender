@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { JSDOM } from "jsdom";
@@ -69,6 +72,14 @@ const bootstrapRestores = [
 let act;
 let createElement;
 let createRoot;
+let AlertDialog;
+let AlertDialogAction;
+let AlertDialogCancel;
+let AlertDialogContent;
+let AlertDialogDescription;
+let AlertDialogFooter;
+let AlertDialogHeader;
+let AlertDialogTitle;
 let Dialog;
 let DialogContent;
 let DialogTitle;
@@ -76,6 +87,8 @@ let Sheet;
 let SheetContent;
 let SheetTitle;
 let sheetContentVariants;
+let Sidebar;
+let TooltipProvider;
 let SearchDialog;
 let SettingsDialog;
 let LocalDirectoryConnector;
@@ -88,8 +101,11 @@ let StatusMark;
 try {
 	const reactMod = await import("react");
 	const reactDomClientMod = await import("react-dom/client");
+	const alertDialogMod = await import("../src/components/ui/alert-dialog.tsx");
 	const dialogMod = await import("../src/components/ui/dialog.tsx");
 	const sheetMod = await import("../src/components/ui/sheet.tsx");
+	const tooltipMod = await import("../src/components/ui/tooltip.tsx");
+	const sidebarMod = await import("../src/Sidebar.tsx");
 	const searchMod = await import("../src/SearchDialog.tsx");
 	const settingsMod = await import("../src/SettingsDialog.tsx");
 	const localDirMod = await import("../src/LocalDirectoryConnector.tsx");
@@ -100,6 +116,14 @@ try {
 	act = reactMod.act;
 	createElement = reactMod.createElement;
 	createRoot = reactDomClientMod.createRoot;
+	AlertDialog = alertDialogMod.AlertDialog;
+	AlertDialogAction = alertDialogMod.AlertDialogAction;
+	AlertDialogCancel = alertDialogMod.AlertDialogCancel;
+	AlertDialogContent = alertDialogMod.AlertDialogContent;
+	AlertDialogDescription = alertDialogMod.AlertDialogDescription;
+	AlertDialogFooter = alertDialogMod.AlertDialogFooter;
+	AlertDialogHeader = alertDialogMod.AlertDialogHeader;
+	AlertDialogTitle = alertDialogMod.AlertDialogTitle;
 	Dialog = dialogMod.Dialog;
 	DialogContent = dialogMod.DialogContent;
 	DialogTitle = dialogMod.DialogTitle;
@@ -107,6 +131,8 @@ try {
 	SheetContent = sheetMod.SheetContent;
 	SheetTitle = sheetMod.SheetTitle;
 	sheetContentVariants = sheetMod.sheetContentVariants;
+	TooltipProvider = tooltipMod.TooltipProvider;
+	Sidebar = sidebarMod.default;
 	SearchDialog = searchMod.default;
 	SettingsDialog = settingsMod.default;
 	LocalDirectoryConnector = localDirMod.LocalDirectoryConnector;
@@ -473,6 +499,137 @@ test("Pine fidelity #11: tokens, @theme static typography, custom theme derivati
 	// ui/select.tsx carries Pine MIT license header
 	const selectSrc = read("../src/components/ui/select.tsx");
 	assert.match(selectSrc, /MIT License[\s\S]*Paul Henschel/, "ui/select.tsx must include Pine MIT header");
+});
+
+test("Pine fidelity round 2 #9: ui/alert-dialog matches Pine without shadows and ThreadView replaces window.confirm and icon strokeWidth={1.75}", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	let confirmed = 0;
+	await env.render(
+		createElement(AlertDialog, { open: true },
+			createElement(AlertDialogContent, null,
+				createElement(AlertDialogHeader, null,
+					createElement(AlertDialogTitle, null, "取消整个线程？"),
+					createElement(AlertDialogDescription, null, "确认取消后无法继续发送指令。"),
+				),
+				createElement(AlertDialogFooter, null,
+					createElement(AlertDialogCancel, null, "保留线程"),
+					createElement(AlertDialogAction, { variant: "destructive", onClick: () => { confirmed += 1; } }, "确认取消"),
+				),
+			),
+		),
+	);
+
+	const overlay = env.document.querySelector('[data-slot="alert-dialog-overlay"]');
+	const content = env.document.querySelector('[data-slot="alert-dialog-content"]');
+	const footer = env.document.querySelector('[data-slot="alert-dialog-footer"]');
+	const action = env.document.querySelector('[data-slot="alert-dialog-action"]');
+	assert.ok(overlay, "AlertDialogOverlay must mount");
+	assert.match(overlay.className, /\bbg-black\/10\b/);
+	assert.match(overlay.className, /supports-backdrop-filter:backdrop-blur-xs/);
+	assert.ok(content, "AlertDialogContent must mount");
+	assert.match(content.className, /\brounded-xl\b/);
+	assert.match(content.className, /\bbg-popover\b/);
+	assert.match(content.className, /\bring-1\b/);
+	assert.doesNotMatch(content.className, /\bshadow-/);
+	assert.ok(footer, "AlertDialogFooter must mount");
+	assert.match(footer.className, /\bbg-muted\/50\b/);
+	assert.ok(action, "AlertDialogAction must mount");
+	await act(async () => { action.click(); });
+	assert.equal(confirmed, 1);
+
+	const alertDialogSrc = read("../src/components/ui/alert-dialog.tsx");
+	assert.match(alertDialogSrc, /MIT License[\s\S]*Paul Henschel/, "ui/alert-dialog.tsx must include Pine MIT header");
+	const threadSrc = read("../src/ThreadView.tsx");
+	assert.doesNotMatch(threadSrc, /window\.confirm/, "ThreadView must not call window.confirm");
+	assert.match(threadSrc, /<AlertDialog\s+open=\{cancelConfirmOpen\}/, "ThreadView must use AlertDialog for cancel confirmation");
+	assert.doesNotMatch(threadSrc, /strokeWidth=\{1\.75\}/, "ThreadView header/menu icons must not hardcode strokeWidth={1.75}");
+});
+
+test("Pine fidelity round 2 #10: Sidebar renders Pine single-line thread rows with SidebarMenuBadge and zero strokeWidth={1.5}", { concurrency: false }, async (t) => {
+	const env = setupDom(t);
+	let selectedId = null;
+	await env.render(
+		createElement(TooltipProvider, null,
+			createElement(Sidebar, {
+				view: "thread",
+				selectedThreadId: "th-1",
+				folders: [{ id: "f-1", root_path: "D:/repo/lavender", created_at: "2026-05-12T00:00:00Z" }],
+				threads: [
+					{
+						id: "th-1",
+						folder_id: "f-1",
+						goal: "修复线程侧栏单行对齐",
+						role: "writer",
+						adapter: "pi_rpc",
+						status: "running",
+						state: "working",
+						pending_approvals: 2,
+						created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+					},
+				],
+				onNavigate: () => {},
+				onSelectThread: (id) => { selectedId = id; },
+			}),
+		),
+	);
+
+	const rowTitle = env.document.querySelector('[data-slot="row-title"]');
+	assert.ok(rowTitle, "Thread row must render single-line row-title");
+	assert.equal(rowTitle.textContent, "修复线程侧栏单行对齐");
+	const rowBtn = rowTitle.closest('[data-slot="sidebar-menu-button"]');
+	assert.ok(rowBtn, "row-title must sit inside SidebarMenuButton");
+	assert.equal(rowBtn.getAttribute("data-size"), "default", "Sidebar thread row must use default single-line height, not size=lg");
+	assert.match(rowBtn.getAttribute("title") ?? "", /修复线程侧栏单行对齐[\s\S]*2 项待审批/);
+	assert.equal(rowBtn.querySelector('[data-slot="item-description"]'), null, "Sidebar thread row must not render 2-line ItemDescription");
+
+	const badge = rowBtn.parentElement?.querySelector('[data-slot="sidebar-menu-badge"]');
+	assert.ok(badge, "Sidebar thread row must render SidebarMenuBadge");
+	assert.ok(badge.querySelector('[data-slot="row-time"]'), "Badge must show elapsed time");
+	assert.equal(badge.querySelector('[data-slot="row-pending"]')?.textContent?.trim(), "2", "Badge must show pending approval count");
+
+	await act(async () => { rowBtn.click(); });
+	assert.equal(selectedId, "th-1");
+
+	const sidebarSrc = read("../src/Sidebar.tsx");
+	assert.doesNotMatch(sidebarSrc, /strokeWidth=\{1\.5\}/, "Sidebar must not hardcode strokeWidth={1.5}");
+});
+
+test("Pine fidelity round 2 #2 & #5: non-Pine shadows are removed from ui primitives and ui-lint enforces shadow whitelist on src/components/ui and business files", (t) => {
+	const calendarSrc = read("../src/components/ui/calendar.tsx");
+	const radioSrc = read("../src/components/ui/radio-group.tsx");
+	assert.doesNotMatch(calendarSrc, /\bshadow-xs\b/, "calendar.tsx must not carry non-Pine shadow-xs");
+	assert.doesNotMatch(radioSrc, /\bshadow-xs\b/, "radio-group.tsx must not carry non-Pine shadow-xs");
+
+	const clientDir = fileURLToPath(new URL("../", import.meta.url));
+	const lintScript = path.join(clientDir, "scripts", "ui-lint.mjs");
+	const cleanOut = execFileSync(process.execPath, [lintScript, "--strict", "--json"], {
+		cwd: clientDir,
+		encoding: "utf8",
+	});
+	const cleanJson = JSON.parse(cleanOut);
+	assert.equal(cleanJson.totalViolations, 0, "ui-lint --strict must pass with 0 violations");
+	assert.equal(cleanJson.byRule["disallowed-shadow"], 0);
+
+	// Verify disallowed-shadow catches a non-whitelisted shadow in a business file and in a synthetic ui/ file.
+	const tmpBiz = path.join(os.tmpdir(), `ui-lint-biz-${process.pid}-${Date.now()}.tsx`);
+	fs.writeFileSync(tmpBiz, 'export function Demo() { return <div className="shadow-md">hi</div>; }\n', "utf8");
+	t.after(() => { fs.rmSync(tmpBiz, { force: true }); });
+	const bizOut = execFileSync(process.execPath, [lintScript, "--json", tmpBiz], {
+		cwd: clientDir,
+		encoding: "utf8",
+	});
+	const bizJson = JSON.parse(bizOut);
+	assert.equal(bizJson.byRule["disallowed-shadow"], 1, "ui-lint must flag shadow-md in business code");
+
+	const tmpUi = path.join(clientDir, "src", "components", "ui", `_tmp_shadow_check_${process.pid}.tsx`);
+	fs.writeFileSync(tmpUi, 'export function FakeUi() { return <div className="shadow-xs">hi</div>; }\n', "utf8");
+	t.after(() => { fs.rmSync(tmpUi, { force: true }); });
+	const uiOut = execFileSync(process.execPath, [lintScript, "--json", tmpUi], {
+		cwd: clientDir,
+		encoding: "utf8",
+	});
+	const uiJson = JSON.parse(uiOut);
+	assert.equal(uiJson.byRule["disallowed-shadow"], 1, "ui-lint must flag non-whitelisted shadow-xs in src/components/ui");
 });
 
 

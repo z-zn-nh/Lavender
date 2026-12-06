@@ -33,12 +33,6 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-	ItemContent,
-	ItemDescription,
-	ItemHeader,
-	ItemTitle,
-} from "@/components/ui/item";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
 	Sidebar as ShadcnSidebar,
@@ -50,6 +44,7 @@ import {
 	SidebarHeader,
 	SidebarMenu,
 	SidebarMenuAction,
+	SidebarMenuBadge,
 	SidebarMenuButton,
 	SidebarMenuItem,
 	SidebarProvider,
@@ -197,43 +192,44 @@ function SidebarInner({
 		const timeText = elapsedText(thread.created_at);
 		const runtimeText = formatThreadRuntime(thread);
 		const pendingCount = thread.pending_approvals;
+		const rowTitle =
+			pendingCount > 0
+				? `${thread.goal} · ${runtimeText} · ${pendingCount} 项待审批`
+				: `${thread.goal} · ${runtimeText}`;
 
 		return (
 			<SidebarMenuItem key={thread.id}>
 				<SidebarMenuButton
-					size="lg"
 					isActive={isActive}
 					aria-current={isActive ? "page" : undefined}
+					title={rowTitle}
 					onClick={() => {
 						onSelectThread(thread.id);
 						closeMobileDrawer();
 					}}
-					className="items-start py-1.5"
+					className={pendingCount > 0 ? "pr-20" : "pr-14"}
 				>
-					<ThreadStatusBall thread={thread} className="mt-0.5" />
-					<ItemContent className="min-w-0 gap-0">
-						<ItemHeader className="w-full min-w-0 basis-auto">
-							<ItemTitle className="block min-w-0 flex-1 truncate font-medium leading-tight">
-								{thread.goal}
-							</ItemTitle>
-							<span className="shrink-0 text-xs font-normal leading-tight tabular-nums text-sidebar-foreground/70">
-								{timeText}
-							</span>
-						</ItemHeader>
-						<ItemDescription className="line-clamp-none block w-full min-w-0 text-xs leading-tight text-sidebar-foreground/70">
-							<span className="flex w-full min-w-0 items-center gap-1 whitespace-nowrap">
-								<span className="min-w-0 truncate">{runtimeText}</span>
-								{pendingCount > 0 && (
-									<span className="inline-flex shrink-0 items-center gap-1 text-destructive">
-										<span aria-hidden="true">·</span>
-										<GitPullRequest className="size-3" strokeWidth={1.5} />
-										<span>{pendingCount}</span>
-									</span>
-								)}
-							</span>
-						</ItemDescription>
-					</ItemContent>
+					<span className="grid size-4 shrink-0 place-items-center">
+						<ThreadStatusBall thread={thread} />
+					</span>
+					<span data-slot="row-title" className="min-w-0 flex-1 truncate">
+						{thread.goal}
+					</span>
 				</SidebarMenuButton>
+				<SidebarMenuBadge className="gap-1.5 font-normal text-sidebar-foreground/70">
+					{pendingCount > 0 && (
+						<span
+							data-slot="row-pending"
+							className="inline-flex shrink-0 items-center gap-0.5 text-destructive"
+						>
+							<GitPullRequest className="size-3" />
+							<span>{pendingCount}</span>
+						</span>
+					)}
+					<span data-slot="row-time" className="whitespace-nowrap tabular-nums">
+						{timeText}
+					</span>
+				</SidebarMenuBadge>
 			</SidebarMenuItem>
 		);
 	};
@@ -273,7 +269,7 @@ function SidebarInner({
 						onClick={() => setRegisterOpen(true)}
 						className="shrink-0 text-sidebar-foreground"
 					>
-						<FolderPlus strokeWidth={1.5} />
+						<FolderPlus />
 					</Button>
 				</div>
 			</SidebarHeader>
@@ -290,7 +286,7 @@ function SidebarInner({
 										closeMobileDrawer();
 									}}
 								>
-									<Search strokeWidth={1.5} />
+									<Search />
 									<span>搜索</span>
 								</SidebarMenuButton>
 							</SidebarMenuItem>
@@ -304,7 +300,7 @@ function SidebarInner({
 										closeMobileDrawer();
 									}}
 								>
-									<Blocks strokeWidth={1.5} />
+									<Blocks />
 									<span>插件</span>
 								</SidebarMenuButton>
 							</SidebarMenuItem>
@@ -318,7 +314,7 @@ function SidebarInner({
 										closeMobileDrawer();
 									}}
 								>
-									<Layers strokeWidth={1.5} />
+									<Layers />
 									<span>空间</span>
 								</SidebarMenuButton>
 							</SidebarMenuItem>
@@ -328,12 +324,12 @@ function SidebarInner({
 									<DropdownMenuTrigger asChild>
 										<SidebarMenuButton aria-label={`项目范围：${scopeLabel}`}>
 											{resolvedScope === "none" ? (
-												<Inbox strokeWidth={1.5} />
+												<Inbox />
 											) : (
-												<Folder strokeWidth={1.5} />
+												<Folder />
 											)}
 											<span className="truncate">{scopeLabel}</span>
-											<ChevronDown strokeWidth={1.5} className="ml-auto" />
+											<ChevronDown className="ml-auto" />
 										</SidebarMenuButton>
 									</DropdownMenuTrigger>
 									<DropdownMenuContent align="start">
@@ -345,11 +341,11 @@ function SidebarInner({
 											}}
 										>
 											<DropdownMenuRadioItem value="all">
-												<Folder strokeWidth={1.5} />
+												<Folder />
 												<span>All projects</span>
 											</DropdownMenuRadioItem>
 											<DropdownMenuRadioItem value="none">
-												<Inbox strokeWidth={1.5} />
+												<Inbox />
 												<span>No project</span>
 											</DropdownMenuRadioItem>
 											{folders.length > 0 && <DropdownMenuSeparator />}
@@ -357,7 +353,7 @@ function SidebarInner({
 												const label = folderDisplayName(folder.root_path) || folder.root_path;
 												return (
 													<DropdownMenuRadioItem key={folder.id} value={folder.id}>
-														<Folder strokeWidth={1.5} />
+														<Folder />
 														<span className="truncate">{label}</span>
 													</DropdownMenuRadioItem>
 												);
@@ -382,7 +378,7 @@ function SidebarInner({
 									aria-label="线程列表操作"
 									className="text-sidebar-foreground"
 								>
-									<MoreHorizontal strokeWidth={1.5} />
+									<MoreHorizontal />
 								</Button>
 							</DropdownMenuTrigger>
 							<DropdownMenuContent align="end">
@@ -393,11 +389,11 @@ function SidebarInner({
 										folders.length === 0 ? setRegisterOpen(true) : openCreateThreadDialog()
 									}
 								>
-									<MessageSquarePlus strokeWidth={1.5} />
+									<MessageSquarePlus />
 									<span>{folders.length === 0 ? "先登记文件夹再新建线程" : "新建线程"}</span>
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRegisterOpen(true)}>
-									<FolderPlus strokeWidth={1.5} />
+									<FolderPlus />
 									<span>登记文件夹</span>
 								</DropdownMenuItem>
 								{onOpenWorkers && (
@@ -407,7 +403,7 @@ function SidebarInner({
 											closeMobileDrawer();
 										}}
 									>
-										<Activity strokeWidth={1.5} />
+										<Activity />
 										<span>
 											{workersError ? `后台 Worker · ${workersCount}（同步失败）` : `后台 Worker · ${workersCount}`}
 										</span>
@@ -431,7 +427,7 @@ function SidebarInner({
 									}
 									className="text-sidebar-foreground"
 								>
-									<Plus strokeWidth={1.5} />
+									<Plus />
 								</Button>
 							</TooltipTrigger>
 							<TooltipContent>{folders.length === 0 ? "先登记文件夹" : "新建线程"}</TooltipContent>
@@ -485,7 +481,7 @@ function SidebarInner({
 								closeMobileDrawer();
 							}}
 						>
-							<Settings strokeWidth={1.5} />
+							<Settings />
 							<span>设置</span>
 						</SidebarMenuButton>
 
@@ -497,7 +493,7 @@ function SidebarInner({
 							}}
 							className={view === "connectors" ? "bg-sidebar-accent text-sidebar-accent-foreground" : undefined}
 						>
-							<Plug strokeWidth={1.5} />
+							<Plug />
 							<span className="sr-only">连接器</span>
 						</SidebarMenuAction>
 					</SidebarMenuItem>

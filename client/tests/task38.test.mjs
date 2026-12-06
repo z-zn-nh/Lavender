@@ -18,15 +18,16 @@ test("expanded SidebarFooter shows Settings + Workers pill while collapsed shows
 	assert.match(sidebar, /onOpenWorkers\(\)/);
 });
 
-test("sidebar v5 thread items keep 2-line truncation guards, runtime metadata, and flat thread rows under Threads (fix39 + V5)", () => {
+test("sidebar v5 thread items use Pine single-line rows with truncation, tooltip metadata, and SidebarMenuBadge under Threads (fix39 + V5)", () => {
 	const threadsTreeMatch = /aria-label="Threads"[\s\S]*?<\/SidebarContent>/.exec(sidebar);
 	assert.ok(threadsTreeMatch, "Sidebar renders Threads section");
 	const threadsTree = threadsTreeMatch[0];
 	assert.doesNotMatch(threadsTree, /groups\.map\(/);
 	assert.match(threadsTree, /visibleThreads\.map\(renderThreadItem\)/);
-	assert.match(sidebar, /size="lg"/);
+	assert.doesNotMatch(sidebar, /size="lg"/);
 	assert.match(sidebar, /<ThreadStatusBall thread=\{thread\}/);
-	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
+	assert.match(sidebar, /data-slot="row-title"[^>]*>\s*\{thread\.goal\}\s*<\/span>/);
+	assert.match(sidebar, /<SidebarMenuBadge\b/);
 	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
 

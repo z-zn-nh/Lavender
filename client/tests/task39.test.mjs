@@ -28,9 +28,10 @@ test("Task progress card floats below titlebar without top-edge collision or 任
 	assert.match(css, /\.right-panel-enter\[data-floating-task\]\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?top:\s*56px;[\s\S]*?right:\s*12px;/);
 });
 
-test("Sidebar fix39 Threads section uses quiet header/rows and keeps Settings + Connectors in SidebarFooter (TASK-39 #3 & #5 / fix39 + V5)", () => {
+test("Sidebar fix39 Threads section uses Pine single-line rows and keeps Settings + Connectors in SidebarFooter (TASK-39 #3 & #5 / fix39 + V5)", () => {
 	assert.match(sidebar, /aria-label="Threads"/);
-	assert.match(sidebar, /size="lg"/);
+	assert.doesNotMatch(sidebar, /size="lg"/);
+	assert.match(sidebar, /<SidebarMenuBadge\b/);
 	assert.match(sidebar, /<SidebarFooter[^>]*>[\s\S]*?<span>设置<\/span>[\s\S]*?aria-label="连接器"[\s\S]*?<\/SidebarFooter>/);
 });
 
@@ -44,8 +45,8 @@ test("TaskDetail anchors initial brief assignment at top, places C/W left and R/
 	assert.match(css, /@container task-detail \(inline-size < 1200px\)/);
 });
 
-test("Sidebar renders thread elapsed time + runtime on 2 lines, top-bar Search animates, and chat header shows Lavender capsule", () => {
-	// 2-line thread item shows tabular-nums elapsed time on line 1 and runtime/approvals on line 2
+test("Sidebar renders Pine single-line thread row with elapsed time badge + tooltip runtime, top-bar Search animates, and chat header is clean", () => {
+	// Single-line thread item shows tabular-nums elapsed time in SidebarMenuBadge and runtime in title tooltip
 	assert.match(sidebar, /tabular-nums[^>]*>\s*\{timeText\}/);
 	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 	assert.match(sidebar, /onClick=\{\(\) => \{\s*onOpenSearch\?\.\(\);/);

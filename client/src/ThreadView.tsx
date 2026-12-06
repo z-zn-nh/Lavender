@@ -54,6 +54,16 @@ import {
 } from "./v5WorkspaceModel";
 import type { ApprovalOwnershipHint, ApprovalSurface, ThreadEventSyncRunner } from "./v5WorkspaceModel";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -213,6 +223,7 @@ export default function ThreadView({
   const [promptError, setPromptError] = useState<string | null>(null);
 
   const [cancelBusy, setCancelBusy] = useState<"run" | "thread" | null>(null);
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const stickySeenIdsRef = useRef<Set<string>>(new Set());
@@ -356,6 +367,7 @@ export default function ThreadView({
     setEventsError(null);
     setPromptBusy(false);
     setCancelBusy(null);
+    setCancelConfirmOpen(false);
     clearPromptFeedback();
     setPromptError(null);
     setActionError(null);
@@ -933,12 +945,15 @@ export default function ThreadView({
     }
   }
 
-  async function handleCancelThread() {
+  function handleRequestCancelThread() {
+    if (cancelBusy || isCancelled) return;
+    setCancelConfirmOpen(true);
+  }
+
+  async function handleConfirmCancelThread() {
     const requestThreadId = threadId;
     if (cancelBusy || isCancelled) return;
-    if (!window.confirm("确定取消整个线程吗？取消后未执行的审批将失效，且无法继续发送指令。")) {
-      return;
-    }
+    setCancelConfirmOpen(false);
     setCancelBusy("thread");
     setActionError(null);
     try {
@@ -986,7 +1001,7 @@ export default function ThreadView({
                 disabled={cancelBusy !== null}
                 onClick={() => void handleStopRun()}
               >
-                <Square className="size-3.5" strokeWidth={1.75} />
+                <Square />
                 <span>{cancelBusy === "run" ? "停止中…" : "停止"}</span>
               </Button>
             )}
@@ -999,7 +1014,7 @@ export default function ThreadView({
                   size="icon-xs"
                   aria-label="更多操作"
                 >
-                  <MoreHorizontal className="size-4" strokeWidth={1.75} />
+                  <MoreHorizontal />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -1011,7 +1026,7 @@ export default function ThreadView({
                     void fetchUsage();
                   }}
                 >
-                  <RefreshCw className="size-4" strokeWidth={1.75} />
+                  <RefreshCw />
                   <span>刷新</span>
                 </DropdownMenuItem>
                 {onOpenThreadContext && (
@@ -1022,7 +1037,7 @@ export default function ThreadView({
                       }
                     }}
                   >
-                    <PanelRight className="size-4" strokeWidth={1.75} />
+                    <PanelRight />
                     <span>查看线程状态</span>
                   </DropdownMenuItem>
                 )}
@@ -1033,7 +1048,7 @@ export default function ThreadView({
                     )
                   }
                 >
-                  <MessageSquareShare className="size-4" strokeWidth={1.75} />
+                  <MessageSquareShare />
                   <span>在主聊与 R 讨论</span>
                 </DropdownMenuItem>
                 {thread && !isCancelled && (
@@ -1042,9 +1057,9 @@ export default function ThreadView({
                     <DropdownMenuItem
                       variant="destructive"
                       disabled={cancelBusy !== null}
-                      onSelect={() => void handleCancelThread()}
+                      onSelect={handleRequestCancelThread}
                     >
-                      <ShieldX className="size-4" strokeWidth={1.75} />
+                      <ShieldX />
                       <span>{cancelBusy === "thread" ? "取消中…" : "取消线程"}</span>
                     </DropdownMenuItem>
                   </>
@@ -1519,6 +1534,26 @@ export default function ThreadView({
           </div>
         </div>
       </div>
+
+      <AlertDialog open={cancelConfirmOpen} onOpenChange={setCancelConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>取消整个线程？</AlertDialogTitle>
+            <AlertDialogDescription>
+              确定取消整个线程吗？取消后未执行的审批将失效，且无法继续发送指令。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>保留线程</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => void handleConfirmCancelThread()}
+            >
+              确认取消
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   );
 }

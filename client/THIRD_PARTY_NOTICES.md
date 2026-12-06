@@ -39,6 +39,7 @@ Electron-specific translucency/titlebar rules removed):
 - `src/components/ai-elements/code-block.tsx` (adapted from `desktop/src/components/ui/code-block.tsx`)
 - `src/components/ai-elements/message.tsx` (adapted from `desktop/src/components/ui/message.tsx`)
 - `src/components/ai-elements/trace.tsx` (adapted from `desktop/src/components/ui/trace.tsx`)
+- `src/components/ui/alert-dialog.tsx` (adapted from `desktop/src/components/ui/alert-dialog.tsx` onto Radix AlertDialog)
 - `src/components/ui/avatar.tsx`
 - `src/components/ui/badge.tsx`
 - `src/components/ui/button.tsx`

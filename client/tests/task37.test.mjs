@@ -9,7 +9,7 @@ const css = read("../src/index.css");
 const rightPanel = read("../src/RightPanel.tsx");
 const sidebar = read("../src/Sidebar.tsx");
 
-test("expanded sidebar puts v5 folders in All projects dropdown and renders flat 2-line fix39 threads under Threads (fix39 + V5)", () => {
+test("expanded sidebar puts v5 folders in All projects dropdown and renders single-line Pine threads under Threads (fix39 + V5)", () => {
 	assert.match(sidebar, /groupThreadsByFolder\(folders,\s*threads\)/);
 	assert.doesNotMatch(sidebar, /sortedTasks[\s\S]*?(?:MAX_SIDEBAR_TASKS|\.slice\()/);
 	assert.match(
@@ -25,7 +25,8 @@ test("expanded sidebar puts v5 folders in All projects dropdown and renders flat
 	assert.match(threadsTree, /visibleThreads\.map\(renderThreadItem\)/);
 	assert.match(sidebar, /onSelectThread\(thread\.id\)/);
 	assert.match(sidebar, /const isActive = view === "thread" && selectedThreadId === thread\.id;/);
-	assert.match(sidebar, /<ItemTitle[^>]*>\s*\{thread\.goal\}\s*<\/ItemTitle>/);
+	assert.match(sidebar, /data-slot="row-title"[^>]*>\s*\{thread\.goal\}\s*<\/span>/);
+	assert.match(sidebar, /<SidebarMenuBadge\b/);
 	assert.match(sidebar, /formatThreadRuntime\(thread\)/);
 
 	// App passes folders, threads, panels, selectedThreadId and onSelectThread={openThread} onto <Sidebar />.

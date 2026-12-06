@@ -97,7 +97,84 @@ const OVERRIDE_COMPONENTS = new Set([
 const EXTRA_RULES = [
   { id: "handwritten-card-shell", label: "Handwritten card shell (rounded-* + border + bg-card/bg-background)" },
   { id: "component-override", label: "Component appearance override (border-0/shadow-none/ring-0/rounded-full)" },
+  { id: "disallowed-shadow", label: "Disallowed shadow utility or box-shadow (only verbatim Pine ui shadows allowed)" },
 ];
+
+// Exact shadow utilities present verbatim in Pine 2f42823d (client/THIRD_PARTY_NOTICES.md).
+const PINE_UI_SHADOW_WHITELIST = new Map([
+  ["src/components/ui/sheet.tsx", new Set(["shadow-lg"])],
+  [
+    "src/components/ui/sidebar.tsx",
+    new Set([
+      "shadow-sm",
+      "shadow-[0_0_0_1px_var(--sidebar-border)]",
+      "shadow-[0_0_0_1px_var(--sidebar-accent)]",
+    ]),
+  ],
+  ["src/components/ui/popover.tsx", new Set(["shadow-md"])],
+  ["src/components/ui/dropdown-menu.tsx", new Set(["shadow-md", "shadow-lg"])],
+  ["src/components/ui/select.tsx", new Set(["shadow-md"])],
+  ["src/components/ui/context-menu.tsx", new Set(["shadow-lg", "shadow-md"])],
+]);
+
+const SHADOW_UTILITY_REGEX = /(?<![-\w])(?:[\w-]+:)?(shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner|\[[^\]]+\]))?)(?![-\w])/g;
+const CSS_BOX_SHADOW_REGEX = /\bbox-shadow\s*:\s*([^;}\n]+)/g;
+
+function scanDisallowedShadows(clean, relFile, ext, findings) {
+  const allowed = PINE_UI_SHADOW_WHITELIST.get(relFile);
+  const lines = clean.split(/\r?\n/);
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+
+    SHADOW_UTILITY_REGEX.lastIndex = 0;
+    let match;
+    while ((match = SHADOW_UTILITY_REGEX.exec(line)) !== null) {
+      const token = match[1];
+      if (token === "shadow-none") continue;
+      // Ignore JS/TS identifiers/strings that are clearly not Tailwind classes (e.g. "box-shadow" already handled,
+      // or CSS transition-[color,box-shadow] which has a leading hyphen caught by (?<![-\w]), or text-shadow).
+      const beforeIdx = match.index - 1;
+      const beforeChar = beforeIdx >= 0 ? line[beforeIdx] : "";
+      if (beforeChar === ".") continue;
+      // Bare "shadow" (no suffix): only flag inside Tailwind className/cva/cn/@apply or multi-token class strings,
+      // avoiding false positives on dictionary/schema keys such as `"shadow"` in FORBIDDEN_STYLE_KEYS.
+      if (token === "shadow") {
+        const afterChar = line[match.index + match[0].length] ?? "";
+        if (afterChar === ":" || afterChar === "(" || afterChar === "=" || afterChar === ",") continue;
+        if (ext === ".css" && !line.includes("@apply")) continue;
+        const looksLikeClassList =
+          /\b(?:className|cva|cn)\b/.test(line)
+          || /["'`][^"'`]*\s+shadow(?:\s|["'`])|["'`]shadow\s+[^"'`]*["'`]/.test(line);
+        if (ext !== ".css" && !looksLikeClassList) continue;
+      }
+      if (allowed?.has(token)) continue;
+      findings.push({
+        file: relFile,
+        line: lineIdx + 1,
+        rule: "disallowed-shadow",
+        match: match[0],
+      });
+    }
+
+    if (ext === ".css") {
+      CSS_BOX_SHADOW_REGEX.lastIndex = 0;
+      let cssMatch;
+      while ((cssMatch = CSS_BOX_SHADOW_REGEX.exec(line)) !== null) {
+        const value = cssMatch[1].trim().toLowerCase();
+        if (value === "none" || value === "none !important" || value === "initial" || value === "unset") {
+          continue;
+        }
+        findings.push({
+          file: relFile,
+          line: lineIdx + 1,
+          rule: "disallowed-shadow",
+          match: cssMatch[0].trim(),
+        });
+      }
+    }
+  }
+}
 
 function stripCommentsPreservingLines(source) {
   let out = "";
@@ -227,13 +304,17 @@ function scanComponentOverrides(clean, relFile, findings) {
   }
 }
 
-function collectFiles(dir, out = []) {
+function isUiPrimitiveFile(filePath) {
+  return filePath === uiDir || filePath.startsWith(uiDir + path.sep);
+}
+
+function collectFiles(dir, { includeUi = false } = {}, out = []) {
   for (const entry of readdirSync(dir)) {
     const full = path.join(dir, entry);
-    if (full === uiDir || full.startsWith(uiDir + path.sep)) continue;
+    if (!includeUi && isUiPrimitiveFile(full)) continue;
     const st = statSync(full);
     if (st.isDirectory()) {
-      collectFiles(full, out);
+      collectFiles(full, { includeUi }, out);
     } else if (SCAN_EXTENSIONS.has(path.extname(entry))) {
       out.push(full);
     }
@@ -264,6 +345,11 @@ function scanFile(filePath) {
   const lines = clean.split(/\r?\n/);
   const relFile = path.relative(clientRoot, filePath).replaceAll("\\", "/");
   const findings = [];
+
+  if (isUiPrimitiveFile(filePath)) {
+    scanDisallowedShadows(clean, relFile, ext, findings);
+    return findings;
+  }
 
   let inCssTokenBlock = false;
   let cssTokenBraceDepth = 0;
@@ -322,6 +408,7 @@ function scanFile(filePath) {
     }
   }
 
+  scanDisallowedShadows(clean, relFile, ext, findings);
   if (ext === ".ts" || ext === ".tsx") {
     scanJsxClassNameShells(clean, relFile, findings);
   }
@@ -338,8 +425,8 @@ const jsonMode = args.includes("--json");
 const targetArgs = args.filter(arg => !arg.startsWith("--"));
 
 const files = targetArgs.length > 0
-  ? targetArgs.map(arg => path.resolve(clientRoot, arg)).filter(p => !p.startsWith(uiDir + path.sep))
-  : collectFiles(srcRoot);
+  ? targetArgs.map(arg => path.resolve(clientRoot, arg))
+  : collectFiles(srcRoot, { includeUi: true });
 
 const ALL_RULE_DEFS = [...RULES, ...EXTRA_RULES];
 const allFindings = [];
@@ -367,7 +454,7 @@ if (jsonMode) {
     findings: allFindings,
   }, null, 2));
 } else {
-  console.log(`UI Lint scanned ${files.length} files (excluding src/components/ui): ${allFindings.length} violations in ${byFile.size} files`);
+  console.log(`UI Lint scanned ${files.length} files (including shadow audit on src/components/ui): ${allFindings.length} violations in ${byFile.size} files`);
   console.log("\nBy rule:");
   for (const rule of ALL_RULE_DEFS) {
     console.log(`  ${rule.id.padEnd(24)} ${byRule.get(rule.id) ?? 0}`);
