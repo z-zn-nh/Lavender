@@ -56,7 +56,7 @@ import {
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { splitTaskMentions } from "../chatMentions.ts";
-import { MENTION_CHIP_CLASS } from "../markdown.ts";
+import { MENTION_CHIP_CLASS, splitProseMath } from "../markdown.ts";
 
 interface HastNode {
 	type: string;
@@ -99,7 +99,7 @@ export const CLEAN = {
 		"*": ["title", "dir", "lang"],
 		a: ["href", "title"],
 		img: ["src", "alt", "title"],
-		code: [["className", /^language-[\w-]+$/], "dataBlock", "dataMath"],
+		code: [["className", /^language-[\w-]+$/], "dataBlock", "dataMath", "metastring"],
 		details: ["open"],
 		li: ["dataTask"],
 		section: ["dataFootnotes"],
@@ -153,7 +153,184 @@ function taskBoxes() {
 	return walk;
 }
 
-const REHYPE = [rehypeRaw, quietFootnotes, taskBoxes, [rehypeSanitize, CLEAN]] as const;
+const ESCAPED_DOLLAR = "\uE000\uE001\uF8FF";
+const MATH_SKIP_TAGS = new Set(["code", "pre", "kbd", "script", "style"]);
+
+function restoreEscapedDollar(value: string, inMath: boolean): string {
+	return value.includes(ESCAPED_DOLLAR) ? value.split(ESCAPED_DOLLAR).join(inMath ? "\\$" : "$") : value;
+}
+
+/**
+ * Shields odd-backslash `\$` outside fenced code blocks and inline code spans
+ * so CommonMark does not strip the escape before `splitProseMath` runs.
+ */
+function shieldEscapedDollars(source: string): string {
+	if (!source.includes("\\$") || source.includes(ESCAPED_DOLLAR)) return source;
+
+	let out = "";
+	let cursor = 0;
+	let pos = 0;
+	let fenceChar = "";
+	let fenceLen = 0;
+	let atLineStart = true;
+
+	while (pos < source.length) {
+		if (atLineStart) {
+			let indent = 0;
+			while (indent < 3 && source[pos + indent] === " ") indent += 1;
+			const ch = source[pos + indent];
+			if (ch === "`" || ch === "~") {
+				let run = 0;
+				while (source[pos + indent + run] === ch) run += 1;
+				if (run >= 3) {
+					const nl = source.indexOf("\n", pos + indent + run);
+					const lineEnd = nl === -1 ? source.length : nl + 1;
+					if (!fenceChar) {
+						const info = source.slice(pos + indent + run, nl === -1 ? source.length : nl);
+						if (ch === "~" || !info.includes("`")) {
+							fenceChar = ch;
+							fenceLen = run;
+							pos = lineEnd;
+							atLineStart = true;
+							continue;
+						}
+					} else if (ch === fenceChar && run >= fenceLen) {
+						const tail = source.slice(pos + indent + run, nl === -1 ? source.length : nl);
+						if (tail.trim() === "") {
+							fenceChar = "";
+							fenceLen = 0;
+							pos = lineEnd;
+							atLineStart = true;
+							continue;
+						}
+					}
+				}
+			}
+			if (fenceChar) {
+				const nl = source.indexOf("\n", pos);
+				pos = nl === -1 ? source.length : nl + 1;
+				atLineStart = true;
+				continue;
+			}
+			atLineStart = false;
+		}
+
+		const ch = source[pos];
+		if (ch === "\n") {
+			pos += 1;
+			atLineStart = true;
+			continue;
+		}
+		if (ch === "`") {
+			let ticks = 1;
+			while (source[pos + ticks] === "`") ticks += 1;
+			let search = pos + ticks;
+			let closed = -1;
+			while (search < source.length) {
+				const idx = source.indexOf("`", search);
+				if (idx === -1) break;
+				let closeTicks = 1;
+				while (source[idx + closeTicks] === "`") closeTicks += 1;
+				if (closeTicks === ticks) {
+					closed = idx + closeTicks;
+					break;
+				}
+				search = idx + closeTicks;
+			}
+			pos = closed === -1 ? pos + ticks : closed;
+			continue;
+		}
+		if (ch === "$") {
+			let bs = 0;
+			while (pos - 1 - bs >= cursor && source[pos - 1 - bs] === "\\") bs += 1;
+			if (bs % 2 === 1) {
+				out += source.slice(cursor, pos - 1) + ESCAPED_DOLLAR;
+				cursor = pos + 1;
+			}
+		}
+		pos += 1;
+	}
+
+	if (cursor === 0) return source;
+	return out + source.slice(cursor);
+}
+
+/**
+ * Runs after `rehypeSanitize` so raw HTML cannot spoof `data-math` spans.
+ * Uses `splitProseMath` from `markdown.ts` to enforce currency-exclusion and
+ * `\$` escape rules on prose text nodes while keeping code nodes untouched.
+ */
+function mathAndRestoreDollars() {
+	const walk = (node: HastNode, inSkipped: boolean) => {
+		const skip = inSkipped || (node.type === "element" && node.tagName !== undefined && MATH_SKIP_TAGS.has(node.tagName));
+		if (node.properties) {
+			for (const [key, val] of Object.entries(node.properties)) {
+				if (typeof val === "string" && val.includes(ESCAPED_DOLLAR)) {
+					node.properties[key] = restoreEscapedDollar(val, false);
+				}
+			}
+		}
+		if (!node.children || node.children.length === 0) return;
+
+		if (skip) {
+			for (const child of node.children) {
+				if (child.type === "text" && typeof child.value === "string" && child.value.includes(ESCAPED_DOLLAR)) {
+					child.value = restoreEscapedDollar(child.value, false);
+				} else {
+					walk(child, true);
+				}
+			}
+			return;
+		}
+
+		const nextChildren: HastNode[] = [];
+		let changed = false;
+		for (const child of node.children) {
+			if (child.type === "text" && typeof child.value === "string") {
+				const raw = child.value;
+				if (!raw.includes("$") && !raw.includes(ESCAPED_DOLLAR)) {
+					nextChildren.push(child);
+					continue;
+				}
+				const segments = splitProseMath(raw);
+				if (segments.length === 1 && segments[0].type === "text") {
+					const restored = restoreEscapedDollar(segments[0].value, false);
+					if (restored !== raw) {
+						nextChildren.push({ type: "text", value: restored });
+						changed = true;
+					} else {
+						nextChildren.push(child);
+					}
+					continue;
+				}
+				changed = true;
+				for (const seg of segments) {
+					if (seg.type === "text") {
+						const restored = restoreEscapedDollar(seg.value, false);
+						if (restored) nextChildren.push({ type: "text", value: restored });
+					} else {
+						const latex = restoreEscapedDollar(seg.value, true);
+						nextChildren.push({
+							type: "element",
+							tagName: "span",
+							properties: { dataMath: seg.type === "math-block" ? "block" : "inline" },
+							children: [{ type: "text", value: latex }],
+						});
+					}
+				}
+			} else {
+				walk(child, false);
+				nextChildren.push(child);
+			}
+		}
+		if (changed) {
+			node.children = nextChildren;
+		}
+	};
+	return (tree: HastNode) => walk(tree, false);
+}
+
+const REHYPE = [rehypeRaw, quietFootnotes, taskBoxes, [rehypeSanitize, CLEAN], mathAndRestoreDollars] as const;
 
 const isWeb = (url: string) => /^https?:\/\//i.test(url);
 const DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,/i;
@@ -204,72 +381,10 @@ function renderMentionsInString(text: string, mentionTitles: readonly string[] |
 	);
 }
 
-/**
- * Lightweight inline KaTeX + @mention enhancer for prose string leaves.
- * Preserves code blocks/inline code untouched because those use dedicated components.
- */
-function enhanceProseString(text: string, mentionTitles: readonly string[] | undefined, prefix: string): ReactNode {
-	if (!text.includes("$")) return renderMentionsInString(text, mentionTitles, prefix);
-	const parts: ReactNode[] = [];
-	const mathRe = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
-	let last = 0;
-	let match: RegExpExecArray | null;
-	let idx = 0;
-	while ((match = mathRe.exec(text)) !== null) {
-		if (match.index > last) {
-			parts.push(
-				<Fragment key={`${prefix}-p-${idx++}`}>
-					{renderMentionsInString(text.slice(last, match.index), mentionTitles, `${prefix}-${idx}`)}
-				</Fragment>,
-			);
-		}
-		const blockExpr = match[1];
-		const inlineExpr = match[2];
-		if (blockExpr !== undefined) {
-			const html = renderMathString(blockExpr, true);
-			parts.push(
-				html ? (
-					<span
-						key={`${prefix}-mb-${idx++}`}
-						data-slot="markdown-math-block"
-						className="my-2 block max-w-full overflow-x-auto py-1 text-center text-foreground"
-						dangerouslySetInnerHTML={{ __html: html }}
-					/>
-				) : (
-					<Fragment key={`${prefix}-mbf-${idx++}`}>{match[0]}</Fragment>
-				),
-			);
-		} else if (inlineExpr !== undefined) {
-			const html = renderMathString(inlineExpr, false);
-			parts.push(
-				html ? (
-					<span
-						key={`${prefix}-mi-${idx++}`}
-						data-slot="markdown-math-inline"
-						className="align-baseline text-foreground"
-						dangerouslySetInnerHTML={{ __html: html }}
-					/>
-				) : (
-					<Fragment key={`${prefix}-mif-${idx++}`}>{match[0]}</Fragment>
-				),
-			);
-		}
-		last = mathRe.lastIndex;
-	}
-	if (parts.length === 0) return renderMentionsInString(text, mentionTitles, prefix);
-	if (last < text.length) {
-		parts.push(
-			<Fragment key={`${prefix}-tail`}>
-				{renderMentionsInString(text.slice(last), mentionTitles, `${prefix}-tail`)}
-			</Fragment>,
-		);
-	}
-	return parts;
-}
-
 function enhanceChildren(children: ReactNode, mentionTitles: readonly string[] | undefined): ReactNode {
+	if (!mentionTitles || mentionTitles.length === 0) return children;
 	return Children.map(children, (child, i) => {
-		if (typeof child === "string") return enhanceProseString(child, mentionTitles, `c${i}`);
+		if (typeof child === "string") return renderMentionsInString(child, mentionTitles, `c${i}`);
 		return child;
 	});
 }
@@ -456,6 +571,7 @@ export const CODE_THEME = {
 const CODE_THEMES: [typeof CODE_THEME, typeof CODE_THEME] = [CODE_THEME, CODE_THEME];
 const PLUGINS = { code: createCodePlugin({ themes: CODE_THEMES }) };
 const CONTROLS: ControlsConfig = { code: { copy: true, download: false }, table: false, mermaid: false, image: false };
+const LINK_SAFETY = { enabled: false } as const;
 
 function useCodeLines(code: string, language: string, incomplete: boolean): ReactNode[] {
 	const [late, setLate] = useState<{ code: string; tokens: HighlightResult } | undefined>();
@@ -666,6 +782,33 @@ function Section({
 	);
 }
 
+function Span({
+	node,
+	children,
+	...props
+}: ComponentProps<"span"> & ExtraProps & { "data-math"?: string }) {
+	const mode = props["data-math"];
+	if (mode === "inline" || mode === "block") {
+		const latex = textOf(node);
+		const html = renderMathString(latex, mode === "block");
+		if (html) {
+			return (
+				<span
+					data-slot={mode === "block" ? "markdown-math-block" : "markdown-math-inline"}
+					className={
+						mode === "block"
+							? "my-2 block max-w-full overflow-x-auto py-1 text-center text-foreground"
+							: "align-baseline text-foreground"
+					}
+					dangerouslySetInnerHTML={{ __html: html }}
+				/>
+			);
+		}
+		return <>{mode === "block" ? `$$${latex}$$` : `$${latex}$`}</>;
+	}
+	return <span {...props}>{children}</span>;
+}
+
 function bare<P extends object>(Part: React.ComponentType<P>) {
 	return function Bare({ node: _, ...props }: P & ExtraProps) {
 		return <Part {...(props as P)} />;
@@ -676,6 +819,7 @@ const COMPONENTS: Components = {
 	a: Link,
 	img: Picture,
 	p: Paragraph,
+	span: Span,
 	details: Details,
 	summary: Summary,
 	code: Code,
@@ -716,6 +860,7 @@ export const StreamdownMarkdown = memo(function StreamdownMarkdown({
 	mentionTitles?: readonly string[];
 	className?: string;
 }): ReactNode {
+	const shielded = shieldEscapedDollars(text);
 	return (
 		<MentionContext.Provider value={mentionTitles}>
 			<Streamdown
@@ -727,12 +872,12 @@ export const StreamdownMarkdown = memo(function StreamdownMarkdown({
 				components={COMPONENTS}
 				plugins={PLUGINS}
 				controls={CONTROLS}
-				linkSafety={{ enabled: false }}
+				linkSafety={LINK_SAFETY}
 				shikiTheme={CODE_THEMES}
 				isAnimating={live}
 				lineNumbers={false}
 			>
-				{text}
+				{shielded}
 			</Streamdown>
 		</MentionContext.Provider>
 	);

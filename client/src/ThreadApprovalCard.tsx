@@ -188,7 +188,7 @@ export default function ThreadApprovalCard({
 				) : (
 					<>
 						<CardContent className="flex flex-col gap-2">
-							<ApprovalBody approval={effective} />
+							<ApprovalBody approval={effective} omitDiff={Boolean(rawDiff.trim())} />
 							{renderDiff ? renderDiff(diff) : rawDiff.trim() ? <DiffView title="改动" unified={rawDiff} /> : null}
 							{!threadCancelled && reconcileFailed && (
 								<Alert variant="destructive">
@@ -339,7 +339,7 @@ export default function ThreadApprovalCard({
 			</CardHeader>
 
 			<CardContent className="flex flex-col gap-2.5">
-				<ApprovalBody approval={effective} />
+				<ApprovalBody approval={effective} omitDiff={Boolean(rawDiff.trim())} />
 
 				{rawDiff.trim() && <DiffView title="改动" unified={rawDiff} />}
 

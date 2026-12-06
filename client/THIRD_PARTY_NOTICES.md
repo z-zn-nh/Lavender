@@ -3,7 +3,7 @@
 ## Pine
 
 Parts of `client/src/index.css`, `client/src/components/pulse.tsx`,
-`client/src/components/StreamdownMarkdown.tsx`, `client/src/components/printed.tsx`,
+`client/src/components/StreamdownMarkdown.tsx`,
 `client/src/components/ai-elements/`, and `client/src/components/ui/` are copied or
 adapted from Pine:
 
@@ -27,13 +27,13 @@ Verbatim / minimal-edit files (import path unified to `@/lib/utils`):
 - `src/components/ui/textarea.tsx`
 
 Adapted files (Pine `base-nova` tokens, Streamdown/Shiki `--code-*` markdown theme,
-`printed.tsx` diff/output wrapper, `ai-elements` primitives, and Tailwind classes
-ported onto Lavender's Radix UI primitives with `asChild` preserved; pink/purple
-`#d0679d`/`#f087bd` and Electron-specific translucency/titlebar rules removed):
+`ai-elements` primitives, and Tailwind classes ported onto Lavender's Radix UI
+primitives with `asChild` preserved; pink/purple `#d0679d`/`#f087bd` and
+Electron-specific translucency/titlebar rules removed):
 
 - `src/index.css` (includes Pine `--code-*` syntax tokens and scroll-driven `scroll-fade-x`/`scroll-fade-y`)
 - `src/components/StreamdownMarkdown.tsx` (adapted from `desktop/src/markdown.tsx`)
-- `src/components/printed.tsx` (adapted from `desktop/src/printed.tsx`)
+- `src/components/printed.tsx` (Lavender-authored diff/output wrapper in Pine's style built on Pine's `CodeBlock` primitives from `desktop/src/components/ui/code-block.tsx`)
 - `src/components/ai-elements/bubble.tsx` (adapted from `desktop/src/components/ui/bubble.tsx`)
 - `src/components/ai-elements/code-block.tsx` (adapted from `desktop/src/components/ui/code-block.tsx`)
 - `src/components/ai-elements/message.tsx` (adapted from `desktop/src/components/ui/message.tsx`)
